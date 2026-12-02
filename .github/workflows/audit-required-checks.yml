@@ -6,9 +6,12 @@ name: Audit required checks
 # incident — proactively rather than at the moment a PR is blocked.
 #
 # Output: a single weekly digest issue, opened only when at least one repo
-# has a FINDING (a required check that will never report on PRs) or an ERROR
-# (the audit could not check it, e.g. a GitHub API error). Either one also
-# fails that org's job, so the run goes red; the digest words the two
+# has a FINDING (a required check that will never report on PRs), REQUIRED
+# CHECKS MISSING (it runs the fleet's CI with no required check, so its PRs
+# merge ungated; scripts/required-checks-missing-allowlist.txt names the
+# repos allowed that, and a stale entry there is filed the same way) or an
+# ERROR (the audit could not check it, e.g. a GitHub API error). Any of them
+# also fails that org's job, so the run goes red; the digest words each
 # differently. If every repo is clean, the workflow exits silently (no issue
 # created/updated; no notification noise). Attaxion repos are skipped by name
 # (scripts/audit-required-checks-fleet.sh).

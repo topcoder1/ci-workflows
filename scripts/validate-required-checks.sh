@@ -11,28 +11,39 @@
 #                                            [--branch main]
 #                                            [--strict]   # exit 1 on warnings too
 #
-# Exit codes (audit-required-checks-fleet.sh files 1 as a finding and every
-# other non-zero code as an error, so keep each one meaning one thing):
+# Exit codes (audit-required-checks-fleet.sh files 1 as a finding, 5 as
+# required checks missing, and every other non-zero code as an error, so keep
+# each one meaning one thing):
 #   0  clean: every required context has a pull_request-triggered producer, or
-#      no required_status_checks rule applies to the branch. The rules API
-#      answers 200 `[]` for a branch no rule applies to, and that is the only
-#      "no rules" it gives.
+#      no required_status_checks rule applies to the branch and no workflow
+#      calls a topcoder1/ci-workflows reusable. The rules API answers 200 `[]`
+#      for a branch no rule applies to, and that is the only "no rules" it
+#      gives.
 #   1  FINDING: a required context will never report on PRs (with --strict,
 #      an unverified one too), always with a `==> FAIL` line. No handled path
 #      exits 1 otherwise; a bug that does (bash on an unbound variable, Python
 #      on a SyntaxError) prints no FAIL line, so the fleet wrapper also
 #      requires that line before it files a finding.
-#   2  usage error, or gh / jq / python3 missing.
+#   2  usage error, or gh / jq / python3 missing, or PyYAML missing where it
+#      decides the verdict (no required check applies, and no workflow's
+#      `uses:` lines show a caller).
 #   3  GitHub API error: a call failed (401, 403, 404, 5xx, no response) or
 #      answered something that is not the JSON it should be. stderr names the
 #      endpoint, the HTTP status and gh's message, and never the response:
 #      the fleet digest is posted in a public repo. A 404 is not "no rules":
 #      a private repo answers 404 to a token that cannot see it. The one 404
 #      that is not an error: .github/workflows itself, when the repo's root
-#      listing is readable. The directory is then absent, and the repo is
-#      audited with no workflows of its own.
+#      listing is readable and is a listing. The directory is then absent, and
+#      the repo is audited with no workflows of its own.
 #   4  internal error: the validator itself failed (an uncaught Python
-#      exception, or a command that failed unexpectedly).
+#      exception, or a command that failed unexpectedly), or could not read
+#      a workflow that might hold the only call to a ci-workflows reusable.
+#   5  REQUIRED CHECKS MISSING: no required_status_checks rule applies to the
+#      branch, yet a workflow under .github/workflows calls a
+#      topcoder1/ci-workflows reusable, so the repo runs the fleet's CI with
+#      nothing required: its PRs merge ungated. Always with a `==> MISSING`
+#      line, which the fleet wrapper also requires (5 is jq's runtime-error
+#      code too). A workflow the audit cannot read exits 3 here, never 0.
 #
 # What it checks for each context:
 #   - finds the workflow whose top-level `name:` matches the prefix before " / "
@@ -190,16 +201,6 @@ CONTEXTS=$(echo "$RULESET_DATA" | jq -r \
    | .parameters.required_status_checks[]?.context' \
   | sort -u)
 
-if [[ -z "$CONTEXTS" ]]; then
-  echo "  no required_status_checks rule on $BRANCH"
-  exit 0
-fi
-
-CTX_COUNT=$(echo "$CONTEXTS" | wc -l | tr -d ' ')
-echo "  found $CTX_COUNT required context(s):"
-echo "$CONTEXTS" | sed 's/^/    - /'
-echo
-
 # 2. List workflow files in target repo + the central ci-workflows reusable
 #    workflows. Cache contents in a temp dir so we don't hammer the API.
 #    Any failure exits 3: a workflow the audit could not read must never
@@ -214,8 +215,14 @@ dump_workflows() {
     # checks have no producer here). But a private repo also answers 404 to a
     # token that cannot read its contents, and the rules call above proves
     # only that the token sees the repo. So the directory counts as absent
-    # only if the root listing is readable; api_get exits 3 if it is not.
+    # only if the root listing is readable; api_get exits 3 if it is not. And
+    # only if it answers a listing: an empty answer, `{}` or `[]` proves
+    # nothing, and a repo with no workflows and no required checks is clean.
     api_get "/repos/$repo/contents"
+    if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "object")' >/dev/null 2>&1 <<< "$API_BODY"; then
+      echo "  API error: GET /repos/$repo/contents did not answer a directory listing" >&2
+      exit 3
+    fi
     echo "  $repo has no .github/workflows directory"
     return 0
   fi
@@ -245,6 +252,98 @@ dump_workflows() {
     fi
   done <<< "$names"
 }
+
+# No required check applies to the branch. That is clean only for a repo that
+# does not run the fleet's CI: one whose ruleset lost its required-checks rule
+# (a manual edit of the ruleset, or an installer bug) merges every PR ungated,
+# and until 2026-12-01 the weekly audit filed it as clean. The fleet's CI
+# install is a job that calls a topcoder1/ci-workflows reusable
+# (`uses: topcoder1/ci-workflows/.github/workflows/<file>@<ref>`, owner and
+# repo in any letter case).
+if [[ -z "$CONTEXTS" ]]; then
+  echo "  no required_status_checks rule on $BRANCH"
+  dump_workflows "$REPO" "$TMP/target"
+  # Each workflow is read as YAML, so a call in any form GitHub reads counts
+  # (a flow mapping, a quoted key, a folded value) and a `uses:` line inside a
+  # run script does not. PyYAML's BaseLoader reads every value as a string,
+  # as GitHub's YAML reads `2026-02-30`; the safe loader types it as a date
+  # (YAML 1.1) and raises on one that does not exist. A file that is no
+  # workflow mapping still counts by its `uses:` lines, erring toward MISSING.
+  # A file PyYAML cannot read counts by its lines too, and when no file shows
+  # a caller it exits 4: nothing rules out a call no line shows. Without
+  # PyYAML every file is read by its lines, and finding no caller exits 2
+  # (PyYAML missing). Neither is ever 0. No PyYAML error reaches a traceback:
+  # its message can quote a private workflow, and the digest is public. The
+  # script goes in a file, not a here-document inside $(...), whose quotes
+  # bash 3.2's parser can misread.
+  cat > "$TMP/callers.py" <<'PY'
+import os, re, sys
+
+# [ \t], not \s: under re.M, `^\s*` runs on across blank lines, which made
+# the scan quadratic in a run of them.
+LINE = re.compile(r"""^[ \t]*(?:-[ \t]+)?uses:[ \t]*["']?topcoder1/ci-workflows/\.github/workflows/[^\s"']""", re.I | re.M)
+TARGET = re.compile(r"""\s*topcoder1/ci-workflows/\.github/workflows/[^\s"']""", re.I)
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+def calls(text):
+    """True or False, or None: the file does not parse and its lines show
+    no caller, so nothing settles it."""
+    if yaml is not None:
+        try:
+            doc = yaml.load(text, Loader=yaml.BaseLoader)
+        except Exception:
+            return True if LINE.search(text) else None
+        if isinstance(doc, dict) and isinstance(doc.get("jobs"), dict):
+            return any(isinstance(job, dict) and isinstance(job.get("uses"), str)
+                       and TARGET.match(job["uses"]) for job in doc["jobs"].values())
+    return LINE.search(text) is not None
+
+d = sys.argv[1]
+# Dotfiles too: GitHub runs a .yml in .github/workflows whatever its name.
+found, unread = [], []
+for name in sorted(os.listdir(d)):
+    with open(os.path.join(d, name), encoding="utf-8", errors="replace") as fh:
+        verdict = calls(fh.read())
+    if verdict:
+        found.append(name)
+    elif verdict is None:
+        unread.append(name)
+if not found and yaml is None:
+    print("  PyYAML is not installed (python3-yaml), so the scan cannot rule out a call no `uses:` line shows", file=sys.stderr)
+    sys.exit(2)
+if not found and unread:
+    print(f"  internal error: PyYAML cannot read {', '.join(unread)}, and no `uses:` line shows a caller, so the scan cannot rule one out", file=sys.stderr)
+    sys.exit(4)
+print(", ".join(found))
+PY
+  # Its exit code, read here: the ERR trap would turn a 2 into a 4.
+  scan_rc=0
+  CALLERS=$(python3 "$TMP/callers.py" "$TMP/target") || scan_rc=$?
+  case "$scan_rc" in
+    0) ;;
+    2 | 4) exit "$scan_rc" ;; # the scan said why on stderr
+    *)
+      echo "  internal error: the caller scan failed (exit $scan_rc)" >&2
+      exit 4 ;;
+  esac
+  if [[ -z "$CALLERS" ]]; then
+    echo "  no workflow calls a topcoder1/ci-workflows reusable: the repo does not run the fleet's CI"
+    exit 0
+  fi
+  echo "  workflows that call a topcoder1/ci-workflows reusable: $CALLERS"
+  echo "  (the rules API lists rulesets only: a check that classic branch protection requires is not seen)"
+  echo
+  echo "==> MISSING: this repo runs the fleet's CI, but no required status check applies to $BRANCH."
+  exit 5
+fi
+
+CTX_COUNT=$(echo "$CONTEXTS" | wc -l | tr -d ' ')
+echo "  found $CTX_COUNT required context(s):"
+echo "$CONTEXTS" | sed 's/^/    - /'
+echo
 
 dump_workflows "$REPO" "$TMP/target"
 dump_workflows "topcoder1/ci-workflows" "$TMP/central"
@@ -290,7 +389,10 @@ def parse_workflow(path):
     if yaml:
         try:
             doc = yaml.safe_load(txt) or {}
-        except yaml.YAMLError:
+        # Any error, not only YAMLError: `!!int <text>` raises ValueError,
+        # whose message quotes the text into the traceback and so into the
+        # public digest.
+        except Exception:
             return None, {}, set()
         wname = doc.get('name', os.path.basename(path).rsplit('.', 1)[0])
         on = doc.get('on') or doc.get(True) or {}  # PyYAML quirk: `on:` can parse to True
