@@ -36,7 +36,8 @@
 #      listing is readable and is a listing. The directory is then absent, and
 #      the repo is audited with no workflows of its own.
 #   4  internal error: the validator itself failed (an uncaught Python
-#      exception, or a command that failed unexpectedly).
+#      exception, or a command that failed unexpectedly), or could not read
+#      a workflow that might hold the only call to a ci-workflows reusable.
 #   5  REQUIRED CHECKS MISSING: no required_status_checks rule applies to the
 #      branch, yet a workflow under .github/workflows calls a
 #      topcoder1/ci-workflows reusable, so the repo runs the fleet's CI with
@@ -264,15 +265,17 @@ if [[ -z "$CONTEXTS" ]]; then
   dump_workflows "$REPO" "$TMP/target"
   # Each workflow is read as YAML, so a call in any form GitHub reads counts
   # (a flow mapping, a quoted key, a folded value) and a `uses:` line inside a
-  # run script does not. A file PyYAML cannot read as a workflow (whatever it
-  # raises: `!!int <text>` raises ValueError) is read line by line instead: a
-  # commented-out call does not count, and one inside a block scalar would,
-  # erring toward MISSING. Without PyYAML every file is read by its lines,
-  # and finding no caller then exits 2 (PyYAML missing), never 0: a call no
-  # `uses:` line shows could be there. Any other failure exits 4. No error
-  # PyYAML raises reaches a traceback, since its message can quote a private
-  # workflow and the digest is public. The script goes in a file, not a
-  # here-document inside $(...), whose quotes bash 3.2's parser can misread.
+  # run script does not. PyYAML's BaseLoader reads every value as a string,
+  # as GitHub's YAML reads `2026-02-30`; the safe loader types it as a date
+  # (YAML 1.1) and raises on one that does not exist. A file that is no
+  # workflow mapping still counts by its `uses:` lines, erring toward MISSING.
+  # A file PyYAML cannot read counts by its lines too, and when no file shows
+  # a caller it exits 4: nothing rules out a call no line shows. Without
+  # PyYAML every file is read by its lines, and finding no caller exits 2
+  # (PyYAML missing). Neither is ever 0. No PyYAML error reaches a traceback:
+  # its message can quote a private workflow, and the digest is public. The
+  # script goes in a file, not a here-document inside $(...), whose quotes
+  # bash 3.2's parser can misread.
   cat > "$TMP/callers.py" <<'PY'
 import os, re, sys
 
@@ -286,29 +289,34 @@ except ImportError:
     yaml = None
 
 def calls(text):
-    jobs = None
+    """True or False, or None: the file does not parse and its lines show
+    no caller, so nothing settles it."""
     if yaml is not None:
         try:
-            doc = yaml.safe_load(text)
+            doc = yaml.load(text, Loader=yaml.BaseLoader)
         except Exception:
-            doc = None
+            return True if LINE.search(text) else None
         if isinstance(doc, dict) and isinstance(doc.get("jobs"), dict):
-            jobs = doc["jobs"]
-    if jobs is None:
-        return LINE.search(text) is not None
-    return any(isinstance(job, dict) and isinstance(job.get("uses"), str)
-               and TARGET.match(job["uses"]) for job in jobs.values())
+            return any(isinstance(job, dict) and isinstance(job.get("uses"), str)
+                       and TARGET.match(job["uses"]) for job in doc["jobs"].values())
+    return LINE.search(text) is not None
 
 d = sys.argv[1]
 # Dotfiles too: GitHub runs a .yml in .github/workflows whatever its name.
-found = []
+found, unread = [], []
 for name in sorted(os.listdir(d)):
     with open(os.path.join(d, name), encoding="utf-8", errors="replace") as fh:
-        if calls(fh.read()):
-            found.append(name)
+        verdict = calls(fh.read())
+    if verdict:
+        found.append(name)
+    elif verdict is None:
+        unread.append(name)
 if not found and yaml is None:
     print("  PyYAML is not installed (python3-yaml), so the scan cannot rule out a call no `uses:` line shows", file=sys.stderr)
     sys.exit(2)
+if not found and unread:
+    print(f"  internal error: PyYAML cannot read {', '.join(unread)}, and no `uses:` line shows a caller, so the scan cannot rule one out", file=sys.stderr)
+    sys.exit(4)
 print(", ".join(found))
 PY
   # Its exit code, read here: the ERR trap would turn a 2 into a 4.
@@ -316,7 +324,7 @@ PY
   CALLERS=$(python3 "$TMP/callers.py" "$TMP/target") || scan_rc=$?
   case "$scan_rc" in
     0) ;;
-    2) exit 2 ;; # PyYAML missing: the scan said so on stderr
+    2 | 4) exit "$scan_rc" ;; # the scan said why on stderr
     *)
       echo "  internal error: the caller scan failed (exit $scan_rc)" >&2
       exit 4 ;;

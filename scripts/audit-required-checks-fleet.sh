@@ -32,8 +32,9 @@
 # An allowlisted repo the validator files as clean (it has required checks
 # again, or no longer runs the fleet's CI) is a STALE ALLOWLIST ENTRY, filed
 # like a missing repo until its line is deleted: an entry left behind would
-# otherwise hide the repo's next loss of its required checks. An allowlisted
-# repo's finding or error is filed as usual. Entries for repos outside
+# otherwise hide the repo's next loss of its required checks. So is one with
+# a finding, which has required checks, and the finding is filed as well. An
+# allowlisted repo's error is filed as usual. Entries for repos outside
 # --repos are ignored: each org's job audits only its own repos.
 #
 # Attaxion repos are skipped by name, the same rule as the fleet red-workflow
@@ -241,6 +242,13 @@ for repo in $REPOS; do
     finding)
       FINDINGS=$((FINDINGS + 1))
       FINDING_REPOS="${FINDING_REPOS:+$FINDING_REPOS, }$repo"
+      # A finding means required checks exist, so an entry is stale here too:
+      # left in place, it would allow the repo again once the rule is deleted
+      # to clear the finding.
+      if [[ -n "$allowed" ]]; then
+        STALE=$((STALE + 1))
+        STALE_REPOS="${STALE_REPOS:+$STALE_REPOS, }$repo"
+      fi
       DIGEST="$DIGEST"$'\n'"### $repo — FINDING: a required check will never report on PRs"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
       ;;
     missing)

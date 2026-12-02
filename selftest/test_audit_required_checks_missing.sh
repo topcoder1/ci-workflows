@@ -50,17 +50,21 @@
 #      and finding none exits 2 (PyYAML missing), never 0: a call no `uses:`
 #      line shows could be there; with PyYAML, a file that does not parse,
 #      or is no mapping, still counts by its lines, a commented-out call
-#      does not, and a file of blank lines scans in linear time
-#   v9 a value PyYAML cannot construct (`!!int <text>`) raises ValueError,
-#      not a YAML error: the scan falls back to lines, and neither it nor
-#      the required-context check prints the value (the digest is public)
+#      does not, a file that does not parse and shows no caller exits 4
+#      (nothing rules one out), never 0, and a file of blank lines scans in
+#      linear time
+#   v9 values YAML 1.1 types and GitHub's YAML does not: a date PyYAML's
+#      safe loader rejects (`name: 2026-02-30`) beside a flow-mapping
+#      caller still counts, and `!!int <text>` is never printed, neither by
+#      the scan nor by the required-context check (the digest is public)
 #   w1 through the fleet wrapper: exit 4, its own heading and count, and the
 #      workflow's digest step opens the issue
 #   w2 an allowlisted repo => exit 0, named with its reason under the
 #      all-clean line, and no issue; the digest names the allowlist it read
 #   w3 an allowlist entry for a repo with required checks, or with no caller,
 #      is STALE => exit 4 and the issue, and the summary names it; an entry
-#      for a repo outside the run is not
+#      for a repo outside the run is not; an allowlisted repo with a finding
+#      has required checks too, so its entry is stale as well
 #   w4 a malformed or missing allowlist, or a value flag given no value =>
 #      exit 2 before any repo is audited
 #   w5 the shipped allowlist parses
@@ -332,6 +336,11 @@ printf 'name: Scalar\non: [pull_request]\nenv:\n  RETRIES: !!int PRIVATE-BODY-CA
   > "$T/wf/scalar.yml"
 fake_repo topcoder1/badscalar '[]' ci.yml scalar.yml
 fake_repo topcoder1/badscalarctx "$(rules_json test)" ci.yml scalar.yml
+# A string to GitHub's YAML, a bad date to YAML 1.1 (v9), beside a caller no
+# `uses:` line shows.
+printf 'name: 2026-02-30\non: [pull_request]\njobs: {lint: {uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main}}\n' \
+  > "$T/wf/baddate.yml"
+fake_repo topcoder1/baddate '[]' ci.yml baddate.yml
 # YAML, but a list rather than a workflow's mapping, with a caller line.
 printf -- '- uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main\n' \
   > "$T/gh/topcoder1/brokenyaml/workflows/list.yml"
@@ -533,11 +542,14 @@ else
   fail "v8: brokenyaml should exit 5 naming broken.yml and list.yml (got $VRC, callers '$(callers_line)')"
   show "$T/v.out" "$T/v.err"
 fi
+# Its lines show only a commented-out call, which does not count; and since
+# it does not parse, nothing rules out a call no line shows: exit 4, never 0.
 run_validator topcoder1/brokencomment
-if [[ $VRC -eq 0 ]] && has "$T/v.out" "no workflow calls a topcoder1/ci-workflows reusable" && [[ ! -s "$T/v.err" ]]; then
-  pass "v8: a commented-out call in a file that does not parse does not count"
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "PyYAML cannot read broken.yml" &&
+  ! grep -qE '==> (MISSING|OK)|does not run the fleet' "$T/v.out" && [[ -z "$(callers_line)" ]]; then
+  pass "v8: a file that does not parse, showing only a commented-out call, exits 4, not 0"
 else
-  fail "v8: brokencomment should exit 0 (got $VRC, callers '$(callers_line)')"
+  fail "v8: brokencomment should exit 4 naming broken.yml (got $VRC, callers '$(callers_line)')"
   show "$T/v.out" "$T/v.err"
 fi
 # The line scan once matched `^\s*` across lines: quadratic in a run of
@@ -552,12 +564,20 @@ else
   show "$T/v.out" "$T/v.err"
 fi
 
-# v9. `!!int PRIVATE-...` raises ValueError in PyYAML, not a YAML error. The
-# scan reads that file by its lines instead, and nothing prints the value.
+# v9. YAML 1.1 types values GitHub's YAML reads as strings: PyYAML's safe
+# loader rejects the date, and `!!int PRIVATE-...` raises ValueError whose
+# message quotes the value. Neither may cost the caller or print the value.
+run_validator topcoder1/baddate
+if [[ $VRC -eq 5 && "$(callers_line)" == "baddate.yml" ]] && [[ ! -s "$T/v.err" ]]; then
+  pass "v9: a date YAML 1.1 rejects, beside a flow-mapping caller, still counts"
+else
+  fail "v9: baddate should exit 5 naming baddate.yml (got $VRC, callers '$(callers_line)')"
+  show "$T/v.out" "$T/v.err"
+fi
 run_validator topcoder1/badscalar
 if [[ $VRC -eq 5 && "$(callers_line)" == "scalar.yml" ]] && [[ ! -s "$T/v.err" ]] &&
   ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
-  pass "v9: a value PyYAML cannot construct falls back to the lines, printing none of it"
+  pass "v9: a value with an explicit !!int tag still counts its caller, printing none of it"
 else
   fail "v9: badscalar should exit 5 naming scalar.yml, with no canary (got $VRC)"
   show "$T/v.out" "$T/v.err"
@@ -789,10 +809,26 @@ if [[ $SRC -eq 3 ]] &&
   has "$T/digest-s.md" "### topcoder1/find-a — FINDING: a required check will never report on PRs" &&
   has "$T/digest-s.md" "### topcoder1/err-b — ERROR: not audited (exit 3: GitHub API error)" &&
   has "$T/digest-s.md" "### topcoder1/bare5-d — ERROR: not audited (exit 5: no MISSING verdict in the output)" &&
-  ! has "$T/digest-s.md" "Allowed without required checks" && ! has "$T/digest-s.md" "STALE"; then
+  has "$T/digest-s.md" "Stale allowlist entries, which fail this run until their lines are deleted from $T/allow-hides.txt: topcoder1/find-a." &&
+  ! has "$T/digest-s.md" "Allowed without required checks"; then
   pass "w6: an allowlisted repo's finding and errors (a bare exit 5 too) are filed as such"
 else
   fail "w6: the allowlist should hide no finding and no error (got $SRC)"
+  show "$T/digest-s.md" "$T/s.err"
+fi
+
+# w3. A finding means the repo has required checks, so its allowlist entry is
+# stale too: left in place, it would allow the repo again once someone
+# "fixes" the finding by deleting the rule. Stale outranks the finding.
+printf 'topcoder1/find-a  reason a\n' > "$T/allow-findstale.txt"
+run_stub_fleet "topcoder1/find-a topcoder1/ok-b" --allowlist "$T/allow-findstale.txt" --out "$T/digest-s.md"
+if [[ $SRC -eq 4 ]] &&
+  has "$T/digest-s.md" "### topcoder1/find-a — FINDING: a required check will never report on PRs" &&
+  has "$T/digest-s.md" "Stale allowlist entries, which fail this run until their lines are deleted from $T/allow-findstale.txt: topcoder1/find-a." &&
+  has "$T/s.err" "audit-required-checks-fleet: STALE ALLOWLIST ENTRIES in 1 repo(s), whose required checks are not missing: topcoder1/find-a"; then
+  pass "w3: an allowlisted repo with a finding is also a stale entry (exit 4)"
+else
+  fail "w3: find-a should be a FINDING and a stale entry, exit 4 (got $SRC)"
   show "$T/digest-s.md" "$T/s.err"
 fi
 
