@@ -11,12 +11,14 @@
 #                                            [--branch main]
 #                                            [--strict]   # exit 1 on warnings too
 #
-# Exit codes (audit-required-checks-fleet.sh files 1 as a finding and every
-# other non-zero code as an error, so keep each one meaning one thing):
+# Exit codes (audit-required-checks-fleet.sh files 1 as a finding, 5 as
+# required checks missing, and every other non-zero code as an error, so keep
+# each one meaning one thing):
 #   0  clean: every required context has a pull_request-triggered producer, or
-#      no required_status_checks rule applies to the branch. The rules API
-#      answers 200 `[]` for a branch no rule applies to, and that is the only
-#      "no rules" it gives.
+#      no required_status_checks rule applies to the branch and no workflow
+#      calls a topcoder1/ci-workflows reusable. The rules API answers 200 `[]`
+#      for a branch no rule applies to, and that is the only "no rules" it
+#      gives.
 #   1  FINDING: a required context will never report on PRs (with --strict,
 #      an unverified one too), always with a `==> FAIL` line. No handled path
 #      exits 1 otherwise; a bug that does (bash on an unbound variable, Python
@@ -33,6 +35,12 @@
 #      audited with no workflows of its own.
 #   4  internal error: the validator itself failed (an uncaught Python
 #      exception, or a command that failed unexpectedly).
+#   5  REQUIRED CHECKS MISSING: no required_status_checks rule applies to the
+#      branch, yet a workflow under .github/workflows calls a
+#      topcoder1/ci-workflows reusable, so the repo runs the fleet's CI with
+#      nothing required: its PRs merge ungated. Always with a `==> MISSING`
+#      line, which the fleet wrapper also requires (5 is jq's runtime-error
+#      code too). A workflow the audit cannot read exits 3 here, never 0.
 #
 # What it checks for each context:
 #   - finds the workflow whose top-level `name:` matches the prefix before " / "
@@ -190,16 +198,6 @@ CONTEXTS=$(echo "$RULESET_DATA" | jq -r \
    | .parameters.required_status_checks[]?.context' \
   | sort -u)
 
-if [[ -z "$CONTEXTS" ]]; then
-  echo "  no required_status_checks rule on $BRANCH"
-  exit 0
-fi
-
-CTX_COUNT=$(echo "$CONTEXTS" | wc -l | tr -d ' ')
-echo "  found $CTX_COUNT required context(s):"
-echo "$CONTEXTS" | sed 's/^/    - /'
-echo
-
 # 2. List workflow files in target repo + the central ci-workflows reusable
 #    workflows. Cache contents in a temp dir so we don't hammer the API.
 #    Any failure exits 3: a workflow the audit could not read must never
@@ -245,6 +243,49 @@ dump_workflows() {
     fi
   done <<< "$names"
 }
+
+# No required check applies to the branch. That is clean only for a repo that
+# does not run the fleet's CI: one whose ruleset lost its required-checks rule
+# (a ruleset edit, or a forced merge that drops the rule and fails to restore
+# it) merges every PR ungated, and until 2026-12-01 the weekly audit filed it
+# as clean. The fleet's CI install is a job that calls a topcoder1/ci-workflows
+# reusable (`uses: topcoder1/ci-workflows/.github/workflows/<file>@<ref>`),
+# owner and repo in any letter case, quoted or not. Matched line by line, so
+# a commented-out call does not count; a call inside a block scalar would,
+# and errs toward MISSING.
+if [[ -z "$CONTEXTS" ]]; then
+  echo "  no required_status_checks rule on $BRANCH"
+  dump_workflows "$REPO" "$TMP/target"
+  CALLER_RE=$'^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*["\']?topcoder1/ci-workflows/\\.github/workflows/[^[:space:]"\']'
+  CALLERS=""
+  # Dotfiles too: GitHub runs a .yml in .github/workflows whatever its name.
+  for f in "$TMP/target"/* "$TMP/target"/.*; do
+    [[ -f "$f" ]] || continue
+    grc=0
+    grep -Eiq -- "$CALLER_RE" "$f" || grc=$?
+    case "$grc" in
+      0) CALLERS="${CALLERS:+$CALLERS, }${f##*/}" ;;
+      1) ;;
+      *)
+        echo "  internal error: grep failed on ${f##*/} (exit $grc)" >&2
+        exit 4 ;;
+    esac
+  done
+  if [[ -z "$CALLERS" ]]; then
+    echo "  no workflow calls a topcoder1/ci-workflows reusable: the repo does not run the fleet's CI"
+    exit 0
+  fi
+  echo "  workflows that call a topcoder1/ci-workflows reusable: $CALLERS"
+  echo "  (the rules API lists rulesets only: a check that classic branch protection requires is not seen)"
+  echo
+  echo "==> MISSING: this repo runs the fleet's CI, but no required status check applies to $BRANCH."
+  exit 5
+fi
+
+CTX_COUNT=$(echo "$CONTEXTS" | wc -l | tr -d ' ')
+echo "  found $CTX_COUNT required context(s):"
+echo "$CONTEXTS" | sed 's/^/    - /'
+echo
 
 dump_workflows "$REPO" "$TMP/target"
 dump_workflows "topcoder1/ci-workflows" "$TMP/central"

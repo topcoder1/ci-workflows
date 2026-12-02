@@ -344,9 +344,10 @@ arbitrary helper scripts; that's a different kind of repo.
   each caught by their case.
 - `test_audit_required_checks.sh` — the required-checks audit's exit codes:
   `validate-required-checks.sh` exits 1 for a finding and for nothing else
-  (3 = GitHub API error, 4 = internal error, 2 = usage), and
-  `audit-required-checks-fleet.sh` files 1 as FINDING and every other
-  non-zero code as ERROR. On 2026-10-12 (run 38234284948) a dead token's 401
+  (3 = GitHub API error, 4 = internal error, 2 = usage, 5 = required checks
+  missing, the next entry's), and `audit-required-checks-fleet.sh` files 1
+  as FINDING, 5 as REQUIRED CHECKS MISSING and every other non-zero code as
+  ERROR. On 2026-10-12 (run 38234284948) a dead token's 401
   body reached the rules filter on stdout and jq died with exit 5 on every
   topcoder1 repo; the contents calls' `|| echo '[]'` / `|| true` would have
   read the same failure as "no workflows", a false phantom-check finding;
@@ -355,13 +356,14 @@ arbitrary helper scripts; that's a different kind of repo.
   body on stdout, `gh: … (HTTP n)` on stderr, rc=1). Pins: a 401, a 404 or
   no response on the rules call exits 3 naming the status (a 404 is not "no
   rules": a private repo answers 404 to a token that cannot see it), while
-  200 `[]` exits 0; a failed or malformed contents call exits 3 with no
+  200 `[]` exits 0 for a repo that does not run the fleet's CI; a failed or
+  malformed contents call exits 3 with no
   verdict, except that a repo with no `.github/workflows` is audited (its
   checks have no producer) once its root listing proves the token can read
   it; a workflow file answer must be base64 file content (invalid base64, a
   directory, `encoding: none` all exit 3); a missing producer exits 1 and is
   filed as FINDING; a Python crash, an unexpected command failure and a flag
-  missing its value never exit 1; the fleet wrapper files exits 4 and 5 as
+  missing its value never exit 1; the fleet wrapper files exits 4 and 7 as
   ERRORs worded "validator crashed" / "unexpected exit code", and an exit 1
   as a FINDING only beside the `==> FAIL` verdict (an unbound variable or a
   SyntaxError also exits 1); Attaxion repos are skipped by dotclaude's
@@ -396,6 +398,29 @@ arbitrary helper scripts; that's a different kind of repo.
   string `context`, as dotclaude's copy has required since its #521; any
   other answer exits 3 naming the endpoint and none of the answer, and the
   fleet files it as an ERROR.
+- `test_audit_required_checks_missing.sh` — the REQUIRED CHECKS MISSING
+  class (2026-12-01). The validator exited 0 whenever no
+  `required_status_checks` rule applied to the branch, so a fleet repo whose
+  ruleset lost that rule (a ruleset edit, or a forced merge that drops it and
+  fails to restore it) read as clean every week while its PRs merged
+  ungated. Now the validator exits 5, with a `==> MISSING` line, when no
+  required check applies and a workflow calls a `topcoder1/ci-workflows`
+  reusable; with no such workflow it still exits 0. Pins, against a
+  PATH-shim `gh`: a ruleset with no required-checks rule, or one that lists
+  no check, is MISSING too; quoted, mixed-case, SHA-pinned, `.yaml` and
+  dotfile callers count, while a comment, another owner or repo, a local
+  reusable, an action and a run step's text do not; workflows that cannot be
+  read exit 3, and a caller scan whose grep fails exits 4, never 0. The
+  fleet wrapper files exit 5 under its own heading and count, exits 4, and
+  the workflow's digest step opens the issue.
+  `scripts/required-checks-missing-allowlist.txt` names the repos allowed to
+  have no required checks, each with a reason: an allowlisted repo counts as
+  clean and the digest names it; an entry for a repo whose checks are not
+  missing is a STALE ALLOWLIST ENTRY, filed the same way, so it cannot hide
+  a later loss; an allowlisted repo's finding or error is still filed; a
+  malformed or missing allowlist exits 2 before any repo is audited. Exit 5
+  counts only beside its `==> MISSING` line (5 is jq's runtime-error code
+  too), and exit 3 outranks 4, which outranks 1.
 - `test_pr_files_listing.sh` — no reusable may fetch changed files via
   `gh pr diff` (HTTP 406 past 20k diff lines); pins the paginated
   files-API idiom instead.

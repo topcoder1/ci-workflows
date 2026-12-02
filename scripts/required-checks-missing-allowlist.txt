@@ -1,0 +1,12 @@
+# Repos that run the fleet's CI with no required status check on main, on
+# purpose. Read by audit-required-checks-fleet.sh, which files any other repo
+# in that state as REQUIRED CHECKS MISSING. "Runs the fleet's CI" means a
+# workflow under .github/workflows calls a topcoder1/ci-workflows reusable.
+#
+# One repo per line: owner/repo, whitespace, then the reason, saying who
+# decided and when. A line without a reason, or a repo listed twice, stops the
+# audit (exit 2). An entry is a decision, never a leftover: an entry for a
+# repo that has required checks again, or no longer runs the fleet's CI, is a
+# STALE ALLOWLIST ENTRY, which fails the weekly run until its line is deleted.
+#
+# Empty on 2026-12-01: every repo the weekly audit covers has required checks.

@@ -45,7 +45,7 @@
 #      distinct headings and counts and no block for the clean repo; the
 #      workflow's digest step opens the issue for a finding and not for an
 #      all-clean run
-#   g  against stub validators: exits 4 and 5 are ERRORs worded "validator
+#   g  against stub validators: exits 4 and 7 are ERRORs worded "validator
 #      crashed" and "unexpected exit code"; exit 1 is a FINDING only with the
 #      `==> FAIL` verdict, so an unbound variable or a SyntaxError (both exit
 #      1) is an ERROR; and malformed answers reach the digest, a PUBLIC issue,
@@ -634,7 +634,7 @@ run_fleet "topcoder1/phantom"
 if [[ $FRC -eq 1 ]] &&
   has "$T/digest.md" "### topcoder1/phantom — FINDING: a required check will never report on PRs" &&
   has "$T/digest.md" "✗  plan-proofs / verify" &&
-  has "$T/digest.md" "Fleet: 1 repos audited (0 clean, 1 with findings, 0 could not be audited)" &&
+  has "$T/digest.md" "Fleet: 1 repos audited (0 clean, 1 with findings, 0 with required checks missing, 0 could not be audited)" &&
   ! has "$T/digest.md" "ERROR" &&
   has "$T/f.err" "audit-required-checks-fleet: FINDINGS in 1 repo(s), a required check that will never report on PRs: topcoder1/phantom" &&
   ! has "$T/f.err" "ERRORS"; then
@@ -733,7 +733,7 @@ fi
 # ---------------------------------------------------------------------------
 run_fleet "topcoder1/clean-a topcoder1/phantom topcoder1/badtoken"
 if [[ $FRC -eq 3 ]] &&
-  has "$T/digest.md" "Fleet: 3 repos audited (1 clean, 1 with findings, 1 could not be audited)" &&
+  has "$T/digest.md" "Fleet: 3 repos audited (1 clean, 1 with findings, 0 with required checks missing, 1 could not be audited)" &&
   has "$T/digest.md" "### topcoder1/phantom — FINDING: a required check will never report on PRs" &&
   has "$T/digest.md" "### topcoder1/badtoken — ERROR: not audited (exit 3: GitHub API error)" &&
   has "$T/digest.md" "gh: Bad credentials (HTTP 401)" &&
@@ -791,10 +791,11 @@ fi
 
 # ---------------------------------------------------------------------------
 # g. How the fleet wrapper files each exit code, against stub validators: a 4
-#    and a 5 are ERRORs with their own wording; an exit 1 is a FINDING only
-#    with the validator's `==> FAIL` verdict (bash exits 1 on an unbound
-#    variable under set -u, Python on a SyntaxError); and no byte of a
-#    malformed answer reaches the digest, which is posted in a public repo.
+#    and a 7 are ERRORs with their own wording (exit 5, REQUIRED CHECKS
+#    MISSING, is test_audit_required_checks_missing.sh's); an exit 1 is a
+#    FINDING only with the validator's `==> FAIL` verdict (bash exits 1 on an
+#    unbound variable under set -u, Python on a SyntaxError); and no byte of
+#    a malformed answer reaches the digest, which is posted in a public repo.
 # ---------------------------------------------------------------------------
 mkdir -p "$T/stubbin2"
 cat > "$T/stubbin2/validate-required-checks.sh" <<'STUB'
@@ -811,8 +812,8 @@ case "${1#*/}" in
     echo "ValueError: not enough values to unpack (expected 4, got 3)" >&2
     exit 4 ;;
   weird-*)
-    echo 'jq: error (at <stdin>:5): Cannot index string with string "type"' >&2
-    exit 5 ;;
+    echo "validate-required-checks.sh: an exit code no arm handles" >&2
+    exit 7 ;;
   unbound-*)
     echo "validate-required-checks.sh: line 80: BRANCH: unbound variable" >&2
     exit 1 ;;
@@ -832,20 +833,20 @@ run_stub_fleet() { # repos -> $SRC, $T/digest-g.md, $T/g.err
 
 run_stub_fleet "topcoder1/ok-a topcoder1/crash-b topcoder1/weird-c"
 if [[ $SRC -eq 3 ]] &&
-  has "$T/digest-g.md" "Fleet: 3 repos audited (1 clean, 0 with findings, 2 could not be audited)" &&
+  has "$T/digest-g.md" "Fleet: 3 repos audited (1 clean, 0 with findings, 0 with required checks missing, 2 could not be audited)" &&
   has "$T/digest-g.md" "### topcoder1/crash-b — ERROR: not audited (exit 4: validator crashed)" &&
-  has "$T/digest-g.md" "### topcoder1/weird-c — ERROR: not audited (exit 5: unexpected exit code)" &&
+  has "$T/digest-g.md" "### topcoder1/weird-c — ERROR: not audited (exit 7: unexpected exit code)" &&
   ! has "$T/digest-g.md" "### topcoder1/ok-a" &&
-  has "$T/g.err" "audit-required-checks-fleet: ERRORS: 2 repo(s) could not be audited: topcoder1/crash-b (exit 4: validator crashed), topcoder1/weird-c (exit 5: unexpected exit code)"; then
-  pass "g: validator exits 4 and 5 are ERRORs (validator crashed / unexpected exit code), and the wrapper exits 3"
+  has "$T/g.err" "audit-required-checks-fleet: ERRORS: 2 repo(s) could not be audited: topcoder1/crash-b (exit 4: validator crashed), topcoder1/weird-c (exit 7: unexpected exit code)"; then
+  pass "g: validator exits 4 and 7 are ERRORs (validator crashed / unexpected exit code), and the wrapper exits 3"
 else
-  fail "g: exits 4 and 5 should be filed as ERRORs with exit 3 (got $SRC)"
+  fail "g: exits 4 and 7 should be filed as ERRORs with exit 3 (got $SRC)"
   show "$T/digest-g.md" "$T/g.err"
 fi
 
 run_stub_fleet "topcoder1/unbound-a topcoder1/syntax-b topcoder1/find-c"
 if [[ $SRC -eq 3 ]] &&
-  has "$T/digest-g.md" "Fleet: 3 repos audited (0 clean, 1 with findings, 2 could not be audited)" &&
+  has "$T/digest-g.md" "Fleet: 3 repos audited (0 clean, 1 with findings, 0 with required checks missing, 2 could not be audited)" &&
   has "$T/digest-g.md" "### topcoder1/unbound-a — ERROR: not audited (exit 1: no FAIL verdict in the output)" &&
   has "$T/digest-g.md" "### topcoder1/syntax-b — ERROR: not audited (exit 1: no FAIL verdict in the output)" &&
   has "$T/digest-g.md" "### topcoder1/find-c — FINDING: a required check will never report on PRs" &&
@@ -1119,7 +1120,7 @@ done
 # repos clean." and opened none.
 run_fleet "topcoder1/clean-a topcoder1/notype topcoder1/nolist"
 if [[ $FRC -eq 3 ]] &&
-  has "$T/digest.md" "Fleet: 3 repos audited (1 clean, 0 with findings, 2 could not be audited)" &&
+  has "$T/digest.md" "Fleet: 3 repos audited (1 clean, 0 with findings, 0 with required checks missing, 2 could not be audited)" &&
   has "$T/digest.md" "### topcoder1/notype — ERROR: not audited (exit 3: GitHub API error)" &&
   has "$T/digest.md" "### topcoder1/nolist — ERROR: not audited (exit 3: GitHub API error)" &&
   has "$T/digest.md" "API error: GET /repos/topcoder1/nolist/rules/branches/main did not answer a valid list of rules" &&
