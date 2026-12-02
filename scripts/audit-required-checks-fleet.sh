@@ -80,6 +80,9 @@ REPOS=""
 OUT="/dev/stdout"
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 ALLOWLIST="$SELF_DIR/required-checks-missing-allowlist.txt"
+# How the digest names it: the repo path for the shipped file, the path as
+# given for --allowlist.
+ALLOWLIST_SHOWN="scripts/required-checks-missing-allowlist.txt"
 
 usage() {
   cat <<EOF
@@ -98,7 +101,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --repos) REPOS="$2"; shift 2 ;;
     --out)   OUT="$2"; shift 2 ;;
-    --allowlist) ALLOWLIST="$2"; shift 2 ;;
+    --allowlist) ALLOWLIST="$2"; ALLOWLIST_SHOWN="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -233,7 +236,7 @@ for repo in $REPOS; do
       CLEAN=$((CLEAN + 1))
       STALE=$((STALE + 1))
       STALE_REPOS="${STALE_REPOS:+$STALE_REPOS, }$repo"
-      DIGEST="$DIGEST"$'\n'"### $repo — STALE ALLOWLIST ENTRY: allowed to have no required checks, but none are missing; delete its line from scripts/required-checks-missing-allowlist.txt"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
+      DIGEST="$DIGEST"$'\n'"### $repo — STALE ALLOWLIST ENTRY: allowed to run the fleet's CI without required checks, but has them or no fleet CI now; delete its line from $ALLOWLIST_SHOWN"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
       ;;
     finding)
       FINDINGS=$((FINDINGS + 1))
@@ -264,8 +267,14 @@ if [[ $TOTAL -eq 0 ]]; then
 fi
 ALLOW_NOTE=""
 if [[ -n "$ALLOWED_REPOS" ]]; then
-  ALLOW_NOTE="Allowed without required checks (scripts/required-checks-missing-allowlist.txt): $ALLOWED_REPOS."
+  ALLOW_NOTE="Allowed without required checks ($ALLOWLIST_SHOWN): $ALLOWED_REPOS."
   echo "audit-required-checks-fleet: $ALLOW_NOTE" >&2
+fi
+# Stale entries count their repos as clean, so the summary line alone would
+# read as a clean run that failed.
+STALE_NOTE=""
+if [[ -n "$STALE_REPOS" ]]; then
+  STALE_NOTE="Stale allowlist entries, which fail this run until their lines are deleted from $ALLOWLIST_SHOWN: $STALE_REPOS."
 fi
 
 ISO_DATE="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
@@ -283,6 +292,7 @@ else
     echo "Fleet: $TOTAL repos audited ($CLEAN clean, $FINDINGS with findings, $MISSING with required checks missing, $ERRORS could not be audited)"
     if [[ -n "$SKIP_NOTE" ]]; then echo "$SKIP_NOTE"; fi
     if [[ -n "$ALLOW_NOTE" ]]; then echo "$ALLOW_NOTE"; fi
+    if [[ -n "$STALE_NOTE" ]]; then echo "$STALE_NOTE"; fi
     echo
     echo "$DIGEST"
   } > "$OUT"

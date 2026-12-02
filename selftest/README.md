@@ -401,23 +401,29 @@ arbitrary helper scripts; that's a different kind of repo.
 - `test_audit_required_checks_missing.sh` — the REQUIRED CHECKS MISSING
   class (2026-12-01). The validator exited 0 whenever no
   `required_status_checks` rule applied to the branch, so a fleet repo whose
-  ruleset lost that rule (a ruleset edit, or a forced merge that drops it and
-  fails to restore it) read as clean every week while its PRs merged
-  ungated. Now the validator exits 5, with a `==> MISSING` line, when no
-  required check applies and a workflow calls a `topcoder1/ci-workflows`
-  reusable; with no such workflow it still exits 0. Pins, against a
-  PATH-shim `gh`: a ruleset with no required-checks rule, or one that lists
-  no check, is MISSING too; quoted, mixed-case, SHA-pinned, `.yaml` and
-  dotfile callers count, while a comment, another owner or repo, a local
-  reusable, an action and a run step's text do not; workflows that cannot be
-  read exit 3, and a caller scan whose grep fails exits 4, never 0. The
-  fleet wrapper files exit 5 under its own heading and count, exits 4, and
-  the workflow's digest step opens the issue.
+  ruleset lost that rule (a manual edit of the ruleset, or an installer bug)
+  read as clean every week while its PRs merged ungated. Now the validator
+  exits 5, with a `==> MISSING` line, when no required check applies and a
+  workflow calls a `topcoder1/ci-workflows` reusable; with no such workflow
+  it still exits 0. It reads each workflow as YAML, and by its `uses:` lines
+  when PyYAML is missing or the file is not a workflow mapping. Pins,
+  against a PATH-shim `gh`: a ruleset with no required-checks rule, or one
+  that lists no check, is MISSING too; quoted, mixed-case, SHA-pinned,
+  `.yaml`, dotfile, flow-mapping, quoted-key and folded callers count, while
+  a comment, another owner or repo, a local reusable, an action, a run
+  step's text and a `uses:` line inside a run script do not; the line
+  fallback finds the line-form callers without PyYAML, and a file that does
+  not parse; workflows that cannot be read, or a root listing that answers
+  no listing after a 404 on `.github/workflows`, exit 3, and a caller scan
+  that fails exits 4, never 0. The fleet wrapper files exit 5 under its own
+  heading and count, exits 4, and the workflow's digest step opens the
+  issue.
   `scripts/required-checks-missing-allowlist.txt` names the repos allowed to
   have no required checks, each with a reason: an allowlisted repo counts as
   clean and the digest names it; an entry for a repo whose checks are not
-  missing is a STALE ALLOWLIST ENTRY, filed the same way, so it cannot hide
-  a later loss; an allowlisted repo's finding or error is still filed; a
+  missing is a STALE ALLOWLIST ENTRY, filed the same way and named in the
+  summary, so it cannot hide a later loss; an allowlisted repo's finding or
+  error is still filed; a
   malformed or missing allowlist exits 2 before any repo is audited. Exit 5
   counts only beside its `==> MISSING` line (5 is jq's runtime-error code
   too), and exit 3 outranks 4, which outranks 1.

@@ -6,14 +6,14 @@
 # required_status_checks rule applied to the branch. The fleet wrapper files
 # exit 0 as clean, and the weekly workflow opens its digest issue only for
 # findings and errors. So a fleet repo whose ruleset lost its required-checks
-# rule read as clean every Monday, and a repo left ungated was never flagged.
-# One way to lose the rule: dotclaude's
-# templates/ci-workflows/scripts/merge-workflow-only-pr.sh drops it to force a
-# merge, and before its fix could leave it off.
+# rule, through a manual edit or an installer bug, read as clean every Monday,
+# and a repo left ungated was never flagged.
 #
 # Now the validator exits 5, with a `==> MISSING` line, when no required check
 # applies to the branch and a workflow under .github/workflows calls a
-# topcoder1/ci-workflows reusable: the fleet's CI install. Without such a
+# topcoder1/ci-workflows reusable: the fleet's CI install. It reads each
+# workflow as YAML (a job's `uses:`), and a file PyYAML cannot read as a
+# workflow, or a run without PyYAML, by its `uses:` lines. Without such a
 # workflow, no rule still exits 0. The fleet wrapper files exit 5 as REQUIRED
 # CHECKS MISSING, apart from FINDING and ERROR, and exits 4, unless
 # scripts/required-checks-missing-allowlist.txt names the repo with a reason.
@@ -35,20 +35,27 @@
 #      that lists no check => exit 5
 #   v3 no rule and no caller => exit 0: a comment, another owner, a repo whose
 #      name only starts with ci-workflows, a local reusable, an action from
-#      ci-workflows and the text of a run step are not callers
+#      ci-workflows, the text of a run step and a `uses:` line inside a run
+#      script are not callers
 #   v4 no rule and no .github/workflows (root listing readable) => exit 0
-#   v5 no rule and the workflows cannot be read => exit 3, never 0 or 5
+#   v5 no rule and the workflows cannot be read => exit 3, never 0 or 5; so
+#      is a root listing that answers no listing, after a 404 on the
+#      workflows directory
 #   v6 callers in every form GitHub runs: double- and single-quoted, any
-#      letter case in owner/repo, pinned to a SHA, a .yaml file, a dotfile
-#   v7 a caller scan that cannot run (grep exits 2, as for a regex it
-#      rejects) => exit 4, never "no caller" and exit 0
+#      letter case in owner/repo, pinned to a SHA, a .yaml file, a dotfile, a
+#      flow mapping, a quoted key, a folded value
+#   v7 a caller scan that cannot run (python3 fails) => exit 4, never "no
+#      caller" and exit 0
+#   v8 the line fallback: without PyYAML the line-form callers still count
+#      and a commented-out call does not; with it, a file that does not
+#      parse, or is no mapping, still counts by its lines
 #   w1 through the fleet wrapper: exit 4, its own heading and count, and the
 #      workflow's digest step opens the issue
 #   w2 an allowlisted repo => exit 0, named with its reason under the
-#      all-clean line, and no issue
+#      all-clean line, and no issue; the digest names the allowlist it read
 #   w3 an allowlist entry for a repo with required checks, or with no caller,
-#      is STALE => exit 4 and the issue; an entry for a repo outside the run
-#      is not
+#      is STALE => exit 4 and the issue, and the summary names it; an entry
+#      for a repo outside the run is not
 #   w4 a malformed or missing allowlist, or a value flag given no value =>
 #      exit 2 before any repo is audited
 #   w5 the shipped allowlist parses
@@ -80,8 +87,8 @@ show() { cat -- "$@" 2>/dev/null || true; }
 # ---------------------------------------------------------------------------
 # The shim: one fake repo per directory. rules.json is the rules answer, with
 # or without --paginate (one page); workflows/ is .github/workflows, absent
-# when the repo has none; `fail` scripts a failure per endpoint. Every call is
-# logged.
+# when the repo has none; root.json, when present, replaces the root listing;
+# `fail` scripts a failure per endpoint. Every call is logged.
 # ---------------------------------------------------------------------------
 mkdir -p "$T/bin" "$T/gh"
 cat > "$T/bin/gh" <<'STUB'
@@ -124,7 +131,11 @@ case "$path" in
   rules/branches/*)
     cat "$dir/rules.json" ;;
   contents)
-    echo '[{"name":"README.md","type":"file"}]' ;;
+    if [ -f "$dir/root.json" ]; then
+      cat "$dir/root.json"
+    else
+      echo '[{"name":"README.md","type":"file"}]'
+    fi ;;
   contents/.github/workflows)
     [ -d "$dir/workflows" ] || fail_with 404
     (cd "$dir/workflows" && ls -A) | jq -R . | jq -s 'map({name: ., type: "file"})' ;;
@@ -191,7 +202,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: topcoder1/ci-workflows/.github/actions/setup@main
-      - run: echo "uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main"
+      - run: 'echo "uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main"'
+  script:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          cat > caller.yml <<'EOF'
+          jobs:
+            lint:
+              uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main
+          EOF
 YML
 # Callers in each form GitHub runs.
 cat > "$T/wf/quoted-dq.yml" <<'YML'
@@ -229,6 +249,30 @@ jobs:
   convention:
     uses: topcoder1/ci-workflows/.github/workflows/regression-convention.yml@main
 YML
+# Valid YAML whose call no `uses:` line shows.
+cat > "$T/wf/flow.yml" <<'YML'
+name: Flow
+on: [pull_request]
+jobs: {lint: {uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main}}
+YML
+cat > "$T/wf/quoted-key.yml" <<'YML'
+name: Quoted key
+on: [pull_request]
+jobs:
+  review:
+    "uses": topcoder1/ci-workflows/.github/workflows/claude-review.yml@main
+YML
+cat > "$T/wf/folded.yml" <<'YML'
+name: Folded
+on: [pull_request]
+jobs:
+  classify:
+    uses: >-
+      topcoder1/ci-workflows/.github/workflows/pr-classify.yml@main
+YML
+# Not YAML at all (a tab indents a mapping), with a caller line.
+printf 'name: Broken\non: [pull_request]\njobs:\n\treview:\n    uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main\n' \
+  > "$T/wf/broken.yml"
 
 rules_json() { # required contexts... -> a rules answer in the API's shape
   local ctx="" c
@@ -245,8 +289,10 @@ fake_repo() { # owner/repo, rules answer, workflow fixtures...
   for w in "$@"; do cp "$T/wf/$w" "$d/workflows/"; done
 }
 
-# The central repo every validation of a required context also reads.
-fake_repo topcoder1/ci-workflows '[]'
+# The central repo every validation of a required context also reads. Like
+# the real one, it calls its own reusables: a scan that read it would find a
+# caller in every repo.
+fake_repo topcoder1/ci-workflows '[]' pr-review.yml
 fake_repo topcoder1/gated "$(rules_json "review / Claude Review")" pr-review.yml
 fake_repo topcoder1/missing '[]' pr-review.yml ci.yml
 fake_repo topcoder1/rulesetonly "$NO_CHECKS_RULESET" pr-review.yml
@@ -262,7 +308,24 @@ fake_repo topcoder1/nocontents '[]'
 rmdir "$T/gh/topcoder1/nocontents/workflows"
 echo "contents 404" > "$T/gh/topcoder1/nocontents/fail"
 fake_repo topcoder1/variants '[]' ci.yml not-callers.yml quoted-dq.yml quoted-sq.yml \
-  mixed-case.yml pinned.yaml .hidden.yml
+  mixed-case.yml pinned.yaml .hidden.yml flow.yml quoted-key.yml folded.yml
+fake_repo topcoder1/brokenyaml '[]' ci.yml broken.yml
+# Only a commented-out call, read without PyYAML (v8).
+fake_repo topcoder1/commentonly '[]' ci.yml
+printf 'name: Review\non: [pull_request]\njobs:\n  # review:\n  #   uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n' \
+  > "$T/gh/topcoder1/commentonly/workflows/review.yml"
+# YAML, but a list rather than a workflow's mapping, with a caller line.
+printf -- '- uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main\n' \
+  > "$T/gh/topcoder1/brokenyaml/workflows/list.yml"
+# No .github/workflows, and a root listing that proves nothing: each canary
+# must stay out of the output, which reaches a public issue.
+for r in oddroot emptyroot blankroot; do
+  fake_repo "topcoder1/$r" '[]'
+  rmdir "$T/gh/topcoder1/$r/workflows"
+done
+echo '{"message":"PRIVATE-BODY-CANARY-root"}' > "$T/gh/topcoder1/oddroot/root.json"
+echo '[]' > "$T/gh/topcoder1/emptyroot/root.json"
+: > "$T/gh/topcoder1/blankroot/root.json"
 
 run_validator() { # repo [flags...] -> $VRC, $T/v.out, $T/v.err
   VRC=0
@@ -316,7 +379,7 @@ if [[ $VRC -eq 0 ]] && has "$T/v.out" "no required_status_checks rule on main" &
   has "$T/v.out" "no workflow calls a topcoder1/ci-workflows reusable" &&
   ! has "$T/v.out" "==> MISSING" && [[ -z "$(callers_line)" ]] && [[ ! -s "$T/v.err" ]] &&
   has "$T/gh/calls.log" "api /repos/topcoder1/plainci/contents/.github/workflows/not-callers.yml"; then
-  pass "v3: no rule and no caller exits 0, having read the look-alikes (a comment, another owner or repo, a local reusable, an action, a run step)"
+  pass "v3: no rule and no caller exits 0, having read the look-alikes (a comment, another owner or repo, a local reusable, an action, a run step, a uses: line in a run script)"
 else
   fail "v3: plainci should exit 0 with no caller found (got $VRC, callers '$(callers_line)')"
   show "$T/v.out" "$T/v.err" "$T/gh/calls.log"
@@ -361,36 +424,92 @@ else
   fail "v5: nocontents should exit 3 (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
+# A 404 on .github/workflows counts as "no directory" only once the root
+# listing proves the token reads this repo: `{}`, `[]` or an empty answer
+# proves nothing, and read as proof it would pass the repo as clean.
+for r in oddroot emptyroot blankroot; do
+  run_validator "topcoder1/$r"
+  if [[ $VRC -eq 3 ]] &&
+    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents did not answer a directory listing" &&
+    api_error_only && ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
+    pass "v5: no rule, a 404 listing and a root answer that is no listing ($r) exits 3"
+  else
+    fail "v5: $r should exit 3 without echoing the answer (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
 
+# The YAML forms need PyYAML in the python3 the validator runs; CI's uv
+# environment has it.
+if ! PATH="$T/bin:$PATH" python3 -c 'import yaml' 2> /dev/null; then
+  fail "v6: python3 has no PyYAML: run this file through 'uv run pytest'"
+fi
 run_validator topcoder1/variants
 line=$(callers_line)
 ok=yes
-for name in quoted-dq.yml quoted-sq.yml mixed-case.yml pinned.yaml .hidden.yml; do
+for name in quoted-dq.yml quoted-sq.yml mixed-case.yml pinned.yaml .hidden.yml \
+  flow.yml quoted-key.yml folded.yml; do
   lists "$line" "$name" || ok=no
 done
 for name in ci.yml not-callers.yml; do
   if lists "$line" "$name"; then ok=no; fi
 done
 if [[ $VRC -eq 5 && $ok == yes ]] && has "$T/v.out" "==> MISSING" && [[ ! -s "$T/v.err" ]]; then
-  pass "v6: quoted, mixed-case, SHA-pinned, .yaml and dotfile callers all count; look-alikes do not"
+  pass "v6: quoted, mixed-case, SHA-pinned, .yaml, dotfile, flow, quoted-key and folded callers all count; look-alikes do not"
 else
-  fail "v6: expected exit 5 and exactly the five callers, got $VRC and '$line'"
+  fail "v6: expected exit 5 and exactly the eight callers, got $VRC and '$line'"
   show "$T/v.out" "$T/v.err"
 fi
 
-# A grep that fails on the scan's flags, and runs the real one otherwise.
-mkdir -p "$T/badgrep"
-printf '#!/bin/sh\ncase " $* " in *" -Eiq "*) echo "grep: unsupported regex" >&2; exit 2 ;; esac\nexec %s "$@"\n' \
-  "$(command -v grep)" > "$T/badgrep/grep"
-chmod +x "$T/badgrep/grep"
+# A python3 that fails: the scan cannot run.
+mkdir -p "$T/badpython"
+printf '#!/bin/sh\necho "python3: crashed" >&2\nexit 1\n' > "$T/badpython/python3"
+chmod +x "$T/badpython/python3"
 VRC=0
-PATH="$T/badgrep:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/missing \
+PATH="$T/badpython:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/missing \
   > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
-if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: grep failed on" &&
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: a command failed unexpectedly" &&
   ! grep -qE '==> MISSING|does not run the fleet' "$T/v.out"; then
-  pass "v7: a caller scan whose grep fails exits 4, not 'no caller'"
+  pass "v7: a caller scan whose python3 fails exits 4, not 'no caller'"
 else
   fail "v7: a failing caller scan should exit 4 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# v8. Without PyYAML (a yaml module that refuses to import, first on
+# PYTHONPATH), the scan reads `uses:` lines. flow.yml, which no line shows,
+# must then go unseen: proof the fallback ran.
+mkdir -p "$T/noyaml"
+echo 'raise ImportError("PyYAML hidden by the selftest")' > "$T/noyaml/yaml.py"
+VRC=0
+PYTHONPATH="$T/noyaml" PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/variants \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+line=$(callers_line)
+ok=yes
+for name in quoted-dq.yml quoted-sq.yml mixed-case.yml pinned.yaml .hidden.yml; do
+  lists "$line" "$name" || ok=no
+done
+if [[ $VRC -eq 5 && $ok == yes ]] && ! lists "$line" flow.yml && [[ ! -s "$T/v.err" ]]; then
+  pass "v8: without PyYAML, the five callers written as uses: lines still count"
+else
+  fail "v8: without PyYAML, expected exit 5 and the five line-form callers, got $VRC and '$line'"
+  show "$T/v.out" "$T/v.err"
+fi
+VRC=0
+PYTHONPATH="$T/noyaml" PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/commentonly \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "no workflow calls a topcoder1/ci-workflows reusable" && [[ ! -s "$T/v.err" ]]; then
+  pass "v8: without PyYAML, a commented-out call does not count"
+else
+  fail "v8: without PyYAML, commentonly should exit 0 (got $VRC, callers '$(callers_line)')"
+  show "$T/v.out" "$T/v.err"
+fi
+# A file PyYAML cannot read, and one that is no mapping, count by their lines.
+run_validator topcoder1/brokenyaml
+if [[ $VRC -eq 5 && "$(callers_line)" == "broken.yml, list.yml" ]] && [[ ! -s "$T/v.err" ]]; then
+  pass "v8: a workflow that does not parse, or is no mapping, still counts by its uses: line"
+else
+  fail "v8: brokenyaml should exit 5 naming broken.yml and list.yml (got $VRC, callers '$(callers_line)')"
   show "$T/v.out" "$T/v.err"
 fi
 
@@ -461,7 +580,7 @@ cat > "$T/allow-missing.txt" <<'TXT'
 TopCoder1/Missing	public docs, nothing ships from it (decided 2026-12-01)
 TXT
 run_fleet "topcoder1/gated topcoder1/missing" "$T/allow-missing.txt"
-allow_line="Allowed without required checks (scripts/required-checks-missing-allowlist.txt): topcoder1/missing (public docs, nothing ships from it (decided 2026-12-01))."
+allow_line="Allowed without required checks ($T/allow-missing.txt): topcoder1/missing (public docs, nothing ships from it (decided 2026-12-01))."
 if [[ $FRC -eq 0 && "$(sed -n 1p "$T/digest.md")" == "All 2 repos clean. Last run: "* ]] &&
   [[ "$(sed -n 2p "$T/digest.md")" == "$allow_line" && $(wc -l < "$T/digest.md") -eq 2 ]] &&
   has "$T/f.err" "audit-required-checks-fleet: $allow_line" &&
@@ -480,8 +599,9 @@ TXT
 run_fleet "topcoder1/gated topcoder1/plainci" "$T/allow-stale.txt"
 if [[ $FRC -eq 4 ]] &&
   has "$T/digest.md" "Fleet: 2 repos audited (2 clean, 0 with findings, 0 with required checks missing, 0 could not be audited)" &&
-  has "$T/digest.md" "### topcoder1/gated — STALE ALLOWLIST ENTRY: allowed to have no required checks, but none are missing; delete its line from scripts/required-checks-missing-allowlist.txt" &&
-  has "$T/digest.md" "### topcoder1/plainci — STALE ALLOWLIST ENTRY: allowed to have no required checks, but none are missing; delete its line from scripts/required-checks-missing-allowlist.txt" &&
+  has "$T/digest.md" "Stale allowlist entries, which fail this run until their lines are deleted from $T/allow-stale.txt: topcoder1/gated, topcoder1/plainci." &&
+  has "$T/digest.md" "### topcoder1/gated — STALE ALLOWLIST ENTRY: allowed to run the fleet's CI without required checks, but has them or no fleet CI now; delete its line from $T/allow-stale.txt" &&
+  has "$T/digest.md" "### topcoder1/plainci — STALE ALLOWLIST ENTRY: allowed to run the fleet's CI without required checks, but has them or no fleet CI now; delete its line from $T/allow-stale.txt" &&
   ! has "$T/digest.md" "elsewhere" && ! has "$T/digest.md" "Allowed without required checks" &&
   has "$T/f.err" "audit-required-checks-fleet: STALE ALLOWLIST ENTRIES in 2 repo(s), whose required checks are not missing: topcoder1/gated, topcoder1/plainci" &&
   [[ "$(needs_issue "$T/digest.md" "$T/clean.md")" == yes ]]; then
@@ -605,24 +725,37 @@ else
   show "$T/digest-s.md" "$T/s.err"
 fi
 
-printf 'topcoder1/find-a  reason a\ntopcoder1/err-b  reason b\n' > "$T/allow-hides.txt"
-run_stub_fleet "topcoder1/find-a topcoder1/err-b topcoder1/ok-c" --allowlist "$T/allow-hides.txt" --out "$T/digest-s.md"
+printf 'topcoder1/find-a  reason a\ntopcoder1/err-b  reason b\ntopcoder1/bare5-d  reason d\n' > "$T/allow-hides.txt"
+run_stub_fleet "topcoder1/find-a topcoder1/err-b topcoder1/ok-c topcoder1/bare5-d" --allowlist "$T/allow-hides.txt" --out "$T/digest-s.md"
 if [[ $SRC -eq 3 ]] &&
-  has "$T/digest-s.md" "Fleet: 3 repos audited (1 clean, 1 with findings, 0 with required checks missing, 1 could not be audited)" &&
+  has "$T/digest-s.md" "Fleet: 4 repos audited (1 clean, 1 with findings, 0 with required checks missing, 2 could not be audited)" &&
   has "$T/digest-s.md" "### topcoder1/find-a — FINDING: a required check will never report on PRs" &&
   has "$T/digest-s.md" "### topcoder1/err-b — ERROR: not audited (exit 3: GitHub API error)" &&
+  has "$T/digest-s.md" "### topcoder1/bare5-d — ERROR: not audited (exit 5: no MISSING verdict in the output)" &&
   ! has "$T/digest-s.md" "Allowed without required checks" && ! has "$T/digest-s.md" "STALE"; then
-  pass "w6: an allowlisted repo's finding and error are filed as such"
+  pass "w6: an allowlisted repo's finding and errors (a bare exit 5 too) are filed as such"
 else
   fail "w6: the allowlist should hide no finding and no error (got $SRC)"
   show "$T/digest-s.md" "$T/s.err"
 fi
 
+# An entry names one repo exactly: not by prefix, not under another owner.
+printf 'topcoder1/miss  a prefix of the repo\nanother-owner/miss-a  the repo name under another owner\n' > "$T/allow-near.txt"
+run_stub_fleet "topcoder1/miss-a" --allowlist "$T/allow-near.txt" --out "$T/digest-s.md"
+if [[ $SRC -eq 4 ]] && has "$T/digest-s.md" "### topcoder1/miss-a — REQUIRED CHECKS MISSING" &&
+  ! has "$T/digest-s.md" "Allowed without required checks"; then
+  pass "w6: entries for a prefix of the repo, or its name under another owner, allow nothing"
+else
+  fail "w6: topcoder1/miss-a should stay MISSING under near-miss entries (got $SRC)"
+  show "$T/digest-s.md" "$T/s.err"
+fi
+
 # GitHub's names ignore case: w2's entry is mixed-case, this run's repo is.
-printf 'topcoder1/miss-case  decided for the test\n' > "$T/allow-case.txt"
+# This file also ends without a newline, and its last entry still counts.
+printf 'topcoder1/miss-case  decided for the test' > "$T/allow-case.txt"
 run_stub_fleet "TopCoder1/Miss-Case" --allowlist "$T/allow-case.txt" --out "$T/digest-s.md"
 if [[ $SRC -eq 0 ]] &&
-  [[ "$(sed -n 2p "$T/digest-s.md")" == "Allowed without required checks (scripts/required-checks-missing-allowlist.txt): TopCoder1/Miss-Case (decided for the test)." ]]; then
+  [[ "$(sed -n 2p "$T/digest-s.md")" == "Allowed without required checks ($T/allow-case.txt): TopCoder1/Miss-Case (decided for the test)." ]]; then
   pass "w6: an allowlist entry matches a repo named in another letter case"
 else
   fail "w6: TopCoder1/Miss-Case should match the entry topcoder1/miss-case (got $SRC)"

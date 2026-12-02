@@ -31,8 +31,8 @@
 #      the fleet digest is posted in a public repo. A 404 is not "no rules":
 #      a private repo answers 404 to a token that cannot see it. The one 404
 #      that is not an error: .github/workflows itself, when the repo's root
-#      listing is readable. The directory is then absent, and the repo is
-#      audited with no workflows of its own.
+#      listing is readable and is a listing. The directory is then absent, and
+#      the repo is audited with no workflows of its own.
 #   4  internal error: the validator itself failed (an uncaught Python
 #      exception, or a command that failed unexpectedly).
 #   5  REQUIRED CHECKS MISSING: no required_status_checks rule applies to the
@@ -212,8 +212,14 @@ dump_workflows() {
     # checks have no producer here). But a private repo also answers 404 to a
     # token that cannot read its contents, and the rules call above proves
     # only that the token sees the repo. So the directory counts as absent
-    # only if the root listing is readable; api_get exits 3 if it is not.
+    # only if the root listing is readable; api_get exits 3 if it is not. And
+    # only if it answers a listing: an empty answer, `{}` or `[]` proves
+    # nothing, and a repo with no workflows and no required checks is clean.
     api_get "/repos/$repo/contents"
+    if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "object")' >/dev/null 2>&1 <<< "$API_BODY"; then
+      echo "  API error: GET /repos/$repo/contents did not answer a directory listing" >&2
+      exit 3
+    fi
     echo "  $repo has no .github/workflows directory"
     return 0
   fi
@@ -246,31 +252,56 @@ dump_workflows() {
 
 # No required check applies to the branch. That is clean only for a repo that
 # does not run the fleet's CI: one whose ruleset lost its required-checks rule
-# (a ruleset edit, or a forced merge that drops the rule and fails to restore
-# it) merges every PR ungated, and until 2026-12-01 the weekly audit filed it
-# as clean. The fleet's CI install is a job that calls a topcoder1/ci-workflows
-# reusable (`uses: topcoder1/ci-workflows/.github/workflows/<file>@<ref>`),
-# owner and repo in any letter case, quoted or not. Matched line by line, so
-# a commented-out call does not count; a call inside a block scalar would,
-# and errs toward MISSING.
+# (a manual edit of the ruleset, or an installer bug) merges every PR ungated,
+# and until 2026-12-01 the weekly audit filed it as clean. The fleet's CI
+# install is a job that calls a topcoder1/ci-workflows reusable
+# (`uses: topcoder1/ci-workflows/.github/workflows/<file>@<ref>`, owner and
+# repo in any letter case).
 if [[ -z "$CONTEXTS" ]]; then
   echo "  no required_status_checks rule on $BRANCH"
   dump_workflows "$REPO" "$TMP/target"
-  CALLER_RE=$'^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*["\']?topcoder1/ci-workflows/\\.github/workflows/[^[:space:]"\']'
-  CALLERS=""
-  # Dotfiles too: GitHub runs a .yml in .github/workflows whatever its name.
-  for f in "$TMP/target"/* "$TMP/target"/.*; do
-    [[ -f "$f" ]] || continue
-    grc=0
-    grep -Eiq -- "$CALLER_RE" "$f" || grc=$?
-    case "$grc" in
-      0) CALLERS="${CALLERS:+$CALLERS, }${f##*/}" ;;
-      1) ;;
-      *)
-        echo "  internal error: grep failed on ${f##*/} (exit $grc)" >&2
-        exit 4 ;;
-    esac
-  done
+  # Each workflow is read as YAML, so a call in any form GitHub reads counts
+  # (a flow mapping, a quoted key, a folded value) and a `uses:` line inside a
+  # run script does not. A file PyYAML cannot read as a workflow, and every
+  # file when PyYAML is missing, is read line by line instead: a commented-out
+  # call does not count, and one inside a block scalar would, erring toward
+  # MISSING. A scan that fails exits 4 (the ERR trap), never "no caller". The
+  # script goes in a file, not a here-document inside $(...), whose quotes
+  # bash 3.2's parser can misread.
+  cat > "$TMP/callers.py" <<'PY'
+import os, re, sys
+
+LINE = re.compile(r"""^\s*(?:-\s+)?uses:\s*["']?topcoder1/ci-workflows/\.github/workflows/[^\s"']""", re.I | re.M)
+TARGET = re.compile(r"""\s*topcoder1/ci-workflows/\.github/workflows/[^\s"']""", re.I)
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+def calls(text):
+    jobs = None
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError:
+            doc = None
+        if isinstance(doc, dict) and isinstance(doc.get("jobs"), dict):
+            jobs = doc["jobs"]
+    if jobs is None:
+        return LINE.search(text) is not None
+    return any(isinstance(job, dict) and isinstance(job.get("uses"), str)
+               and TARGET.match(job["uses"]) for job in jobs.values())
+
+d = sys.argv[1]
+# Dotfiles too: GitHub runs a .yml in .github/workflows whatever its name.
+found = []
+for name in sorted(os.listdir(d)):
+    with open(os.path.join(d, name), encoding="utf-8", errors="replace") as fh:
+        if calls(fh.read()):
+            found.append(name)
+print(", ".join(found))
+PY
+  CALLERS=$(python3 "$TMP/callers.py" "$TMP/target")
   if [[ -z "$CALLERS" ]]; then
     echo "  no workflow calls a topcoder1/ci-workflows reusable: the repo does not run the fleet's CI"
     exit 0
