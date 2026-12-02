@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Behavioral test for the required-checks audit's exit-code contract:
 # validate-required-checks.sh exits 1 for a FINDING and for nothing else, and
-# audit-required-checks-fleet.sh files a 1 as a finding and every other
-# non-zero code as an error.
+# audit-required-checks-fleet.sh files a 1 as a finding, a 5 as REQUIRED
+# CHECKS MISSING (pinned in test_audit_required_checks_missing.sh), and every
+# other non-zero code as an error.
 #
 # 2026-10-12, run 38234284948: every topcoder1 repo reported "script error,
 # exit 5". `gh api` prints an HTTP error's JSON body to STDOUT and exits 1; the

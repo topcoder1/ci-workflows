@@ -553,15 +553,32 @@ else
   show "$T/v.out" "$T/v.err"
 fi
 # The line scan once matched `^\s*` across lines: quadratic in a run of
-# blank lines (Codex measured 0.5 s for 8,000 lines, so about 20 s here).
-started=$(date +%s)
+# blank lines (Codex measured 0.5 s for 8,000 lines; about 20 s for these
+# 50,000). Timed alone, the validator's own scan script run on that file, so
+# the shimmed API calls and start-up a loaded runner slows are not counted.
 run_validator topcoder1/blanklines
-took=$(($(date +%s) - started))
-if [[ $VRC -eq 5 && "$(callers_line)" == "pr-review.yml" && $took -le 5 ]]; then
-  pass "v8: 50,000 blank lines scan in ${took}s (at most 5)"
+if [[ $VRC -eq 5 && "$(callers_line)" == "pr-review.yml" ]] && [[ ! -s "$T/v.err" ]]; then
+  pass "v8: a repo with a file of 50,000 blank lines is still MISSING through its caller"
 else
-  fail "v8: blanklines should exit 5 within 5 s (got $VRC in ${took}s, callers '$(callers_line)')"
+  fail "v8: blanklines should exit 5 naming pr-review.yml (got $VRC, callers '$(callers_line)')"
   show "$T/v.out" "$T/v.err"
+fi
+awk '/^  cat > "\$TMP\/callers\.py" <<.PY.$/ { f = 1; next } /^PY$/ { f = 0 } f' "$VALIDATOR" > "$T/callers.py"
+if ! grep -q "def calls" "$T/callers.py"; then
+  fail "v8: could not extract the validator's caller scan"
+else
+  mkdir -p "$T/blankscan"
+  cp "$T/gh/topcoder1/blanklines/workflows/blank.yml" "$T/blankscan/"
+  SRC=0
+  started=$(date +%s)
+  python3 "$T/callers.py" "$T/blankscan" > "$T/scan.out" 2> "$T/scan.err" || SRC=$?
+  took=$(($(date +%s) - started))
+  if [[ $SRC -eq 0 && $took -le 5 ]] && [[ ! -s "$T/scan.err" ]]; then
+    pass "v8: the scan reads 50,000 blank lines in ${took}s (at most 5)"
+  else
+    fail "v8: the scan of 50,000 blank lines should exit 0 within 5 s (got $SRC in ${took}s)"
+    show "$T/scan.err"
+  fi
 fi
 
 # v9. YAML 1.1 types values GitHub's YAML reads as strings: PyYAML's safe
