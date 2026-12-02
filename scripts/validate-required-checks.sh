@@ -24,7 +24,9 @@
 #      exits 1 otherwise; a bug that does (bash on an unbound variable, Python
 #      on a SyntaxError) prints no FAIL line, so the fleet wrapper also
 #      requires that line before it files a finding.
-#   2  usage error, or gh / jq / python3 missing.
+#   2  usage error, or gh / jq / python3 missing, or PyYAML missing where it
+#      decides the verdict (no required check applies, and no workflow's
+#      `uses:` lines show a caller).
 #   3  GitHub API error: a call failed (401, 403, 404, 5xx, no response) or
 #      answered something that is not the JSON it should be. stderr names the
 #      endpoint, the HTTP status and gh's message, and never the response:
@@ -262,16 +264,21 @@ if [[ -z "$CONTEXTS" ]]; then
   dump_workflows "$REPO" "$TMP/target"
   # Each workflow is read as YAML, so a call in any form GitHub reads counts
   # (a flow mapping, a quoted key, a folded value) and a `uses:` line inside a
-  # run script does not. A file PyYAML cannot read as a workflow, and every
-  # file when PyYAML is missing, is read line by line instead: a commented-out
-  # call does not count, and one inside a block scalar would, erring toward
-  # MISSING. A scan that fails exits 4 (the ERR trap), never "no caller". The
-  # script goes in a file, not a here-document inside $(...), whose quotes
-  # bash 3.2's parser can misread.
+  # run script does not. A file PyYAML cannot read as a workflow (whatever it
+  # raises: `!!int <text>` raises ValueError) is read line by line instead: a
+  # commented-out call does not count, and one inside a block scalar would,
+  # erring toward MISSING. Without PyYAML every file is read by its lines,
+  # and finding no caller then exits 2 (PyYAML missing), never 0: a call no
+  # `uses:` line shows could be there. Any other failure exits 4. No error
+  # PyYAML raises reaches a traceback, since its message can quote a private
+  # workflow and the digest is public. The script goes in a file, not a
+  # here-document inside $(...), whose quotes bash 3.2's parser can misread.
   cat > "$TMP/callers.py" <<'PY'
 import os, re, sys
 
-LINE = re.compile(r"""^\s*(?:-\s+)?uses:\s*["']?topcoder1/ci-workflows/\.github/workflows/[^\s"']""", re.I | re.M)
+# [ \t], not \s: under re.M, `^\s*` runs on across blank lines, which made
+# the scan quadratic in a run of them.
+LINE = re.compile(r"""^[ \t]*(?:-[ \t]+)?uses:[ \t]*["']?topcoder1/ci-workflows/\.github/workflows/[^\s"']""", re.I | re.M)
 TARGET = re.compile(r"""\s*topcoder1/ci-workflows/\.github/workflows/[^\s"']""", re.I)
 try:
     import yaml
@@ -283,7 +290,7 @@ def calls(text):
     if yaml is not None:
         try:
             doc = yaml.safe_load(text)
-        except yaml.YAMLError:
+        except Exception:
             doc = None
         if isinstance(doc, dict) and isinstance(doc.get("jobs"), dict):
             jobs = doc["jobs"]
@@ -299,9 +306,21 @@ for name in sorted(os.listdir(d)):
     with open(os.path.join(d, name), encoding="utf-8", errors="replace") as fh:
         if calls(fh.read()):
             found.append(name)
+if not found and yaml is None:
+    print("  PyYAML is not installed (python3-yaml), so the scan cannot rule out a call no `uses:` line shows", file=sys.stderr)
+    sys.exit(2)
 print(", ".join(found))
 PY
-  CALLERS=$(python3 "$TMP/callers.py" "$TMP/target")
+  # Its exit code, read here: the ERR trap would turn a 2 into a 4.
+  scan_rc=0
+  CALLERS=$(python3 "$TMP/callers.py" "$TMP/target") || scan_rc=$?
+  case "$scan_rc" in
+    0) ;;
+    2) exit 2 ;; # PyYAML missing: the scan said so on stderr
+    *)
+      echo "  internal error: the caller scan failed (exit $scan_rc)" >&2
+      exit 4 ;;
+  esac
   if [[ -z "$CALLERS" ]]; then
     echo "  no workflow calls a topcoder1/ci-workflows reusable: the repo does not run the fleet's CI"
     exit 0
@@ -362,7 +381,10 @@ def parse_workflow(path):
     if yaml:
         try:
             doc = yaml.safe_load(txt) or {}
-        except yaml.YAMLError:
+        # Any error, not only YAMLError: `!!int <text>` raises ValueError,
+        # whose message quotes the text into the traceback and so into the
+        # public digest.
+        except Exception:
             return None, {}, set()
         wname = doc.get('name', os.path.basename(path).rsplit('.', 1)[0])
         on = doc.get('on') or doc.get(True) or {}  # PyYAML quirk: `on:` can parse to True

@@ -406,25 +406,29 @@ arbitrary helper scripts; that's a different kind of repo.
   exits 5, with a `==> MISSING` line, when no required check applies and a
   workflow calls a `topcoder1/ci-workflows` reusable; with no such workflow
   it still exits 0. It reads each workflow as YAML, and by its `uses:` lines
-  when PyYAML is missing or the file is not a workflow mapping. Pins,
-  against a PATH-shim `gh`: a ruleset with no required-checks rule, or one
-  that lists no check, is MISSING too; quoted, mixed-case, SHA-pinned,
-  `.yaml`, dotfile, flow-mapping, quoted-key and folded callers count, while
-  a comment, another owner or repo, a local reusable, an action, a run
-  step's text and a `uses:` line inside a run script do not; the line
-  fallback finds the line-form callers without PyYAML, and a file that does
-  not parse; workflows that cannot be read, or a root listing that answers
-  no listing after a 404 on `.github/workflows`, exit 3, and a caller scan
+  when the file is not a workflow mapping or PyYAML is missing; without
+  PyYAML, finding no caller exits 2, never 0, since a call no such line
+  shows could be there. Pins, against a PATH-shim `gh`: a ruleset with no
+  required-checks rule, or one that lists no check, is MISSING too; quoted,
+  mixed-case, SHA-pinned, `.yaml`, dotfile, flow-mapping, quoted-key and
+  folded callers count, while a comment, another owner or repo, a local
+  reusable, an action, a run step's text and a `uses:` line inside a run
+  script do not; the line fallback finds the line-form callers without
+  PyYAML, and a file that does not parse, and reads 50,000 blank lines in
+  linear time (`^\s*` across lines made it quadratic); a value PyYAML cannot
+  construct (`!!int <text>` raises ValueError, not a YAML error) falls back
+  to the lines, and neither that scan nor the required-context check prints
+  it; workflows that cannot be read, or a root listing that answers no
+  listing after a 404 on `.github/workflows`, exit 3, and a caller scan
   that fails exits 4, never 0. The fleet wrapper files exit 5 under its own
   heading and count, exits 4, and the workflow's digest step opens the
-  issue.
-  `scripts/required-checks-missing-allowlist.txt` names the repos allowed to
-  have no required checks, each with a reason: an allowlisted repo counts as
-  clean and the digest names it; an entry for a repo whose checks are not
-  missing is a STALE ALLOWLIST ENTRY, filed the same way and named in the
-  summary, so it cannot hide a later loss; an allowlisted repo's finding or
-  error is still filed; a
-  malformed or missing allowlist exits 2 before any repo is audited. Exit 5
+  issue. `scripts/required-checks-missing-allowlist.txt` names the repos
+  allowed to have no required checks, each with a reason: an allowlisted
+  repo counts as clean and the digest names it; an entry for a repo whose
+  checks are not missing is a STALE ALLOWLIST ENTRY, filed the same way and
+  named in the summary, so it cannot hide a later loss; an allowlisted
+  repo's finding or error is still filed; a malformed or missing allowlist
+  exits 2 before any repo is audited. Exit 5
   counts only beside its `==> MISSING` line (5 is jq's runtime-error code
   too), and exit 3 outranks 4, which outranks 1.
 - `test_pr_files_listing.sh` — no reusable may fetch changed files via

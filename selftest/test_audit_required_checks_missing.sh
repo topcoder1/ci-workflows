@@ -46,9 +46,14 @@
 #      flow mapping, a quoted key, a folded value
 #   v7 a caller scan that cannot run (python3 fails) => exit 4, never "no
 #      caller" and exit 0
-#   v8 the line fallback: without PyYAML the line-form callers still count
-#      and a commented-out call does not; with it, a file that does not
-#      parse, or is no mapping, still counts by its lines
+#   v8 the line fallback: without PyYAML the line-form callers still count,
+#      and finding none exits 2 (PyYAML missing), never 0: a call no `uses:`
+#      line shows could be there; with PyYAML, a file that does not parse,
+#      or is no mapping, still counts by its lines, a commented-out call
+#      does not, and a file of blank lines scans in linear time
+#   v9 a value PyYAML cannot construct (`!!int <text>`) raises ValueError,
+#      not a YAML error: the scan falls back to lines, and neither it nor
+#      the required-context check prints the value (the digest is public)
 #   w1 through the fleet wrapper: exit 4, its own heading and count, and the
 #      workflow's digest step opens the issue
 #   w2 an allowlisted repo => exit 0, named with its reason under the
@@ -310,10 +315,23 @@ echo "contents 404" > "$T/gh/topcoder1/nocontents/fail"
 fake_repo topcoder1/variants '[]' ci.yml not-callers.yml quoted-dq.yml quoted-sq.yml \
   mixed-case.yml pinned.yaml .hidden.yml flow.yml quoted-key.yml folded.yml
 fake_repo topcoder1/brokenyaml '[]' ci.yml broken.yml
-# Only a commented-out call, read without PyYAML (v8).
+# Only a commented-out call (v8): in YAML, and in a file that does not parse.
 fake_repo topcoder1/commentonly '[]' ci.yml
 printf 'name: Review\non: [pull_request]\njobs:\n  # review:\n  #   uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n' \
   > "$T/gh/topcoder1/commentonly/workflows/review.yml"
+fake_repo topcoder1/brokencomment '[]' ci.yml
+printf 'name: Broken\non: [pull_request]\njobs:\n\treview:\n    # uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main\n' \
+  > "$T/gh/topcoder1/brokencomment/workflows/broken.yml"
+# 50,000 blank lines, which PyYAML reads as no document, so the line scan
+# reads them (v8); pr-review.yml is the repo's caller.
+fake_repo topcoder1/blanklines '[]' pr-review.yml
+awk 'BEGIN { for (i = 0; i < 50000; i++) print "" }' > "$T/gh/topcoder1/blanklines/workflows/blank.yml"
+# A value PyYAML cannot construct, holding a canary (v9): with no rule, and
+# beside a required context's producer.
+printf 'name: Scalar\non: [pull_request]\nenv:\n  RETRIES: !!int PRIVATE-BODY-CANARY-scalar\njobs:\n  review:\n    uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main\n' \
+  > "$T/wf/scalar.yml"
+fake_repo topcoder1/badscalar '[]' ci.yml scalar.yml
+fake_repo topcoder1/badscalarctx "$(rules_json test)" ci.yml scalar.yml
 # YAML, but a list rather than a workflow's mapping, with a caller line.
 printf -- '- uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main\n' \
   > "$T/gh/topcoder1/brokenyaml/workflows/list.yml"
@@ -468,7 +486,7 @@ chmod +x "$T/badpython/python3"
 VRC=0
 PATH="$T/badpython:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/missing \
   > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
-if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: a command failed unexpectedly" &&
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: the caller scan failed (exit 1)" &&
   ! grep -qE '==> MISSING|does not run the fleet' "$T/v.out"; then
   pass "v7: a caller scan whose python3 fails exits 4, not 'no caller'"
 else
@@ -495,13 +513,16 @@ else
   fail "v8: without PyYAML, expected exit 5 and the five line-form callers, got $VRC and '$line'"
   show "$T/v.out" "$T/v.err"
 fi
+# Without PyYAML, no caller in the lines proves nothing: a flow mapping
+# would be missed, so it is a missing tool (exit 2), never clean.
 VRC=0
 PYTHONPATH="$T/noyaml" PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/commentonly \
   > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
-if [[ $VRC -eq 0 ]] && has "$T/v.out" "no workflow calls a topcoder1/ci-workflows reusable" && [[ ! -s "$T/v.err" ]]; then
-  pass "v8: without PyYAML, a commented-out call does not count"
+if [[ $VRC -eq 2 ]] && has "$T/v.err" "PyYAML is not installed" &&
+  ! grep -qE '==> (MISSING|OK)|does not run the fleet' "$T/v.out"; then
+  pass "v8: without PyYAML, a repo with no caller in its uses: lines exits 2, not 0"
 else
-  fail "v8: without PyYAML, commentonly should exit 0 (got $VRC, callers '$(callers_line)')"
+  fail "v8: without PyYAML, commentonly should exit 2 naming PyYAML (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 # A file PyYAML cannot read, and one that is no mapping, count by their lines.
@@ -511,6 +532,42 @@ if [[ $VRC -eq 5 && "$(callers_line)" == "broken.yml, list.yml" ]] && [[ ! -s "$
 else
   fail "v8: brokenyaml should exit 5 naming broken.yml and list.yml (got $VRC, callers '$(callers_line)')"
   show "$T/v.out" "$T/v.err"
+fi
+run_validator topcoder1/brokencomment
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "no workflow calls a topcoder1/ci-workflows reusable" && [[ ! -s "$T/v.err" ]]; then
+  pass "v8: a commented-out call in a file that does not parse does not count"
+else
+  fail "v8: brokencomment should exit 0 (got $VRC, callers '$(callers_line)')"
+  show "$T/v.out" "$T/v.err"
+fi
+# The line scan once matched `^\s*` across lines: quadratic in a run of
+# blank lines (Codex measured 0.5 s for 8,000 lines, so about 20 s here).
+started=$(date +%s)
+run_validator topcoder1/blanklines
+took=$(($(date +%s) - started))
+if [[ $VRC -eq 5 && "$(callers_line)" == "pr-review.yml" && $took -le 5 ]]; then
+  pass "v8: 50,000 blank lines scan in ${took}s (at most 5)"
+else
+  fail "v8: blanklines should exit 5 within 5 s (got $VRC in ${took}s, callers '$(callers_line)')"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# v9. `!!int PRIVATE-...` raises ValueError in PyYAML, not a YAML error. The
+# scan reads that file by its lines instead, and nothing prints the value.
+run_validator topcoder1/badscalar
+if [[ $VRC -eq 5 && "$(callers_line)" == "scalar.yml" ]] && [[ ! -s "$T/v.err" ]] &&
+  ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
+  pass "v9: a value PyYAML cannot construct falls back to the lines, printing none of it"
+else
+  fail "v9: badscalar should exit 5 naming scalar.yml, with no canary (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+run_validator topcoder1/badscalarctx
+if [[ $VRC -ne 0 && $VRC -ne 1 ]] && ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
+  pass "v9: the required-context check prints none of such a value either (exit $VRC)"
+else
+  fail "v9: badscalarctx should neither pass nor find, nor print the canary (got $VRC)"
+  grep -n "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err" || true
 fi
 
 # ---------------------------------------------------------------------------
