@@ -1951,9 +1951,10 @@ jobs:
           # through its first stage because its id comes from when the model
           # finished, not when the run started: with two runs on one commit
           # the newer run's second stage can hold the lower id and hide behind
-          # the older run's when the newest attempt per name is picked. The one job's
-          # check took its id at the start of its run, so the newest run was
-          # never the one hidden; older runs still can be, as before. Pairing
+          # the older run's when the newest attempt per name is picked. The one
+          # job's check took its id when its job was created, before Codex ran,
+          # so the newest run was never the one hidden; older runs still can
+          # be, as before. Pairing
           # is not by id order: another run on the commit can hold a higher
           # id, and "Re-run failed jobs" copies a finished first stage with a
           # new, higher id and its old times (run 45621613009 here). The time
@@ -2775,7 +2776,7 @@ jobs:
             printf '%s' "$MATCHED"
             echo '```'
             echo ""
-            if [ -n "$BYPASS_LABEL" ] || [ -n "$CODEX_CHECK" ]; then
+            if [ -n "$BYPASS_LABEL" ] || [ "$codex_usable" = 1 ]; then
               echo "**Bypass options (no PR detail navigation needed):**"
               echo ""
             fi

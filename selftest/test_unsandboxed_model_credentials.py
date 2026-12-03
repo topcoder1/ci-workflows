@@ -977,13 +977,15 @@ def test_the_risk_comment_offers_no_bypass_the_gate_refuses(tmp_path):
     """A `codex_check_name` naming a first stage switches the bypass off, so the
     risk-tier comment must say to fix that name, not offer a SUCCESS from it as
     a way through (Codex review round 5, 2026-12-03), nor open by promising one
-    (independent review, 2026-12-03)."""
+    or list it under a "Bypass options" heading (independent reviews,
+    2026-12-03)."""
     posted = risk_comment(tmp_path, "review / model / Codex Review", "misconfigured")
     assert "a SUCCESS from" not in posted
     assert "`codex_check_name`" in posted
     assert "`review / Codex Review`" in posted
     assert "OR use one of" not in posted
     assert "only bypass is switched off" in posted
+    assert "Bypass options" not in posted
 
 
 def test_the_risk_comment_still_offers_a_bypass_the_gate_trusts(tmp_path):
@@ -993,6 +995,7 @@ def test_the_risk_comment_still_offers_a_bypass_the_gate_trusts(tmp_path):
     assert "a SUCCESS from the `review / Codex Review` check" in posted
     assert "decision time: `pending`" in posted
     assert "OR use one of" in posted
+    assert "Bypass options" in posted
     labelled = tmp_path / "labelled"
     labelled.mkdir()
     posted = risk_comment(
@@ -1004,6 +1007,7 @@ def test_the_risk_comment_still_offers_a_bypass_the_gate_trusts(tmp_path):
     assert "OR use one of" in posted
     assert "Apply the `auto-merge-approved` label" in posted
     assert "a SUCCESS from" not in posted
+    assert "Bypass options" in posted
 
 
 def test_option_b_reads_every_page_of_check_runs(tmp_path):
