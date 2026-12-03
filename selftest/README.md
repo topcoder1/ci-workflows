@@ -611,6 +611,46 @@ arbitrary helper scripts; that's a different kind of repo.
   that did not list it yet; npm skipped the optional dependency silently
   ("added 1 package") and the next step died on
   `Missing optional dependency @openai/codex-linux-x64`.
+- `test_unsandboxed_model_credentials.py` — no model run with its sandbox
+  off can reach a credential that writes. `codex-review.yml` runs Codex
+  with `--dangerously-bypass-approvals-and-sandbox`; until 2026-12-03 it
+  did so in a job whose token could write to pull requests, saved for git
+  by the checkout, so a diff carrying instructions could have had Codex
+  edit any PR's labels (drop `manual-merge`, add `auto-merge-approved`).
+  Deleting the saved credential would not have been enough: steps on
+  GitHub-hosted runners have passwordless sudo, and the runner process
+  holds the job token in memory. So the lane is two jobs. The model job
+  (`model / Codex Review`) can only read, checks out with
+  `persist-credentials: false`, and fetches the base branch in a step of
+  its own, its token handed to that one git command. The comment job
+  (`Codex Review`, the name the merge gates read) holds the write, runs no
+  model, checks out nothing, and takes the verdict as base64 job outputs:
+  eight parts that each fit one environment string (Linux starts no process
+  with one over 128 KiB), and the verdict's length.
+  Pins, over every workflow: a job that runs a model with a sandbox or
+  permission bypass (`--dangerously-bypass-approvals-and-sandbox`,
+  `--yolo`, `danger-full-access`, `--dangerously-skip-permissions`,
+  `bypassPermissions`) saves no checkout credential, declares permissions
+  with nothing above read (`id-token: write` included), and is handed no
+  secret but the model's own key. Positive controls: the detector finds the
+  shipped Codex job and reads each way to switch a sandbox off (decoys
+  included). Negative controls: main's one-job shape from before the fix
+  fails, and so does putting back each part of it (a saved credential,
+  `pull-requests: write`, `id-token: write`, `write-all`, no permissions
+  block, another secret, every secret, one job again). Also pinned: the
+  comment job's name, `needs`, `if`, permissions and step order; the quiet
+  gate still waits for the model job while the Option B bypass can never
+  trust it; Codex itself fetches nothing. Run as shipped: a verdict crosses
+  byte for byte (non-ASCII, CRLF, lines that look like `GITHUB_OUTPUT`
+  syntax, no final newline); a failed, cancelled or missing model job, or a
+  malformed or empty value, a missing or non-canonical length, or a part
+  the runner withheld, fails the comment job with nothing posted; a
+  cost-gate skip passes with nothing posted; a 520 KB verdict crosses whole
+  with every environment string under the limit; a verdict past the 1 MB
+  output limit fails the hand-over; a failed take prints no value the model
+  job chose (control: printing the declared length lets a planted workflow
+  command into the log); the base fetch sends the token only as that git
+  command's header and writes nothing to `GITHUB_ENV` or `GITHUB_OUTPUT`.
 - `test_review_lanes_comment_no_shell.py` — the Claude review lanes never
   put the model's comment text through a shell. Both lanes used to have the
   model post with `gh pr comment <N> --body "..."` through an allowed

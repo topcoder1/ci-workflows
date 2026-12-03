@@ -47,8 +47,35 @@ on:
         required: true
 
 jobs:
+  # TWO JOBS, ONE REVIEW (2026-12-03). Codex runs with its sandbox off (see
+  # "Run Codex adversarial review"), so it has a shell, the network and the
+  # runner's passwordless sudo, and a pull request's diff can steer it. It
+  # can use whatever its job holds: a credential the checkout saves, a secret
+  # any step is handed (a process it leaves running outlives its step), and
+  # the job token, which the runner process holds in memory, where sudo reads
+  # it (how the tj-actions/changed-files compromise, CVE-2025-30066, took
+  # tokens). While this was one job holding `pull-requests: write`, a diff
+  # carrying instructions could have had Codex edit the labels of any pull
+  # request in the repository: remove `manual-merge`, add
+  # `auto-merge-approved`.
+  #
+  # So Codex runs in this job, whose token can only read and whose checkout
+  # saves no credential, and the job "Codex Review" below, which runs no
+  # model and checks out no code, posts the comment and evaluates the verdict
+  # with the token that can write. The verdict, the model and the CLI
+  # version cross as job outputs: data, never code. That job fetches its own
+  # copy of the one script it runs.
+  #
+  # Check names: claude-author-automerge.yml's Option B trusts a SUCCESS from
+  # the exact name `<caller job> / Codex Review`, so that name stays on the
+  # job whose conclusion carries the comment and the verdict. A job that
+  # needs another is created only when that one completes, so that check does
+  # not exist while Codex runs. This job's name ends with ` / Codex Review`,
+  # so the quiet gate (review_check_names) waits for it meanwhile, and is not
+  # `Codex Review` itself, so Option B never trusts it. Pinned by
+  # selftest/test_unsandboxed_model_credentials.py.
   codex-review:
-    name: Codex Review
+    name: model / Codex Review
     runs-on: ubuntu-latest
     if: github.event.pull_request.draft == false
     env:
@@ -79,14 +106,36 @@ jobs:
       # after re-checking which project paths the new version reads. The
       # install step refuses to go on with any other version.
       CODEX_CLI_VERSION: "0.158.0"
+    # Read only: the checkout, the gate's file list and the base fetch. The
+    # comment job below holds the write.
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
+    # The verdict crosses in parts: see "Hand the verdict to the comment job".
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      verdict_length: ${{ steps.handoff.outputs.verdict_length }}
+      verdict_0: ${{ steps.handoff.outputs.verdict_0 }}
+      verdict_1: ${{ steps.handoff.outputs.verdict_1 }}
+      verdict_2: ${{ steps.handoff.outputs.verdict_2 }}
+      verdict_3: ${{ steps.handoff.outputs.verdict_3 }}
+      verdict_4: ${{ steps.handoff.outputs.verdict_4 }}
+      verdict_5: ${{ steps.handoff.outputs.verdict_5 }}
+      verdict_6: ${{ steps.handoff.outputs.verdict_6 }}
+      verdict_7: ${{ steps.handoff.outputs.verdict_7 }}
+      model: ${{ steps.handoff.outputs.model }}
+      cli_version: ${{ steps.handoff.outputs.cli_version }}
     steps:
       - name: Checkout (full history for diff against base)
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          # No credential saved for git: Codex, which runs later in this job
+          # with its sandbox off, would read it (since checkout v6, a file
+          # under RUNNER_TEMP that .git/config includes). The one fetch after
+          # this passes its token to that git command alone: see "Fetch the
+          # base branch for the review".
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v7
@@ -952,6 +1001,27 @@ jobs:
           fi
           echo "secret redactor installed in ${dir}"
 
+      # The base branch, fetched before Codex starts. The review step used to
+      # run this fetch itself, on the credential the checkout saved. The token
+      # now goes to this one git command, through git's environment, in the
+      # header actions/checkout would have saved, and is kept nowhere: not in
+      # GITHUB_ENV, .git/config or a file. Same command, same point in the
+      # job, so Codex sees the same refs.
+      - name: Fetch the base branch for the review
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          credential=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${credential}"
+          # Make sure the base ref is fetched so Codex can diff against it.
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL:?}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${credential}" \
+            git fetch origin "$BASE_REF" --depth=50
+
       - name: Run Codex adversarial review
         if: steps.gate.outputs.should_run == 'true'
         id: review
@@ -971,9 +1041,6 @@ jobs:
           GIT_ATTR_SOURCE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          # Make sure the base ref is fetched so Codex can diff against it.
-          git fetch origin "$BASE_REF" --depth=50
-
           # Pattern B (prompt-only): Codex picks its own diff target from the
           # prompt + git state. Faster (~1:20) and produces cleaner output
           # than the default-prompt mode (~2:00). The prompt instructs Codex
@@ -1033,7 +1100,10 @@ jobs:
           # read the diff (false confidence on the highest-risk PRs).
           # The flag is documented as the canonical CI escape hatch:
           # "Intended solely for running in environments that are externally
-          # sandboxed" — which GHA runners are (ephemeral VMs).
+          # sandboxed" — which GHA runners are (ephemeral VMs). The VM bounds
+          # the run, not this job: everything the job holds is inside it,
+          # which is why this job's token can only read (see the jobs
+          # comment at the top).
           # -c model="$CODEX_MODEL": pinned at the job level; see the env
           # comment on jobs.codex-review for why the model must not float.
           # -c model_reasoning_effort=low: diff review is shallow analysis
@@ -1128,10 +1198,136 @@ jobs:
             exit 1
           fi
 
-      - name: Post review comment
+      # The verdict, the model and the CLI version, handed to the job "Codex
+      # Review" below as job outputs, each in base64, so every byte of the
+      # redacted text arrives as it left, on one line. Two limits shape it:
+      # a job's outputs hold at most 1 MB together, so a verdict past the cap
+      # fails here, naming the cause; and the comment job takes each value as
+      # an environment variable, and Linux starts no process with one
+      # environment string over 128 KiB, so the verdict goes in eight parts
+      # of at most 120000 characters, with its length. The runner withholds
+      # any output its secret masker would change, base64 forms included
+      # ("Skip output ... since it may contain secret"): a part holding one of
+      # this job's secrets arrives empty, the joined parts then fall short of
+      # the length, and the comment job fails closed. (The redactor in the
+      # review step is what keeps secrets out of the comment; this catches
+      # only what it missed whole inside one part.)
+      - name: Hand the verdict to the comment job
+        id: handoff
         if: steps.gate.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          verdict=$(base64 < /tmp/codex.verdict.full | tr -d '\n')
+          if [ "${#verdict}" -gt 900000 ]; then
+            echo "::error::codex-review: the Codex verdict ($(wc -c < /tmp/codex.verdict.full | tr -d ' ') bytes) is too large to hand to the comment job: a job's outputs hold at most 1 MB. It is in this job's log above; nothing was posted."
+            exit 1
+          fi
+          {
+            echo "verdict_length=${#verdict}"
+            for part in 0 1 2 3 4 5 6 7; do
+              echo "verdict_${part}=${verdict:$((part * 120000)):120000}"
+            done
+            echo "model=$(base64 < /tmp/codex.model | tr -d '\n')"
+            echo "cli_version=$(base64 < /tmp/codex.cliversion | tr -d '\n')"
+          } >> "$GITHUB_OUTPUT"
+
+  # THE COMMENT JOB, published as `<caller job> / Codex Review`. It runs no
+  # model, checks out no code and runs only this repository's script; what it
+  # takes from the model job is data (see the jobs comment at the top). It
+  # concludes as the one job did: failure when the model job failed, success
+  # when the cost gate skipped the review, and otherwise what its last two
+  # steps, the one job's last two, make of the comment and the verdict.
+  # `!cancelled()` lets a failed model job reach it, so the failure shows on
+  # this check too; a draft skips both jobs.
+  comment:
+    name: Codex Review
+    runs-on: ubuntu-latest
+    needs: codex-review
+    if: ${{ !cancelled() && github.event.pull_request.draft == false }}
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Take the verdict from the model job
+        env:
+          MODEL_JOB: ${{ needs.codex-review.result }}
+          SHOULD_RUN: ${{ needs.codex-review.outputs.should_run }}
+          VERDICT_LENGTH: ${{ needs.codex-review.outputs.verdict_length }}
+          VERDICT_0: ${{ needs.codex-review.outputs.verdict_0 }}
+          VERDICT_1: ${{ needs.codex-review.outputs.verdict_1 }}
+          VERDICT_2: ${{ needs.codex-review.outputs.verdict_2 }}
+          VERDICT_3: ${{ needs.codex-review.outputs.verdict_3 }}
+          VERDICT_4: ${{ needs.codex-review.outputs.verdict_4 }}
+          VERDICT_5: ${{ needs.codex-review.outputs.verdict_5 }}
+          VERDICT_6: ${{ needs.codex-review.outputs.verdict_6 }}
+          VERDICT_7: ${{ needs.codex-review.outputs.verdict_7 }}
+          MODEL: ${{ needs.codex-review.outputs.model }}
+          CLI_VERSION: ${{ needs.codex-review.outputs.cli_version }}
+        run: |
+          set -euo pipefail
+          if [ "$MODEL_JOB" != success ]; then
+            echo "::error::codex-review: the job that runs Codex ('model / Codex Review') ended ${MODEL_JOB:-with no result}, so there is no review to post; its log says why. Re-run the failed jobs."
+            exit 1
+          fi
+          if [ "$SHOULD_RUN" != true ]; then
+            echo "The Codex cost gate skipped this PR; there is no review to post."
+            exit 0
+          fi
+          # The parts joined must come to the length the model job declared.
+          # A part the runner withheld (see the hand-over step) arrives empty,
+          # and a verdict with a piece missing could classify as clean, so a
+          # shortfall fails closed. A review always leaves a verdict, so the
+          # length is at least 1.
+          verdict="${VERDICT_0}${VERDICT_1}${VERDICT_2}${VERDICT_3}${VERDICT_4}${VERDICT_5}${VERDICT_6}${VERDICT_7}"
+          if ! [[ $VERDICT_LENGTH =~ ^[1-9][0-9]*$ ]] || [ "${#verdict}" != "$VERDICT_LENGTH" ]; then
+            # Nothing the model job handed over is printed here, where a line
+            # it chose could read as a workflow command: only a count.
+            echo "::error::codex-review: the verdict did not arrive whole from the model job (${#verdict} characters arrived, not the length it declared); failing closed with nothing posted. The runner withholds an output that may hold a secret, and the model job's log has the verdict."
+            exit 1
+          fi
+          # Each value is the model job's base64 of one file: one line of the
+          # alphabet in whole groups. Anything else fails closed before a
+          # byte is written.
+          for value in "$verdict" "$MODEL" "$CLI_VERSION"; do
+            if ! [[ $value =~ ^[A-Za-z0-9+/]*={0,2}$ ]] || [ $(( ${#value} % 4 )) -ne 0 ]; then
+              echo "::error::codex-review: the model job handed over a malformed value; failing closed with nothing posted."
+              exit 1
+            fi
+          done
+          printf '%s' "$verdict" | base64 -d > /tmp/codex.verdict.full
+          printf '%s' "$MODEL" | base64 -d > /tmp/codex.model
+          printf '%s' "$CLI_VERSION" | base64 -d > /tmp/codex.cliversion
+
+      - name: Setup Node
+        if: needs.codex-review.outputs.should_run == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      # codex-verdict.mjs, which the two steps below run, fetched afresh from
+      # this repository as the model job fetched its copy: nothing that ran
+      # beside Codex is code here.
+      - name: Fetch the verdict script
+        if: needs.codex-review.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/codex-review.XXXXXX")"
+          gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/codex-verdict.mjs" \
+            --jq '.content' | base64 -d > "$dir/codex-verdict.mjs"
+          if [ ! -s "$dir/codex-verdict.mjs" ]; then
+            echo "::error::fetched an empty codex-verdict.mjs from topcoder1/ci-workflows — refusing to classify the verdict."
+            exit 1
+          fi
+          echo "CODEX_SCRIPTS=$dir" >> "$GITHUB_ENV"
+
+      - name: Post review comment
+        if: needs.codex-review.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # This job has no checkout for gh to read the repository from.
+          GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -1333,7 +1529,7 @@ jobs:
       # Ordered after the comment step so the finding is always visible on
       # the PR even when this step then fails the job.
       - name: Evaluate Codex verdict
-        if: steps.gate.outputs.should_run == 'true'
+        if: needs.codex-review.outputs.should_run == 'true'
         env:
           # The UNtruncated verdict — see the two-file note in the review step.
           VERDICT_FILE: /tmp/codex.verdict.full

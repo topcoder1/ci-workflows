@@ -1,0 +1,794 @@
+"""A model run with its sandbox off can reach no credential that writes.
+
+codex-review.yml runs Codex with --dangerously-bypass-approvals-and-sandbox (the
+runner's nested containers break Codex's own sandbox; the comment on that step
+says why). Codex then has a shell, the network and, on GitHub's hosted runners,
+passwordless sudo. A pull request whose diff steers the model can use whatever
+that job holds:
+
+- the credential actions/checkout saves unless told `persist-credentials: false`
+  (since checkout v6 a file under RUNNER_TEMP that .git/config includes, so
+  `git config --get http.https://github.com/.extraheader` prints it);
+- every secret any step of the job is handed, before or after the model runs: a
+  process the model leaves running outlives its step;
+- the job token itself, which the runner process holds in memory, where sudo can
+  read it whatever the steps do. That is how the 2025 tj-actions/changed-files
+  compromise (CVE-2025-30066) read tokens out of runners.
+
+So the only job token such a job may hold is one that cannot write. Until
+2026-12-03 the Codex job held `pull-requests: write` and a saved checkout
+credential: a diff carrying instructions could have had Codex edit the labels of
+any pull request in the repository, removing `manual-merge` or adding
+`auto-merge-approved`, which release merge holds. The comment now goes out from a
+second job, "Codex Review", which runs no model and checks out no code.
+
+A job that runs a model with its sandbox off must:
+1. check out with `persist-credentials: false`;
+2. declare its permissions, none of them `write` (an undeclared block inherits
+   the caller's grant or the repository's default token, which can write;
+   `id-token: write` counts, since it mints credentials);
+3. name no secret but the model's own key.
+
+Static, over the parsed workflows. Controls: the detector must find the shipped
+Codex job, so the check cannot pass by finding nothing; and putting each part of
+the old shape back into the shipped workflow must fail it. The rest of the file
+pins the split itself: where each check name lands, and that the verdict crosses
+from one job to the other byte for byte.
+"""
+
+import base64
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+CODEX_WORKFLOW = "codex-review.yml"
+MODEL_JOB = "codex-review"
+COMMENT_JOB = "comment"
+EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}", re.DOTALL)
+
+# Flags that turn a coding agent's sandbox or permission checks off: Codex's
+# bypass and its --yolo alias, its full-access sandbox mode, and Claude Code's
+# permission skip and bypass mode.
+BYPASS = re.compile(
+    r"--dangerously-bypass-approvals-and-sandbox"
+    r"|--yolo\b"
+    r"|danger-full-access"
+    r"|--dangerously-skip-permissions"
+    r"|bypassPermissions"
+)
+# The model's own key is the one secret such a job needs. GITHUB_TOKEN is the
+# job token, which rule 2 already holds to scopes that cannot write.
+MODEL_KEYS = {
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "GITHUB_TOKEN",
+}
+SECRET = re.compile(r"\bsecrets\b(?:\s*\.\s*([A-Za-z_][A-Za-z0-9_-]*))?")
+
+
+def code_lines(text):
+    """The lines of a script that are not shell comments."""
+    return [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+
+
+def bypass_in_step(step):
+    """The flag a step turns a model's sandbox off with, or None."""
+    lines = code_lines(step["run"]) if isinstance(step.get("run"), str) else []
+    for block in ("with", "env"):
+        for value in (step.get(block) or {}).values():
+            if isinstance(value, str):
+                lines += value.splitlines()
+    for line in lines:
+        match = BYPASS.search(line)
+        if match:
+            return match.group(0)
+    return None
+
+
+def model_jobs(workflow):
+    """{job id: flag} for each job that runs a model with its sandbox off."""
+    found = {}
+    for job_id, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for value in (job.get("env") or {}).values():
+            match = BYPASS.search(value) if isinstance(value, str) else None
+            if match:
+                found.setdefault(job_id, match.group(0))
+        for step in job.get("steps") or []:
+            flag = bypass_in_step(step)
+            if flag:
+                found.setdefault(job_id, flag)
+    return found
+
+
+def saves_a_credential(step):
+    """Whether a step is a checkout that leaves the job token configured for git."""
+    if str(step.get("uses", "")).split("@")[0] != "actions/checkout":
+        return False
+    persist = (step.get("with") or {}).get("persist-credentials", True)
+    return not (persist is False or str(persist).strip().lower() == "false")
+
+
+def write_grants(workflow, job):
+    """The scopes a job's token holds beyond reading; a missing block is one."""
+    if "permissions" in job:
+        permissions = job["permissions"]
+    elif "permissions" in workflow:
+        permissions = workflow["permissions"]
+    else:
+        return [
+            "no permissions block, so the caller's grant or the repository's default token, which can write"
+        ]
+    if permissions == {}:
+        return []
+    if isinstance(permissions, str):
+        return (
+            [] if permissions.strip() == "read-all" else [f"permissions: {permissions}"]
+        )
+    if not isinstance(permissions, dict):
+        return [f"permissions: {permissions!r}"]
+    return [
+        f"{scope}: {level}"
+        for scope, level in permissions.items()
+        if str(level).strip() not in ("read", "none")
+    ]
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from strings(key)
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def secrets_named(job):
+    """Secrets a job's expressions reference, except the model's own key."""
+    names = set()
+    for text in strings(job):
+        for expression in EXPRESSION.findall(text):
+            for match in SECRET.finditer(expression):
+                name = match.group(1)
+                if name not in MODEL_KEYS:
+                    names.add(
+                        name or "secrets (the whole context, or an indexed lookup)"
+                    )
+    return sorted(names)
+
+
+def violations(workflow, name):
+    """Each way a job's sandbox-less model could reach a credential that writes."""
+    found = []
+    jobs = workflow.get("jobs") or {}
+    for job_id, flag in model_jobs(workflow).items():
+        job = jobs[job_id]
+        where = f"{name}: job `{job_id}` runs a model with `{flag}`"
+        for step in job.get("steps") or []:
+            if saves_a_credential(step):
+                found.append(
+                    f"{where}, and its checkout '{step.get('name') or step.get('uses')}' saves the job token "
+                    "for git: set persist-credentials: false"
+                )
+        for grant in write_grants(workflow, job):
+            found.append(
+                f"{where}, and its token can write ({grant}): give the job read-only permissions and do "
+                "the writing in a job that runs no model"
+            )
+        for secret in secrets_named(job):
+            found.append(
+                f"{where}, and it is handed {secret}: only the model's own key may reach such a job"
+            )
+    return found
+
+
+def load(name):
+    return yaml.safe_load((WORKFLOWS / name).read_text())
+
+
+def shipped_workflows():
+    return {
+        path.name: yaml.safe_load(path.read_text())
+        for path in sorted(WORKFLOWS.glob("*.y*ml"))
+    }
+
+
+# -- the rule, over every shipped workflow -------------------------------------
+
+
+def test_no_model_run_with_its_sandbox_off_can_reach_a_credential_that_writes():
+    found = [
+        v
+        for name, workflow in shipped_workflows().items()
+        for v in violations(workflow, name)
+    ]
+    assert not found, "\n".join(found)
+
+
+def test_the_detector_finds_the_shipped_codex_job():
+    """Positive control: a detector that found no job would pass the rule vacuously."""
+    assert (
+        model_jobs(load(CODEX_WORKFLOW)).get(MODEL_JOB)
+        == "--dangerously-bypass-approvals-and-sandbox"
+    )
+
+
+@pytest.mark.parametrize(
+    "step, flag",
+    [
+        (
+            {"run": "codex --dangerously-bypass-approvals-and-sandbox review"},
+            "--dangerously-bypass-approvals-and-sandbox",
+        ),
+        ({"run": "codex --yolo exec 'x'"}, "--yolo"),
+        ({"run": "codex exec -s danger-full-access 'x'"}, "danger-full-access"),
+        (
+            {"run": "codex -c sandbox_mode=\"danger-full-access\" exec 'x'"},
+            "danger-full-access",
+        ),
+        (
+            {"run": "claude -p --dangerously-skip-permissions 'x'"},
+            "--dangerously-skip-permissions",
+        ),
+        (
+            {
+                "uses": "anthropics/claude-code-action@v1",
+                "with": {"claude_args": "--permission-mode bypassPermissions"},
+            },
+            "bypassPermissions",
+        ),
+        (
+            {
+                "uses": "anthropics/claude-code-action@v1",
+                "with": {
+                    "settings": '{"permissions": {"defaultMode": "bypassPermissions"}}'
+                },
+            },
+            "bypassPermissions",
+        ),
+        (
+            {
+                "run": "codex $FLAGS review",
+                "env": {"FLAGS": "--dangerously-bypass-approvals-and-sandbox"},
+            },
+            "--dangerously-bypass-approvals-and-sandbox",
+        ),
+        # Decoys: a shell comment naming a flag runs nothing, and the Claude
+        # lanes' own mode keeps their allowlists binding.
+        (
+            {
+                "run": "# --dangerously-bypass-approvals-and-sandbox: why the flag\ncodex review"
+            },
+            None,
+        ),
+        (
+            {
+                "uses": "anthropics/claude-code-action@v1",
+                "with": {"claude_args": "--permission-mode default"},
+            },
+            None,
+        ),
+        ({"run": "codex review"}, None),
+    ],
+)
+def test_the_detector_reads_each_way_to_turn_a_sandbox_off(step, flag):
+    assert bypass_in_step(step) == flag
+
+
+# -- negative controls: the old shape, put back ---------------------------------
+
+# The Codex job as it stood on main on 2026-12-02 (ci-workflows f4f153c), cut
+# to the parts this rule reads.
+OLD_SHAPE = """
+jobs:
+  codex-review:
+    name: Codex Review
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout (full history for diff against base)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Authenticate Codex with API key
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: printenv OPENAI_API_KEY | codex login --with-api-key
+      - name: Run Codex adversarial review
+        run: |
+          set -euo pipefail
+          git fetch origin "$BASE_REF" --depth=50
+          codex \\
+            --dangerously-bypass-approvals-and-sandbox \\
+            -c model="$CODEX_MODEL" \\
+            review "$PROMPT"
+      - name: Post review comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr comment "$PR" --body-file /tmp/comment.md
+"""
+
+
+def test_the_shape_before_the_fix_fails():
+    found = violations(yaml.safe_load(OLD_SHAPE), "codex-review.yml as of f4f153c")
+    assert any("persist-credentials: false" in v for v in found), found
+    assert any("pull-requests: write" in v for v in found), found
+
+
+def checkout_step(job):
+    (step,) = [
+        s
+        for s in job["steps"]
+        if str(s.get("uses", "")).startswith("actions/checkout@")
+    ]
+    return step
+
+
+def put_back(part):
+    """The shipped workflow, with one part of the old shape restored."""
+    workflow = load(CODEX_WORKFLOW)
+    job = workflow["jobs"][MODEL_JOB]
+    if part == "the saved checkout credential":
+        del checkout_step(job)["with"]["persist-credentials"]
+    elif part == "pull-requests: write":
+        job["permissions"]["pull-requests"] = "write"
+    elif part == "id-token: write":
+        job["permissions"]["id-token"] = "write"
+    elif part == "write-all":
+        job["permissions"] = "write-all"
+    elif part == "no permissions block":
+        del job["permissions"]
+    elif part == "a second secret":
+        job["steps"][-1].setdefault("env", {})["GH_TOKEN"] = (
+            "${{ secrets.AUTOMERGE_PAT }}"
+        )
+    elif part == "every secret":
+        job["steps"][-1].setdefault("env", {})["ALL"] = "${{ toJSON(secrets) }}"
+    elif part == "one job again":
+        comment = workflow["jobs"].pop(COMMENT_JOB)
+        job["permissions"] = comment["permissions"]
+        job["steps"] += comment["steps"]
+    else:
+        raise AssertionError(f"unknown part {part!r}")
+    return workflow
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "the saved checkout credential",
+        "pull-requests: write",
+        "id-token: write",
+        "write-all",
+        "no permissions block",
+        "a second secret",
+        "every secret",
+        "one job again",
+    ],
+)
+def test_putting_a_part_of_the_old_shape_back_fails(part):
+    assert violations(load(CODEX_WORKFLOW), CODEX_WORKFLOW) == [], (
+        "the shipped workflow must pass first"
+    )
+    assert violations(put_back(part), CODEX_WORKFLOW), (
+        f"putting back {part} went unnoticed"
+    )
+
+
+# -- the split: which job carries which check ------------------------------------
+
+
+def jobs():
+    return load(CODEX_WORKFLOW)["jobs"]
+
+
+def names(job):
+    return [step.get("name") for step in job["steps"]]
+
+
+def test_the_comment_job_carries_the_check_the_merge_gate_trusts():
+    """claude-author-automerge.yml's Option B releases the risk-tier hold on a
+    SUCCESS from the check named exactly `<caller job> / Codex Review`, and reads
+    the first such check. That check must be the comment job's: its conclusion
+    is the comment's delivery and the verdict's evaluation, as the one job's was.
+    It checks out nothing, runs no model, and takes only data from the model job."""
+    named = [
+        job_id for job_id, job in jobs().items() if job.get("name") == "Codex Review"
+    ]
+    assert named == [COMMENT_JOB]
+    comment = jobs()[COMMENT_JOB]
+    assert comment["needs"] in (MODEL_JOB, [MODEL_JOB])
+    # !cancelled(): a failed model job must still reach this job, which then
+    # fails with it; draft == false: skipped on drafts, like the model job.
+    assert (
+        "!cancelled()" in comment["if"]
+        and "github.event.pull_request.draft == false" in comment["if"]
+    )
+    assert comment["permissions"] == {"contents": "read", "pull-requests": "write"}
+    steps = names(comment)
+    assert steps.index("Post review comment") < steps.index("Evaluate Codex verdict")
+    assert not [
+        s
+        for s in comment["steps"]
+        if "uses" in s and not str(s["uses"]).startswith("actions/setup-node@")
+    ]
+    assert not model_jobs({"jobs": {COMMENT_JOB: comment}})
+    for job_id, job in jobs().items():
+        if job_id != COMMENT_JOB:
+            assert "Post review comment" not in names(
+                job
+            ) and "Evaluate Codex verdict" not in names(job)
+
+
+def test_the_quiet_gate_waits_for_the_model_job_and_the_bypass_never_trusts_it():
+    """The quiet gate waits for every check run whose name is a review_check_names
+    entry (default `Codex Review`) or ends with ` / <entry>`. A job that `needs`
+    another is created only when that one completes (run 47030546020 on this repo,
+    2026-12-03: its dependent jobs were created the second classify finished), so
+    while Codex runs, the comment job has no check run to wait for. The model job's
+    name therefore ends with ` / Codex Review`, and is never `Codex Review` itself,
+    which Option B's exact match would trust."""
+    automerge = load("claude-author-automerge.yml")
+    inputs = automerge.get("on", automerge.get(True))["workflow_call"]["inputs"]
+    entries = [
+        line.strip() for line in inputs["review_check_names"]["default"].splitlines()
+    ]
+    assert "Codex Review" in entries
+    published = f"review / {jobs()[MODEL_JOB]['name']}"  # as the pr-codex-review.yml caller publishes it
+    assert published.endswith(" / Codex Review")
+    assert published != "review / Codex Review"
+    assert jobs()[MODEL_JOB]["if"] == "github.event.pull_request.draft == false"
+
+
+def test_the_model_job_reads_only_and_hands_over_only_data():
+    model = jobs()[MODEL_JOB]
+    assert model["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert checkout_step(model)["with"]["persist-credentials"] is False
+    handed = ["verdict_length", *PARTS, "model", "cli_version"]
+    assert model["outputs"] == {
+        "should_run": "${{ steps.gate.outputs.should_run }}",
+        **{name: f"${{{{ steps.handoff.outputs.{name} }}}}" for name in handed},
+    }
+    take = step_named(jobs()[COMMENT_JOB], TAKE)
+    assert take["env"] == {
+        "MODEL_JOB": "${{ needs.codex-review.result }}",
+        "SHOULD_RUN": "${{ needs.codex-review.outputs.should_run }}",
+        **{
+            name.upper(): f"${{{{ needs.codex-review.outputs.{name} }}}}"
+            for name in handed
+        },
+    }
+    for step in jobs()[COMMENT_JOB]["steps"][1:]:
+        assert step["if"] == "needs.codex-review.outputs.should_run == 'true'", (
+            step.get("name")
+        )
+
+
+def test_codex_itself_fetches_nothing():
+    """The base branch is fetched in a step of its own before Codex starts; the
+    review step runs no git command that would want a credential."""
+    review = step_named(jobs()[MODEL_JOB], "Run Codex adversarial review")
+    assert not [
+        line
+        for line in code_lines(review["run"])
+        if re.search(r"\bgit\s+(fetch|pull|push|ls-remote)\b", line)
+    ]
+    steps = names(jobs()[MODEL_JOB])
+    assert steps.index(FETCH) == steps.index("Run Codex adversarial review") - 1
+
+
+# -- the hand-over and the fetch, run as shipped ---------------------------------
+
+HANDOFF = "Hand the verdict to the comment job"
+# The verdict's base64 crosses in eight parts (see MAX_ARG_STRLEN below).
+PARTS = [f"verdict_{n}" for n in range(8)]
+TAKE = "Take the verdict from the model job"
+FETCH = "Fetch the base branch for the review"
+
+
+def step_named(job, name):
+    (step,) = [s for s in job["steps"] if s.get("name") == name]
+    return step
+
+
+def run_step(step, workdir, values, extra_env=None):
+    """Run a shipped step's script the way the runner does, its /tmp/ paths moved
+    into workdir and its env expressions taken from values."""
+    script = step["run"]
+    assert "${{" not in script, "the runner would substitute into this script"
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(workdir),
+        "RUNNER_TEMP": str(workdir),
+        "GITHUB_OUTPUT": str(workdir / "github_output"),
+        "GITHUB_ENV": str(workdir / "github_env"),
+        "GITHUB_STEP_SUMMARY": str(workdir / "step_summary"),
+    }
+    for name, value in (step.get("env") or {}).items():
+
+        def evaluate(match):
+            assert match.group(1) in values, f"no fixture value for {match.group(0)}"
+            return values[match.group(1)]
+
+        env[name] = EXPRESSION.sub(evaluate, str(value))
+    env.update(extra_env or {})
+    for name in ("github_output", "github_env", "step_summary"):
+        (workdir / name).touch()
+    path = workdir / "step.sh"
+    path.write_text(script.replace("/tmp/", f"{workdir}/"))
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(path)],
+        cwd=workdir,
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def outputs(workdir):
+    found = {}
+    for line in (workdir / "github_output").read_text().splitlines():
+        name, _, value = line.partition("=")
+        found[name] = value
+    return found
+
+
+def take_values(result="success", should_run="true", handed=None):
+    """Fixture values for the take step: the model job's result, the cost gate's
+    decision, and each output the step reads, from what the hand-over wrote. An
+    output the hand-over did not write arrives empty, as the runner delivers it."""
+    handed = handed or {}
+    prefix = "needs.codex-review.outputs."
+    values = {"needs.codex-review.result": result, prefix + "should_run": should_run}
+    for value in step_named(jobs()[COMMENT_JOB], TAKE)["env"].values():
+        for expression in EXPRESSION.findall(str(value)):
+            if expression.startswith(prefix) and expression not in values:
+                values[expression] = handed.get(expression.removeprefix(prefix), "")
+    return values
+
+
+# A verdict with what a byte-wise hand-over must keep: non-ASCII, a CR, the
+# `=` and `<<` the output file format reads, blank lines, trailing blanks, and
+# no newline at the end.
+VERDICT = (
+    "regression: src/a.py:12 - the café path lost its test — see `x == y`\r\n"
+    "name=value <<EOF\n\n   \n"
+    "VERDICT: REGRESSION"
+)
+
+
+def hand_over(tmp_path, verdict=VERDICT, model="gpt-5.6-sol", cli="codex-cli 0.158.0"):
+    model_dir = tmp_path / "model-job"
+    model_dir.mkdir()
+    (model_dir / "codex.verdict.full").write_bytes(verdict.encode())
+    (model_dir / "codex.model").write_bytes(model.encode())
+    (model_dir / "codex.cliversion").write_bytes(cli.encode())
+    proc = run_step(step_named(jobs()[MODEL_JOB], HANDOFF), model_dir, {})
+    return proc, outputs(model_dir)
+
+
+def test_the_verdict_crosses_to_the_comment_job_byte_for_byte(tmp_path):
+    proc, handed = hand_over(tmp_path)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert set(handed) == {"verdict_length", *PARTS, "model", "cli_version"}
+    comment_dir = tmp_path / "comment-job"
+    comment_dir.mkdir()
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE), comment_dir, take_values(handed=handed)
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (comment_dir / "codex.verdict.full").read_bytes() == VERDICT.encode()
+    assert (comment_dir / "codex.model").read_bytes() == b"gpt-5.6-sol"
+    assert (comment_dir / "codex.cliversion").read_bytes() == b"codex-cli 0.158.0"
+
+
+@pytest.mark.parametrize("result", ["failure", "cancelled", ""])
+def test_the_comment_job_fails_when_the_model_job_did_not_succeed(tmp_path, result):
+    """The one job failed when its review failed (an install error, a refused
+    model): `Codex Review` must not read success then, or Option B trusts it."""
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE), tmp_path, take_values(result=result)
+    )
+    assert proc.returncode != 0
+    assert "model / Codex Review" in proc.stdout + proc.stderr
+    assert not (tmp_path / "codex.verdict.full").exists()
+
+
+def test_the_comment_job_passes_when_the_cost_gate_skipped_the_review(tmp_path):
+    """The one job succeeded with every review step skipped; so does this one."""
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE), tmp_path, take_values(should_run="false")
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (tmp_path / "codex.verdict.full").exists()
+
+
+def handed_as(verdict_0, length=None, model="eA==", cli_version="eA=="):
+    return {
+        "verdict_length": str(len(verdict_0)) if length is None else length,
+        "verdict_0": verdict_0,
+        "model": model,
+        "cli_version": cli_version,
+    }
+
+
+@pytest.mark.parametrize(
+    "handed",
+    [
+        {},
+        handed_as(""),
+        handed_as("eA==", length=""),
+        handed_as("eA==", length="8"),
+        handed_as("eA==", length="04"),
+        handed_as("not base64!"),
+        handed_as("eA==\nwhoami"),
+        handed_as("eA==", model="eA="),
+    ],
+    ids=[
+        "nothing",
+        "empty-verdict",
+        "no-length",
+        "length-mismatch",
+        "length-not-canonical",
+        "not-base64",
+        "two-lines",
+        "bad-padding",
+    ],
+)
+def test_the_comment_job_fails_closed_on_a_missing_or_malformed_verdict(
+    tmp_path, handed
+):
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE), tmp_path, take_values(handed=handed)
+    )
+    assert proc.returncode != 0
+    assert not (tmp_path / "codex.verdict.full").exists()
+
+
+# Linux starts no process with an environment string longer than
+# MAX_ARG_STRLEN, 32 pages of 4 KiB, name and `=` included: the step dies before
+# its first line ("Argument list too long"). The comment job takes each value
+# handed over as an environment variable, so each must fit, for every verdict
+# the hand-over accepts. codex-gate.mjs's file list hit the same limit in this
+# workflow, which is why the gate reads a file.
+MAX_ARG_STRLEN = 32 * 4096
+# Large, varied and multibyte: about 520 KB, under the hand-over's cap.
+BIG_VERDICT = "".join(
+    f"P2 src/module_{n}.py:{n} - the café path lost its test — finding {n}\n"
+    for n in range(7_000)
+)
+
+
+def take_environment(handed):
+    """The take step's environment strings, as the runner would build them."""
+    values = take_values(handed=handed)
+    return {
+        name: EXPRESSION.sub(lambda match: values[match.group(1)], str(value))
+        for name, value in step_named(jobs()[COMMENT_JOB], TAKE)["env"].items()
+    }
+
+
+def test_every_value_handed_over_fits_in_one_environment_string(tmp_path):
+    proc, handed = hand_over(tmp_path, verdict=BIG_VERDICT)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for name, value in take_environment(handed).items():
+        size = len(f"{name}={value}".encode()) + 1
+        assert size <= MAX_ARG_STRLEN, (
+            f"{name} would be a {size}-byte environment string; Linux would not "
+            f"start the comment job's step (the limit is {MAX_ARG_STRLEN})"
+        )
+    comment_dir = tmp_path / "comment-job"
+    comment_dir.mkdir()
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE), comment_dir, take_values(handed=handed)
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (comment_dir / "codex.verdict.full").read_bytes() == BIG_VERDICT.encode()
+
+
+def test_a_failed_take_prints_nothing_the_model_job_handed_over(tmp_path):
+    """The model job's outputs are Codex's to choose once a diff steers it. A line
+    of its choosing printed in this job's log could read as a workflow command,
+    so a failed take prints counts only."""
+    command = "::add-mask::codex-chose-this-line"
+    handed = handed_as("eA==", length=f"4\n{command}")
+    take = step_named(jobs()[COMMENT_JOB], TAKE)
+    proc = run_step(take, tmp_path, take_values(handed=handed))
+    assert proc.returncode != 0
+    assert command not in proc.stdout + proc.stderr
+    # Control: printing the declared length, as a first draft did, lets the line
+    # through, so the check above can see the leak it guards against.
+    shown = "(${#verdict} characters arrived, not the length it declared)"
+    assert shown in take["run"]
+    leaky = {**take, "run": take["run"].replace(shown, "(declared ${VERDICT_LENGTH})")}
+    control = tmp_path / "control"
+    control.mkdir()
+    proc = run_step(leaky, control, take_values(handed=handed))
+    assert proc.returncode != 0
+    assert command in proc.stdout
+
+
+def test_a_verdict_too_large_for_a_job_output_fails_the_model_job(tmp_path):
+    """A job output holds at most 1 MB. A verdict whose encoding passes the
+    step's cap fails here, where the log names the cause, instead of reaching the
+    comment job empty."""
+    proc, handed = hand_over(tmp_path, verdict="x" * 700_000)
+    assert proc.returncode != 0
+    assert handed == {}
+
+
+def test_a_part_the_runner_withholds_fails_the_comment_job_closed(tmp_path):
+    """The runner sends no output its secret masker would change, and sends the
+    rest. A verdict short of one part, its findings perhaps, must not post."""
+    proc, handed = hand_over(tmp_path, verdict=BIG_VERDICT)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert handed["verdict_3"], "the fixture verdict no longer reaches a fourth part"
+    handed["verdict_3"] = ""
+    comment_dir = tmp_path / "comment-job"
+    comment_dir.mkdir()
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE), comment_dir, take_values(handed=handed)
+    )
+    assert proc.returncode != 0
+    assert "did not arrive whole" in proc.stdout + proc.stderr
+    assert not (comment_dir / "codex.verdict.full").exists()
+
+
+def fetch_values():
+    return {
+        "github.event.pull_request.base.ref": "main",
+        "github.token": "ghs_fixturetoken",
+    }
+
+
+def test_the_base_branch_fetch_uses_a_credential_it_saves_nowhere(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    record = tmp_path / "git-call"
+    git = bin_dir / "git"
+    git.write_text(
+        "#!/usr/bin/env bash\n"
+        f'{{ printf "%s\\n" "$*"; printf "%s\\n" "$GIT_CONFIG_COUNT" "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0"; }} >> "{record}"\n'
+    )
+    git.chmod(0o755)
+    workdir = tmp_path / "job"
+    workdir.mkdir()
+    proc = run_step(
+        step_named(jobs()[MODEL_JOB], FETCH),
+        workdir,
+        fetch_values(),
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_SERVER_URL": "https://github.com",
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    header = (
+        "AUTHORIZATION: basic "
+        + base64.b64encode(b"x-access-token:ghs_fixturetoken").decode()
+    )
+    assert record.read_text().splitlines() == [
+        "fetch origin main --depth=50",
+        "1",
+        "http.https://github.com/.extraheader",
+        header,
+    ]
+    # One git call, the header in its environment alone: nothing handed on to
+    # the steps after this one, Codex's among them.
+    assert (workdir / "github_env").read_text() == ""
+    assert (workdir / "github_output").read_text() == ""
+    assert f"::add-mask::{header.removeprefix('AUTHORIZATION: basic ')}" in proc.stdout
