@@ -521,13 +521,17 @@ def _issue(number, title=TITLE, state="open", labels=(LABEL,), pr=False):
 class Repo:
     """A fake repository the alert step runs against, run after run."""
 
-    def __init__(self, tmp_path, issues=(), labels=(), **faults):
+    def __init__(self, tmp_path, issues=(), labels=(), broken_commands=(), **faults):
         self.dir = tmp_path
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir(parents=True)
         gh = bin_dir / "gh"
         gh.write_text(GH_FAKE.replace("__PYTHON__", sys.executable))
         gh.chmod(0o755)
+        for name in broken_commands:  # shadows the real command: always fails
+            shim = bin_dir / name
+            shim.write_text("#!/bin/sh\nexit 1\n")
+            shim.chmod(0o755)
         self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
         self.store = tmp_path / "store.json"
         self.store.write_text(
@@ -761,6 +765,11 @@ def test_a_failed_create_is_not_retried(tmp_path):
         ("true", "85.3", "86.0", SHA.upper(), SHA),
         ("true", "85.3", "86.0", SHA, ""),
         ("false", "86.4", "86.0", SHA, SHA[:7]),
+        # Coverage cannot pass 100%: a report that says so is broken, and
+        # reading it as "above the floor" would close a real alert.
+        ("false", "1000.0", "86.0", SHA, SHA),
+        ("false", "100.1", "86.0", SHA, SHA),
+        ("true", "85.3", "100.5", SHA, SHA),
     ],
 )
 def test_an_unreadable_value_fails_before_any_call(
@@ -773,6 +782,26 @@ def test_an_unreadable_value_fails_before_any_call(
     assert run.rc != 0, run.log
     assert "::error::" in run.log, run.log
     assert run.calls == [], run.calls
+
+
+def test_full_coverage_is_read_and_closes_the_alert(tmp_path):
+    repo = Repo(tmp_path, issues=[_issue(4)], labels=(LABEL,))
+    run = repo.run("false", measured="100.0", floor="100.0")
+    assert run.rc == 0, run.log
+    assert repo.open_issues() == [], repo.issues
+
+
+def test_a_failing_tr_cannot_drop_the_mentions(tmp_path):
+    """Codex round 5's probe: with the mentions split by `tr` inside a
+    process substitution, a failing `tr` went unnoticed under
+    `set -euo pipefail`, and the issue was opened with no mentions and a
+    warning that blamed an app pusher."""
+    repo = Repo(tmp_path, broken_commands=("tr",))
+    run = repo.run("true", mention="alice, bob")
+    assert run.rc == 0, run.log
+    (opened,) = repo.open_issues()
+    assert opened["body"].endswith("cc @alice @bob"), opened["body"]
+    assert "::warning::" not in run.log, run.log
 
 
 @pytest.mark.parametrize(

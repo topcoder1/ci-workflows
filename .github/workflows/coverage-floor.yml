@@ -208,7 +208,7 @@ on:
         type: string
         default: ""
       alert_on_main_below_floor:
-        description: "Opt-in. When true, a push run on main that measures coverage below the floor opens an issue (label coverage-floor-alert) that @mentions alert_mention. Later runs that are still below rewrite its text instead of commenting, and the first run at or above the floor closes it with a comment. The caller job must grant `issues: write`, in its workflow-level permissions block too if it has one; without it the alert job fails. If push runs on main can overlap, put them in a workflow-level concurrency group that does not cancel push runs: runs then never overlap, and a run waiting in the group gives way to a newer one, so the run that reports last is the newest one queued. Default false: a push run on main only logs the comparison."
+        description: "Opt-in. When true, a push run on main that measures coverage below the floor opens an issue (label coverage-floor-alert) that @mentions alert_mention. Later runs that are still below rewrite its text instead of commenting, and the first run at or above the floor closes it with a comment. The calling job must grant `issues: write` in its own permissions block (a calling job without one inherits the workflow-level block, so add it there instead); without it the alert job fails when it first opens an issue. If push runs on main can overlap, put them in a workflow-level concurrency group that does not cancel push runs: runs then never overlap, and a run waiting in the group gives way to a newer one, so the run that reports last is the newest one queued. Default false: a push run on main only logs the comparison."
         required: false
         type: boolean
         default: false
@@ -229,10 +229,11 @@ jobs:
   measure:
     name: Measure coverage and enforce floor
     runs-on: ubuntu-latest
-    # Job-level, not workflow-level (2026-12-02): a workflow-level block caps
-    # every job, and the alert job below must be able to receive
-    # issues: write from a caller that opts in. This job runs PR-controlled
-    # code, so it keeps its own cap, the grant every caller gives.
+    # Job-level, not workflow-level (2026-12-02): a workflow-level block would
+    # set the token of every job without a block of its own, and the alert
+    # job below has none, so that it receives issues: write from a caller
+    # that opts in. This job runs PR-controlled code, so it keeps its own
+    # block: exactly the grant every caller gives.
     # Pinned by selftest/test_coverage_floor_main_alert.py.
     permissions:
       contents: write # post-merge seed branch + push
@@ -1022,6 +1023,12 @@ jobs:
             echo "::error::the measure job reported measured='$MEASURED' and floor='$FLOOR'; both must be numbers."
             exit 1
           fi
+          # A coverage report over 100% is broken; read as "above the floor",
+          # it would close a real alert.
+          if ! awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {exit !(m <= 100 && f <= 100)}'; then
+            echo "::error::the measure job reported measured=$MEASURED% and floor=$FLOOR%; a coverage percentage cannot pass 100."
+            exit 1
+          fi
           SHA_RE='^[0-9a-f]{40}$'
           if ! [[ "$COMMIT" =~ $SHA_RE ]]; then
             echo "::error::the measure job reported commit='$COMMIT', not a full commit SHA, so this run cannot say which commit it measured."
@@ -1071,6 +1078,9 @@ jobs:
             CHECK_USERS=false
           fi
           MENTIONS=""
+          # One name per line, split in the shell: a command's failure inside
+          # a process substitution goes unnoticed under `set -e`.
+          NL=$'\n'
           while IFS= read -r name; do
             login="${name#@}"
             if [[ -z "$name" ]]; then
@@ -1083,7 +1093,7 @@ jobs:
               echo "::error::'$name' (from alert_mention, else the pusher) is not a person's GitHub login."
               exit 1
             fi
-          done < <(printf '%s\n' "$NAMES" | tr ', \t' '\n\n\n')
+          done <<<"${NAMES//[[:space:],]/$NL}"
           MENTIONS="${MENTIONS# }"
           if [[ -z "$MENTIONS" ]]; then
             echo "::warning::nobody to @mention (alert_mention names nobody and the pusher, $GITHUB_ACTOR, is an app), so an alert issue notifies only people who watch this repository. Set alert_mention in the caller."
@@ -1124,7 +1134,7 @@ jobs:
           # returns pull requests. On an HTTP error gh prints the error's JSON
           # body on stdout and exits 1, so that output is never parsed.
           if ! LISTING=$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=$LABEL&per_page=100"); then
-            echo "::error::could not list the open '$LABEL' issues. The caller job needs 'issues: write' in its permissions (in its workflow-level permissions block too, if it has one), and the repository needs issues turned on."
+            echo "::error::could not list the open '$LABEL' issues. The calling job needs 'issues: write' in its permissions block (in the workflow-level block if it has none of its own), and the repository needs issues turned on."
             exit 1
           fi
           # Only JSON arrays count as a listing: jq takes empty input as no
@@ -1160,7 +1170,7 @@ jobs:
             # One bare create: gh can fail after it has filed the issue, and a
             # retry would then file a second one.
             if ! URL=$(gh issue create --title "$TITLE" --body "$BODY" --label "$LABEL"); then
-              echo "::error::could not open the alert issue. The caller job needs 'issues: write' in its permissions (in its workflow-level permissions block too, if it has one)."
+              echo "::error::could not open the alert issue. The calling job needs 'issues: write' in its permissions block (in the workflow-level block if it has none of its own)."
               exit 1
             fi
             echo "main is below its floor ($MEASURED% against $FLOOR%): opened $URL"

@@ -764,14 +764,15 @@ arbitrary helper scripts; that's a different kind of repo.
     - duplicates: the oldest is refreshed, and recovery closes them all;
     - a failed listing files nothing and parses nothing;
     - a failed create is not retried;
-    - bad values, mentions and floor paths fail before any call: a path
-      whose title would pass GitHub's 256 characters, or that holds a
-      backtick, a `|` or a control character (a title of exactly 256 is
-      used);
+    - bad values, mentions and floor paths fail before any call: coverage
+      or a floor over 100% (100% itself is read), and a path whose title
+      would pass GitHub's 256 characters, or that holds a backtick, a `|`
+      or a control character (a title of exactly 256 is used);
     - coverage and floor from different commits change nothing;
     - mentions default to the pusher (also for a blank `alert_mention`),
       skip a pusher that is an app, accept an Enterprise Managed User's
-      underscore, and refuse team names, a named app and a bare `@`;
+      underscore, and refuse team names, a named app and a bare `@`. They
+      are split in the shell, so a failing `tr` cannot drop them;
     - every login `alert_mention` names is looked up and must be a GitHub
       user: a typo or an organization fails before any issue is read; the
       pusher is not looked up.
