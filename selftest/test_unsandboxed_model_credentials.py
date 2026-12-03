@@ -480,7 +480,7 @@ def test_the_comment_job_carries_the_check_the_merge_gate_trusts():
             ) and "Evaluate Codex verdict" not in names(job)
 
 
-def job_starts(condition, *, run_cancelled, model, draft=False):
+def job_starts(condition, *, run_cancelled, model, draft=False, needs="codex-review"):
     """Whether GitHub starts (or, when a cancel arrives, keeps running) a job with
     this `if:`, for the three inputs the comment job's condition reads. As GitHub
     does: `always()` is true, `cancelled()` is whether the run was cancelled, and
@@ -493,7 +493,7 @@ def job_starts(condition, *, run_cancelled, model, draft=False):
         .replace("!cancelled()", f"(not {run_cancelled})")
         .replace("cancelled()", str(run_cancelled))
         .replace("github.event.pull_request.draft", str(draft))
-        .replace("needs.codex-review.result", repr(model))
+        .replace(f"needs.{needs}.result", repr(model))
         .replace("false", "False")
         .replace("true", "True")
     )
@@ -1877,6 +1877,7 @@ ADVERSARIAL = "claude-adversarial-review.yml"
 ADV_TAKE = "Take the adversarial verdict"
 ADV_HANDOFF = "Hand the verdict to the comment job"
 ADV_COMMENT_TAKE = "Take the verdict from the model job"
+ADV_HEAD = "Check the PR is still at the reviewed commit"
 ADV_POST = "Post adversarial verdict"
 ADV_KEEP_FAILURE = "Fail as the model job failed"
 
@@ -1894,8 +1895,7 @@ def test_the_adversarial_check_names_and_tokens_land_on_the_right_jobs():
     assert comment["permissions"] == {"contents": "read", "pull-requests": "write"}
     assert comment["needs"] == "adversarial-review"
     assert comment["if"] == (
-        "${{ github.event.pull_request.draft == false && "
-        "(!cancelled() || needs.adversarial-review.result != 'success') }}"
+        "${{ always() && github.event.pull_request.draft == false }}"
     )
     assert not claude_steps(comment) and not any(
         str(step.get("uses", "")).startswith("actions/checkout@")
@@ -1903,9 +1903,15 @@ def test_the_adversarial_check_names_and_tokens_land_on_the_right_jobs():
     ), "the comment job runs no model and checks out no code"
     assert [step["name"] for step in comment["steps"]] == [
         ADV_COMMENT_TAKE,
+        ADV_HEAD,
         ADV_POST,
         ADV_KEEP_FAILURE,
     ]
+    # A failed take or head check stops the post: both run, and the post runs,
+    # on the implicit success(), and none continues on error.
+    for name in (ADV_COMMENT_TAKE, ADV_HEAD, ADV_POST):
+        assert "if" not in step_named(comment, name), name
+        assert "continue-on-error" not in step_named(comment, name), name
     assert step_named(comment, ADV_KEEP_FAILURE)["if"] == (
         "${{ success() && needs.adversarial-review.result != 'success' }}"
     )
@@ -1989,6 +1995,118 @@ def test_the_adversarial_comment_job_posts_nothing_it_cannot_trust(
     assert "VERDICT" not in proc.stdout + proc.stderr
 
 
+def test_the_adversarial_comment_job_runs_whatever_became_of_the_model_job():
+    """A cancel can land between the two jobs, once the model job has finished.
+    codex-review.yml's `if:` skips its comment job there, and a skipped check
+    counts as passed where a ruleset requires it; the one job's cancelled check
+    never passed (Codex review round 1 of this change, 2026-12-03). This job
+    runs in every case but a draft; the head check, not the `if:`, keeps an
+    overtaken commit's verdict off the PR."""
+    condition = adversarial_jobs()["comment"]["if"]
+    for run_cancelled in (False, True):
+        for model in ("success", "failure", "cancelled"):
+            case = dict(
+                run_cancelled=run_cancelled, model=model, needs="adversarial-review"
+            )
+            assert job_starts(condition, **case), case
+            assert not job_starts(condition, draft=True, **case), case
+    # Control: codex-review.yml's condition skips the case this one must not.
+    codex = (
+        "${{ github.event.pull_request.draft == false && "
+        "(!cancelled() || needs.adversarial-review.result != 'success') }}"
+    )
+    assert not job_starts(
+        codex, run_cancelled=True, model="success", needs="adversarial-review"
+    )
+
+
+REVIEWED = "a" * 40  # the commit the model job reviewed
+MOVED_ON = "b" * 40  # a newer push
+
+# Stands in for gh: records each call's arguments, then answers from $STUB_HEADS,
+# one line per call: a line `fail` exits 1, any other line is printed.
+HEAD_STUB = r"""#!/bin/sh
+n=$(ls "$STUB_CALLS" | wc -l | tr -d ' ')
+n=$((n + 1))
+printf '%s\n' "$@" > "$STUB_CALLS/call.$n"
+line=$(sed -n "${n}p" "$STUB_HEADS")
+[ "$line" = fail ] && exit 1
+printf '%s\n' "$line"
+"""
+
+
+def head_check(tmp_path, answers):
+    bin_dir, calls = tmp_path / "bin", tmp_path / "calls"
+    bin_dir.mkdir()
+    calls.mkdir()
+    (bin_dir / "gh").write_text(HEAD_STUB)
+    (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+    (tmp_path / "heads").write_text("".join(f"{answer}\n" for answer in answers))
+    values = {
+        "github.token": "token-fixture",
+        "github.repository": "owner/repo",
+        "github.event.pull_request.number": "7",
+        "github.event.pull_request.head.sha": REVIEWED,
+    }
+    proc = run_step(
+        step_named(adversarial_jobs()["comment"], ADV_HEAD),
+        tmp_path,
+        values,
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "STUB_CALLS": str(calls),
+            "STUB_HEADS": str(tmp_path / "heads"),
+        },
+    )
+    made = [
+        (calls / f"call.{n}").read_text().splitlines()
+        for n in range(1, len(list(calls.iterdir())) + 1)
+    ]
+    return proc, made
+
+
+@pytest.mark.parametrize(
+    "answers, posts, calls, says",
+    [
+        ([REVIEWED], True, 1, None),
+        (
+            [MOVED_ON],
+            False,
+            1,
+            f"has moved on from the commit this run reviewed ({REVIEWED}) to {MOVED_ON}",
+        ),
+        (["fail", REVIEWED], True, 2, None),
+        (['{"message":"Bad credentials"}', "fail", MOVED_ON], False, 3, "has moved on"),
+        (["fail", "fail", "fail"], True, 3, "could not read the head commit of PR #7"),
+        (["", REVIEWED.upper(), "fail"], True, 3, "could not read the head commit"),
+    ],
+)
+def test_the_verdict_is_posted_only_while_the_pr_is_at_the_reviewed_commit(
+    tmp_path, answers, posts, calls, says
+):
+    proc, made = head_check(tmp_path, answers)
+    assert (proc.returncode == 0) is posts, proc.stdout + proc.stderr
+    assert len(made) == calls
+    for arguments in made:
+        assert arguments == [
+            "pr",
+            "view",
+            "7",
+            "-R",
+            "owner/repo",
+            "--json",
+            "headRefOid",
+            "--jq",
+            ".headRefOid",
+        ]
+    if says:
+        assert says in proc.stdout + proc.stderr
+    else:
+        assert proc.stdout + proc.stderr == ""
+
+
 # -- the verifier split ----------------------------------------------------------
 
 VERIFIER = "verifier-on-high-risk.yml"
@@ -2009,9 +2127,11 @@ def test_the_verifier_check_names_and_tokens_land_on_the_right_jobs():
     assert model["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert report["permissions"] == {"checks": "write"}
     assert report["needs"] == "verify"
-    # Not cancelled(): a run a newer run cancels must post nothing, and a
-    # failed model job must still be reported as one that did not finish.
-    assert report["if"] == "${{ !cancelled() }}"
+    # always(): a cancelled run fails this job's own check rather than
+    # skipping it into a pass. That a cancelled model job posts nothing, and a
+    # failed one is reported as one that did not finish, is the failure step's
+    # condition (selftest/test_verifier_failure_result.py).
+    assert report["if"] == "${{ always() }}"
     assert not claude_steps(report) and not any(
         str(step.get("uses", "")).startswith("actions/checkout@")
         for step in report["steps"]

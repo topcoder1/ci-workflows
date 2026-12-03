@@ -872,16 +872,20 @@ jobs:
   # verdict. A model job that failed after handing over a verdict (the
   # action fails a run that finished past the turn cap) still gets that
   # verdict posted, as the one job posted it, and the check still fails.
-  # Its `if:` is codex-review.yml's comment job's, for the reasons given
-  # there: a failed or cancelled model job fails this check too, instead of
-  # skipping it into a pass; a cancel that comes once the model job has
-  # succeeded stops the post, so an overtaken commit's comment does not land
-  # after the new push; and a draft skips both jobs.
+  # It runs whatever became of the model job, a cancelled run included;
+  # only a draft skips it, with the model job. A skipped check counts as
+  # passed where a ruleset requires it, and the one job's cancelled check
+  # never did. A cancel can land between the two jobs, once the model job
+  # has finished: codex-review.yml's `if:` skips its comment job there, and
+  # this one does not. What a cancel must still stop, an overtaken commit's
+  # verdict landing after the newer push, "Check the PR is still at the
+  # reviewed commit" stops instead: nothing is posted once the PR has moved
+  # on from the commit the model job reviewed.
   comment:
     name: Claude Adversarial Review
     runs-on: ubuntu-latest
     needs: adversarial-review
-    if: ${{ github.event.pull_request.draft == false && (!cancelled() || needs.adversarial-review.result != 'success') }}
+    if: ${{ always() && github.event.pull_request.draft == false }}
     permissions:
       contents: read
       pull-requests: write
@@ -931,6 +935,37 @@ jobs:
             exit 1
           fi
           printf '%s' "$verdict" | base64 -d > "${RUNNER_TEMP:?RUNNER_TEMP is not set}/claude-adversarial-verdict.md"
+
+      # This job runs in a cancelled run too (its `if:`), and a newer push
+      # cancels the run it overtakes at any point, so the verdict is posted
+      # only while the PR's head is still the commit the model job reviewed.
+      # Once the PR has moved on, nothing is posted and this check fails, as
+      # the one job's cancelled check did; the newer commit's run posts its
+      # own verdict. A head that cannot be read after 3 attempts lets the
+      # post go ahead as the one job's did, unchecked: the post needs the
+      # same API, and its own fallback decides what a failure there costs.
+      - name: Check the PR is still at the reviewed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            if head=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid) \
+                && [[ $head =~ ^[0-9a-f]{40}$ ]]; then
+              if [ "$head" = "$HEAD_SHA" ]; then
+                exit 0
+              fi
+              echo "::error::claude-adversarial-review: PR #${PR} has moved on from the commit this run reviewed (${HEAD_SHA}) to ${head}, so this run's verdict is not posted. The run for the newer commit posts its own."
+              exit 1
+            fi
+            if [ "$i" -lt 3 ]; then
+              sleep "$((i * 5))"
+            fi
+          done
+          echo "::warning::could not read the head commit of PR #${PR} after 3 attempts; posting the verdict without checking that the PR is still at the commit this run reviewed."
 
       # THE VERDICT IS POSTED HERE, NOT BY THE MODEL, for the reason
       # claude-review.yml's "Post review summary" step gives: posting through

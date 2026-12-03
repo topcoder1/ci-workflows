@@ -16,11 +16,15 @@ this one runs (selftest/test_unsandboxed_model_credentials.py pins that
 hand-over).
 
 1. Structure: the step exists once, is the last step of the report job, runs
-   on exactly `failure()` and has only the keys name, if, env and run. Not
-   `always()` or `cancelled()`: a run that a newer run of the same PR cancels
-   must not post a failure that lands after the newer run's result on the same
-   head SHA, and a cancel sets the job status that `failure()` reads to
-   cancelled. Only the model step continues on error, in either job: that is
+   on exactly `failure() && needs.verify.result != 'cancelled'` and has only
+   the keys name, if, env and run. Not `always()` or `cancelled()`, and not
+   `failure()` alone: a run that a newer run of the same PR cancels must not
+   post a failure that could land after the newer run's result on the same
+   head SHA. The report job runs in a cancelled run too (its `if:` is
+   `always()`, so a ruleset that requires its own check sees a failure there,
+   not a skip that passes), and its first step fails on the cancelled model
+   job, so `failure()` alone would post. Only the model step continues on
+   error, in either job: that is
    what keeps its failure for the result step, and any other step doing so
    would skip this one. Every step that posts a check-run posts
    the name hardcoded here (not read from the workflow) and takes its token,
@@ -33,7 +37,8 @@ hand-over).
    one POST to repos/<repo>/check-runs for the PR head SHA, completed and
    failed.
 3. Negative controls: each mutant of a copy of the workflow text (the condition
-   `always()`, `cancelled()` or absent; the conclusion `success`; the step not
+   `always()`, `cancelled()`, `failure()` alone or absent; the report job
+   skipped by a cancel; the conclusion `success`; the step not
    last or twice; the check name, head SHA or token changed; a PR-controlled
    value reaching the step; a script that posts twice or needs the scratch
    directory) is rejected by the check for what it broke.
@@ -58,6 +63,11 @@ MODEL_JOB = "verify"
 # once would leave a required check that no post satisfies.
 CHECK_NAME = "verifier / evidence-bound"
 STEP = "Post check-run — verifier did not finish"
+# Its condition: a failure, but not a cancelled model job.
+CONDITION = "failure() && needs.verify.result != 'cancelled'"
+IF_LINE = f"        if: {CONDITION}\n"
+# The report job's: it runs whatever became of the model job.
+JOB_CONDITION = "${{ always() }}"
 POST_STEPS = ("Post check-run — skipped", "Post check-run — verifier result", STEP)
 # What each post step takes from the event, verbatim.
 POST_ENV = {
@@ -135,8 +145,11 @@ def placement_problems(text):
     problems = []
     if steps[-1] is not found[0]:
         problems.append(f"{STEP!r} is not the last step of job {JOB!r}")
-    if found[0].get("if") != "failure()":
-        problems.append(f"its condition is {found[0].get('if')!r}, not 'failure()'")
+    if found[0].get("if") != CONDITION:
+        problems.append(f"its condition is {found[0].get('if')!r}, not {CONDITION!r}")
+    job_condition = yaml.safe_load(text)["jobs"][JOB].get("if")
+    if job_condition != JOB_CONDITION:
+        problems.append(f"job {JOB!r} runs on {job_condition!r}, not {JOB_CONDITION!r}")
     if set(found[0]) != STEP_KEYS:
         problems.append(f"its keys are {sorted(found[0])}, not {sorted(STEP_KEYS)}")
     continuing = [
@@ -204,7 +217,7 @@ def input_problems(text):
     return problems
 
 
-def test_the_step_is_the_jobs_last_and_runs_on_exactly_failure():
+def test_the_step_is_the_jobs_last_and_runs_on_a_failure_not_a_cancel():
     assert placement_problems(SHIPPED) == []
 
 
@@ -338,37 +351,38 @@ head_from_github_sha = in_step(swap("github.event.pull_request.head.sha", "githu
 # the problem that check must report)
 MUTANTS = {
     "condition always()": (
-        in_step(swap("if: failure()", "if: always()")),
+        in_step(swap(IF_LINE, "        if: always()\n")),
         placement_problems,
         "'always()'",
     ),
     "condition cancelled()": (
-        in_step(swap("if: failure()", "if: cancelled()")),
+        in_step(swap(IF_LINE, "        if: cancelled()\n")),
         placement_problems,
         "'cancelled()'",
     ),
+    "condition failure() alone, which posts in a cancelled run": (
+        in_step(swap(IF_LINE, "        if: failure()\n")),
+        placement_problems,
+        "'failure()'",
+    ),
     "no condition": (
-        in_step(swap("        if: failure()\n", "")),
+        in_step(swap(IF_LINE, "")),
         placement_problems,
         "None",
     ),
+    "the report job skipped by a cancel": (
+        swap("    if: ${{ always() }}\n", "    if: ${{ !cancelled() }}\n"),
+        placement_problems,
+        "'${{ !cancelled() }}'",
+    ),
     "a step after it": (add_a_step_after_it, placement_problems, "not the last step"),
     "a working directory on the step": (
-        in_step(
-            swap(
-                "        if: failure()\n",
-                "        if: failure()\n        working-directory: x\n",
-            )
-        ),
+        in_step(swap(IF_LINE, IF_LINE + "        working-directory: x\n")),
         placement_problems,
         "its keys are",
     ),
     "a shell on the step": (
-        in_step(
-            swap(
-                "        if: failure()\n", "        if: failure()\n        shell: sh\n"
-            )
-        ),
+        in_step(swap(IF_LINE, IF_LINE + "        shell: sh\n")),
         placement_problems,
         "its keys are",
     ),
