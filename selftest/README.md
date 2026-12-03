@@ -654,7 +654,9 @@ arbitrary helper scripts; that's a different kind of repo.
   newline); a failed, cancelled or missing model job, a cost-gate decision
   that did not arrive, a malformed or empty value, a missing or
   non-canonical length, or a part the runner withheld, fails the comment job
-  with nothing posted; a cost-gate skip passes with nothing posted; a 330 KB
+  with nothing posted (a lost cost-gate decision says to re-run all jobs,
+  since re-running only the failed one reads the same missing output); a
+  cost-gate skip passes with nothing posted; a 330 KB
   verdict crosses whole with every environment string under the limit; the
   largest verdict the hand-over accepts fits the job-output budget, and one
   byte more fails the hand-over; a failed take prints no value the model job
@@ -672,7 +674,9 @@ arbitrary helper scripts; that's a different kind of repo.
   earlier attempt's. The newest comment check still running reads
   `pending` (its empty conclusion used to drop out and let an earlier
   run's success through), and a `codex_check_name` naming a model stage
-  switches the bypass off. It reads every page of check runs, and a read
+  switches the bypass off, so the risk-tier comment says to fix that name
+  instead of offering the bypass (control: a well-named check keeps its
+  bypass line). It reads every page of check runs, and a read
   that fails part way grants nothing. Controls: a finished review is still
   trusted, so is one whose comment job alone was re-run (GitHub copies the
   finished model check with a new, higher id, even onto another page), and
