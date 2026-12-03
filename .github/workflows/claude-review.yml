@@ -1268,16 +1268,20 @@ jobs:
           # any `.git` directory, through a symlink the PR commits as well.
           # Measured on 2.1.233 with stand-in tokens: each way in was refused,
           # and reading the checkout and the diff directory still worked.
+          # `Read(//proc/**)` is a second guard: in this mode the CLI already
+          # refuses any read outside the checkout (measured the same way),
+          # and the rule keeps /proc out if that ever changes (the rule
+          # itself not measured).
           # What the shell fetched before is prepared ahead of the model:
           # the complete diff and the PR's fields ("Prepare complete local PR
-          # diff"). A CLI bump must re-measure the deny rule. Pinned by
-          # selftest/test_unsandboxed_model_credentials.py.
+          # diff"). A CLI bump must re-measure the deny rule and the refusal.
+          # Pinned by selftest/test_unsandboxed_model_credentials.py.
           claude_args: |
             --model claude-sonnet-4-6
             --max-turns ${{ inputs.max_turns }}
             --max-budget-usd ${{ inputs.max_budget_usd }}
             --allowedTools "mcp__github_inline_comment__create_inline_comment"
-            --disallowedTools "Task,Agent,Skill,Workflow,Bash,Read(**/.git/**)"
+            --disallowedTools "Task,Agent,Skill,Workflow,Bash,Read(**/.git/**),Read(//proc/**)"
             --permission-mode default
             --settings "${{ runner.temp }}/secret-redactor/settings.json"
 

@@ -694,14 +694,15 @@ arbitrary helper scripts; that's a different kind of repo.
   Since 2026-12-03 it covers the three Claude review lanes too, whose model
   could read a token that writes to pull requests: without a `github_token`
   input, claude-code-action exchanges the job's OIDC token for the Claude
-  App's, which writes whatever the job's permissions say. Every job that
-  runs an action of the claude-code-action repository takes one of two
+  App's, which can write to pull requests no matter what the job's
+  `permissions:` say. Every job that runs an action of the
+  claude-code-action repository (in any letter case) takes one of two
   shapes. Split (`claude-adversarial-review.yml`,
   `verifier-on-high-risk.yml`): the model job can only read, has no
   `id-token: write` and no saved checkout credential, and hands the action
   its own token; a second job that runs no model and checks out nothing
   posts. Locked (`claude-review.yml`, whose inline-comment tool posts while
-  the model runs): no shell, nothing inside `.git` readable, the
+  the model runs): no shell, nothing inside `.git` or `/proc` readable, the
   inline-comment tool the only one allowed, the default permission mode,
   and none of the flags that widen what the model may reach. Negative
   controls put back each part of each lane's old shape. Also pinned: both
@@ -766,7 +767,8 @@ arbitrary helper scripts; that's a different kind of repo.
   kind, never the value; older comments, other authors and clean comments
   pass; a failed read warns. Negative controls: a dropped pattern, each
   posting step's redaction removed, the hook's `|| exit 2`,
-  `disableAllHooks: false`, the matcher and `--settings` mutated, and the
+  `disableAllHooks: false`, the matcher and `--settings` mutated, a key
+  added to the settings file beyond the hook and its switch, and the
   check's time filter removed are each caught.
 - `test_review_lanes_base_attributes.py` — every review lane whose model
   runs git in the PR checkout (the verifier, the adversarial pass, Codex)

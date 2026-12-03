@@ -1582,6 +1582,7 @@ def test_the_verdict_script_fetch_fails_closed_when_the_outage_lasts(tmp_path):
 
 CLAUDE_ACTION = "anthropics/claude-code-action"
 GIT_DIR_DENIED = "Read(**/.git/**)"
+PROC_DENIED = "Read(//proc/**)"
 CLAUDE_LANES = {
     "claude-review.yml": "review",
     "claude-adversarial-review.yml": "adversarial-review",
@@ -1591,10 +1592,11 @@ CLAUDE_LANES = {
 
 def claude_steps(job):
     """The job's steps that run the action, or any action of its repository
-    (its base-action included)."""
+    (its base-action included), in any letter case: GitHub's owner and
+    repository names ignore case."""
     found = []
     for step in job.get("steps") or []:
-        action = str(step.get("uses", "")).split("@")[0]
+        action = str(step.get("uses", "")).split("@")[0].lower()
         if action == CLAUDE_ACTION or action.startswith(f"{CLAUDE_ACTION}/"):
             found.append(step)
     return found
@@ -1639,9 +1641,9 @@ WIDENING_FLAGS = {
 
 
 def locked(step):
-    """No shell, nothing read inside .git, no tool allowed but the inline
-    comment, in the permission mode that keeps the allowlist binding, and no
-    flag that widens what the model may reach."""
+    """No shell, nothing read inside .git or /proc, no tool allowed but the
+    inline comment, in the permission mode that keeps the allowlist binding,
+    and no flag that widens what the model may reach."""
     args = str((step.get("with") or {}).get("claude_args", ""))
     denied = tool_rules(args, "--disallowedTools")
     allowed = tool_rules(args, "--allowedTools")
@@ -1649,6 +1651,7 @@ def locked(step):
     return (
         "Bash" in denied
         and GIT_DIR_DENIED in denied
+        and PROC_DENIED in denied
         and set(allowed) <= LOCKED_ALLOWED
         and tool_rules(args, "--permissionMode") == ["default"]
         and not flags & WIDENING_FLAGS
@@ -1726,6 +1729,10 @@ def test_the_detector_sees_any_action_of_the_claude_action_repository():
     assert claude_violations(workflow, "x.yml")
     assert not claude_jobs(
         {"jobs": {"lane": {"steps": [{"uses": "anthropics/claude-code-actions@v1"}]}}}
+    )
+    # Owner and repository names ignore case on GitHub.
+    assert claude_jobs(
+        {"jobs": {"lane": {"steps": [{"uses": "Anthropics/Claude-Code-Action@v1"}]}}}
     )
 
 
@@ -1867,6 +1874,8 @@ def put_back_claude(name, part):
         )
     elif part == ".git readable":
         inputs["claude_args"] = inputs["claude_args"].replace(f",{GIT_DIR_DENIED}", "")
+    elif part == "/proc readable":
+        inputs["claude_args"] = inputs["claude_args"].replace(f",{PROC_DENIED}", "")
     elif part == "reads outside the checkout allowed":
         inputs["claude_args"] = inputs["claude_args"].replace(
             '--allowedTools "mcp__github_inline_comment__create_inline_comment"',
@@ -1907,6 +1916,7 @@ def put_back_claude(name, part):
                 "a shell allowed",
                 "Bash not disallowed",
                 ".git readable",
+                "/proc readable",
                 "reads outside the checkout allowed",
                 "a directory added",
                 "permission checks skipped",

@@ -722,7 +722,7 @@ jobs:
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
 
-            Read the PR with `gh pr diff <number>` and
+            Read the PR's diff, and its details with
             `gh pr view <number> --json title,body,author,labels,files`. This
             job's GitHub token can read the PR and the code and nothing else: a
             plain `gh pr view <number>` also asks for check results and
@@ -969,7 +969,10 @@ jobs:
       # moved on, nothing is posted and this check fails, as the one job's
       # cancelled check did; the newer commit's run posts its own verdict.
       # A head that cannot be read counts as a failed attempt: the verdict
-      # is never posted unchecked. Pinned by
+      # is never posted unchecked. A push landing in the moment between
+      # the read and the post is not caught: GitHub has no conditional
+      # comment create, and the one job's window, from a push until its
+      # cancel reached the runner, was longer. Pinned by
       # selftest/test_unsandboxed_model_credentials.py.
       #
       # The comment is findings DELIVERY: it is the only place this lane's

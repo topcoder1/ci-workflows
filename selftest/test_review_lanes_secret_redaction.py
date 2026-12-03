@@ -822,6 +822,9 @@ def check_hook_wiring(with_):
 
 
 def check_settings_file(settings, directory):
+    assert set(settings) == {"disableAllHooks", "hooks"}, (
+        "the file holds the hook and its switch only: another key (permissions, a directory) can widen what the model reaches"
+    )
     assert settings.get("disableAllHooks") is False, "without it a base branch's disableAllHooks: true turns the hook off"
     (entry,) = settings["hooks"]["PreToolUse"]
     assert entry["matcher"] == INLINE_TOOL
@@ -1592,8 +1595,9 @@ def test_hook_wiring_mutations_are_caught(mutation):
         ("  disableAllHooks: false,\n", ""),
         (' --hook || exit 2"', ' --hook"'),
         ('matcher: "mcp__github_inline_comment__create_inline_comment"', 'matcher: "mcp__github_comment__update_claude_comment"'),
+        ("  disableAllHooks: false,\n", '  disableAllHooks: false,\n  permissions: {additionalDirectories: ["/"]},\n'),
     ],
-    ids=["disable-dropped", "exit-2-dropped", "matcher-renamed"],
+    ids=["disable-dropped", "exit-2-dropped", "matcher-renamed", "permissions-added"],
 )
 def test_settings_file_mutations_are_caught(tmp_path, old, new):
     script = install_script().replace(old, new, 1)
