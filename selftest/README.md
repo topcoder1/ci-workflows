@@ -625,32 +625,42 @@ arbitrary helper scripts; that's a different kind of repo.
   its own, its token handed to that one git command. The comment job
   (`Codex Review`, the name the merge gates read) holds the write, runs no
   model, checks out nothing, and takes the verdict as base64 job outputs:
-  eight parts that each fit one environment string (Linux starts no process
-  with one over 128 KiB), and the verdict's length.
+  four parts that each fit one environment string (Linux starts no process
+  with one over 128 KiB), and the verdict's length, capped so that all of
+  them fit the 1 MB GitHub allows a job's outputs, which it counts in UTF-16.
   Pins, over every workflow: a job that runs a model with a sandbox or
   permission bypass (`--dangerously-bypass-approvals-and-sandbox`,
   `--yolo`, `danger-full-access`, `--dangerously-skip-permissions`,
   `bypassPermissions`) saves no checkout credential, declares permissions
   with nothing above read (`id-token: write` included), and is handed no
-  secret but the model's own key. Positive controls: the detector finds the
-  shipped Codex job and reads each way to switch a sandbox off (decoys
-  included). Negative controls: main's one-job shape from before the fix
-  fails, and so does putting back each part of it (a saved credential,
+  secret but the model's own key; a flag or a secret in the workflow's own
+  `env` reaches every job and counts for each. Positive controls: the
+  detector finds the shipped Codex job and reads each way to switch a
+  sandbox off (decoys included, and a flag set in the workflow's `env`).
+  Negative controls: main's one-job shape from before the fix fails, and so
+  does putting back each part of it (a saved credential,
   `pull-requests: write`, `id-token: write`, `write-all`, no permissions
-  block, another secret, every secret, one job again). Also pinned: the
-  comment job's name, `needs`, `if`, permissions and step order; the quiet
-  gate still waits for the model job while the Option B bypass can never
-  trust it; Codex itself fetches nothing. Run as shipped: a verdict crosses
-  byte for byte (non-ASCII, CRLF, lines that look like `GITHUB_OUTPUT`
-  syntax, no final newline); a failed, cancelled or missing model job, or a
-  malformed or empty value, a missing or non-canonical length, or a part
-  the runner withheld, fails the comment job with nothing posted; a
-  cost-gate skip passes with nothing posted; a 520 KB verdict crosses whole
-  with every environment string under the limit; a verdict past the 1 MB
-  output limit fails the hand-over; a failed take prints no value the model
-  job chose (control: printing the declared length lets a planted workflow
+  block, another secret, every secret, a secret in the workflow's `env`, one
+  job again). Also pinned: the comment job's name, `needs`, permissions and
+  step order; when it runs, as a decision table (whenever the model job did
+  not succeed, cancelled run or not, so the check fails rather than skips;
+  not once a cancel overtakes a successful review), with controls for the
+  `!cancelled()` and `always()` drafts; the quiet gate still waits for the
+  model job while the Option B bypass can never trust it; Codex itself
+  fetches nothing. Run as shipped: a verdict crosses byte for byte
+  (non-ASCII, CRLF, lines that look like `GITHUB_OUTPUT` syntax, no final
+  newline); a failed, cancelled or missing model job, a cost-gate decision
+  that did not arrive, a malformed or empty value, a missing or
+  non-canonical length, or a part the runner withheld, fails the comment job
+  with nothing posted; a cost-gate skip passes with nothing posted; a 330 KB
+  verdict crosses whole with every environment string under the limit; the
+  largest verdict the hand-over accepts fits the job-output budget, and one
+  byte more fails the hand-over; a failed take prints no value the model job
+  chose (control: printing the declared length lets a planted workflow
   command into the log); the base fetch sends the token only as that git
-  command's header and writes nothing to `GITHUB_ENV` or `GITHUB_OUTPUT`.
+  command's header and writes nothing to `GITHUB_ENV` or `GITHUB_OUTPUT`;
+  the comment job's fetch of the verdict script rides out two failed API
+  calls and fails closed after a third.
 - `test_review_lanes_comment_no_shell.py` — the Claude review lanes never
   put the model's comment text through a shell. Both lanes used to have the
   model post with `gh pr comment <N> --body "..."` through an allowed

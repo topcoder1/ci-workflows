@@ -93,11 +93,27 @@ def bypass_in_step(step):
 
 
 def model_jobs(workflow):
-    """{job id: flag} for each job that runs a model with its sandbox off."""
+    """{job id: flag} for each job that runs a model with its sandbox off. The
+    workflow's own `env` is every job's environment, so a flag there marks each
+    job that runs steps."""
     found = {}
+    shared = workflow.get("env")
+    shared = shared if isinstance(shared, dict) else {}
+    shared_flag = next(
+        (
+            match.group(0)
+            for value in shared.values()
+            if isinstance(value, str)
+            for match in [BYPASS.search(value)]
+            if match
+        ),
+        None,
+    )
     for job_id, job in (workflow.get("jobs") or {}).items():
         if not isinstance(job, dict):
             continue
+        if shared_flag and "steps" in job:
+            found[job_id] = shared_flag
         for value in (job.get("env") or {}).values():
             match = BYPASS.search(value) if isinstance(value, str) else None
             if match:
@@ -154,10 +170,11 @@ def strings(value):
             yield from strings(item)
 
 
-def secrets_named(job):
-    """Secrets a job's expressions reference, except the model's own key."""
+def secrets_named(job, workflow):
+    """Secrets a job's expressions reference, or the workflow's own `env` hands
+    every job, except the model's own key."""
     names = set()
-    for text in strings(job):
+    for text in [*strings(job), *strings(workflow.get("env"))]:
         for expression in EXPRESSION.findall(text):
             for match in SECRET.finditer(expression):
                 name = match.group(1)
@@ -186,7 +203,7 @@ def violations(workflow, name):
                 f"{where}, and its token can write ({grant}): give the job read-only permissions and do "
                 "the writing in a job that runs no model"
             )
-        for secret in secrets_named(job):
+        for secret in secrets_named(job, workflow):
             found.append(
                 f"{where}, and it is handed {secret}: only the model's own key may reach such a job"
             )
@@ -286,6 +303,29 @@ def test_the_detector_reads_each_way_to_turn_a_sandbox_off(step, flag):
     assert bypass_in_step(step) == flag
 
 
+def test_a_flag_in_the_workflow_env_marks_every_job_that_runs_steps():
+    """The workflow's `env` reaches every job, so a flag set there cannot be
+    pinned to one: each job that runs steps answers to the rule (Codex review
+    round 1, 2026-12-03, built this one and it passed)."""
+    workflow = yaml.safe_load(
+        """
+env:
+  FLAGS: --yolo
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - run: codex $FLAGS review
+  caller:
+    uses: ./.github/workflows/other.yml
+"""
+    )
+    assert model_jobs(workflow) == {"review": "--yolo"}
+    assert any("pull-requests: write" in v for v in violations(workflow, "flag in env"))
+
+
 # -- negative controls: the old shape, put back ---------------------------------
 
 # The Codex job as it stood on main on 2026-12-02 (ci-workflows f4f153c), cut
@@ -357,6 +397,8 @@ def put_back(part):
         )
     elif part == "every secret":
         job["steps"][-1].setdefault("env", {})["ALL"] = "${{ toJSON(secrets) }}"
+    elif part == "a secret in the workflow's env":
+        workflow.setdefault("env", {})["PAT"] = "${{ secrets.AUTOMERGE_PAT }}"
     elif part == "one job again":
         comment = workflow["jobs"].pop(COMMENT_JOB)
         job["permissions"] = comment["permissions"]
@@ -376,6 +418,7 @@ def put_back(part):
         "no permissions block",
         "a second secret",
         "every secret",
+        "a secret in the workflow's env",
         "one job again",
     ],
 )
@@ -411,12 +454,7 @@ def test_the_comment_job_carries_the_check_the_merge_gate_trusts():
     assert named == [COMMENT_JOB]
     comment = jobs()[COMMENT_JOB]
     assert comment["needs"] in (MODEL_JOB, [MODEL_JOB])
-    # !cancelled(): a failed model job must still reach this job, which then
-    # fails with it; draft == false: skipped on drafts, like the model job.
-    assert (
-        "!cancelled()" in comment["if"]
-        and "github.event.pull_request.draft == false" in comment["if"]
-    )
+    # When it runs: see test_the_comment_job_runs_whenever_it_must_fail_closed.
     assert comment["permissions"] == {"contents": "read", "pull-requests": "write"}
     steps = names(comment)
     assert steps.index("Post review comment") < steps.index("Evaluate Codex verdict")
@@ -431,6 +469,63 @@ def test_the_comment_job_carries_the_check_the_merge_gate_trusts():
             assert "Post review comment" not in names(
                 job
             ) and "Evaluate Codex verdict" not in names(job)
+
+
+def job_starts(condition, *, run_cancelled, model, draft=False):
+    """Whether GitHub starts (or, when a cancel arrives, keeps running) a job with
+    this `if:`, for the three inputs the comment job's condition reads. As GitHub
+    does: `always()` is true, `cancelled()` is whether the run was cancelled, and
+    a condition with no status function gets `success()` added."""
+    expression = EXPRESSION.fullmatch(condition.strip()).group(1)
+    python = (
+        expression.replace("&&", " and ")
+        .replace("||", " or ")
+        .replace("always()", "True")
+        .replace("!cancelled()", f"(not {run_cancelled})")
+        .replace("cancelled()", str(run_cancelled))
+        .replace("github.event.pull_request.draft", str(draft))
+        .replace("needs.codex-review.result", repr(model))
+        .replace("false", "False")
+        .replace("true", "True")
+    )
+    if not re.search(r"\b(always|cancelled|success|failure)\(\)", expression):
+        python = f"(not {run_cancelled}) and {model!r} == 'success' and ({python})"
+    return eval(python, {"__builtins__": {}})  # a fixed vocabulary, built above
+
+
+# (run cancelled, the model job's result) -> must the comment job run? It must
+# whenever the model job did not succeed, so the check fails rather than skips:
+# a skipped check counts as passed where a ruleset requires it, and the one
+# job's cancelled check never did (Codex review round 1, 2026-12-03). Every
+# caller cancels a run a newer push overtakes. Once Codex has succeeded, a
+# cancel stops the comment as it stopped the one job, so an overtaken commit's
+# comment does not land after the new push.
+RUNS_WHEN = {
+    (False, "success"): True,
+    (False, "failure"): True,
+    (True, "cancelled"): True,
+    (True, "failure"): True,
+    (True, "success"): False,
+}
+
+
+def test_the_comment_job_runs_whenever_it_must_fail_closed():
+    condition = jobs()[COMMENT_JOB]["if"]
+    for (run_cancelled, model), runs in RUNS_WHEN.items():
+        assert (
+            job_starts(condition, run_cancelled=run_cancelled, model=model) is runs
+        ), (
+            run_cancelled,
+            model,
+        )
+    for model in ("success", "failure"):
+        assert not job_starts(condition, run_cancelled=False, model=model, draft=True)
+    # Control: the first draft's `!cancelled()` skipped the check when a cancel
+    # overtook Codex, and `always()` kept posting after one.
+    first = "${{ !cancelled() && github.event.pull_request.draft == false }}"
+    assert not job_starts(first, run_cancelled=True, model="cancelled")
+    second = "${{ always() && github.event.pull_request.draft == false }}"
+    assert job_starts(second, run_cancelled=True, model="success")
 
 
 def test_the_quiet_gate_waits_for_the_model_job_and_the_bypass_never_trusts_it():
@@ -493,8 +588,9 @@ def test_codex_itself_fetches_nothing():
 # -- the hand-over and the fetch, run as shipped ---------------------------------
 
 HANDOFF = "Hand the verdict to the comment job"
-# The verdict's base64 crosses in eight parts (see MAX_ARG_STRLEN below).
-PARTS = [f"verdict_{n}" for n in range(8)]
+# The verdict's base64 crosses in four parts (see MAX_ARG_STRLEN and
+# OUTPUT_BUDGET below).
+PARTS = [f"verdict_{n}" for n in range(4)]
 TAKE = "Take the verdict from the model job"
 FETCH = "Fetch the base branch for the review"
 
@@ -617,6 +713,23 @@ def test_the_comment_job_passes_when_the_cost_gate_skipped_the_review(tmp_path):
     assert not (tmp_path / "codex.verdict.full").exists()
 
 
+@pytest.mark.parametrize("should_run", ["", "yes"], ids=["dropped", "unknown"])
+def test_the_comment_job_fails_unless_the_cost_gate_decided(tmp_path, should_run):
+    """codex-gate.mjs writes `should_run=true` or `should_run=false`, or fails its
+    step. Anything else means the decision never arrived (GitHub can drop a job's
+    outputs past its limit): read as a skip, the check would pass with nothing
+    posted or evaluated, and Option B trusts that pass (independent review,
+    2026-12-03)."""
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE),
+        tmp_path,
+        take_values(should_run=should_run),
+    )
+    assert proc.returncode != 0
+    assert "cost gate" in proc.stdout + proc.stderr
+    assert not (tmp_path / "codex.verdict.full").exists()
+
+
 def handed_as(verdict_0, length=None, model="eA==", cli_version="eA=="):
     return {
         "verdict_length": str(len(verdict_0)) if length is None else length,
@@ -666,11 +779,27 @@ def test_the_comment_job_fails_closed_on_a_missing_or_malformed_verdict(
 # the hand-over accepts. codex-gate.mjs's file list hit the same limit in this
 # workflow, which is why the gate reads a file.
 MAX_ARG_STRLEN = 32 * 4096
-# Large, varied and multibyte: about 520 KB, under the hand-over's cap.
+# GitHub: "Outputs can be a maximum of 1 MB per job ... Size is approximated
+# based on UTF-16 encoding" (workflow syntax, jobs.<job_id>.outputs): two bytes
+# for each base64 character. Names are counted too, to be safe.
+OUTPUT_BUDGET = 1_000_000
+# Large, varied and multibyte: about 330 KB, under the hand-over's cap and long
+# enough to reach the fourth part.
 BIG_VERDICT = "".join(
     f"P2 src/module_{n}.py:{n} - the café path lost its test — finding {n}\n"
-    for n in range(7_000)
+    for n in range(4_400)
 )
+
+
+def handover_cap():
+    """The longest base64 verdict the hand-over step accepts, read from it."""
+    script = step_named(jobs()[MODEL_JOB], HANDOFF)["run"]
+    (cap,) = re.findall(r'\[ "\$\{#verdict\}" -gt (\d+) \]', script)
+    return int(cap)
+
+
+def utf16_size(handed):
+    return sum(2 * (len(name) + len(value)) for name, value in handed.items())
 
 
 def take_environment(handed):
@@ -722,12 +851,36 @@ def test_a_failed_take_prints_nothing_the_model_job_handed_over(tmp_path):
     assert command in proc.stdout
 
 
-def test_a_verdict_too_large_for_a_job_output_fails_the_model_job(tmp_path):
-    """A job output holds at most 1 MB. A verdict whose encoding passes the
-    step's cap fails here, where the log names the cause, instead of reaching the
-    comment job empty."""
-    proc, handed = hand_over(tmp_path, verdict="x" * 700_000)
+def test_the_largest_verdict_accepted_fits_the_job_output_budget(tmp_path):
+    """The cap must leave every output the model job hands over inside GitHub's
+    1 MB, counted in UTF-16, and the parts must carry all of it. A cap of 900000
+    passed every other test while it let through 1.8 MB as GitHub counts it
+    (Codex review round 1 and the independent review, 2026-12-03)."""
+    cap = handover_cap()
+    verdict = "x" * (cap // 4 * 3)
+    proc, handed = hand_over(tmp_path, verdict=verdict)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert int(handed["verdict_length"]) == cap
+    size = utf16_size({"should_run": "true", **handed})
+    assert size <= OUTPUT_BUDGET, (
+        f"a verdict at the cap hands over {size} bytes as GitHub counts them; a "
+        f"job's outputs hold {OUTPUT_BUDGET}"
+    )
+    comment_dir = tmp_path / "comment-job"
+    comment_dir.mkdir()
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE), comment_dir, take_values(handed=handed)
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (comment_dir / "codex.verdict.full").read_bytes() == verdict.encode()
+
+
+def test_a_verdict_past_the_cap_fails_the_model_job(tmp_path):
+    """A verdict whose encoding passes the cap fails here, where the log names
+    the cause, instead of reaching the comment job empty."""
+    proc, handed = hand_over(tmp_path, verdict="x" * (handover_cap() // 4 * 3 + 1))
     assert proc.returncode != 0
+    assert "too large" in proc.stdout + proc.stderr
     assert handed == {}
 
 
@@ -792,3 +945,68 @@ def test_the_base_branch_fetch_uses_a_credential_it_saves_nowhere(tmp_path):
     assert (workdir / "github_env").read_text() == ""
     assert (workdir / "github_output").read_text() == ""
     assert f"::add-mask::{header.removeprefix('AUTHORIZATION: basic ')}" in proc.stdout
+
+
+# -- the comment job's own copy of the verdict script ----------------------------
+
+VERDICT_SCRIPT = "Fetch the verdict script"
+SCRIPT_TEXT = "export const verdict = 1;\n"
+
+
+def fetch_script(tmp_path, failures):
+    """Run the comment job's script fetch against a gh that fails its first
+    `failures` calls (as gh does on a 503: an error body on stdout, rc 1) and
+    then serves the script. Returns the process, the gh calls and the sleeps."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "gh-calls"
+    naps = tmp_path / "sleeps"
+    encoded = base64.b64encode(SCRIPT_TEXT.encode()).decode()
+    (bin_dir / "gh").write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{calls}"\n'
+        f'if [ "$(wc -l < "{calls}")" -le {failures} ]; then\n'
+        '  echo \'{"message":"Service Unavailable","status":"503"}\'; exit 1\n'
+        "fi\n"
+        f"printf '%s\\n' '{encoded}'\n"
+    )
+    (bin_dir / "sleep").write_text(f'#!/usr/bin/env bash\necho "$1" >> "{naps}"\n')
+    for stub in ("gh", "sleep"):
+        (bin_dir / stub).chmod(0o755)
+    workdir = tmp_path / "job"
+    workdir.mkdir()
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], VERDICT_SCRIPT),
+        workdir,
+        {"github.token": "ghs_fixturetoken"},
+        {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+    return proc, workdir, lines_of(calls), lines_of(naps)
+
+
+def lines_of(path):
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def test_the_verdict_script_fetch_rides_out_a_short_api_outage(tmp_path):
+    """The Post step keeps a clean verdict green through a comments-API outage
+    (the 2026-08-17 503s, a ~2 minute window): it retries, then classifies the
+    verdict with a script already on disk. In the one job that script came
+    before Codex ran; here it is fetched after, so the fetch retries on the
+    Post step's cadence instead of turning a blip red on its own (Codex review
+    round 1, 2026-12-03)."""
+    proc, workdir, calls, naps = fetch_script(tmp_path, failures=2)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(calls) == 3 and naps == ["5", "10"]
+    (line,) = (workdir / "github_env").read_text().splitlines()
+    name, _, where = line.partition("=")
+    assert name == "CODEX_SCRIPTS"
+    assert (Path(where) / "codex-verdict.mjs").read_text() == SCRIPT_TEXT
+
+
+def test_the_verdict_script_fetch_fails_closed_when_the_outage_lasts(tmp_path):
+    proc, workdir, calls, naps = fetch_script(tmp_path, failures=3)
+    assert proc.returncode != 0
+    assert len(calls) == 3 and naps == ["5", "10"]
+    assert (workdir / "github_env").read_text() == ""
+    assert "after 3 attempts" in proc.stdout

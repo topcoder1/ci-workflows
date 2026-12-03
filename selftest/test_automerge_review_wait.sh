@@ -55,6 +55,18 @@
 #       completes during the poll that crosses the cap clears on that poll.
 #   R21 an all-skipped check counts as done: a lane that skipped every
 #       attempt (drafts, cost gates) carries no review to wait for.
+#   R22 a lane that runs its model in a job of its own (codex-review.yml)
+#       publishes `<caller> / model / Codex Review`, and `<caller> / Codex
+#       Review` only once that job has finished, about a second later. A
+#       poll in that second must not read the lane as done.
+#   R23 an entry naming the second stage (`review / Codex Review`) covers
+#       the first stage too, so the gate waits while the model runs.
+#   R24 an earlier run's second stage does not stand in for this run's.
+#   R25 over-correction guard: a ` / model / ` name that matches no entry
+#       never holds the gate, and a lane whose two stages finished clears.
+#   R26 a first stage that skipped (a draft) needs no second stage.
+#   R27 another app's same-named check does not stand in for the second
+#       stage.
 #   S1  structural: the read paginates and asks for every attempt (filter=all).
 #   S2  structural: HEAD_SHA and REVIEW_CHECK_NAMES are bound in THIS step's env.
 #
@@ -577,6 +589,103 @@ if [ "$RC" -eq 0 ] && grep -q '^clear=1$' "$CASE/output" && [ ! -s "$CASE/sleep.
   echo "✓ R21 an all-skipped check counts as done"
 else
   echo "✗ R21 an all-skipped check did not count as done"
+  report
+  failed=1
+fi
+
+# R22. THE GAP between a two-job lane's stages. A job that `needs` another is
+# created only when that one completes (codex-review.yml's comment job, about
+# a second after the model job). The poll at DONE sees the model stage
+# finished and no `review / Codex Review` yet; the comment stage appears a
+# second later and posts a finding. Before the two-stage rule the gate read
+# that poll as done and armed.
+new_case
+runs 1 "10|review / Claude Review|$PAST" "11|review / model / Codex Review|$DONE" \
+  "12|review / Codex Review|$((DONE + 30))|$((DONE + 1))"
+echo "$((DONE + 30))" > "$CASE/finding_at"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=findings$' "$CASE/output" \
+   && [ "$(polls)" -eq 7 ] && grep -q 'disable-auto' "$CASE/calls.log"; then
+  echo "✓ R22 a finished model stage waits for its comment stage, whose finding declines the arm"
+else
+  echo "✗ R22 the gate read a two-job lane as done between its stages"
+  report
+  failed=1
+fi
+
+# R23. An entry naming the second stage covers the first: with only
+# `review / Codex Review` configured, the gate still waits while the model
+# stage runs, and then for the comment stage.
+new_case
+runs 1 "11|review / model / Codex Review|$DONE" "12|review / Codex Review|$((DONE + 30))|$((DONE + 1))"
+echo "$((DONE + 30))" > "$CASE/finding_at"
+exec_gate "review / Codex Review"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=findings$' "$CASE/output" \
+   && [ "$(polls)" -eq 7 ]; then
+  echo "✓ R23 an entry naming the comment stage also waits for the model stage"
+else
+  echo "✗ R23 an entry naming the comment stage did not wait for the model stage"
+  report
+  failed=1
+fi
+
+# R24. An earlier run's comment stage (lower id than this run's model stage)
+# does not stand in for this run's.
+new_case
+runs 1 "5|review / Codex Review|$PAST" "11|review / model / Codex Review|$DONE" \
+  "12|review / Codex Review|$((DONE + 30))|$((DONE + 1))"
+echo "$((DONE + 30))" > "$CASE/finding_at"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=findings$' "$CASE/output" \
+   && [ "$(polls)" -eq 7 ]; then
+  echo "✓ R24 an earlier run's comment stage does not stand in for this run's"
+else
+  echo "✗ R24 an earlier run's comment stage stood in for this run's"
+  report
+  failed=1
+fi
+
+# R25. Over-correction guard: a ` / model / ` check that matches no entry
+# never holds the gate, and a two-job lane whose stages both finished clears.
+new_case
+runs 1 "20|ml / model / train|$NEVER" "21|review / model / Codex Review|$PAST" "22|review / Codex Review|$PAST"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=1$' "$CASE/output" && [ ! -s "$CASE/sleep.log" ]; then
+  echo "✓ R25 a finished two-job lane clears, and an unlisted ' / model / ' check holds nothing"
+else
+  echo "✗ R25 a finished two-job lane or an unlisted ' / model / ' check held the gate"
+  report
+  failed=1
+fi
+
+# R26. A model stage that skipped (a draft) carries no review and needs no
+# comment stage.
+new_case
+runs 1 "30|review / model / Codex Review|$PAST|||skipped"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=1$' "$CASE/output" && [ ! -s "$CASE/sleep.log" ]; then
+  echo "✓ R26 a skipped model stage needs no comment stage"
+else
+  echo "✗ R26 a skipped model stage held the gate"
+  report
+  failed=1
+fi
+
+# R27. Another app's check with the comment stage's name does not stand in
+# for it: the stages are one lane, so one app.
+new_case
+jq -n --argjson done "$DONE" --argjson past "$PAST" '[
+  {id: 11, name: "review / model / Codex Review", done_at: $done},
+  {id: 13, name: "review / Codex Review", done_at: $past, app_id: 2},
+  {id: 14, name: "review / Codex Review", done_at: ($done + 30), appear_at: ($done + 1)}
+]' > "$CASE/checkruns_page1.json"
+echo "$((DONE + 30))" > "$CASE/finding_at"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=findings$' "$CASE/output" \
+   && [ "$(polls)" -eq 7 ]; then
+  echo "✓ R27 another app's same-named check does not stand in for the comment stage"
+else
+  echo "✗ R27 another app's same-named check stood in for the comment stage"
   report
   failed=1
 fi

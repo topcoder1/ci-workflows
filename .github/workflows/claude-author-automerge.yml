@@ -276,7 +276,7 @@ on:
         type: number
         default: 20
       review_check_names:
-        description: "Job names of the review lanes the quiet gate waits for, one per line. A check run matches when its name equals an entry or ends with ' / <entry>' (a caller job id prefixes a reusable's job name). Before consulting the findings detector, the gate waits until the newest non-skipped attempt of every matching check run on the head commit has completed with success, neutral or skipped (an all-skipped check counts as done), so a review whose check run exists is not overtaken by the arm while it runs, whether or not it has commented yet; a failed, cancelled or timed-out attempt waits for a re-run, up to the cap (WS2 step 1, 2026-09-29). Empty disables the wait. On a private repo this needs `checks: read` in the caller's workflow-level permissions (a public repo's check runs are readable without it); without it the gate logs one warning per run and falls back to comment activity alone."
+        description: "Job names of the review lanes the quiet gate waits for, one per line. A check run matches when its name equals an entry or ends with ' / <entry>' (a caller job id prefixes a reusable's job name). A lane that runs its model in a job of its own publishes '<caller> / model / <name>' and then '<caller> / <name>' (codex-review.yml): an entry for the second matches the first too, and a finished first stage counts as running until the second exists. Before consulting the findings detector, the gate waits until the newest non-skipped attempt of every matching check run on the head commit has completed with success, neutral or skipped (an all-skipped check counts as done), so a review whose check run exists is not overtaken by the arm while it runs, whether or not it has commented yet; a failed, cancelled or timed-out attempt waits for a re-run, up to the cap (WS2 step 1, 2026-09-29). Empty disables the wait. On a private repo this needs `checks: read` in the caller's workflow-level permissions (a public repo's check runs are readable without it); without it the gate logs one warning per run and falls back to comment activity alone."
         required: false
         type: string
         default: |
@@ -1867,7 +1867,14 @@ jobs:
           # posted findings), so it waits for a re-run, up to the cap (wxa_webcat#1695: a failed Claude Review re-run posted
           # its finding 14 s before the PR would have merged). Runs are
           # judged per app and name, so another app's same-named check
-          # cannot hide a running review. A body that is empty or not the
+          # cannot hide a running review. A lane that runs its model in a job
+          # of its own (codex-review.yml, 2026-12-03) publishes `<caller> /
+          # model / <name>` first and `<caller> / <name>`, which posts, only
+          # once that job has finished: a job that needs another is created
+          # when that one completes, about a second later. So a finished
+          # first stage counts as running until a newer second stage from the
+          # same app exists, and an entry naming the second stage matches the
+          # first too. A body that is empty or not the
           # documented shape fails closed. Names are printed with control
           # characters replaced and the runner's legacy `##[` command prefix
           # broken: a PR can set a job name, the runner parses `::` commands
@@ -1899,14 +1906,24 @@ jobs:
                   if length == 0 or any(.[]; type != "object" or (.check_runs | type) != "array")
                   then error("unexpected check-runs response") else . end
                   | ($names | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $want
-                  | [ .[] | .check_runs[] ]
-                  | map(select(.name as $n | any($want[]; . as $w | $n == $w or ($n | endswith(" / " + $w)))))
+                  | def listed: . as $n | any($want[]; . as $w | $n == $w or ($n | endswith(" / " + $w)));
+                    def comment_stage: sub(" / model / "; " / ");
+                  [ .[] | .check_runs[] ] as $runs
+                  | $runs
+                  | map(select((.name | listed) or (.name | comment_stage | listed)))
                   | group_by([(.app.id // 0), .name])
                   | map((map(select(.conclusion != "skipped")) | max_by(.id)) // max_by(.id))
-                  | map(select(.status != "completed"
+                  | map(. as $c
+                        | if .status == "completed" and .conclusion == "success"
+                             and (.name | comment_stage) != .name
+                             and (any($runs[]; .name == ($c.name | comment_stage)
+                                    and (.app.id // 0) == ($c.app.id // 0) and .id > $c.id) | not)
+                          then . + {awaiting: (.name | comment_stage)} else . end)
+                  | map(select(.awaiting != null or .status != "completed"
                         or ((.conclusion // "") | IN("success", "neutral", "skipped") | not)))
                   | map((.name | clean)
-                        + (if .status == "completed" then " (" + ((.conclusion // "no conclusion") | clean) + ")" else "" end))
+                        + (if .awaiting != null then " (then " + (.awaiting | clean) + ", not started)"
+                           elif .status == "completed" then " (" + ((.conclusion // "no conclusion") | clean) + ")" else "" end))
                   | sort
                   | if length == 0 then "done" else "pending " + join(", ") end'
                 return

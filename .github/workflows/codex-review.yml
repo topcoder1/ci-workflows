@@ -72,8 +72,12 @@ jobs:
   # needs another is created only when that one completes, so that check does
   # not exist while Codex runs. This job's name ends with ` / Codex Review`,
   # so the quiet gate (review_check_names) waits for it meanwhile, and is not
-  # `Codex Review` itself, so Option B never trusts it. Pinned by
-  # selftest/test_unsandboxed_model_credentials.py.
+  # `Codex Review` itself, so Option B never trusts it. The gate also reads
+  # the ` / model / ` in it: a finished `<caller job> / model / Codex Review`
+  # counts as running until a newer `<caller job> / Codex Review` exists,
+  # which covers the second between this job's end and that job's start.
+  # Pinned by selftest/test_unsandboxed_model_credentials.py and
+  # selftest/test_automerge_review_wait.sh.
   codex-review:
     name: model / Codex Review
     runs-on: ubuntu-latest
@@ -119,10 +123,6 @@ jobs:
       verdict_1: ${{ steps.handoff.outputs.verdict_1 }}
       verdict_2: ${{ steps.handoff.outputs.verdict_2 }}
       verdict_3: ${{ steps.handoff.outputs.verdict_3 }}
-      verdict_4: ${{ steps.handoff.outputs.verdict_4 }}
-      verdict_5: ${{ steps.handoff.outputs.verdict_5 }}
-      verdict_6: ${{ steps.handoff.outputs.verdict_6 }}
-      verdict_7: ${{ steps.handoff.outputs.verdict_7 }}
       model: ${{ steps.handoff.outputs.model }}
       cli_version: ${{ steps.handoff.outputs.cli_version }}
     steps:
@@ -1200,11 +1200,13 @@ jobs:
 
       # The verdict, the model and the CLI version, handed to the job "Codex
       # Review" below as job outputs, each in base64, so every byte of the
-      # redacted text arrives as it left, on one line. Two limits shape it:
-      # a job's outputs hold at most 1 MB together, so a verdict past the cap
-      # fails here, naming the cause; and the comment job takes each value as
+      # redacted text arrives as it left, on one line. Two limits shape it.
+      # A job's outputs hold at most 1 MB together, and GitHub approximates
+      # their size in UTF-16, two bytes for each base64 character, so a
+      # verdict whose base64 passes 480000 characters (about 350 KB of text)
+      # fails here, naming the cause. And the comment job takes each value as
       # an environment variable, and Linux starts no process with one
-      # environment string over 128 KiB, so the verdict goes in eight parts
+      # environment string over 128 KiB, so the verdict goes in four parts
       # of at most 120000 characters, with its length. The runner withholds
       # any output its secret masker would change, base64 forms included
       # ("Skip output ... since it may contain secret"): a part holding one of
@@ -1218,13 +1220,13 @@ jobs:
         run: |
           set -euo pipefail
           verdict=$(base64 < /tmp/codex.verdict.full | tr -d '\n')
-          if [ "${#verdict}" -gt 900000 ]; then
-            echo "::error::codex-review: the Codex verdict ($(wc -c < /tmp/codex.verdict.full | tr -d ' ') bytes) is too large to hand to the comment job: a job's outputs hold at most 1 MB. It is in this job's log above; nothing was posted."
+          if [ "${#verdict}" -gt 480000 ]; then
+            echo "::error::codex-review: the Codex verdict ($(wc -c < /tmp/codex.verdict.full | tr -d ' ') bytes) is too large to hand to the comment job: a job's outputs hold at most 1 MB, counted in UTF-16, which leaves room for about 350 KB of verdict. It is in this job's log above; nothing was posted."
             exit 1
           fi
           {
             echo "verdict_length=${#verdict}"
-            for part in 0 1 2 3 4 5 6 7; do
+            for part in 0 1 2 3; do
               echo "verdict_${part}=${verdict:$((part * 120000)):120000}"
             done
             echo "model=$(base64 < /tmp/codex.model | tr -d '\n')"
@@ -1237,13 +1239,19 @@ jobs:
   # concludes as the one job did: failure when the model job failed, success
   # when the cost gate skipped the review, and otherwise what its last two
   # steps, the one job's last two, make of the comment and the verdict.
-  # `!cancelled()` lets a failed model job reach it, so the failure shows on
-  # this check too; a draft skips both jobs.
+  # It runs when the run was not cancelled, and also whenever the model job
+  # did not succeed, cancelled or not, so a failed or cancelled review fails
+  # this check too. Under a plain `!cancelled()` a cancelled run would skip
+  # it, and a skipped check counts as passed where a ruleset requires it; the
+  # one job's cancelled check never did. Every caller cancels a run a newer
+  # push overtakes. A cancel still stops it once Codex has succeeded, as it
+  # stopped the one job before it posted, so an overtaken commit's comment
+  # does not land after the new push. A draft skips both jobs.
   comment:
     name: Codex Review
     runs-on: ubuntu-latest
     needs: codex-review
-    if: ${{ !cancelled() && github.event.pull_request.draft == false }}
+    if: ${{ github.event.pull_request.draft == false && (!cancelled() || needs.codex-review.result != 'success') }}
     permissions:
       contents: read
       pull-requests: write
@@ -1257,10 +1265,6 @@ jobs:
           VERDICT_1: ${{ needs.codex-review.outputs.verdict_1 }}
           VERDICT_2: ${{ needs.codex-review.outputs.verdict_2 }}
           VERDICT_3: ${{ needs.codex-review.outputs.verdict_3 }}
-          VERDICT_4: ${{ needs.codex-review.outputs.verdict_4 }}
-          VERDICT_5: ${{ needs.codex-review.outputs.verdict_5 }}
-          VERDICT_6: ${{ needs.codex-review.outputs.verdict_6 }}
-          VERDICT_7: ${{ needs.codex-review.outputs.verdict_7 }}
           MODEL: ${{ needs.codex-review.outputs.model }}
           CLI_VERSION: ${{ needs.codex-review.outputs.cli_version }}
         run: |
@@ -1269,16 +1273,24 @@ jobs:
             echo "::error::codex-review: the job that runs Codex ('model / Codex Review') ended ${MODEL_JOB:-with no result}, so there is no review to post; its log says why. Re-run the failed jobs."
             exit 1
           fi
-          if [ "$SHOULD_RUN" != true ]; then
+          # codex-gate.mjs writes exactly `true` or `false`, or fails its step.
+          # Anything else means the decision never arrived (GitHub can drop a
+          # job's outputs), and read as a skip it would pass this check with
+          # nothing posted or evaluated, a pass Option B trusts.
+          if [ "$SHOULD_RUN" = false ]; then
             echo "The Codex cost gate skipped this PR; there is no review to post."
             exit 0
+          fi
+          if [ "$SHOULD_RUN" != true ]; then
+            echo "::error::codex-review: the Codex cost gate's decision did not arrive from the model job; failing closed with nothing posted. Re-run the failed jobs."
+            exit 1
           fi
           # The parts joined must come to the length the model job declared.
           # A part the runner withheld (see the hand-over step) arrives empty,
           # and a verdict with a piece missing could classify as clean, so a
           # shortfall fails closed. A review always leaves a verdict, so the
           # length is at least 1.
-          verdict="${VERDICT_0}${VERDICT_1}${VERDICT_2}${VERDICT_3}${VERDICT_4}${VERDICT_5}${VERDICT_6}${VERDICT_7}"
+          verdict="${VERDICT_0}${VERDICT_1}${VERDICT_2}${VERDICT_3}"
           if ! [[ $VERDICT_LENGTH =~ ^[1-9][0-9]*$ ]] || [ "${#verdict}" != "$VERDICT_LENGTH" ]; then
             # Nothing the model job handed over is printed here, where a line
             # it chose could read as a workflow command: only a count.
@@ -1306,7 +1318,12 @@ jobs:
 
       # codex-verdict.mjs, which the two steps below run, fetched afresh from
       # this repository as the model job fetched its copy: nothing that ran
-      # beside Codex is code here.
+      # beside Codex is code here. The one job fetched it before Codex ran, so
+      # an API outage after the review (the 2026-08-17 503s, a ~2 minute
+      # window) left a clean verdict green: Post retries, then classifies the
+      # verdict with this script. Fetched after the review, it retries on
+      # Post's cadence, so a blip does not red the check on its own. A longer
+      # outage fails closed; re-running the failed jobs reuses the review.
       - name: Fetch the verdict script
         if: needs.codex-review.outputs.should_run == 'true'
         env:
@@ -1314,8 +1331,17 @@ jobs:
         run: |
           set -euo pipefail
           dir="$(mktemp -d "${RUNNER_TEMP:?}/codex-review.XXXXXX")"
-          gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/codex-verdict.mjs" \
-            --jq '.content' | base64 -d > "$dir/codex-verdict.mjs"
+          for i in 1 2 3; do
+            if content=$(gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/codex-verdict.mjs" --jq '.content'); then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then
+              echo "::error::could not fetch codex-verdict.mjs from topcoder1/ci-workflows after 3 attempts — refusing to classify the verdict. Re-run the failed jobs: the review is kept."
+              exit 1
+            fi
+            sleep "$((i * 5))"
+          done
+          printf '%s' "$content" | base64 -d > "$dir/codex-verdict.mjs"
           if [ ! -s "$dir/codex-verdict.mjs" ]; then
             echo "::error::fetched an empty codex-verdict.mjs from topcoder1/ci-workflows — refusing to classify the verdict."
             exit 1
