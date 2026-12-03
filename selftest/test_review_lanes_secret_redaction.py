@@ -72,6 +72,9 @@ EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 REVIEW = ("claude-review.yml", "review")
 ADVERSARIAL = ("claude-adversarial-review.yml", "adversarial-review")
 CODEX = ("codex-review.yml", "codex-review")
+# The job that posts the Codex verdict: the model job above hands it
+# over and holds no write (selftest/test_unsandboxed_model_credentials.py).
+CODEX_COMMENT = ("codex-review.yml", "comment")
 LANES = (REVIEW, ADVERSARIAL, CODEX)
 
 
@@ -1281,10 +1284,39 @@ def run_codex(tmp_path, verdict, with_redactor=True):
     env = {"CODEX_MODEL": job_env["CODEX_MODEL"], "CODEX_SCRIPTS": str(SCRIPTS)}
     # The shipped steps write /tmp/...; each test gets its own.
     review = shipped(find(CODEX, name="Run Codex adversarial review")).replace("/tmp/", f"{fixtures}/")
-    post = shipped(find(CODEX, name="Post review comment")).replace("/tmp/", f"{fixtures}/")
     first = harness.run(find(CODEX, name="Run Codex adversarial review"), values, env, script=review)
-    second = harness.run(find(CODEX, name="Post review comment"), values, env, script=post) if first.returncode == 0 else None
+    second = post_codex(harness, values, fixtures) if first.returncode == 0 else None
     return harness, fixtures, first, second
+
+
+def post_codex(harness, values, fixtures):
+    """The lane after its review step, chained as the runner chains it.
+
+    The model job hands the verdict over as job outputs; the comment job,
+    on a runner of its own (its own /tmp), takes it and posts. Returns the
+    first step that failed, else the post step.
+    """
+    handoff = shipped(find(CODEX, step_id="handoff")).replace("/tmp/", f"{fixtures}/")
+    harness.output.write_text("")  # each step has a GITHUB_OUTPUT of its own
+    proc = harness.run(find(CODEX, step_id="handoff"), values, script=handoff)
+    if proc.returncode != 0:
+        return proc
+    outputs = dict(line.split("=", 1) for line in harness.output.read_text().splitlines())
+    needs = {
+        **values,
+        "needs.codex-review.result": "success",
+        "needs.codex-review.outputs.should_run": "true",
+        **{f"needs.codex-review.outputs.{name}": value for name, value in outputs.items()},
+    }
+    runner = fixtures.parent / "comment-runner"
+    runner.mkdir()
+    for name in ("Take the verdict from the model job", "Post review comment"):
+        step = find(CODEX_COMMENT, name=name)
+        script = shipped(step).replace("/tmp/", f"{runner}/")
+        proc = harness.run(step, needs, {"CODEX_SCRIPTS": str(SCRIPTS)}, script=script)
+        if proc.returncode != 0:
+            break
+    return proc
 
 
 def test_the_codex_lane_posts_findings_redacted(tmp_path):
@@ -1510,9 +1542,8 @@ def test_a_codex_review_step_without_its_redaction_is_caught(tmp_path):
     }
     env = {"CODEX_MODEL": load(CODEX[0])["jobs"][CODEX[1]]["env"]["CODEX_MODEL"], "CODEX_SCRIPTS": str(SCRIPTS)}
     review = mutant.replace("/tmp/", f"{fixtures}/")
-    post = shipped(find(CODEX, name="Post review comment")).replace("/tmp/", f"{fixtures}/")
     harness.run(find(CODEX, name="Run Codex adversarial review"), values, env, script=review)
-    harness.run(find(CODEX, name="Post review comment"), values, env, script=post)
+    post_codex(harness, values, fixtures)
     with pytest.raises(AssertionError):
         assert_gone(harness.everything(), [key])
 

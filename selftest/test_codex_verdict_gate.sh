@@ -554,4 +554,19 @@ long_tail=$(awk 'BEGIN{for(i=0;i<12;i++) printf "The %02d-th changed helper keep
 check "quiet: an all-clear over 600 bytes posts" "0 false" "$(run_quiet true "No regressions found. $long_tail")"
 check "quiet: the same all-clear under the cap is quiet (control)" "0 true" "$(run_quiet true 'No regressions found. The 01-th changed helper keeps its documented contract intact.')"
 
+# The classifier prints each finding to the log of codex-review.yml's comment
+# job, which holds the write token, and a finding is the model's text. The
+# runner reads the legacy `##[name]` command anywhere in a line, so a printed
+# finding must not carry one (Codex review round 2, 2026-12-03). The canary
+# must still reach the log, or the check proves nothing.
+run true 'regression: src/a.py:1 - the new path is untested ##[add-mask]canary-mask
+VERDICT: REGRESSION' > /dev/null
+if grep -qF 'canary-mask' "$tmp/last_out" && ! grep -qF '##[' "$tmp/last_out"; then
+  echo "✓ a finding reaches the log with the runner's legacy command prefix broken"
+else
+  echo "✗ a finding carried a runner command into the log"
+  sed 's/^/    /' "$tmp/last_out"
+  failed=1
+fi
+
 exit "$failed"

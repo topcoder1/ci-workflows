@@ -343,14 +343,18 @@ if (process.env.GITHUB_STEP_SUMMARY) {
 }
 
 console.log(`Verdict: state=${state}; enforcing=${enforce}; ${summary}`);
-for (const f of findings) console.log(`  - regression: ${f}`);
+// A finding is the model's text, printed in codex-review.yml's comment job,
+// which holds the write token. The runner reads the legacy `##[name]` command
+// anywhere in a line, so it is broken here; `text` has no line breaks left,
+// so no `::` command can start a line.
+for (const f of findings) console.log(`  - regression: ${f.replace(/##\[/g, '#?[')}`);
 for (const s of strictHits) console.log(`  - strict signal: ${s}`);
 
 if (enforce && state !== 'clean') {
   const hint =
     state === 'regression'
-      ? 'Address the finding, or reply on the PR explaining why it is declined and re-run this check.'
-      : 'The review produced no verdict at all — re-run it, and check the workflow logs if it keeps coming back empty.';
+      ? 'Address the finding, or reply on the PR explaining why it is declined and re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review).'
+      : 'The review produced no verdict at all — re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review), and check the workflow logs if it keeps coming back empty.';
   console.log(`::error::Codex review did not come back clean (${state}). ${hint}`);
   process.exit(1);
 }

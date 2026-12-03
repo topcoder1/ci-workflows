@@ -141,7 +141,9 @@ arbitrary helper scripts; that's a different kind of repo.
   it ran on (domain-rank#82): the model ignores the instruction and a clean
   review went red. Requiring a recognizable CLEAN phrase failed the same way.
   The accepted cost — asserted explicitly — is that a finding phrased outside
-  both forms is missed.
+  both forms is missed. A finding it prints reaches the log with the
+  runner's legacy `##[` command prefix broken: the comment job that runs it
+  holds the write token, and the finding is the model's text.
 - `test_codex_gate_priority.sh` — `codex-gate.mjs`'s rule order. An
   `always_review` match must run Codex even on a diff under `SIZE_THRESHOLD`
   and even when every changed file is docs/tests; hoisting either skip above
@@ -611,6 +613,84 @@ arbitrary helper scripts; that's a different kind of repo.
   that did not list it yet; npm skipped the optional dependency silently
   ("added 1 package") and the next step died on
   `Missing optional dependency @openai/codex-linux-x64`.
+- `test_unsandboxed_model_credentials.py` — no model run with its sandbox
+  off can reach a credential that writes. `codex-review.yml` runs Codex
+  with `--dangerously-bypass-approvals-and-sandbox`; until 2026-12-03 it
+  did so in a job whose token could write to pull requests, saved for git
+  by the checkout, so a diff carrying instructions could have had Codex
+  edit any PR's labels (drop `manual-merge`, add `auto-merge-approved`).
+  Deleting the saved credential would not have been enough: steps on
+  GitHub-hosted runners have passwordless sudo, and the runner process
+  holds the job token in memory. So the lane is two jobs. The model job
+  (`model / Codex Review`) can only read, checks out with
+  `persist-credentials: false`, and fetches the base branch in a step of
+  its own, its token handed to that one git command. The comment job
+  (`Codex Review`, the name the merge gates read) holds the write, runs no
+  model, checks out nothing, and takes the verdict as base64 job outputs:
+  four parts that each fit one environment string (Linux starts no process
+  with one over 128 KiB), and the verdict's length, capped so that all of
+  them fit the 1 MB GitHub allows a job's outputs, which it counts in UTF-16.
+  Pins, over every workflow: a job that runs a model with a sandbox or
+  permission bypass (`--dangerously-bypass-approvals-and-sandbox`,
+  `--yolo`, `danger-full-access`, `--dangerously-skip-permissions`,
+  `bypassPermissions`) saves no checkout credential, declares permissions
+  with nothing above read (`id-token: write` included), and is handed no
+  secret but the model's own key; a flag or a secret in the workflow's own
+  `env` reaches every job and counts for each. Positive controls: the
+  detector finds the shipped Codex job and reads each way to switch a
+  sandbox off (decoys included, and a flag set in the workflow's `env`).
+  Negative controls: main's one-job shape from before the fix fails, and so
+  does putting back each part of it (a saved credential,
+  `pull-requests: write`, `id-token: write`, `write-all`, no permissions
+  block, another secret, every secret, a secret in the workflow's `env`, one
+  job again). Also pinned: the comment job's name, `needs`, permissions and
+  step order; when it runs, as a decision table (whenever the model job did
+  not succeed, cancelled run or not, so the check fails rather than skips;
+  not once a cancel overtakes a successful review), with controls for the
+  `!cancelled()` and `always()` drafts; the quiet gate still waits for the
+  model job while the Option B bypass can never trust it; Codex itself
+  fetches nothing. Run as shipped: a verdict crosses byte for byte
+  (non-ASCII, CRLF, lines that look like `GITHUB_OUTPUT` syntax, no final
+  newline); a failed, cancelled or missing model job, a cost-gate decision
+  that did not arrive, a malformed or empty value, a missing or
+  non-canonical length, or a part the runner withheld, fails the comment job
+  with nothing posted (a lost cost-gate decision says to re-run all jobs,
+  since re-running only the failed one reads the same missing output); a
+  cost-gate skip passes with nothing posted; a 330 KB
+  verdict crosses whole with every environment string under the limit; the
+  largest verdict the hand-over accepts fits the job-output budget, and one
+  byte more fails the hand-over; a failed take prints no value the model job
+  chose (control: printing the declared length lets a planted workflow
+  command into the log); the base fetch sends the token only as that git
+  command's header and writes nothing to `GITHUB_ENV` or `GITHUB_OUTPUT`;
+  the comment job's fetch of the verdict script keeps trying for longer
+  than the 2026-08-17 API outage lasted (six attempts over two and a half
+  minutes) and then fails closed; a model or CLI version the runner
+  withheld reads `unknown` in the comment, not an empty pair of backticks;
+  and Option B (claude-author-automerge.yml's Codex bypass, run as shipped)
+  trusts no `Codex Review` success while any model stage on the same commit
+  runs or has finished with no comment job from its own run started since
+  (another run's comment check does not count, nor an earlier attempt's), or
+  while any comment check still runs (its empty conclusion used to drop out
+  and let an earlier run's success through). Then the newest run decides, as
+  the one job's newest check did: with two runs on one commit the newer
+  run's comment check can hold the lower id, so an older run's pass does not
+  cover a newer run's failure (and a newer pass still covers an older
+  failure), and a draft run after a review reads `skipped`, as the one job's
+  skipped check did. While this rolls out, a check of that name from a run
+  with no model stage (the one job's) counts as a run of its own, so a newer
+  one-job failure or skip still withholds the bypass (controls: a newer
+  one-job pass, and an older one-job failure under a newer two-job pass). A
+  `codex_check_name` naming a model stage switches the bypass off, so the
+  risk-tier comment says to fix that name instead of offering the bypass or
+  opening with one (controls: a well-named check keeps its bypass line, and
+  a bypass label beside a misnamed check is still offered). It reads every
+  page of check runs, and a read that fails part way grants nothing.
+  Controls: a finished review is still trusted, so is one whose comment job
+  alone was re-run (GitHub copies the finished model check with a new,
+  higher id, even onto another page) and one whose comment job started the
+  second its model finished, and a skipped draft run before a review holds
+  nothing.
 - `test_review_lanes_comment_no_shell.py` — the Claude review lanes never
   put the model's comment text through a shell. Both lanes used to have the
   model post with `gh pr comment <N> --body "..."` through an allowed
