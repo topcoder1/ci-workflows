@@ -261,7 +261,7 @@ on:
         type: string
         default: "auto-merge-nonmain"
       codex_check_name:
-        description: "Status-check name for Codex Review. When set and this check is SUCCESS on a Claude-authored PR, the risk-tier check is bypassed (Option B). Empty (the default since 2026-09-29) disables the bypass. It shipped as \"review / Codex Review\" but never fired on a private caller, whose job token could not read check runs; setting it turns the bypass on wherever the job can read check runs, so it is a policy decision, not a fix."
+        description: "Status-check name for Codex Review. When set and this check is SUCCESS on a Claude-authored PR, the risk-tier check is bypassed (Option B). Empty (the default since 2026-09-29) disables the bypass, and so does a name containing ' / model / ' (a review's first stage, whose success carries no verdict). It shipped as \"review / Codex Review\" but never fired on a private caller, whose job token could not read check runs; setting it turns the bypass on wherever the job can read check runs, so it is a policy decision, not a fix."
         required: false
         type: string
         default: ""
@@ -1519,6 +1519,15 @@ jobs:
             echo "Codex bypass disabled (codex_check_name input empty)."
             exit 0
           fi
+          # codex-review.yml's first stage (`<caller> / model / Codex Review`)
+          # succeeds before the comment job evaluates the verdict, so its
+          # SUCCESS says nothing about findings. Never trust one by name.
+          case "$CHECK_NAME" in
+            *" / model / "*)
+              { echo "bypass=0"; echo "state=misconfigured"; } >> "$GITHUB_OUTPUT"
+              echo "::warning::codex_check_name names a review's first stage (it contains ' / model / '), whose success carries no verdict, so the Codex bypass stays off. Name the comment check, such as 'review / Codex Review'."
+              exit 0 ;;
+          esac
           # Look at the head SHA's check-runs and the PR's status checks. Codex
           # callers commonly post as a check-run; some post as a commit status.
           # Match either. We require an explicit SUCCESS — neutral / pending /
@@ -1552,7 +1561,9 @@ jobs:
           # finished first stage with a new, higher id and its old times. A
           # skipped first stage (a draft run) carries no review. GitHub lists
           # check runs newest first, one per name in each run (the default
-          # filter), so `head -1` reads the newest check of this name.
+          # filter), so `head -1` reads the newest check of this name; one
+          # still running reads `pending`, where its null conclusion used to
+          # drop out and let an earlier run's SUCCESS through.
           codex_state=$(
             (gh api "/repos/${{ github.repository }}/commits/$HEAD_SHA/check-runs" 2>/dev/null \
               || echo '{"check_runs":[]}') \
@@ -1568,7 +1579,7 @@ jobs:
                                       and (.started_at // "") >= ($m.completed_at // "~"))
                                 | not))
                     then "pending"
-                    else (.check_runs[] | select(.name == $name) | .conclusion)
+                    else (.check_runs[] | select(.name == $name) | (.conclusion // "pending"))
                     end
                 ) // empty' \
             | head -1

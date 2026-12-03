@@ -549,7 +549,7 @@ def test_the_quiet_gate_waits_for_the_model_job_and_the_bypass_never_trusts_it()
     assert jobs()[MODEL_JOB]["if"] == "github.event.pull_request.draft == false"
 
 
-def codex_bypass(tmp_path, check_runs):
+def codex_bypass(tmp_path, check_runs, check_name="review / Codex Review"):
     """Run claude-author-automerge.yml's Option B step as shipped against a gh that
     serves these check runs for the head commit, and return its outputs."""
     automerge = load("claude-author-automerge.yml")
@@ -580,7 +580,7 @@ def codex_bypass(tmp_path, check_runs):
             "GH_TOKEN": "ghs_fixturetoken",
             "PR": "7",
             "HEAD_SHA": "abc123",
-            "CHECK_NAME": "review / Codex Review",
+            "CHECK_NAME": check_name,
             "GITHUB_OUTPUT": str(tmp_path / "github_output"),
         },
         capture_output=True,
@@ -709,6 +709,21 @@ def check(
             "0",
             "pending",
         ),
+        (
+            [check(12, "comment", "in_progress", None), check(10, "model")],
+            "0",
+            "pending",
+        ),
+        (
+            [
+                check(13, "comment", "in_progress", None, suite=2, started=201),
+                check(12, "comment"),
+                check(11, "model", suite=2, done=200),
+                check(10, "model"),
+            ],
+            "0",
+            "pending",
+        ),
     ],
     ids=[
         "reviewed",
@@ -724,6 +739,8 @@ def check(
         "draft-run-skipped-then-reviewed",
         "no-check-suite",
         "other-run-cancelled-between-stages",
+        "comment-running",
+        "other-run-comment-running",
     ],
 )
 def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
@@ -744,6 +761,20 @@ def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
     skipped draft run are the controls: a finished review is still trusted."""
     found = codex_bypass(tmp_path, check_runs)
     assert (found["bypass"], found["state"]) == (bypass, state)
+
+
+def test_option_b_never_trusts_a_first_stage_by_name(tmp_path):
+    """The model job's check (`<caller> / model / Codex Review`) succeeds before
+    the comment job evaluates the verdict, so its SUCCESS says nothing about
+    findings. Option B named after it would lift the risk tier on a review whose
+    comment job failed on a finding (independent review of bc85b52,
+    2026-12-03). Such a name switches the bypass off, with a warning."""
+    found = codex_bypass(
+        tmp_path,
+        [check(12, "comment", conclusion="failure"), check(10, "model")],
+        check_name="review / model / Codex Review",
+    )
+    assert (found["bypass"], found["state"]) == ("0", "misconfigured")
 
 
 def test_the_model_job_reads_only_and_hands_over_only_data():
