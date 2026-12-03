@@ -18,16 +18,16 @@ hand-over).
 1. Structure: the step exists once, is the last step of the report job, runs
    on exactly `failure() && needs.verify.result != 'cancelled'` and has only
    the keys name, if, env and run. Not `always()` or `cancelled()`, and not
-   `failure()` alone: a run that a newer run of the same PR cancels must not
-   post a failure that could land after the newer run's result on the same
-   head SHA. The report job runs in a cancelled run too (its `if:` is
-   `always()`, so a ruleset that requires its own check sees a failure there,
-   not a skip that passes), and its first step fails on the cancelled model
-   job, so `failure()` alone would post. Only the model step continues on
-   error, in either job: that is
-   what keeps its failure for the result step, and any other step doing so
-   would skip this one. Every step that posts a check-run posts
-   the name hardcoded here (not read from the workflow) and takes its token,
+   `failure()` alone: a cancelled model job was stopped, not failed; the one
+   job posted nothing when a newer run of the same PR cancelled it, and the
+   newer run posts the result. The report job runs in a cancelled run too
+   (its `if:` is `always()`, so a ruleset that requires its own check sees a
+   failure there, not a skip that passes), and its first step fails on the
+   cancelled model job, so `failure()` alone would post. Only the model step
+   continues on error, in either job: that is what keeps its failure for the
+   result step, and any other step doing so would skip this one. Every step
+   that posts a check-run posts the name hardcoded here (not read from the
+   workflow) and takes its token,
    head SHA and repository from the same expressions. The step's script says
    `conclusion=failure` and never `success`, and nothing a PR controls reaches
    it: no `${{ }}` in the script, and in its env only values GitHub sets.

@@ -11,8 +11,11 @@ name: Verifier on high-risk paths (reusable)
 #   - any step fails before a result is posted (computing the diff, a
 #     checkout, classification, the evidence steps, redaction, upload, or a
 #     post itself): failure, title "Verifier did not finish", posted by the
-#     report job's last step. A run cancelled by a newer run of the same PR
-#     posts nothing here.
+#     report job's last step.
+#   - a run cancelled while the verifier runs: nothing posted here. A run
+#     cancelled after the verifier finished posts that result; the
+#     concurrency group below starts the PR's newer run only once this one
+#     has ended, so the newer run's result is always the later one.
 #
 # Two jobs, so the model never runs beside a token that can write. The
 # model job ("model / verifier-evidence-bound-runner") classifies the diff,
@@ -821,7 +824,10 @@ jobs:
   # pass, which a skipped check is where a ruleset requires it; the one
   # job's cancelled check never passed. A cancelled model job posts
   # nothing, as the cancelled one job posted nothing (see the failure path
-  # below).
+  # below). A run cancelled after its model job finished posts that job's
+  # result, where the one job, cancelled before its post, posted nothing:
+  # the concurrency group above starts the PR's newer run only once this
+  # one has ended, so that result never lands after the newer run's.
   report:
     name: verifier-evidence-bound-runner
     runs-on: ubuntu-latest
@@ -941,18 +947,18 @@ jobs:
       # only: nothing from the PR reaches the call, and it never posts a
       # success.
       #
-      # `failure()`, and not when the model job was cancelled: a run that a
-      # newer run of the same PR cancels (the concurrency group above) must
-      # post nothing, or its failure could land after the newer run's result
-      # on the same head SHA. This job runs in a cancelled run too (its
-      # `if:` keeps it running, or starts it, after a cancel), and there
-      # "Take the result from the model job" fails on the cancelled model
-      # job, so `failure()` alone would post. A model job that failed a step
-      # was not cancelled, and is reported here. The model step's
-      # continue-on-error keeps its own failure out of the model job's
-      # result; "Post check-run — verifier result" reports that one, and the
-      # model step's own timeout, below the model job's, makes a hung model
-      # one of those failures. Pinned by
+      # `failure()`, and not when the model job was cancelled: a cancelled
+      # model job did not fail, it was stopped, and the one job posted
+      # nothing when it was cancelled; a newer run of the same PR (the
+      # concurrency group above) posts the result. This job runs in a
+      # cancelled run too (its `if:` keeps it running, or starts it, after a
+      # cancel), and there "Take the result from the model job" fails on the
+      # cancelled model job, so `failure()` alone would post. A model job
+      # that failed a step was not cancelled, and is reported here. The
+      # model step's continue-on-error keeps its own failure out of the model
+      # job's result; "Post check-run — verifier result" reports that one,
+      # and the model step's own timeout, below the model job's, makes a
+      # hung model one of those failures. Pinned by
       # selftest/test_verifier_failure_result.py.
       - name: Post check-run — verifier did not finish
         if: failure() && needs.verify.result != 'cancelled'

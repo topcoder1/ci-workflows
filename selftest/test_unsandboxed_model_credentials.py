@@ -1928,7 +1928,6 @@ ADVERSARIAL = "claude-adversarial-review.yml"
 ADV_TAKE = "Take the adversarial verdict"
 ADV_HANDOFF = "Hand the verdict to the comment job"
 ADV_COMMENT_TAKE = "Take the verdict from the model job"
-ADV_HEAD = "Check the PR is still at the reviewed commit"
 ADV_POST = "Post adversarial verdict"
 ADV_KEEP_FAILURE = "Fail as the model job failed"
 
@@ -1948,19 +1947,21 @@ def test_the_adversarial_check_names_and_tokens_land_on_the_right_jobs():
     assert comment["if"] == (
         "${{ always() && github.event.pull_request.draft == false }}"
     )
+    # A cancel does not stop this job the way it stopped the one job, so its
+    # own limit bounds a hung API call.
+    assert comment["timeout-minutes"] == 10
     assert not claude_steps(comment) and not any(
         str(step.get("uses", "")).startswith("actions/checkout@")
         for step in comment["steps"]
     ), "the comment job runs no model and checks out no code"
     assert [step["name"] for step in comment["steps"]] == [
         ADV_COMMENT_TAKE,
-        ADV_HEAD,
         ADV_POST,
         ADV_KEEP_FAILURE,
     ]
-    # A failed take or head check stops the post: both run, and the post runs,
-    # on the implicit success(), and none continues on error.
-    for name in (ADV_COMMENT_TAKE, ADV_HEAD, ADV_POST):
+    # A failed take stops the post: both run on the implicit success(), and
+    # neither continues on error.
+    for name in (ADV_COMMENT_TAKE, ADV_POST):
         assert "if" not in step_named(comment, name), name
         assert "continue-on-error" not in step_named(comment, name), name
     assert step_named(comment, ADV_KEEP_FAILURE)["if"] == (
@@ -2051,8 +2052,8 @@ def test_the_adversarial_comment_job_runs_whatever_became_of_the_model_job():
     codex-review.yml's `if:` skips its comment job there, and a skipped check
     counts as passed where a ruleset requires it; the one job's cancelled check
     never passed (Codex review round 1 of this change, 2026-12-03). This job
-    runs in every case but a draft; the head check, not the `if:`, keeps an
-    overtaken commit's verdict off the PR."""
+    runs in every case but a draft; the post's head check, not the `if:`,
+    keeps an overtaken commit's verdict off the PR."""
     condition = adversarial_jobs()["comment"]["if"]
     for run_cancelled in (False, True):
         for model in ("success", "failure", "cancelled"):
@@ -2074,41 +2075,67 @@ def test_the_adversarial_comment_job_runs_whatever_became_of_the_model_job():
 REVIEWED = "a" * 40  # the commit the model job reviewed
 MOVED_ON = "b" * 40  # a newer push
 
-# Stands in for gh: records each call's arguments, then answers from $STUB_HEADS,
-# one line per call: a line `fail` exits 1, any other line is printed.
-HEAD_STUB = r"""#!/bin/sh
+# Stands in for gh: records each call's arguments, then answers `pr view` from
+# $STUB_HEADS and `pr comment` from $STUB_POSTS, the nth call of each kind from
+# the file's nth line: a line `fail` exits 1, any other line is printed.
+POST_STUB = r"""#!/bin/sh
 n=$(ls "$STUB_CALLS" | wc -l | tr -d ' ')
-n=$((n + 1))
-printf '%s\n' "$@" > "$STUB_CALLS/call.$n"
-line=$(sed -n "${n}p" "$STUB_HEADS")
+printf '%s\n' "$@" > "$STUB_CALLS/call.$((n + 1))"
+case "$1 $2" in
+  "pr view") answers="$STUB_HEADS" ;;
+  "pr comment") answers="$STUB_POSTS" ;;
+  *) echo "stub gh: unexpected call: $*" >&2; exit 2 ;;
+esac
+k=$(for f in "$STUB_CALLS"/call.*; do sed -n 2p "$f"; done | grep -cx -- "$2")
+line=$(sed -n "${k}p" "$answers")
 [ "$line" = fail ] && exit 1
 printf '%s\n' "$line"
 """
+HEAD_READ = [
+    "pr",
+    "view",
+    "7",
+    "-R",
+    "owner/repo",
+    "--json",
+    "headRefOid",
+    "--jq",
+    ".headRefOid",
+]
+POSTED = "https://github.com/owner/repo/pull/7#issuecomment-1"
 
 
-def head_check(tmp_path, answers):
+def adversarial_post(tmp_path, heads, posts=(), verdict=VERDICT, run=None):
+    """Run "Post adversarial verdict" as shipped (or `run`, a changed script)
+    on a verdict the take step left, against a stub gh."""
     bin_dir, calls = tmp_path / "bin", tmp_path / "calls"
     bin_dir.mkdir()
     calls.mkdir()
-    (bin_dir / "gh").write_text(HEAD_STUB)
+    (bin_dir / "gh").write_text(POST_STUB)
     (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n")
     for stub in bin_dir.iterdir():
         stub.chmod(0o755)
-    (tmp_path / "heads").write_text("".join(f"{answer}\n" for answer in answers))
+    (tmp_path / "heads").write_text("".join(f"{answer}\n" for answer in heads))
+    (tmp_path / "posts").write_text("".join(f"{answer}\n" for answer in posts))
+    (tmp_path / "claude-adversarial-verdict.md").write_bytes(verdict.encode())
+    step = step_named(adversarial_jobs()["comment"], ADV_POST)
     values = {
         "github.token": "token-fixture",
         "github.repository": "owner/repo",
         "github.event.pull_request.number": "7",
         "github.event.pull_request.head.sha": REVIEWED,
+        "github.server_url": "https://github.example",
+        "github.run_id": "1",
     }
     proc = run_step(
-        step_named(adversarial_jobs()["comment"], ADV_HEAD),
+        step if run is None else {**step, "run": run},
         tmp_path,
         values,
         {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "STUB_CALLS": str(calls),
             "STUB_HEADS": str(tmp_path / "heads"),
+            "STUB_POSTS": str(tmp_path / "posts"),
         },
     )
     made = [
@@ -2118,44 +2145,136 @@ def head_check(tmp_path, answers):
     return proc, made
 
 
-@pytest.mark.parametrize(
-    "answers, posts, calls, says",
-    [
-        ([REVIEWED], True, 1, None),
-        (
-            [MOVED_ON],
-            False,
-            1,
-            f"has moved on from the commit this run reviewed ({REVIEWED}) to {MOVED_ON}",
-        ),
-        (["fail", REVIEWED], True, 2, None),
-        (['{"message":"Bad credentials"}', "fail", MOVED_ON], False, 3, "has moved on"),
-        (["fail", "fail", "fail"], True, 3, "could not read the head commit of PR #7"),
-        (["", REVIEWED.upper(), "fail"], True, 3, "could not read the head commit"),
-    ],
-)
+CLEAN = '"No regressions found."'
+# Each case: the PR heads the post reads in turn, the answers to its comment
+# requests, the verdict, then whether the step succeeds, the calls it makes in
+# order (`view` reads the head, `post` asks for the comment) and what it says.
+POST_CASES = {
+    "at the reviewed commit": (
+        [REVIEWED],
+        [POSTED],
+        VERDICT,
+        True,
+        ["view", "post"],
+        None,
+    ),
+    "moved on before the first attempt": (
+        [MOVED_ON],
+        [],
+        VERDICT,
+        False,
+        ["view"],
+        f"has moved on from the commit this run reviewed ({REVIEWED}) to {MOVED_ON}",
+    ),
+    "a head read failed, then the head": (
+        ["fail", REVIEWED],
+        [POSTED],
+        VERDICT,
+        True,
+        ["view", "view", "post"],
+        None,
+    ),
+    "an error body, a failure, then moved on": (
+        ['{"message":"Bad credentials"}', "fail", MOVED_ON],
+        [],
+        VERDICT,
+        False,
+        ["view", "view", "view"],
+        "has moved on",
+    ),
+    # Codex review round 2 of this change (2026-12-03): a push landing while a
+    # failed comment request waits for its retry. The next attempt reads the
+    # head again and posts nothing.
+    "moved on between two attempts": (
+        [REVIEWED, MOVED_ON],
+        ["fail", POSTED],
+        VERDICT,
+        False,
+        ["view", "post", "view"],
+        "has moved on",
+    ),
+    "the comments API down": (
+        [REVIEWED] * 3,
+        ["fail"] * 3,
+        VERDICT,
+        False,
+        ["view", "post"] * 3,
+        "could not be posted to PR #7 after 3 attempts",
+    ),
+    # Codex review round 2 too: a head that cannot be read is never posted
+    # over, unchecked; the lost post is judged as any other.
+    "no head readable": (
+        ["fail"] * 3,
+        [POSTED],
+        VERDICT,
+        False,
+        ["view"] * 3,
+        "could not be posted to PR #7 after 3 attempts",
+    ),
+    "no head in a shape a head has": (
+        ["", REVIEWED.upper(), "not a commit"],
+        [POSTED],
+        VERDICT,
+        False,
+        ["view"] * 3,
+        "could not be posted",
+    ),
+    "no head readable, a clean verdict": (
+        ["fail"] * 3,
+        [POSTED],
+        CLEAN,
+        True,
+        ["view"] * 3,
+        "::warning::could not post the adversarial verdict on PR #7 after 3 attempts",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(POST_CASES))
 def test_the_verdict_is_posted_only_while_the_pr_is_at_the_reviewed_commit(
-    tmp_path, answers, posts, calls, says
+    tmp_path, case
 ):
-    proc, made = head_check(tmp_path, answers)
-    assert (proc.returncode == 0) is posts, proc.stdout + proc.stderr
-    assert len(made) == calls
-    for arguments in made:
-        assert arguments == [
-            "pr",
-            "view",
-            "7",
-            "-R",
-            "owner/repo",
-            "--json",
-            "headRefOid",
-            "--jq",
-            ".headRefOid",
-        ]
+    heads, posts, verdict, succeeds, kinds, says = POST_CASES[case]
+    proc, made = adversarial_post(tmp_path, heads, posts, verdict)
+    assert_post(proc, made, succeeds, kinds, says)
+
+
+def assert_post(proc, made, succeeds, kinds, says):
+    log = proc.stdout + proc.stderr
+    assert (proc.returncode == 0) is succeeds, log
+    assert [{"view": "view", "comment": "post"}[call[1]] for call in made] == kinds
+    for call in made:
+        if call[1] == "view":
+            assert call == HEAD_READ
+        else:
+            assert call[:6] == ["pr", "comment", "7", "-R", "owner/repo", "--body-file"]
     if says:
-        assert says in proc.stdout + proc.stderr
+        assert says in log
     else:
-        assert proc.stdout + proc.stderr == ""
+        assert log == ""
+
+
+def test_a_post_that_reads_the_head_once_is_caught(tmp_path):
+    """Control: put back the shape Codex round 2 found, a head read once and
+    then up to three comment requests, and the case it missed fails."""
+    step = step_named(adversarial_jobs()["comment"], ADV_POST)
+    once = (
+        'head=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid)\n'
+        '[ "$head" = "$HEAD_SHA" ] || exit 1\n'
+        "for i in 1 2 3; do\n"
+        '  if gh pr comment "$PR" -R "$REPO" --body-file "$comment" > /dev/null; then\n'
+        "    exit 0\n"
+        "  fi\n"
+        "done\n"
+    )
+    run, count = re.subn(r"(?ms)^for i in 1 2 3; do\n.*?^done\n", once, step["run"])
+    assert count == 1, "the post's loop moved; update this control"
+    heads, posts, verdict, succeeds, kinds, says = POST_CASES[
+        "moved on between two attempts"
+    ]
+    proc, made = adversarial_post(tmp_path, heads, posts, verdict, run=run)
+    with pytest.raises(AssertionError):
+        assert_post(proc, made, succeeds, kinds, says)
 
 
 # -- the verifier split ----------------------------------------------------------

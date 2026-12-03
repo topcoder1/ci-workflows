@@ -248,8 +248,14 @@ def write_executable(path, text):
 
 
 # The stub gh records each call's argv (NUL-separated) and the body file it was
-# handed, and fails a post on request the way the 2026-08-17 outage did.
+# handed, and fails a post on request the way the 2026-08-17 outage did. The
+# adversarial post reads the PR's head before each attempt: the stub answers
+# with the commit the run reviewed, and leaves that read out of the calls.
 GH_STUB = r"""#!/usr/bin/env bash
+if [ "$1 $2" = "pr view" ]; then
+  echo "$GH_HEAD"
+  exit 0
+fi
 n=$(find "$GH_CALLS" -name 'call.*' | wc -l | tr -d ' ')
 printf '%s\0' "$@" > "$GH_CALLS/call.$n"
 prev=""
@@ -263,6 +269,9 @@ if [ "${GH_COMMENT_FAIL:-0}" = "1" ]; then
 fi
 echo "https://github.com/o/r/pull/478#issuecomment-1"
 """
+
+
+HEAD_SHA = "c" * 40
 
 
 class Run:
@@ -300,6 +309,7 @@ def run_post_step(
         "github.token": "stub-token",
         "github.repository": "o/r",
         "github.event.pull_request.number": "478",
+        "github.event.pull_request.head.sha": HEAD_SHA,
         "steps.claude.outputs.execution_file": str(execution_file),
         "steps.claude.outcome": outcome,
         "github.server_url": "https://github.example",
@@ -318,6 +328,7 @@ def run_post_step(
         "GITHUB_STEP_SUMMARY": str(tmp_path / "step_summary"),
         "GH_CALLS": str(calls),
         "GH_COMMENT_FAIL": "1" if fail_post else "0",
+        "GH_HEAD": HEAD_SHA,
     }
     for step in posting_steps(workflow):
         for name, value in (step.get("env") or {}).items():

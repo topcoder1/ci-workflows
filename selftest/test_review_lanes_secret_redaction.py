@@ -941,6 +941,11 @@ for arg in "$@"; do
   if [ "$prev" = "--body-file" ]; then cp "$arg" "$GH_CALLS/body.$n"; fi
   prev="$arg"
 done
+# The adversarial post reads the PR's head before each attempt.
+if [ "$1 $2" = "pr view" ]; then
+  echo "$GH_HEAD"
+  exit 0
+fi
 if [ "$1 $2" = "pr comment" ]; then
   if [ "${GH_COMMENT_FAIL:-0}" = "1" ]; then
     echo "HTTP 503: No server is currently available to service your request" >&2
@@ -1000,6 +1005,7 @@ class Harness:
             "GITHUB_STEP_SUMMARY": str(self.summary),
             "GITHUB_RUN_ID": "1",
             "GH_CALLS": str(self.calls),
+            "GH_HEAD": VALUES["github.event.pull_request.head.sha"],
         }
         for name, value in (step.get("env") or {}).items():
             def evaluate(match):
@@ -1037,6 +1043,7 @@ VALUES = {
     "github.token": "stub-token",
     "github.repository": "o/r",
     "github.event.pull_request.number": "478",
+    "github.event.pull_request.head.sha": "c" * 40,
     "github.server_url": "https://github.example",
     "github.run_id": "1",
     "steps.clock.outputs.started_at": "2026-10-22T20:00:00Z",
