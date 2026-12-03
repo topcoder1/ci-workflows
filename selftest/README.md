@@ -141,7 +141,9 @@ arbitrary helper scripts; that's a different kind of repo.
   it ran on (domain-rank#82): the model ignores the instruction and a clean
   review went red. Requiring a recognizable CLEAN phrase failed the same way.
   The accepted cost — asserted explicitly — is that a finding phrased outside
-  both forms is missed.
+  both forms is missed. A finding it prints reaches the log with the
+  runner's legacy `##[` command prefix broken: the comment job that runs it
+  holds the write token, and the finding is the model's text.
 - `test_codex_gate_priority.sh` — `codex-gate.mjs`'s rule order. An
   `always_review` match must run Codex even on a diff under `SIZE_THRESHOLD`
   and even when every changed file is docs/tests; hoisting either skip above
@@ -659,8 +661,14 @@ arbitrary helper scripts; that's a different kind of repo.
   chose (control: printing the declared length lets a planted workflow
   command into the log); the base fetch sends the token only as that git
   command's header and writes nothing to `GITHUB_ENV` or `GITHUB_OUTPUT`;
-  the comment job's fetch of the verdict script rides out two failed API
-  calls and fails closed after a third.
+  the comment job's fetch of the verdict script keeps trying for longer
+  than the 2026-08-17 API outage lasted (six attempts over two and a half
+  minutes) and then fails closed; a model or CLI version the runner
+  withheld reads `unknown` in the comment, not an empty pair of backticks;
+  and Option B (claude-author-automerge.yml's Codex bypass, run as shipped)
+  trusts no earlier `Codex Review` success while a newer model stage on the
+  same commit runs, has finished without its comment job, or failed, with
+  a finished review still trusted as the control.
 - `test_review_lanes_comment_no_shell.py` — the Claude review lanes never
   put the model's comment text through a shell. Both lanes used to have the
   model post with `gh pr comment <N> --body "..."` through an allowed

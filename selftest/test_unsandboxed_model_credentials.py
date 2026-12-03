@@ -37,6 +37,7 @@ from one job to the other byte for byte.
 """
 
 import base64
+import json
 import os
 import re
 import subprocess
@@ -548,6 +549,100 @@ def test_the_quiet_gate_waits_for_the_model_job_and_the_bypass_never_trusts_it()
     assert jobs()[MODEL_JOB]["if"] == "github.event.pull_request.draft == false"
 
 
+def codex_bypass(tmp_path, check_runs):
+    """Run claude-author-automerge.yml's Option B step as shipped against a gh that
+    serves these check runs for the head commit, and return its outputs."""
+    automerge = load("claude-author-automerge.yml")
+    (step,) = [
+        s
+        for s in automerge["jobs"]["automerge"]["steps"]
+        if s.get("id") == "bypass_codex"
+    ]
+    script = step["run"].replace("${{ github.repository }}", "o/r")
+    assert "${{" not in script
+    served = tmp_path / "check-runs.json"
+    served.write_text(json.dumps({"check_runs": check_runs}))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(
+        "#!/usr/bin/env bash\n"
+        f'case "$*" in *check-runs*) cat "{served}" ;; *) echo \'{{"statuses":[]}}\' ;; esac\n'
+    )
+    (bin_dir / "gh").chmod(0o755)
+    (tmp_path / "github_output").touch()
+    path = tmp_path / "bypass.sh"
+    path.write_text(script)
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(path)],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_TOKEN": "ghs_fixturetoken",
+            "PR": "7",
+            "HEAD_SHA": "abc123",
+            "CHECK_NAME": "review / Codex Review",
+            "GITHUB_OUTPUT": str(tmp_path / "github_output"),
+        },
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return outputs(tmp_path)
+
+
+def check(id_, stage, status="completed", conclusion="success"):
+    name = {
+        "model": "review / model / Codex Review",
+        "comment": "review / Codex Review",
+    }[stage]
+    return {"id": id_, "name": name, "status": status, "conclusion": conclusion}
+
+
+@pytest.mark.parametrize(
+    "check_runs, bypass, state",
+    [
+        ([check(10, "model"), check(12, "comment")], "1", "success"),
+        ([check(20, "model"), check(22, "comment")], "1", "success"),
+        (
+            [check(12, "comment"), check(20, "model", "in_progress", None)],
+            "0",
+            "pending",
+        ),
+        ([check(12, "comment"), check(20, "model")], "0", "pending"),
+        (
+            [check(12, "comment"), check(20, "model", conclusion="failure")],
+            "0",
+            "pending",
+        ),
+        ([check(20, "model", "in_progress", None)], "0", "absent"),
+        ([], "0", "absent"),
+    ],
+    ids=[
+        "reviewed",
+        "re-run-reviewed",
+        "re-run-model-running",
+        "re-run-between-stages",
+        "re-run-model-failed",
+        "first-run-model-running",
+        "no-review",
+    ],
+)
+def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
+    tmp_path, check_runs, bypass, state
+):
+    """Option B lifts the risk tier on a SUCCESS from the check it is named
+    (`review / Codex Review`). The one job's check took that name the moment a
+    re-run on the same commit started, so an earlier success stopped counting
+    while the new review ran. The comment job's check appears only once Codex
+    has finished, so a newer model stage than the newest named check means a
+    review is under way and nothing is trusted yet (Codex review round 2,
+    2026-12-03). The first two cases are the controls: a finished review is
+    still trusted."""
+    found = codex_bypass(tmp_path, check_runs)
+    assert (found["bypass"], found["state"]) == (bypass, state)
+
+
 def test_the_model_job_reads_only_and_hands_over_only_data():
     model = jobs()[MODEL_JOB]
     assert model["permissions"] == {"contents": "read", "pull-requests": "read"}
@@ -772,6 +867,45 @@ def test_the_comment_job_fails_closed_on_a_missing_or_malformed_verdict(
     assert not (tmp_path / "codex.verdict.full").exists()
 
 
+@pytest.mark.parametrize(
+    "model, cli, shown",
+    [
+        (
+            "gpt-5.6-sol",
+            "codex-cli 0.158.0",
+            "Model: `gpt-5.6-sol` · CLI: `codex-cli 0.158.0`",
+        ),
+        ("", "", "Model: `unknown` · CLI: `unknown`"),
+        ("gpt-5.6-sol", "", "Model: `gpt-5.6-sol` · CLI: `unknown`"),
+    ],
+    ids=["handed-over", "neither-arrived", "cli-did-not-arrive"],
+)
+def test_provenance_that_did_not_arrive_reads_unknown(tmp_path, model, cli, shown):
+    """The review step always writes a model and a CLI version, so the one job's
+    comment never showed an empty one. An output the runner withholds arrives
+    empty; the comment then reads `unknown`, the Post step's own fallback for a
+    file that is not there, not an empty pair of backticks (Codex review round
+    2, 2026-12-03). The first case is the control."""
+    _, handed = hand_over(tmp_path)
+    handed["model"] = base64.b64encode(model.encode()).decode()
+    handed["cli_version"] = base64.b64encode(cli.encode()).decode()
+    comment_dir = tmp_path / "comment-job"
+    comment_dir.mkdir()
+    proc = run_step(
+        step_named(jobs()[COMMENT_JOB], TAKE), comment_dir, take_values(handed=handed)
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    post = step_named(jobs()[COMMENT_JOB], "Post review comment")["run"]
+    (line,) = [line for line in post.splitlines() if "<sub>Model:" in line]
+    printed = subprocess.run(
+        ["bash", "-c", line.strip().replace("/tmp/", f"{comment_dir}/")],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    ).stdout
+    assert shown in printed
+
+
 # Linux starts no process with an environment string longer than
 # MAX_ARG_STRLEN, 32 pages of 4 KiB, name and `=` included: the step dies before
 # its first line ("Argument list too long"). The comment job takes each value
@@ -988,16 +1122,21 @@ def lines_of(path):
     return path.read_text().splitlines() if path.exists() else []
 
 
-def test_the_verdict_script_fetch_rides_out_a_short_api_outage(tmp_path):
+# The 2026-08-17 GitHub API outage: 503s for about two minutes.
+OUTAGE_SECONDS = 120
+
+
+def test_the_verdict_script_fetch_rides_out_a_two_minute_api_outage(tmp_path):
     """The Post step keeps a clean verdict green through a comments-API outage
-    (the 2026-08-17 503s, a ~2 minute window): it retries, then classifies the
+    (the 2026-08-17 503s, about two minutes): it retries, then classifies the
     verdict with a script already on disk. In the one job that script came
-    before Codex ran; here it is fetched after, so the fetch retries on the
-    Post step's cadence instead of turning a blip red on its own (Codex review
-    round 1, 2026-12-03)."""
-    proc, workdir, calls, naps = fetch_script(tmp_path, failures=2)
+    before Codex ran; here it is fetched after, so the fetch keeps trying for
+    longer than that outage lasted rather than turning it red (Codex review
+    rounds 1 and 2, 2026-12-03)."""
+    proc, workdir, calls, naps = fetch_script(tmp_path, failures=5)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert len(calls) == 3 and naps == ["5", "10"]
+    assert len(calls) == 6 and naps == ["10", "20", "30", "40", "50"]
+    assert sum(int(n) for n in naps) > OUTAGE_SECONDS
     (line,) = (workdir / "github_env").read_text().splitlines()
     name, _, where = line.partition("=")
     assert name == "CODEX_SCRIPTS"
@@ -1005,8 +1144,8 @@ def test_the_verdict_script_fetch_rides_out_a_short_api_outage(tmp_path):
 
 
 def test_the_verdict_script_fetch_fails_closed_when_the_outage_lasts(tmp_path):
-    proc, workdir, calls, naps = fetch_script(tmp_path, failures=3)
+    proc, workdir, calls, naps = fetch_script(tmp_path, failures=6)
     assert proc.returncode != 0
-    assert len(calls) == 3 and naps == ["5", "10"]
+    assert len(calls) == 6 and naps == ["10", "20", "30", "40", "50"]
     assert (workdir / "github_env").read_text() == ""
-    assert "after 3 attempts" in proc.stdout
+    assert "after 6 attempts" in proc.stdout

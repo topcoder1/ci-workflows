@@ -878,6 +878,52 @@ VERDICT: CLEAN" 1
       fail "codex/small verdict: rc=$rc — expected the full verdict (trailer included) and no notice"
       sed 's/^/    /' "$T/stdout" | tail -5
     fi
+
+    # =======================================================================
+    # 4c. THE MODEL'S TEXT REACHES THE LOG WITH THE RUNNER'S COMMAND
+    #     PREFIXES BROKEN. This step runs in codex-review.yml's comment job,
+    #     which holds `pull-requests: write` and runs no model, so every
+    #     verdict line it logs is the model's. The runner reads `::name::` as
+    #     a command at a line start (after leading whitespace; a carriage
+    #     return starts a line) and the legacy `##[name]` anywhere in a line,
+    #     so a verdict could add masks, annotations or step outputs there.
+    #     Each path that logs the verdict, and the classifier's finding
+    #     lines, breaks both, as the Claude lanes do (Codex review round 2,
+    #     2026-12-03). Each case first checks the canary reached the log.
+    # =======================================================================
+    hostile_findings=$'regression: src/a.py:1 - the new path is untested ##[add-mask]canary-mask\nharmless line\r::error::injected by a hostile verdict\nVERDICT: REGRESSION'
+    no_commands() {  # $1 = scenario label
+      local seen
+      seen=$(tr '\r' '\n' < "$T/stdout" | sed 's/^[[:space:]]*//')
+      if grep -qF '##[' "$T/stdout" || grep -q '^::error::injected' <<< "$seen"; then
+        fail "codex/$1: a line the model wrote reached the log as a runner command"
+        sed 's/^/    /' "$T/stdout" | tail -8
+      else
+        pass "codex/$1: the model's text reached the log with the runner's command prefixes broken"
+      fi
+    }
+    codex_case "hostile-allclear" $'No regressions found ##[add-mask]canary-mask\nVERDICT: CLEAN' 0
+    if [ "$rc" -eq 0 ] && grep -q 'not posting it' "$T/stdout" && grep -q 'canary-mask' "$T/stdout"; then
+      no_commands "hostile all-clear (logged, not posted)"
+    else
+      fail "codex/hostile all-clear: harness validity — the verdict did not take the all-clear path that logs it (rc=$rc)"
+      sed 's/^/    /' "$T/stdout" | tail -5
+    fi
+    codex_case "hostile-findings-down" "$hostile_findings" 1
+    if [ "$rc" -ne 0 ] && grep -q 'injected by a hostile verdict' "$T/stdout" && grep -q 'state=regression' "$T/stdout"; then
+      no_commands "hostile findings + comment API down (verdict and classifier logged)"
+    else
+      fail "codex/hostile findings + comment API down: harness validity — the lost-comment branch did not log and classify the verdict (rc=$rc)"
+      sed 's/^/    /' "$T/stdout" | tail -5
+    fi
+    codex_case "hostile-elided" "$pad
+$hostile_findings" 0
+    if [ "$rc" -ne 0 ] && grep -q 'injected by a hostile verdict' "$T/stdout" && grep -q 'state=regression' "$T/stdout"; then
+      no_commands "hostile findings past the cap (remainder and classifier logged)"
+    else
+      fail "codex/hostile findings past the cap: harness validity — the remainder was not logged and classified (rc=$rc)"
+      sed 's/^/    /' "$T/stdout" | tail -5
+    fi
   fi
 fi
 

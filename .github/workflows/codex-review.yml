@@ -74,8 +74,12 @@ jobs:
   # so the quiet gate (review_check_names) waits for it meanwhile, and is not
   # `Codex Review` itself, so Option B never trusts it. The gate also reads
   # the ` / model / ` in it: a finished `<caller job> / model / Codex Review`
-  # counts as running until a newer `<caller job> / Codex Review` exists,
-  # which covers the second between this job's end and that job's start.
+  # counts as running until a newer `<caller job> / Codex Review` that did
+  # not skip exists, which covers the second between this job's end and that
+  # job's start; and Option B holds while a `model / ` stage newer than the
+  # check it trusts runs. So ` / model / ` in a review check's name means
+  # this first stage: a review job nested under a job named `model` would
+  # wait for a second stage until the gate's cap, which fails closed.
   # Pinned by selftest/test_unsandboxed_model_credentials.py and
   # selftest/test_automerge_review_wait.sh.
   codex-review:
@@ -1307,8 +1311,15 @@ jobs:
             fi
           done
           printf '%s' "$verdict" | base64 -d > /tmp/codex.verdict.full
-          printf '%s' "$MODEL" | base64 -d > /tmp/codex.model
-          printf '%s' "$CLI_VERSION" | base64 -d > /tmp/codex.cliversion
+          # The review step always writes both, so an empty value is one the
+          # runner withheld: leave its file out and the comment reads
+          # `unknown`, as it does for any file that is not there.
+          if [ -n "$MODEL" ]; then
+            printf '%s' "$MODEL" | base64 -d > /tmp/codex.model
+          fi
+          if [ -n "$CLI_VERSION" ]; then
+            printf '%s' "$CLI_VERSION" | base64 -d > /tmp/codex.cliversion
+          fi
 
       - name: Setup Node
         if: needs.codex-review.outputs.should_run == 'true'
@@ -1319,11 +1330,11 @@ jobs:
       # codex-verdict.mjs, which the two steps below run, fetched afresh from
       # this repository as the model job fetched its copy: nothing that ran
       # beside Codex is code here. The one job fetched it before Codex ran, so
-      # an API outage after the review (the 2026-08-17 503s, a ~2 minute
-      # window) left a clean verdict green: Post retries, then classifies the
-      # verdict with this script. Fetched after the review, it retries on
-      # Post's cadence, so a blip does not red the check on its own. A longer
-      # outage fails closed; re-running the failed jobs reuses the review.
+      # an API outage after the review (the 2026-08-17 503s, about two
+      # minutes) left a clean verdict green: Post retries, then classifies
+      # the verdict with this script. Fetched after the review, it keeps
+      # trying for two and a half minutes, longer than that outage lasted. A
+      # longer one fails closed; re-running the failed jobs reuses the review.
       - name: Fetch the verdict script
         if: needs.codex-review.outputs.should_run == 'true'
         env:
@@ -1331,15 +1342,15 @@ jobs:
         run: |
           set -euo pipefail
           dir="$(mktemp -d "${RUNNER_TEMP:?}/codex-review.XXXXXX")"
-          for i in 1 2 3; do
+          for i in 1 2 3 4 5 6; do
             if content=$(gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/codex-verdict.mjs" --jq '.content'); then
               break
             fi
-            if [ "$i" -eq 3 ]; then
-              echo "::error::could not fetch codex-verdict.mjs from topcoder1/ci-workflows after 3 attempts — refusing to classify the verdict. Re-run the failed jobs: the review is kept."
+            if [ "$i" -eq 6 ]; then
+              echo "::error::could not fetch codex-verdict.mjs from topcoder1/ci-workflows after 6 attempts over two and a half minutes — refusing to classify the verdict. Re-run the failed jobs: the review is kept."
               exit 1
             fi
-            sleep "$((i * 5))"
+            sleep "$((i * 10))"
           done
           printf '%s' "$content" | base64 -d > "$dir/codex-verdict.mjs"
           if [ ! -s "$dir/codex-verdict.mjs" ]; then
@@ -1369,6 +1380,13 @@ jobs:
           # classifier that dies here posts: silence needs evidence. Exit 0
           # keeps the Evaluate step running. Pinned by
           # selftest/test_comment_nonfatal_reporting.sh (sec. 4).
+          #
+          # Every line this step logs from the verdict is the model's, in a
+          # job that holds the write token. So each goes out with the
+          # runner's command prefixes broken, as the Claude lanes do: a
+          # carriage return becomes a line break, so every line gets the
+          # `| ` that keeps `::` off its start, and the legacy `##[`, which
+          # the runner reads anywhere in a line, becomes `#?[` (sec. 4c).
           : > /tmp/comment.quiet
           if VERDICT_FILE=/tmp/codex.verdict.full FAIL_ON_REGRESSION=false \
                STRICT_FINDINGS=true \
@@ -1376,7 +1394,7 @@ jobs:
                node "${CODEX_SCRIPTS:?}/codex-verdict.mjs" > /dev/null \
              && grep -qx 'quiet=true' /tmp/comment.quiet; then
             echo "Codex verdict is an all-clear; not posting it to PR #${PR} (WS2 step 3). The verdict follows."
-            sed 's/^/    | /' /tmp/codex.verdict.full
+            tr '\r' '\n' < /tmp/codex.verdict.full | sed -e 's/##\[/#?[/g' -e 's/^/    | /'
             {
               echo "### Codex review (all-clear; not posted to the PR)"
               echo
@@ -1493,7 +1511,7 @@ jobs:
             # already holds the gate needs the gate's own regexes at
             # runtime, and over-hold is the safe direction (sec. 4b, T7).
             echo "::warning::the Codex verdict on PR #${PR} outgrew the ${cap}-byte comment cap; the elided remainder follows"
-            sed 's/^/    | /' /tmp/codex.verdict.elided
+            tr '\r' '\n' < /tmp/codex.verdict.elided | sed -e 's/##\[/#?[/g' -e 's/^/    | /'
             : > /tmp/comment.classify
             VERDICT_FILE=/tmp/codex.verdict.elided FAIL_ON_REGRESSION=false \
               STRICT_FINDINGS=true \
@@ -1512,7 +1530,7 @@ jobs:
             esac
           fi
           echo "::warning::could not post the Codex review comment on PR #${PR} after 3 attempts; the verdict follows"
-          sed 's/^/    | /' /tmp/codex.verdict.full
+          tr '\r' '\n' < /tmp/codex.verdict.full | sed -e 's/##\[/#?[/g' -e 's/^/    | /'
           # Report-only classification run: FAIL_ON_REGRESSION stays false
           # and GITHUB_OUTPUT / GITHUB_STEP_SUMMARY are redirected, so this
           # cannot disturb the real Evaluate step below — its ordering and

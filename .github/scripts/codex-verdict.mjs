@@ -343,7 +343,11 @@ if (process.env.GITHUB_STEP_SUMMARY) {
 }
 
 console.log(`Verdict: state=${state}; enforcing=${enforce}; ${summary}`);
-for (const f of findings) console.log(`  - regression: ${f}`);
+// A finding is the model's text, printed in codex-review.yml's comment job,
+// which holds the write token. The runner reads the legacy `##[name]` command
+// anywhere in a line, so it is broken here; `text` has no line breaks left,
+// so no `::` command can start a line.
+for (const f of findings) console.log(`  - regression: ${f.replace(/##\[/g, '#?[')}`);
 for (const s of strictHits) console.log(`  - strict signal: ${s}`);
 
 if (enforce && state !== 'clean') {

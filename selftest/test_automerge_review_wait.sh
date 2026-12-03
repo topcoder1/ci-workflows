@@ -67,6 +67,11 @@
 #   R26 a first stage that skipped (a draft) needs no second stage.
 #   R27 another app's same-named check does not stand in for the second
 #       stage.
+#   R28 a skipped second stage from another run does not stand in for this
+#       run's either: only one that ran counts.
+#   R29 a run cancelled between the stages (the model stage succeeded, the
+#       second stage skipped) waits until the cap, as the one job's
+#       cancelled check did, rather than reading as done with nothing posted.
 #   S1  structural: the read paginates and asks for every attempt (filter=all).
 #   S2  structural: HEAD_SHA and REVIEW_CHECK_NAMES are bound in THIS step's env.
 #
@@ -686,6 +691,37 @@ if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=fin
   echo "✓ R27 another app's same-named check does not stand in for the comment stage"
 else
   echo "✗ R27 another app's same-named check stood in for the comment stage"
+  report
+  failed=1
+fi
+
+# R28. A skipped check with the comment stage's name, from another run (a
+# newer id than this run's model stage), does not stand in for this run's
+# comment stage: it posted nothing and evaluated nothing.
+new_case
+runs 1 "11|review / model / Codex Review|$DONE" "12|review / Codex Review|$PAST|||skipped" \
+  "14|review / Codex Review|$((DONE + 30))|$((DONE + 1))"
+echo "$((DONE + 30))" > "$CASE/finding_at"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=findings$' "$CASE/output" \
+   && [ "$(polls)" -eq 7 ]; then
+  echo "✓ R28 a skipped comment-stage check from another run does not stand in for this run's"
+else
+  echo "✗ R28 a skipped comment-stage check stood in for this run's comment stage"
+  report
+  failed=1
+fi
+
+# R29. A run cancelled between the stages: the model stage succeeded and the
+# comment stage skipped, so nothing was posted or evaluated. The one job's
+# check read `cancelled` there, which waits for a re-run up to the cap.
+new_case
+runs 1 "11|review / model / Codex Review|$PAST" "12|review / Codex Review|$PAST|||skipped"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=quiet-cap$' "$CASE/output"; then
+  echo "✓ R29 a run cancelled between the stages waits until the cap"
+else
+  echo "✗ R29 a run cancelled between the stages read as done with nothing posted"
   report
   failed=1
 fi
