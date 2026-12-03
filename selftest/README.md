@@ -764,6 +764,40 @@ arbitrary helper scripts; that's a different kind of repo.
   `needs`) and seven script mutants (a failed read or a missing PR number
   read as draft, the exit status ignored, no shape check, no retry, no PR
   number check, no confirmation read) must each fail.
+- `test_coverage_floor_main_alert.py` — `coverage-floor.yml`'s opt-in
+  alert (`alert_on_main_below_floor`) for a `main` below its coverage
+  floor. Background: on 2026-12-02 topcoder1/dotclaude's `main` measured
+  85.3%, then 85.4%, against an 86.0% floor for about six hours. Push runs
+  on `main` only logged the comparison, so nobody was told while four PRs
+  merged red. Pins:
+  - permissions:
+    - no workflow-level block;
+    - the `measure` job, which runs PR code, at exactly the fleet caller's
+      grant (`contents: write`, `pull-requests: write`);
+    - the `alert` job with no block, so it inherits the caller's grant.
+      Asking for `issues: write`, which no caller grants, would fail every
+      caller's run at startup;
+    - five layout mutants must each be caught.
+  - wiring:
+    - when the `alert` job runs, EVALUATED against a hardcoded truth table
+      over opt-in, event, ref, mode, the `measure` result and cancellation;
+    - the inputs, off by default;
+    - the outputs the job reads;
+    - the `main` step's verdict at the boundaries; it never fails the run.
+  - the alert step's shipped bash, under `/bin/bash -eo pipefail` against a
+    stub `gh` with an issue store:
+    - the open, refresh, close and reopen cycle;
+    - only an open issue with the label and the exact title counts: closed,
+      retitled, other-label and pull-request near misses are ignored;
+    - every page of the REST listing is read;
+    - duplicates: the oldest is refreshed, and recovery closes them all;
+    - a failed listing files nothing and parses nothing;
+    - a failed create is not retried;
+    - bad values and mentions fail before any call;
+    - mentions default to the pusher and skip bots.
+  - negative controls: six script mutants must each be caught. They are a
+    prefix title match, pull requests counted, closed issues listed, one
+    page only, the label created without `--force`, and `create || create`.
 - `test_workflow_guards.py` — pytest wrapper that runs the `.sh`
   selftests above, so `tests-runner.yml`'s self-test path enforces them
   in CI.
