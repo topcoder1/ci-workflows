@@ -731,6 +731,55 @@ arbitrary helper scripts; that's a different kind of repo.
   per-PR group stays unsplit only because no job there gates on draft),
   `pr-review.yml` reverted to one group, and a job-level group, unsplit or
   the callers' own.
+- `test_coverage_floor_main_alert.py` — `coverage-floor.yml`'s opt-in
+  alert (`alert_on_main_below_floor`) for a `main` below its coverage
+  floor. Background: on 2026-12-02 topcoder1/dotclaude's `main` measured
+  85.3%, then 85.4%, against an 86.0% floor for about six hours. Push runs
+  on `main` only logged the comparison, so nobody was told while four PRs
+  merged red. Pins:
+  - permissions:
+    - no workflow-level block;
+    - the `measure` job, which runs PR code, at exactly the fleet caller's
+      grant (`contents: write`, `pull-requests: write`);
+    - the `alert` job with no block, so it inherits the caller's grant.
+      Asking for `issues: write`, which no caller grants, would fail every
+      caller's run at startup;
+    - six layout mutants must each be caught.
+  - wiring:
+    - when the `alert` job runs, EVALUATED against a hardcoded truth table
+      over opt-in, event, ref, mode, the `measure` result and cancellation;
+    - the inputs, off by default;
+    - the outputs the job reads, and the commits it reports: coverage from
+      the one the checkout took, or the pushed one when it comes from a
+      caller's artifact; the floor always from the checkout;
+    - the `main` step's verdict at the boundaries; it never fails the run.
+  - the alert step's shipped bash, under `/bin/bash -eo pipefail` against a
+    stub `gh` with an issue store:
+    - the open, refresh, close and reopen cycle;
+    - only an open issue with the label and the exact title counts: closed,
+      retitled, other-label and pull-request near misses are ignored;
+    - every page of the REST listing is read, whether gh merges the pages
+      into one array (2.92.0 does) or prints one array per page, and a
+      listing that is not JSON arrays files nothing;
+    - duplicates: the oldest is refreshed, and recovery closes them all;
+    - a failed listing files nothing and parses nothing;
+    - a failed create is not retried;
+    - bad values, mentions and floor paths fail before any call: coverage
+      or a floor over 100% (100% itself is read), and a path whose title
+      would pass GitHub's 256 characters, or that holds a backtick, a `|`
+      or a control character (a title of exactly 256 is used);
+    - coverage and floor from different commits change nothing;
+    - mentions default to the pusher (also for a blank `alert_mention`),
+      skip a pusher that is an app, accept an Enterprise Managed User's
+      underscore, and refuse team names, a named app and a bare `@`. They
+      are split in the shell, so a failing `tr` cannot drop them;
+    - every login `alert_mention` names is looked up and must be a GitHub
+      user: a typo or an organization fails before any issue is read; the
+      pusher is not looked up.
+  - negative controls: seven script mutants must each be caught. They are a
+    prefix title match, pull requests counted, closed issues listed, one
+    page only, a parser that reads only the first page's array, the label
+    created without `--force`, and `create || create`.
 - `test_claude_review_live_draft_gate.py` — `claude-review.yml` skips the
   review only while the PR is still a draft. GitHub judges a required check
   by the newest-created run of the caller on the head commit, and a

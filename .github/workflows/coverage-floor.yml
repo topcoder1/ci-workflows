@@ -13,6 +13,7 @@ name: Coverage Floor
 #           permissions:
 #             contents: write       # for post-merge seed PR
 #             pull-requests: write  # for sticky coverage comment + seed PR
+#             issues: write         # only with alert_on_main_below_floor
 #    See callers/coverage-floor.yml for a copy-paste-ready caller.
 #
 # What it does:
@@ -32,7 +33,12 @@ name: Coverage Floor
 #       • On pull_request: compare measured vs `current`. Below → FAIL.
 #         The PR comment is created only on a failure; a later passing
 #         run updates it (see "Post sticky PR comment").
-#       • On push:main: no-op (the measured value is logged, not enforced).
+#       • On push:main: never fails on the floor. The comparison is logged,
+#         as a ::warning:: when main is below it. With
+#         alert_on_main_below_floor, the `alert` job keeps an issue open
+#         while main is below the floor and closes it once main is back.
+#         Before this (2026-12-02), topcoder1/dotclaude's main sat below its
+#         floor for six hours, four PRs merged red, and nobody was told.
 #
 # Why split the seed into a separate post-merge PR (not a self-commit on
 # the install PR):
@@ -201,6 +207,16 @@ on:
         required: false
         type: string
         default: ""
+      alert_on_main_below_floor:
+        description: "Opt-in. When true, a push run on main that measures coverage below the floor opens an issue (label coverage-floor-alert) that @mentions alert_mention. Later runs that are still below rewrite its text instead of commenting, and the first run at or above the floor closes it with a comment. The calling job must grant `issues: write` in its own permissions block (a calling job without one inherits the workflow-level block, so add it there instead). Without it the alert job fails: on a private repository at its first run, where listing issues needs the grant too, and on a public one only when it first opens an issue. If push runs on main can overlap, put them in a workflow-level concurrency group that does not cancel push runs: runs then never overlap, and a run waiting in the group gives way to a newer one, so the run that reports last is the newest one queued. Default false: a push run on main only logs the comparison."
+        required: false
+        type: boolean
+        default: false
+      alert_mention:
+        description: "GitHub logins the alert issue @mentions, separated by spaces or commas (e.g. 'octocat'): people who can read this repository. A new issue notifies only people who watch the repository or are mentioned in it. Each login is looked up on every run and must be a person's account, not an organization's or an app's: otherwise the alert job fails. Empty (default): the user who pushed the commit. Used only with alert_on_main_below_floor."
+        required: false
+        type: string
+        default: ""
     secrets:
       GIT_DEPS_PAT:
         description: "Preferred, least-privilege git-deps credential: a fine-grained READ-ONLY PAT scoped to just the dependency repos (e.g. whois-api-llc/wxa-secrets, topcoder1/webcrawl). When forwarded, it is used for the insteadOf rewrite INSTEAD of AUTOMERGE_PAT, so theft during the residual dependency-resolution window yields read access to those few repos — not the fleet-wide automerge credential. Same materialization rules as AUTOMERGE_PAT (push:main whenever forwarded; pull_request only with use_pat_for_git_deps: true). NOT used by the seed-PR flow — that needs AUTOMERGE_PAT's write scope."
@@ -209,14 +225,36 @@ on:
         description: "PAT used to push the seed branch and open the seed PR so that pull_request workflows actually fire (GITHUB_TOKEN doesn't trigger them — recursion prevention). Already deployed fleet-wide for `claude-author-automerge.yml`. Caller must explicitly forward this secret (see callers/coverage-floor.yml in topcoder1/dotclaude for the syntax). Required for the post-merge seed flow to land without manual unblock — keep forwarding it for that flow regardless of git-dep needs. Also the fallback git credential for git-URL dependency clones during install (GIT_DEPS_PAT wins when forwarded): on push:main whenever forwarded, on pull_request only when the caller sets `use_pat_for_git_deps: true` (PR runs execute PR-controlled code, so materializing the credential there is an explicit opt-in)."
         required: false # absence falls back to GITHUB_TOKEN + warning
 
-permissions:
-  contents: write # post-merge seed branch + push
-  pull-requests: write # sticky PR comment + open seed PR
-
 jobs:
   measure:
     name: Measure coverage and enforce floor
     runs-on: ubuntu-latest
+    # Job-level, not workflow-level (2026-12-02): a workflow-level block would
+    # set the token of every job without a block of its own, and the alert
+    # job below has none, so that it receives issues: write from a caller
+    # that opts in. This job runs PR-controlled code, so it keeps its own
+    # block: exactly the grant every caller gives.
+    # Pinned by selftest/test_coverage_floor_main_alert.py.
+    permissions:
+      contents: write # post-merge seed branch + push
+      pull-requests: write # sticky PR comment + open seed PR
+    # Read by the alert job. main_below_floor is set only by a push run on
+    # main in enforce mode. commit is the commit the coverage was measured
+    # on, floor_commit the one the floor was read from. The checkout takes
+    # the tip of the branch, which a push landing before it moves past the
+    # pushed commit; coverage measured here comes from that checkout, so the
+    # two match. Coverage from a caller's artifact is credited to the pushed
+    # commit (github.sha): when main moved on before this job checked out,
+    # the two differ and the alert compares nothing. When they match, main
+    # did not move between the push and the checkout, so the caller's job,
+    # which ran in between, measured that commit.
+    outputs:
+      mode: ${{ steps.floor.outputs.mode }}
+      main_below_floor: ${{ steps.main_floor.outputs.below_floor }}
+      measured: ${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}
+      floor: ${{ steps.floor.outputs.current }}
+      commit: ${{ steps.measure_cached.outputs.measured && github.sha || steps.checkout.outputs.commit }}
+      floor_commit: ${{ steps.checkout.outputs.commit }}
     # A service starts only when its services_* input asks: GitHub skips a
     # service whose image is an empty string, so a caller that never uses a
     # service pulls nothing at all. Pinned by
@@ -258,6 +296,9 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v7
+        # Its `commit` output is the commit this job measures (job output
+        # `commit`).
+        id: checkout
         with:
           fetch-depth: 0
           # PR branch ref so seed-mode push targets the right branch.
@@ -844,13 +885,24 @@ jobs:
             exit 1
           fi
 
-      - name: Enforce mode on main — no-op (baseline tracking only)
+      - name: Enforce mode on main — compare measured vs floor (never fails)
+        # Push runs on main do not fail on the floor (PR runs enforce it). The
+        # verdict goes to the alert job, and a run below the floor leaves a
+        # ::warning:: on itself.
+        id: main_floor
         if: steps.floor.outputs.mode == 'enforce' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           MEASURED: ${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}
           FLOOR: ${{ steps.floor.outputs.current }}
         run: |
-          echo "post-merge baseline: measured $MEASURED% vs floor $FLOOR% (no enforcement on main; PR gates handle regressions)"
+          set -euo pipefail
+          if awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {exit !(m >= f)}'; then
+            echo "below_floor=false" >> "$GITHUB_OUTPUT"
+            echo "post-merge baseline: measured $MEASURED% vs floor $FLOOR% (no enforcement on main; PR gates handle regressions)"
+          else
+            echo "below_floor=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::main measured $MEASURED%, below its floor of $FLOOR%. Push runs on main do not fail on the floor; with alert_on_main_below_floor set, the alert job opens an issue about it."
+          fi
 
       - name: Fail when the tests failed
         # The verdict on the exit status the measure step recorded (see the
@@ -912,3 +964,221 @@ jobs:
             | test run exit status | `${{ steps.measure_fresh.outputs.test_exit || 'not recorded' }}` |
 
             ${{ steps.floor.outputs.mode == 'seed' && '_Seed-not-yet: floor==0 means coverage is not enforced yet. After this PR merges, the push:main run opens a follow-up PR `chore(coverage): seed floor at X.X%` to commit the real value. From then on, future PRs run in enforce mode._' || '' }}
+
+  alert:
+    # Opt-in (alert_on_main_below_floor). 2026-12-02: topcoder1/dotclaude's
+    # main measured 85.3%, then 85.4%, against an 86.0% floor for about six
+    # hours. The push runs passed, every PR's coverage-floor check went red,
+    # and four PRs merged red before anyone noticed. This job keeps one issue
+    # per floor file: opened (with @mentions) on the first push run on main
+    # below the floor, its text rewritten by later runs still below (an edit,
+    # not a comment, so only a login the edit mentions for the first time is
+    # notified), closed with a comment by the first run at or above it. It
+    # reads no repository code. Pinned by
+    # selftest/test_coverage_floor_main_alert.py.
+    #
+    # Re-running only this job, after it failed, reuses the old run's
+    # measurement: if main has moved on since, it can reopen or close the
+    # issue against a main that no longer exists. "Re-run all jobs" measures
+    # again: coverage measured here comes from main's current tip, and
+    # coverage from a caller's artifact comes from the pushed commit, which
+    # the alert then leaves alone if main has moved on.
+    #
+    # No `permissions:` block, on purpose: the job receives the caller's
+    # grant. A called workflow cannot hold more than its caller grants, and
+    # on 2026-12-02 no caller granted issues: write, so asking for it here
+    # could fail every caller's run at startup; an opted-in caller grants it.
+    name: Alert when main is below the floor
+    needs: measure
+    if: inputs.alert_on_main_below_floor && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.measure.outputs.mode == 'enforce'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open, refresh or close the below-floor issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BELOW_FLOOR: ${{ needs.measure.outputs.main_below_floor }}
+          MEASURED: ${{ needs.measure.outputs.measured }}
+          FLOOR: ${{ needs.measure.outputs.floor }}
+          COMMIT: ${{ needs.measure.outputs.commit }}
+          FLOOR_COMMIT: ${{ needs.measure.outputs.floor_commit }}
+          INPUT_WORKDIR: ${{ inputs.working_directory || '.' }}
+          INPUT_FLOOR_FILE: ${{ inputs.floor_file || '.coverage-floor' }}
+          ALERT_MENTION: ${{ inputs.alert_mention }}
+        run: |
+          set -euo pipefail
+          # Check everything handed to this step before reading or writing any
+          # issue, so a bad value turns the first main run after opting in
+          # red, not the run that finally finds main below the floor.
+          case "$BELOW_FLOOR" in
+            true | false) ;;
+            *)
+              echo "::error::the measure job reported main_below_floor='$BELOW_FLOOR', not true or false, so this run cannot tell whether main is below its floor."
+              exit 1
+              ;;
+          esac
+          NUMBER_RE='^[0-9]+(\.[0-9]+)?$'
+          if ! [[ "$MEASURED" =~ $NUMBER_RE && "$FLOOR" =~ $NUMBER_RE ]]; then
+            echo "::error::the measure job reported measured='$MEASURED' and floor='$FLOOR'; both must be numbers."
+            exit 1
+          fi
+          # A coverage report over 100% is broken; read as "above the floor",
+          # it would close a real alert.
+          if ! awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {exit !(m <= 100 && f <= 100)}'; then
+            echo "::error::the measure job reported measured=$MEASURED% and floor=$FLOOR%; a coverage percentage cannot pass 100."
+            exit 1
+          fi
+          SHA_RE='^[0-9a-f]{40}$'
+          if ! [[ "$COMMIT" =~ $SHA_RE ]]; then
+            echo "::error::the measure job reported commit='$COMMIT', not a full commit SHA, so this run cannot say which commit it measured."
+            exit 1
+          fi
+          if ! [[ "$FLOOR_COMMIT" =~ $SHA_RE ]]; then
+            echo "::error::the measure job reported floor_commit='$FLOOR_COMMIT', not a full commit SHA, so this run cannot say which commit its floor came from."
+            exit 1
+          fi
+
+          FLOOR_PATH="$INPUT_FLOOR_FILE"
+          if [[ "$INPUT_WORKDIR" != "." ]]; then
+            FLOOR_PATH="${INPUT_WORKDIR%/}/$INPUT_FLOOR_FILE"
+          fi
+          # The issue shows the path in its title, in a table cell and in a
+          # code span, which a backtick, a '|' or a control character breaks.
+          BAD_PATH_RE='[`|[:cntrl:]]'
+          if [[ "$FLOOR_PATH" =~ $BAD_PATH_RE ]]; then
+            echo "::error::the floor file's path holds a backtick, a '|' or a control character, which would break the alert issue's text: rename it (working_directory, floor_file)."
+            exit 1
+          fi
+          LABEL="coverage-floor-alert"
+          # The title is the alert's identity. A caller that changes
+          # working_directory or floor_file while an alert is open leaves that
+          # issue open: close it by hand.
+          TITLE="Coverage on main is below the floor in $FLOOR_PATH"
+          if ((${#TITLE} > 256)); then
+            echo "::error::the alert issue's title would be ${#TITLE} characters long, and GitHub refuses a title over 256: shorten the floor file's path (working_directory, floor_file)."
+            exit 1
+          fi
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          COMMIT_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT"
+
+          # A new issue notifies only people who watch the repository or are
+          # mentioned in it (on 2026-12-02 the owner watched none of the
+          # callers), so the issue @mentions alert_mention, else the pusher.
+          # Mentioning an app notifies nobody: a pusher that is an app
+          # ([bot]) is skipped, and one alert_mention names is refused.
+          # Logins only: whether an issue a workflow opens notifies a team is
+          # unverified. An underscore appears in Enterprise Managed Users'
+          # logins.
+          LOGIN_RE='^[A-Za-z0-9][A-Za-z0-9_-]*$'
+          NAMES="$ALERT_MENTION"
+          CHECK_USERS=true
+          if [[ -z "${NAMES//[[:space:],]/}" ]]; then
+            NAMES="$GITHUB_ACTOR"
+            CHECK_USERS=false
+          fi
+          MENTIONS=""
+          # One name per line, split in the shell: a command's failure inside
+          # a process substitution goes unnoticed under `set -e`.
+          NL=$'\n'
+          while IFS= read -r name; do
+            login="${name#@}"
+            if [[ -z "$name" ]]; then
+              continue
+            elif [[ "$CHECK_USERS" == false && "$login" == *"[bot]" ]]; then
+              continue
+            elif [[ "$login" =~ $LOGIN_RE ]]; then
+              MENTIONS="$MENTIONS @$login"
+            else
+              echo "::error::'$name' (from alert_mention, else the pusher) is not a person's GitHub login."
+              exit 1
+            fi
+          done <<<"${NAMES//[[:space:],]/$NL}"
+          MENTIONS="${MENTIONS# }"
+          if [[ -z "$MENTIONS" ]]; then
+            echo "::warning::nobody to @mention (alert_mention names nobody and the pusher, $GITHUB_ACTOR, is an app), so an alert issue notifies only people who watch this repository. Set alert_mention in the caller."
+          fi
+          # A misspelt login, or an organization's, would mention nobody, and
+          # the alert would notify nobody when main finally drops. So every
+          # login alert_mention names must be a GitHub user, on every run.
+          # The pusher's login comes from GitHub itself.
+          if [[ "$CHECK_USERS" == true ]]; then
+            for mention in $MENTIONS; do
+              login="${mention#@}"
+              if ! TYPE=$(gh api "users/$login" --jq .type); then
+                echo "::error::looking up '$login' (from alert_mention) failed: GitHub has no such user, or the lookup itself failed."
+                exit 1
+              fi
+              if [[ "$TYPE" != "User" ]]; then
+                echo "::error::alert_mention names '$login', a GitHub '$TYPE' account rather than a user, and mentioning it notifies nobody."
+                exit 1
+              fi
+            done
+          fi
+
+          # Coverage from a caller's artifact is credited to the pushed
+          # commit, while the floor was read where the measure job checked
+          # out main (see its outputs). When main moved on in between, the
+          # two describe different commits, and comparing them could open a
+          # false alert or close a real one, so this run leaves the issue to
+          # a later run.
+          if [[ "$COMMIT" != "$FLOOR_COMMIT" ]]; then
+            echo "::notice::coverage was measured on ${COMMIT:0:7}, but main had moved on to ${FLOOR_COMMIT:0:7} when this run read the floor, so this run compares nothing and leaves the alert issue to a later run."
+            exit 0
+          fi
+
+          # The open alert issues with exactly this title, oldest first. The
+          # REST issues endpoint reads the repository itself; `gh issue list
+          # --label` goes through the search index, which can miss an issue
+          # filed seconds earlier and so file a duplicate. The endpoint also
+          # returns pull requests. On an HTTP error gh prints the error's JSON
+          # body on stdout and exits 1, so that output is never parsed.
+          if ! LISTING=$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=$LABEL&per_page=100"); then
+            echo "::error::could not list the open '$LABEL' issues. The calling job needs 'issues: write' in its permissions block (in the workflow-level block if it has none of its own), and the repository needs issues turned on."
+            exit 1
+          fi
+          # Only JSON arrays count as a listing: jq takes empty input as no
+          # issues at all and succeeds, which would file a duplicate.
+          if ! printf '%s' "$LISTING" | jq -e -s 'length > 0 and all(.[]; type == "array")' > /dev/null; then
+            echo "::error::listing the open '$LABEL' issues returned something other than JSON arrays, so this run cannot tell whether an alert is already open."
+            exit 1
+          fi
+          OPEN=$(printf '%s' "$LISTING" | jq -r --arg title "$TITLE" '.[] | select(.pull_request == null and .title == $title) | .number' | sort -n)
+
+          if [[ "$BELOW_FLOOR" == "false" ]]; then
+            if [[ -z "$OPEN" ]]; then
+              echo "main is at or above its floor ($MEASURED% against $FLOOR%) and no alert issue is open."
+              exit 0
+            fi
+            COMMENT=$(printf 'Coverage on `main` is back at or above the floor: [%s](%s) measured **%s%%** against the floor of %s%% ([run](%s)). Closing.' \
+              "${COMMIT:0:7}" "$COMMIT_URL" "$MEASURED" "$FLOOR" "$RUN_URL")
+            for number in $OPEN; do
+              gh issue close "$number" --comment "$COMMENT"
+              echo "main is back at or above its floor ($MEASURED% against $FLOOR%): closed #$number"
+            done
+            exit 0
+          fi
+
+          BODY=$(printf 'Coverage on `main` is below its floor.\n\n| | |\n|---|---|\n| measured on `main` | **%s%%** |\n| floor (`current` in `%s`) | **%s%%** |\n| commit | [%s](%s) |\n| run | [%s](%s) |\n\nThe coverage-floor check on each pull request compares that pull request with this floor, so pull requests based on this `main` are likely to fail it until coverage is back: add tests to restore it, or lower `current` in `%s` if the drop is intended.\n\n_Opened by the coverage-floor workflow from topcoder1/ci-workflows. Each push run on `main` that is still below the floor rewrites this text instead of commenting; the first run at or above the floor closes this issue._' \
+            "$MEASURED" "$FLOOR_PATH" "$FLOOR" "${COMMIT:0:7}" "$COMMIT_URL" "$GITHUB_RUN_ID" "$RUN_URL" "$FLOOR_PATH")
+          if [[ -n "$MENTIONS" ]]; then
+            BODY=$(printf '%s\n\ncc %s' "$BODY" "$MENTIONS")
+          fi
+
+          if [[ -z "$OPEN" ]]; then
+            gh label create "$LABEL" --force --color B60205 --description "Opened by coverage-floor.yml while main measures below its coverage floor"
+            # One bare create: gh can fail after it has filed the issue, and a
+            # retry would then file a second one.
+            if ! URL=$(gh issue create --title "$TITLE" --body "$BODY" --label "$LABEL"); then
+              echo "::error::could not open the alert issue. The calling job needs 'issues: write' in its permissions block (in the workflow-level block if it has none of its own)."
+              exit 1
+            fi
+            echo "main is below its floor ($MEASURED% against $FLOOR%): opened $URL"
+            exit 0
+          fi
+          read -r FIRST <<< "$OPEN"
+          if [[ "$FIRST" != "$OPEN" ]]; then
+            echo "::warning::several open issues are titled '$TITLE' ($(printf '%s' "$OPEN" | tr '\n' ' ')). Refreshing #$FIRST; the first run at or above the floor closes them all."
+          fi
+          gh issue edit "$FIRST" --body "$BODY"
+          echo "main is still below its floor ($MEASURED% against $FLOOR%): refreshed #$FIRST"
