@@ -72,6 +72,21 @@
 #   R29 a run cancelled between the stages (the model stage succeeded, the
 #       second stage skipped) waits until the cap, as the one job's
 #       cancelled check did, rather than reading as done with nothing posted.
+#   R30 two runs on one commit: another run's finished second stage does
+#       not stand in for this run's, even with a higher id. Stages pair by
+#       run (check suite), not by id order.
+#   R31 "Re-run failed jobs" re-runs only the second stage and copies the
+#       finished first stage with a NEW, higher id and its old times (seen
+#       on this repo, run 45621613009). The re-run second stage answers the
+#       copy, so the gate clears once it finishes rather than at the cap.
+#   R32 "Re-run all jobs": the first attempt's second stage, in the same run
+#       but started before this attempt's first stage finished, does not
+#       stand in for this attempt's. Guards the time rule.
+#   R33 a check run without a check suite answers nothing (fails closed:
+#       the gate waits until the cap).
+#   R34 a run cancelled between its stages is not answered by another run's
+#       comment stage that started after its model stage finished: only its
+#       own run's counts. Guards the run rule (the time rule alone passes it).
 #   S1  structural: the read paginates and asks for every attempt (filter=all).
 #   S2  structural: HEAD_SHA and REVIEW_CHECK_NAMES are bound in THIS step's env.
 #
@@ -137,7 +152,9 @@ fi
 #   OLD    2026-01-01T00:00:00Z -> 1000000   (age 7000s at NOW0: window passed)
 #   YOUNG  2026-01-01T02:00:00Z -> 1006800   (age  200s at NOW0: 1000s left)
 # A check run is fixture {id, name, done_at}; the gh stub reports it completed
-# once NOW >= done_at, so a review "finishes" while the gate sleeps.
+# once NOW >= done_at, so a review "finishes" while the gate sleeps. It is
+# listed once NOW >= appear_at (default 0), started at start_at (default
+# appear_at), in check suite `suite` (default 1: one run) from app app_id.
 # ---------------------------------------------------------------------------
 NOW0=1007000
 DONE=$((NOW0 + 360))
@@ -181,8 +198,11 @@ case "$*" in
       esac
       jq -c --argjson now "$now" '{total_count: length, check_runs: map(select($now >= (.appear_at // 0))
         | {id, name, app: {id: (.app_id // 1)},
+           check_suite: (if .suite == "none" then null else {id: (.suite // 1)} end),
            status: (if $now >= .done_at then "completed" else (.before // "in_progress") end),
-           conclusion: (if $now >= .done_at then (.conclusion // "success") else null end)})}' "$page"
+           conclusion: (if $now >= .done_at then (.conclusion // "success") else null end),
+           started_at: ((.start_at // .appear_at // 0) | todate),
+           completed_at: (if $now >= .done_at then (.done_at | todate) else null end)})}' "$page"
     done
     exit 0 ;;
   *pulls/*/commits*)
@@ -229,13 +249,14 @@ EOF
   echo '[{"parents":[{"sha":"x"}],"commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}}]' > "$CASE/commits.json"
   echo '[]' > "$CASE/checkruns_page1.json"
 }
-runs() {  # $1 = page number, then "id|name|done_at[|appear_at|before|conclusion]" per run
+runs() {  # $1 = page number, then "id|name|done_at[|appear_at|before|conclusion|suite]" per run
   local page=$1; shift
   printf '%s\n' "$@" | jq -R -s 'split("\n") | map(select(length > 0) | split("|")
     | {id: (.[0] | tonumber), name: .[1], done_at: (.[2] | tonumber),
        appear_at: ((.[3] // "0") | if . == "" then 0 else tonumber end),
        before: ((.[4] // "") | if . == "" then "in_progress" else . end),
-       conclusion: ((.[5] // "") | if . == "" then "success" else . end)})' > "$CASE/checkruns_page$page.json"
+       conclusion: ((.[5] // "") | if . == "" then "success" else . end),
+       suite: ((.[6] // "") | if . == "" then 1 else tonumber end)})' > "$CASE/checkruns_page$page.json"
 }
 exec_gate() {  # $1 = REVIEW_CHECK_NAMES, $2 = HEAD_SHA (default abc123)
   set +e
@@ -653,7 +674,7 @@ fi
 # R25. Over-correction guard: a ` / model / ` check that matches no entry
 # never holds the gate, and a two-job lane whose stages both finished clears.
 new_case
-runs 1 "20|ml / model / train|$NEVER" "21|review / model / Codex Review|$PAST" "22|review / Codex Review|$PAST"
+runs 1 "20|ml / model / train|$NEVER" "21|review / model / Codex Review|$PAST" "22|review / Codex Review|$PAST|$PAST"
 exec_gate "$DEFAULT_NAMES"
 if [ "$RC" -eq 0 ] && grep -q '^clear=1$' "$CASE/output" && [ ! -s "$CASE/sleep.log" ]; then
   echo "✓ R25 a finished two-job lane clears, and an unlisted ' / model / ' check holds nothing"
@@ -722,6 +743,106 @@ if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=qui
   echo "✓ R29 a run cancelled between the stages waits until the cap"
 else
   echo "✗ R29 a run cancelled between the stages read as done with nothing posted"
+  report
+  failed=1
+fi
+
+# R30. Two runs on one commit (Codex review round 3): run A finished both
+# stages; run B's model stage has just finished and its comment stage is a
+# second away. A's comment stage (12) has a higher id than B's model stage
+# (11), so pairing by id order read B as answered and armed before B's
+# finding landed. Stages pair by run (check suite).
+new_case
+runs 1 "10|review / model / Codex Review|$((PAST - 60))|||success|1" \
+  "12|review / Codex Review|$PAST|$((PAST - 59))|||1" \
+  "11|review / model / Codex Review|$DONE||||2" \
+  "13|review / Codex Review|$((DONE + 30))|$((DONE + 1))|||2"
+echo "$((DONE + 30))" > "$CASE/finding_at"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=findings$' "$CASE/output" \
+   && [ "$(polls)" -eq 7 ]; then
+  echo "✓ R30 another run's comment stage does not stand in for this run's"
+else
+  echo "✗ R30 another run's comment stage stood in for this run's"
+  report
+  failed=1
+fi
+
+# R31. "Re-run failed jobs" after the comment stage failed (say, an outage
+# while it fetched its script): GitHub re-runs only that job and copies the
+# finished model stage with a NEW id, higher than the re-run's, keeping the
+# copy's old start and finish times (run 45621613009 on this repo, attempt
+# 2, 2026-11-25). The re-run comment stage started after the model stage
+# finished, so it answers the copy: the gate waits for it, then clears.
+# Pairing by id order waited until the cap instead.
+new_case
+jq -n --argjson done "$DONE" --argjson past "$PAST" --argjson now0 "$NOW0" '[
+  {id: 14, name: "review / model / Codex Review", done_at: ($past - 120), start_at: 0},
+  {id: 13, name: "review / Codex Review", done_at: $done, start_at: ($now0 - 10)},
+  {id: 12, name: "review / Codex Review", done_at: ($past - 60), start_at: ($past - 119), conclusion: "failure"},
+  {id: 11, name: "review / model / Codex Review", done_at: ($past - 120), start_at: 0}
+]' > "$CASE/checkruns_page1.json"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=1$' "$CASE/output" && grep -q '^reason=quiet+clean$' "$CASE/output" \
+   && [ "$(polls)" -eq 6 ]; then
+  echo "✓ R31 a re-run comment stage answers the copied model stage: the gate clears once it finishes"
+else
+  echo "✗ R31 the gate did not clear after a re-run of the failed comment stage"
+  report
+  failed=1
+fi
+
+# R32. "Re-run all jobs": the first attempt's comment stage (12) is in the
+# same run, but it started before this attempt's model stage (13) finished,
+# so it does not stand in for this attempt's (14). Guards the time rule: a
+# pairing by run alone reads this as done at the gap.
+new_case
+runs 1 "11|review / model / Codex Review|$((PAST - 120))" \
+  "12|review / Codex Review|$((PAST - 60))|$((PAST - 119))" \
+  "13|review / model / Codex Review|$DONE" \
+  "14|review / Codex Review|$((DONE + 30))|$((DONE + 1))"
+echo "$((DONE + 30))" > "$CASE/finding_at"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=findings$' "$CASE/output" \
+   && [ "$(polls)" -eq 7 ]; then
+  echo "✓ R32 an earlier attempt's comment stage does not stand in for this attempt's"
+else
+  echo "✗ R32 an earlier attempt's comment stage stood in for this attempt's"
+  report
+  failed=1
+fi
+
+# R33. A check run that names no check suite cannot be paired with a run,
+# so it answers nothing: the gate waits until the cap (fails closed).
+new_case
+jq -n --argjson past "$PAST" '[
+  {id: 11, name: "review / model / Codex Review", done_at: ($past - 60), suite: "none"},
+  {id: 12, name: "review / Codex Review", done_at: $past, start_at: ($past - 59), suite: "none"}
+]' > "$CASE/checkruns_page1.json"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=quiet-cap$' "$CASE/output"; then
+  echo "✓ R33 stages without a check suite pair with nothing: the gate waits until the cap"
+else
+  echo "✗ R33 stages without a check suite were paired"
+  report
+  failed=1
+fi
+
+# R34. Run B (suite 2) was cancelled between its stages: its model stage
+# succeeded and its comment stage skipped, so B posted nothing. Run A's
+# comment stage (suite 1) started after B's model stage finished. Only B's
+# own run can answer B's model stage, so the gate waits until the cap, as
+# the one job's cancelled check did (R29). Guards the run rule.
+new_case
+runs 1 "10|review / model / Codex Review|$((PAST - 61))|||success|1" \
+  "11|review / model / Codex Review|$((PAST - 60))|||success|2" \
+  "12|review / Codex Review|$((PAST - 59))|$((PAST - 60))||skipped|2" \
+  "13|review / Codex Review|$PAST|$((PAST - 60))|||1"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=quiet-cap$' "$CASE/output"; then
+  echo "✓ R34 another run's comment stage does not answer a run cancelled between its stages"
+else
+  echo "✗ R34 another run's comment stage answered a run cancelled between its stages"
   report
   failed=1
 fi

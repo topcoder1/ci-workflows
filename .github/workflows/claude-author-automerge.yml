@@ -276,7 +276,7 @@ on:
         type: number
         default: 20
       review_check_names:
-        description: "Job names of the review lanes the quiet gate waits for, one per line. A check run matches when its name equals an entry or ends with ' / <entry>' (a caller job id prefixes a reusable's job name). A lane that runs its model in a job of its own publishes '<caller> / model / <name>' and then '<caller> / <name>' (codex-review.yml): an entry for the second matches the first too, and a finished first stage counts as running until a second stage that did not skip exists. Name such a lane by its base name or its second stage: an entry naming only the first stage covers only that stage. ` / model / ` marks a first stage wherever it appears, so a review job nested under a job named `model` waits until the cap. Before consulting the findings detector, the gate waits until the newest non-skipped attempt of every matching check run on the head commit has completed with success, neutral or skipped (an all-skipped check counts as done), so a review whose check run exists is not overtaken by the arm while it runs, whether or not it has commented yet; a failed, cancelled or timed-out attempt waits for a re-run, up to the cap (WS2 step 1, 2026-09-29). Empty disables the wait. On a private repo this needs `checks: read` in the caller's workflow-level permissions (a public repo's check runs are readable without it); without it the gate logs one warning per run and falls back to comment activity alone."
+        description: "Job names of the review lanes the quiet gate waits for, one per line. A check run matches when its name equals an entry or ends with ' / <entry>' (a caller job id prefixes a reusable's job name). A lane that runs its model in a job of its own publishes '<caller> / model / <name>' and then '<caller> / <name>' (codex-review.yml): an entry for the second matches the first too, and a finished first stage counts as running until a second stage that did not skip exists from the same workflow run, started at or after the first finished. Name such a lane by its base name or its second stage: an entry naming only the first stage covers only that stage. ` / model / ` marks a first stage wherever it appears, so a review job nested under a job named `model` waits until the cap. Before consulting the findings detector, the gate waits until the newest non-skipped attempt of every matching check run on the head commit has completed with success, neutral or skipped (an all-skipped check counts as done), so a review whose check run exists is not overtaken by the arm while it runs, whether or not it has commented yet; a failed, cancelled or timed-out attempt waits for a re-run, up to the cap (WS2 step 1, 2026-09-29). Empty disables the wait. On a private repo this needs `checks: read` in the caller's workflow-level permissions (a public repo's check runs are readable without it); without it the gate logs one warning per run and falls back to comment activity alone."
         required: false
         type: string
         default: |
@@ -1544,19 +1544,29 @@ jobs:
           # check this trusts, only once that job has finished. The one job's
           # check took this name as soon as a re-run on the same commit
           # began, so an earlier SUCCESS stopped counting while the new
-          # review ran. So a first stage newer than every check of this name
-          # means a review is under way: `pending`, trusted only once its own
-          # second stage lands.
+          # review ran. So while any first stage on the commit runs, or has
+          # finished with no check of this name from its own workflow run
+          # (check suite) started since, a review is under way: `pending`.
+          # It pairs as the quiet gate's wait does, not by id order: another
+          # run can hold a higher id, and "Re-run failed jobs" copies a
+          # finished first stage with a new, higher id and its old times. A
+          # skipped first stage (a draft run) carries no review. GitHub lists
+          # check runs newest first, one per name in each run (the default
+          # filter), so `head -1` reads the newest check of this name.
           codex_state=$(
             (gh api "/repos/${{ github.repository }}/commits/$HEAD_SHA/check-runs" 2>/dev/null \
               || echo '{"check_runs":[]}') \
             | jq -r --arg name "$CHECK_NAME" '
                 try (
-                  [.check_runs[] | select(.name == $name) | .id] as $trusted
-                  | if ($trusted | length) > 0
-                       and any(.check_runs[]; .name != $name
-                               and (.name | sub(" / model / "; " / ")) == $name
-                               and .id > ($trusted | max))
+                  [.check_runs[] | select(.conclusion != "skipped")] as $live
+                  | if any($live[]; .name != $name
+                           and (.name | sub(" / model / "; " / ")) == $name
+                           and (. as $m
+                                | any($live[]; .name == $name
+                                      and .check_suite.id != null
+                                      and .check_suite.id == $m.check_suite.id
+                                      and (.started_at // "") >= ($m.completed_at // "~"))
+                                | not))
                     then "pending"
                     else (.check_runs[] | select(.name == $name) | .conclusion)
                     end
@@ -1890,12 +1900,19 @@ jobs:
           # model / <name>` first and `<caller> / <name>`, which posts, only
           # once that job has finished: a job that needs another is created
           # when that one completes, about a second later. So a finished
-          # first stage counts as running until a newer second stage from the
-          # same app exists that did not skip, and an entry naming the second
-          # stage matches the first too. A skipped second stage posted
-          # nothing: one from another run is not this run's, and this run's
-          # skips only when the run was cancelled between the stages, which
-          # waits for a re-run as the one job's cancelled check did. A body
+          # first stage counts as running until a second stage exists that
+          # did not skip, from the same workflow run (check suite), started
+          # at or after the first stage finished; an entry naming the second
+          # stage matches the first too. Not by id order: another run on the
+          # commit can hold a higher id, and "Re-run failed jobs" copies a
+          # finished first stage with a new, higher id and its old times
+          # (run 45621613009 here). The time rule keeps an earlier attempt's
+          # second stage from answering a re-run's first; a dependent job has
+          # never started before the job it needs finished (0 to 3 s after,
+          # in 30 pairs on this repo, 2026-12-03). A check without a suite
+          # answers nothing. A skipped second stage posted nothing: this
+          # run's skips only when the run was cancelled between the stages,
+          # which waits for a re-run as the one job's cancelled check did. A body
           # that is empty or not the
           # documented shape fails closed. Names are printed with control
           # characters replaced and the runner's legacy `##[` command prefix
@@ -1939,7 +1956,10 @@ jobs:
                         | if .status == "completed" and .conclusion == "success"
                              and (.name | comment_stage) != .name
                              and (any($runs[]; .name == ($c.name | comment_stage)
-                                    and (.app.id // 0) == ($c.app.id // 0) and .id > $c.id
+                                    and (.app.id // 0) == ($c.app.id // 0)
+                                    and .check_suite.id != null
+                                    and .check_suite.id == $c.check_suite.id
+                                    and (.started_at // "") >= ($c.completed_at // "~")
                                     and .conclusion != "skipped") | not)
                           then . + {awaiting: (.name | comment_stage)} else . end)
                   | map(select(.awaiting != null or .status != "completed"

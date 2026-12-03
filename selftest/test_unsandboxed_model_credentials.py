@@ -591,32 +591,124 @@ def codex_bypass(tmp_path, check_runs):
     return outputs(tmp_path)
 
 
-def check(id_, stage, status="completed", conclusion="success"):
+def at(second):
+    """A check-run timestamp, `second` seconds into a fixed hour, in GitHub's
+    fixed-width UTC form."""
+    return f"2026-12-03T10:{second // 60:02d}:{second % 60:02d}Z"
+
+
+def check(
+    id_,
+    stage,
+    status="completed",
+    conclusion="success",
+    suite=1,
+    started=None,
+    done=None,
+):
+    """One check run as GitHub lists it. A model stage defaults to running
+    from 0 s to 100 s and a comment stage to starting at 101 s, once the model
+    stage it follows has finished; `suite` is the workflow run."""
     name = {
         "model": "review / model / Codex Review",
         "comment": "review / Codex Review",
     }[stage]
-    return {"id": id_, "name": name, "status": status, "conclusion": conclusion}
+    if started is None:
+        started = 0 if stage == "model" else 101
+    if done is None:
+        done = 100 if stage == "model" else 150
+    return {
+        "id": id_,
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "check_suite": {"id": suite},
+        "started_at": at(started),
+        "completed_at": at(done) if status == "completed" else None,
+    }
 
 
+# Fixtures list check runs newest id first, as GitHub does.
 @pytest.mark.parametrize(
     "check_runs, bypass, state",
     [
-        ([check(10, "model"), check(12, "comment")], "1", "success"),
-        ([check(20, "model"), check(22, "comment")], "1", "success"),
+        ([check(12, "comment"), check(10, "model")], "1", "success"),
+        ([check(22, "comment"), check(20, "model")], "1", "success"),
         (
-            [check(12, "comment"), check(20, "model", "in_progress", None)],
+            [check(20, "model", "in_progress", None), check(12, "comment")],
             "0",
             "pending",
         ),
-        ([check(12, "comment"), check(20, "model")], "0", "pending"),
+        ([check(20, "model", done=300), check(12, "comment")], "0", "pending"),
         (
-            [check(12, "comment"), check(20, "model", conclusion="failure")],
+            [
+                check(20, "model", conclusion="failure", done=300),
+                check(12, "comment"),
+            ],
             "0",
             "pending",
         ),
-        ([check(20, "model", "in_progress", None)], "0", "absent"),
+        ([check(20, "model", "in_progress", None)], "0", "pending"),
         ([], "0", "absent"),
+        (
+            [
+                check(12, "comment"),
+                check(11, "model", "in_progress", None, suite=2),
+                check(10, "model"),
+            ],
+            "0",
+            "pending",
+        ),
+        (
+            [
+                check(12, "comment"),
+                check(11, "model", suite=2, done=200),
+                check(10, "model"),
+            ],
+            "0",
+            "pending",
+        ),
+        (
+            [check(14, "model"), check(13, "comment", started=400, done=450)],
+            "1",
+            "success",
+        ),
+        (
+            [
+                check(12, "comment", suite=2, started=301, done=350),
+                check(11, "model", suite=2, started=200, done=300),
+                check(9, "comment", conclusion="skipped"),
+                check(8, "model", conclusion="skipped"),
+            ],
+            "1",
+            "success",
+        ),
+        (
+            [
+                {**check(12, "comment"), "check_suite": None},
+                {**check(10, "model"), "check_suite": None},
+            ],
+            "0",
+            "pending",
+        ),
+        (
+            [
+                check(13, "comment", started=201, done=260),
+                check(
+                    12,
+                    "comment",
+                    "completed",
+                    "skipped",
+                    suite=2,
+                    started=201,
+                    done=200,
+                ),
+                check(11, "model", suite=2, done=200),
+                check(10, "model", done=199),
+            ],
+            "0",
+            "pending",
+        ),
     ],
     ids=[
         "reviewed",
@@ -626,6 +718,12 @@ def check(id_, stage, status="completed", conclusion="success"):
         "re-run-model-failed",
         "first-run-model-running",
         "no-review",
+        "other-run-model-running",
+        "other-run-between-stages",
+        "re-run-failed-jobs-copy",
+        "draft-run-skipped-then-reviewed",
+        "no-check-suite",
+        "other-run-cancelled-between-stages",
     ],
 )
 def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
@@ -635,10 +733,15 @@ def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
     (`review / Codex Review`). The one job's check took that name the moment a
     re-run on the same commit started, so an earlier success stopped counting
     while the new review ran. The comment job's check appears only once Codex
-    has finished, so a newer model stage than the newest named check means a
-    review is under way and nothing is trusted yet (Codex review round 2,
-    2026-12-03). The first two cases are the controls: a finished review is
-    still trusted."""
+    has finished, so while any model stage on the commit runs, or has finished
+    with no comment stage from its own run (check suite) started since, a
+    review is under way and nothing is trusted (Codex review rounds 2 and 3,
+    2026-12-03). Pairing by id order failed twice: another run's higher-id
+    comment check answered a model stage still in its gap, and "Re-run failed
+    jobs" copies the finished model stage with a NEW, higher id and its old
+    times, which read as a review under way forever. A skipped model stage
+    (a draft run) carries no review. The first two cases, the copy and the
+    skipped draft run are the controls: a finished review is still trusted."""
     found = codex_bypass(tmp_path, check_runs)
     assert (found["bypass"], found["state"]) == (bypass, state)
 
