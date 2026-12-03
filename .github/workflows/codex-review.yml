@@ -74,13 +74,15 @@ jobs:
   # so the quiet gate (review_check_names) waits for it meanwhile, and is not
   # `Codex Review` itself, so Option B never trusts it. The gate also reads
   # the ` / model / ` in it: a finished `<caller job> / model / Codex Review`
-  # counts as running until a `<caller job> / Codex Review` that did not
-  # skip exists from the same workflow run (check suite), started at or
-  # after it finished, which covers the second between this job's end and
-  # that job's start; and Option B holds while any `model / ` stage on the
-  # commit lacks one. They pair by run and time, not by id: "Re-run failed
-  # jobs" copies this job's finished check with a new, higher id and its old
-  # times. So ` / model / ` in a review check's name means
+  # counts as running until the newest `<caller job> / Codex Review` that
+  # did not skip, from the same workflow run (check suite), started at or
+  # after it finished, has completed cleanly, which covers the gap between
+  # this job's end and that job's start; and Option B holds while any
+  # `model / ` stage on the commit lacks one or any `Codex Review` still
+  # runs, then reads the newest run's. They pair by run and time, not by id:
+  # "Re-run failed jobs" copies this job's finished check with a new, higher
+  # id and its old times, and with two runs on one commit the newer run's
+  # `Codex Review` can hold the lower id. So ` / model / ` in a review check's name means
   # this first stage: a review job nested under a job named `model` would
   # wait for a second stage until the gate's cap, which fails closed.
   # Pinned by selftest/test_unsandboxed_model_credentials.py and

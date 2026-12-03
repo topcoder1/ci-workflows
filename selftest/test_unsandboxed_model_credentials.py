@@ -735,6 +735,57 @@ def check(
             "0",
             "pending",
         ),
+        (
+            [
+                check(13, "comment", started=201, done=260),
+                check(12, "comment", "in_progress", None, suite=2, started=151),
+                check(11, "model", suite=2, started=10, done=150),
+                check(10, "model", done=200),
+            ],
+            "0",
+            "pending",
+        ),
+        (
+            [
+                check(13, "comment", started=201, done=260),
+                check(12, "comment", conclusion="failure", suite=2, started=151),
+                check(11, "model", suite=2, started=10, done=150),
+                check(10, "model", done=200),
+            ],
+            "0",
+            "failure",
+        ),
+        (
+            [
+                check(13, "comment", conclusion="failure", started=201, done=260),
+                check(12, "comment", suite=2, started=151),
+                check(11, "model", suite=2, started=10, done=150),
+                check(10, "model", done=200),
+            ],
+            "1",
+            "success",
+        ),
+        (
+            [
+                check(13, "comment", "in_progress", None, started=201),
+                check(12, "comment", suite=2, started=151),
+                check(11, "model", suite=2, started=10, done=150),
+                check(10, "model", done=200),
+            ],
+            "0",
+            "pending",
+        ),
+        ([check(12, "comment", started=100), check(10, "model")], "1", "success"),
+        (
+            [
+                check(14, "comment", conclusion="skipped", suite=2, started=301),
+                check(13, "model", conclusion="skipped", suite=2, started=300),
+                check(12, "comment"),
+                check(10, "model"),
+            ],
+            "1",
+            "success",
+        ),
     ],
     ids=[
         "reviewed",
@@ -752,6 +803,12 @@ def check(
         "other-run-cancelled-between-stages",
         "comment-running",
         "other-run-comment-running",
+        "newer-run-comment-running-under-a-lower-id",
+        "newer-run-failed-older-passed",
+        "older-run-failed-newer-passed",
+        "older-run-comment-running-newer-passed",
+        "comment-started-the-second-its-model-finished",
+        "draft-run-after-a-review",
     ],
 )
 def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
@@ -768,8 +825,17 @@ def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
     comment check answered a model stage still in its gap, and "Re-run failed
     jobs" copies the finished model stage with a NEW, higher id and its old
     times, which read as a review under way forever. A skipped model stage
-    (a draft run) carries no review. The first two cases, the copy and the
-    skipped draft run are the controls: a finished review is still trusted."""
+    (a draft run) carries no review. A comment check takes its id when its
+    model finishes, so with two runs on one commit the newer run's can hold
+    the lower id: the newest check of the name then belonged to the older
+    run, whose pass covered the newer run's review still running or failed
+    (independent review, 2026-12-03). The newest run decides, as with the one
+    job, and nothing is trusted while any comment check runs. A skipped run
+    is never the newest run, as in the quiet gate: a draft run after a review
+    no longer reads `skipped`. The first two cases, the copy, the skipped
+    draft runs, an older failure under a newer pass and a comment started the
+    second its model finished are the controls: a finished review is still
+    trusted."""
     found = codex_bypass(tmp_path, check_runs)
     assert (found["bypass"], found["state"]) == (bypass, state)
 
@@ -829,18 +895,34 @@ def risk_comment(tmp_path, codex_check, codex_state, bypass_label=""):
 def test_the_risk_comment_offers_no_bypass_the_gate_refuses(tmp_path):
     """A `codex_check_name` naming a first stage switches the bypass off, so the
     risk-tier comment must say to fix that name, not offer a SUCCESS from it as
-    a way through (Codex review round 5, 2026-12-03)."""
+    a way through (Codex review round 5, 2026-12-03), nor open by promising one
+    (independent review, 2026-12-03)."""
     posted = risk_comment(tmp_path, "review / model / Codex Review", "misconfigured")
     assert "a SUCCESS from" not in posted
     assert "`codex_check_name`" in posted
     assert "`review / Codex Review`" in posted
+    assert "OR use one of" not in posted
+    assert "only bypass is switched off" in posted
 
 
 def test_the_risk_comment_still_offers_a_bypass_the_gate_trusts(tmp_path):
-    """Control: a well-named check keeps its bypass line."""
+    """Controls: a well-named check keeps its bypass line, and a bypass label
+    beside a misnamed check is still offered."""
     posted = risk_comment(tmp_path, "review / Codex Review", "pending")
     assert "a SUCCESS from the `review / Codex Review` check" in posted
     assert "decision time: `pending`" in posted
+    assert "OR use one of" in posted
+    labelled = tmp_path / "labelled"
+    labelled.mkdir()
+    posted = risk_comment(
+        labelled,
+        "review / model / Codex Review",
+        "misconfigured",
+        bypass_label="auto-merge-approved",
+    )
+    assert "OR use one of" in posted
+    assert "Apply the `auto-merge-approved` label" in posted
+    assert "a SUCCESS from" not in posted
 
 
 def test_option_b_reads_every_page_of_check_runs(tmp_path):

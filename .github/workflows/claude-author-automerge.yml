@@ -276,7 +276,7 @@ on:
         type: number
         default: 20
       review_check_names:
-        description: "Job names of the review lanes the quiet gate waits for, one per line. A check run matches when its name equals an entry or ends with ' / <entry>' (a caller job id prefixes a reusable's job name). A lane that runs its model in a job of its own publishes '<caller> / model / <name>' and then '<caller> / <name>' (codex-review.yml): an entry for the second matches the first too, and a finished first stage counts as running until a second stage that did not skip exists from the same workflow run, started at or after the first finished. Name such a lane by its base name or its second stage: an entry naming only the first stage covers only that stage. ` / model / ` marks a first stage wherever it appears, so a review job nested under a job named `model` waits until the cap. Before consulting the findings detector, the gate waits until the newest non-skipped attempt of every matching check run on the head commit has completed with success, neutral or skipped (an all-skipped check counts as done), so a review whose check run exists is not overtaken by the arm while it runs, whether or not it has commented yet; a failed, cancelled or timed-out attempt waits for a re-run, up to the cap (WS2 step 1, 2026-09-29). Empty disables the wait. On a private repo this needs `checks: read` in the caller's workflow-level permissions (a public repo's check runs are readable without it); without it the gate logs one warning per run and falls back to comment activity alone."
+        description: "Job names of the review lanes the quiet gate waits for, one per line. A check run matches when its name equals an entry or ends with ' / <entry>' (a caller job id prefixes a reusable's job name). A lane that runs its model in a job of its own publishes '<caller> / model / <name>' and then '<caller> / <name>' (codex-review.yml): an entry for the second matches the first too, and a finished first stage counts as running until the newest second stage from the same workflow run that started at or after the first finished, and did not skip, has completed with success or neutral (a failed one waits for a re-run, up to the cap). Name such a lane by its base name or its second stage: an entry naming only the first stage covers only that stage. ` / model / ` marks a first stage wherever it appears, so a review job nested under a job named `model` waits until the cap. Before consulting the findings detector, the gate waits until the newest non-skipped attempt of every matching check run on the head commit has completed with success, neutral or skipped (an all-skipped check counts as done), so a review whose check run exists is not overtaken by the arm while it runs, whether or not it has commented yet; a failed, cancelled or timed-out attempt waits for a re-run, up to the cap (WS2 step 1, 2026-09-29). Empty disables the wait. On a private repo this needs `checks: read` in the caller's workflow-level permissions (a public repo's check runs are readable without it); without it the gate logs one warning per run and falls back to comment activity alone."
         required: false
         type: string
         default: |
@@ -1555,20 +1555,29 @@ jobs:
           # began, so an earlier SUCCESS stopped counting while the new
           # review ran. So while any first stage on the commit runs, or has
           # finished with no check of this name from its own workflow run
-          # (check suite) started since, a review is under way: `pending`.
-          # It pairs as the quiet gate's wait does, not by id order: another
-          # run can hold a higher id, and "Re-run failed jobs" copies a
-          # finished first stage with a new, higher id and its old times. A
-          # skipped first stage (a draft run) carries no review. GitHub lists
-          # check runs newest first, one per name in each run (the default
-          # filter), so `head -1` reads the newest check of this name; one
-          # still running reads `pending`, where its null conclusion used to
-          # drop out and let an earlier run's SUCCESS through. Every page is
-          # read: after "Re-run failed jobs" the copied first stage can sit
-          # on page one and its answer on page two. A read that fails part
-          # way counts for nothing (the fallback has no list, so the pairing
-          # aborts), since the pages that arrived may leave out a review
-          # still running; the commit-status lookup below then decides.
+          # (check suite) started since, or any check of this name still
+          # runs, a review is under way: `pending`. It pairs as the quiet
+          # gate's wait does, not by id order: another run can hold a higher
+          # id, and "Re-run failed jobs" copies a finished first stage with a
+          # new, higher id and its old times. Once nothing is under way the
+          # newest run decides, as with the one job: the newest first stage
+          # by id (a re-run's copy counts as newest) and the newest check of
+          # this name from its own run started since. Not the newest check of
+          # this name: its id comes from when the model finished, so with two
+          # runs on one commit the newer run's can hold the lower id. A
+          # skipped first stage (a draft run) carries no review. A lane with
+          # no first stage (the one job) reads the newest check of this name:
+          # GitHub lists check runs newest first, one per name in each run
+          # (the default filter), so `head -1`; one still running reads
+          # `pending`, where its null conclusion used to drop out and let an
+          # earlier run's SUCCESS through. Every page is read: after "Re-run
+          # failed jobs" the copied first stage can sit on page one and its
+          # answer on page two. A read that fails part way counts for nothing
+          # (the fallback has no list, so the pairing aborts), since the
+          # pages that arrived may leave out a review still running; the
+          # commit-status lookup below then decides. A body that is not JSON
+          # fails this step instead, and "Revoke auto-merge if gates errored"
+          # disarms.
           codex_state=$(
             (gh api "/repos/${{ github.repository }}/commits/$HEAD_SHA/check-runs?per_page=100" --paginate 2>/dev/null \
               || echo '{"check_runs":null}') \
@@ -1576,15 +1585,17 @@ jobs:
                 try (
                   [.[] | .check_runs[]] as $runs
                   | [$runs[] | select(.conclusion != "skipped")] as $live
-                  | if any($live[]; .name != $name
-                           and (.name | sub(" / model / "; " / ")) == $name
-                           and (. as $m
-                                | any($live[]; .name == $name
-                                      and .check_suite.id != null
-                                      and .check_suite.id == $m.check_suite.id
-                                      and (.started_at // "") >= ($m.completed_at // "~"))
-                                | not))
+                  | [$live[] | select(.name != $name
+                                      and (.name | sub(" / model / "; " / ")) == $name)] as $models
+                  | def answers($m): [$live[] | select(.name == $name
+                                                      and .check_suite.id != null
+                                                      and .check_suite.id == $m.check_suite.id
+                                                      and (.started_at // "") >= ($m.completed_at // "~"))];
+                    if any($models[]; answers(.) | length == 0)
+                       or any($live[]; .name == $name and .status != "completed")
                     then "pending"
+                    elif ($models | length) > 0
+                    then ($models | max_by(.id) | answers(.) | max_by(.id) | .conclusion // "pending")
                     else ($runs[] | select(.name == $name) | (.conclusion // "pending"))
                     end
                 ) // empty' \
@@ -1916,17 +1927,26 @@ jobs:
           # of its own (codex-review.yml, 2026-12-03) publishes `<caller> /
           # model / <name>` first and `<caller> / <name>`, which posts, only
           # once that job has finished: a job that needs another is created
-          # when that one completes, about a second later. So a finished
-          # first stage counts as running until a second stage exists that
-          # did not skip, from the same workflow run (check suite), started
-          # at or after the first stage finished; an entry naming the second
-          # stage matches the first too. Not by id order: another run on the
-          # commit can hold a higher id, and "Re-run failed jobs" copies a
-          # finished first stage with a new, higher id and its old times
-          # (run 45621613009 here). The time rule keeps an earlier attempt's
-          # second stage from answering a re-run's first; a dependent job has
-          # never started before the job it needs finished (0 to 3 s after,
-          # in 30 pairs on this repo, 2026-12-03). A check without a suite
+          # when that one completes, a second or more later. So a finished
+          # first stage counts as running until its own second stage has
+          # finished cleanly: the newest one that did not skip, from the same
+          # workflow run (check suite), started at or after the first stage
+          # finished, completed with success or neutral (a failed one waits
+          # for a re-run, as any failed attempt does). An entry naming the
+          # second stage matches the first too. A second stage is judged
+          # through its first stage because its id comes from when the model
+          # finished, not when the run started: with two runs on one commit
+          # the newer run's second stage can hold the lower id and hide behind
+          # the older run's when the newest attempt per name is picked. The one job's
+          # check took its id at the start of its run, so the newest run was
+          # never the one hidden; older runs still can be, as before. Pairing
+          # is not by id order: another run on the commit can hold a higher
+          # id, and "Re-run failed jobs" copies a finished first stage with a
+          # new, higher id and its old times (run 45621613009 here). The time
+          # rule keeps an earlier attempt's second stage from answering a
+          # re-run's first; a dependent job has never started before the job
+          # it needs finished (up to 38 s after, in 130 pairs on this repo,
+          # 2026-12-03). A check without a suite
           # answers nothing. A skipped second stage posted nothing: this
           # run's skips only when the run was cancelled between the stages,
           # which waits for a re-run as the one job's cancelled check did. A body
@@ -1972,17 +1992,21 @@ jobs:
                   | map(. as $c
                         | if .status == "completed" and .conclusion == "success"
                              and (.name | comment_stage) != .name
-                             and (any($runs[]; .name == ($c.name | comment_stage)
+                          then (([$runs[] | select(.name == ($c.name | comment_stage)
                                     and (.app.id // 0) == ($c.app.id // 0)
                                     and .check_suite.id != null
                                     and .check_suite.id == $c.check_suite.id
                                     and (.started_at // "") >= ($c.completed_at // "~")
-                                    and .conclusion != "skipped") | not)
-                          then . + {awaiting: (.name | comment_stage)} else . end)
+                                    and .conclusion != "skipped")] | max_by(.id)) as $a
+                                | if $a == null then . + {awaiting: ((.name | comment_stage) + ", not started")}
+                                  elif $a.status != "completed" then . + {awaiting: ((.name | comment_stage) + ", not finished")}
+                                  elif (($a.conclusion // "") | IN("success", "neutral")) then .
+                                  else . + {awaiting: ((.name | comment_stage) + ", " + ($a.conclusion // "no conclusion"))} end)
+                          else . end)
                   | map(select(.awaiting != null or .status != "completed"
                         or ((.conclusion // "") | IN("success", "neutral", "skipped") | not)))
                   | map((.name | clean)
-                        + (if .awaiting != null then " (then " + (.awaiting | clean) + ", not started)"
+                        + (if .awaiting != null then " (then " + (.awaiting | clean) + ")"
                            elif .status == "completed" then " (" + ((.conclusion // "no conclusion") | clean) + ")" else "" end))
                   | sort
                   | if length == 0 then "done" else "pending " + join(", ") end'
@@ -2709,9 +2733,18 @@ jobs:
             echo ""
             echo "This Claude-authored PR modifies files matching the risk-tier patterns"
             echo "defined in the global CLAUDE.md policy (auth / secrets / migrations /"
-            if [ -n "$BYPASS_LABEL" ] || [ -n "$CODEX_CHECK" ]; then
+            # bypass_codex never trusts a review's first stage (see there),
+            # so a codex_check_name naming one offers no way through.
+            codex_usable=0
+            if [ -n "$CODEX_CHECK" ] && [ "${CODEX_STATE:-}" != misconfigured ]; then
+              codex_usable=1
+            fi
+            if [ -n "$BYPASS_LABEL" ] || [ "$codex_usable" = 1 ]; then
               echo "billing / production infra). Manual click-merge required, OR use one of"
               echo "the bypass paths below."
+            elif [ -n "$CODEX_CHECK" ]; then
+              echo "billing / production infra). Manual click-merge required: this caller's"
+              echo "only bypass is switched off (see below)."
             else
               echo "billing / production infra). Manual click-merge required: this caller"
               echo "configures no bypass (risk_bypass_label and codex_check_name are empty)."
@@ -2736,8 +2769,7 @@ jobs:
               echo "- Apply the \`$BYPASS_LABEL\` label to this PR. The workflow will re-run on"
               echo "  the label event and enable auto-merge. One click from the PR list page."
             fi
-            if [ -n "$CODEX_CHECK" ] && [ "${CODEX_STATE:-}" = misconfigured ]; then
-              # bypass_codex never trusts a review's first stage (see there).
+            if [ -n "$CODEX_CHECK" ] && [ "$codex_usable" = 0 ]; then
               echo "- Codex-trusted bypass: off. This caller's \`codex_check_name\`"
               echo "  (\`$CODEX_CHECK\`) names a review's first stage, which succeeds before the"
               echo "  verdict is judged, so this workflow never trusts it. Set"

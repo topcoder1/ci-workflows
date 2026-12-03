@@ -87,6 +87,13 @@
 #   R34 a run cancelled between its stages is not answered by another run's
 #       comment stage that started after its model stage finished: only its
 #       own run's counts. Guards the run rule (the time rule alone passes it).
+#   R35 two runs on one commit, the newer one's model stage finished first,
+#       so its comment stage holds the LOWER id: the older run's finished
+#       comment stage must not hide the newer one's, still running.
+#   R36 the same two runs, both finished: the newer run's comment stage
+#       failed (an outage, nothing posted) and the older run's passed. The
+#       newer run's failure waits for a re-run until the cap, as the one
+#       job's newest check did, rather than reading as done.
 #   S1  structural: the read paginates and asks for every attempt (filter=all).
 #   S2  structural: HEAD_SHA and REVIEW_CHECK_NAMES are bound in THIS step's env.
 #
@@ -843,6 +850,49 @@ if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=qui
   echo "✓ R34 another run's comment stage does not answer a run cancelled between its stages"
 else
   echo "✗ R34 another run's comment stage answered a run cancelled between its stages"
+  report
+  failed=1
+fi
+
+# R35 (independent review, 2026-12-03). Run B (suite 2) started after run A
+# (suite 1), so its model stage holds the higher id (11), but it finished
+# first, so its comment stage was created first and holds the LOWER id (12).
+# A's comment stage (13) has finished; B's is still running and posts a
+# finding when it ends. Newest-per-name keeps A's 13 for the comment name,
+# so B's stage is judged through its model stage: the gate must wait for it.
+# The one job's checks took their ids at the start of each run, so the
+# newest run was never the one hidden.
+new_case
+runs 1 "10|review / model / Codex Review|$((PAST - 60))|||success|1" \
+  "11|review / model / Codex Review|$((PAST - 120))|||success|2" \
+  "12|review / Codex Review|$DONE|$((PAST - 119))|||2" \
+  "13|review / Codex Review|$PAST|$((PAST - 59))|||1"
+echo "$DONE" > "$CASE/finding_at"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=findings$' "$CASE/output" \
+   && [ "$(polls)" -eq 6 ]; then
+  echo "✓ R35 the newer run's running comment stage is waited for"
+else
+  echo "✗ R35 the newer run's running comment stage was hidden by the other run's finished one"
+  report
+  failed=1
+fi
+
+# R36. The same two runs, both finished: B's comment stage (12) failed with
+# nothing posted (say, an outage while it fetched its script), A's (13)
+# passed. The one job's newest check was B's, so a failure there waited for
+# a re-run until the cap; reading A's pass instead armed over a review that
+# never posted.
+new_case
+runs 1 "10|review / model / Codex Review|$((PAST - 60))|||success|1" \
+  "11|review / model / Codex Review|$((PAST - 120))|||success|2" \
+  "12|review / Codex Review|$((PAST - 100))|$((PAST - 119))||failure|2" \
+  "13|review / Codex Review|$PAST|$((PAST - 59))|||1"
+exec_gate "$DEFAULT_NAMES"
+if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=quiet-cap$' "$CASE/output"; then
+  echo "✓ R36 the newer run's failed comment stage waits until the cap"
+else
+  echo "✗ R36 the older run's pass stood in for the newer run's failed comment stage"
   report
   failed=1
 fi
