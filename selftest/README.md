@@ -670,22 +670,23 @@ arbitrary helper scripts; that's a different kind of repo.
   and Option B (claude-author-automerge.yml's Codex bypass, run as shipped)
   trusts no `Codex Review` success while any model stage on the same commit
   runs or has finished with no comment job from its own run started since
-  (another run's comment check does not count, nor an earlier attempt's),
-  or while any comment check still runs (its empty conclusion used to drop
-  out and let an earlier run's success through). Then the newest run
-  decides, as the one job's newest check did: with two runs on one commit
-  the newer run's comment check can hold the lower id, so an older run's
-  pass does not cover a newer run's failure (and a newer pass still covers
-  an older failure). A `codex_check_name` naming a model stage switches the
+  (another run's comment check does not count, nor an earlier attempt's), or
+  while any comment check still runs (its empty conclusion used to drop out
+  and let an earlier run's success through). Then the newest run decides, as
+  the one job's newest check did: with two runs on one commit the newer
+  run's comment check can hold the lower id, so an older run's pass does not
+  cover a newer run's failure (and a newer pass still covers an older
+  failure), and a draft run after a review reads `skipped`, as the one job's
+  skipped check did. A `codex_check_name` naming a model stage switches the
   bypass off, so the risk-tier comment says to fix that name instead of
   offering the bypass or opening with one (controls: a well-named check
-  keeps its bypass line, and a bypass label beside a misnamed check is
-  still offered). It reads every page of check runs, and a read that fails
-  part way grants nothing. Controls: a finished review is still trusted, so
-  is one whose comment job alone was re-run (GitHub copies the finished
-  model check with a new, higher id, even onto another page) and one whose
-  comment job started the second its model finished, and a skipped draft
-  run holds nothing.
+  keeps its bypass line, and a bypass label beside a misnamed check is still
+  offered). It reads every page of check runs, and a read that fails part
+  way grants nothing. Controls: a finished review is still trusted, so is
+  one whose comment job alone was re-run (GitHub copies the finished model
+  check with a new, higher id, even onto another page) and one whose comment
+  job started the second its model finished, and a skipped draft run before
+  a review holds nothing.
 - `test_review_lanes_comment_no_shell.py` — the Claude review lanes never
   put the model's comment text through a shell. Both lanes used to have the
   model post with `gh pr comment <N> --body "..."` through an allowed

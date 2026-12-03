@@ -783,8 +783,8 @@ def check(
                 check(12, "comment"),
                 check(10, "model"),
             ],
-            "1",
-            "success",
+            "0",
+            "skipped",
         ),
     ],
     ids=[
@@ -830,12 +830,12 @@ def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
     the lower id: the newest check of the name then belonged to the older
     run, whose pass covered the newer run's review still running or failed
     (independent review, 2026-12-03). The newest run decides, as with the one
-    job, and nothing is trusted while any comment check runs. A skipped run
-    is never the newest run, as in the quiet gate: a draft run after a review
-    no longer reads `skipped`. The first two cases, the copy, the skipped
-    draft runs, an older failure under a newer pass and a comment started the
-    second its model finished are the controls: a finished review is still
-    trusted."""
+    job, and nothing is trusted while any comment check runs. A draft run
+    after a review still reads `skipped`, as the one job's skipped check did
+    when it came last, so the bypass waits for a review of the ready PR. The
+    first two cases, the copy, a draft run before a review, an older failure
+    under a newer pass and a comment started the second its model finished
+    are the controls: a finished review is still trusted."""
     found = codex_bypass(tmp_path, check_runs)
     assert (found["bypass"], found["state"]) == (bypass, state)
 
