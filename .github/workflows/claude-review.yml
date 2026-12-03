@@ -203,10 +203,11 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.checkout_depth }}
-          # Nothing in this job fetches after the checkout, so the job's
-          # token, which can write to pull requests, is not left in the
-          # checkout's git config. See the claude_args comment of "Claude
-          # Code Review".
+          # Nothing in this job fetches after the checkout, so the checkout
+          # keeps no credential of its own. The action still sets git up with
+          # the token it holds, which can write to pull requests: what keeps
+          # the model from that token is the claude_args of "Claude Code
+          # Review".
           persist-credentials: false
 
       # Skip claude-code-action for bot-authored PRs (dependabot, renovate).

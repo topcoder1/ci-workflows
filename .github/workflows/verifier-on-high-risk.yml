@@ -128,7 +128,10 @@ jobs:
         with:
           fetch-depth: 0
           # Nothing in this job fetches after the checkouts, so neither
-          # leaves the job's token in its git config for the model.
+          # keeps a credential of its own. That is not what keeps a token that
+          # can write from the model: the action sets git up with the token it
+          # is given whatever this says, and here that token is this job's,
+          # which can only read (see the header).
           persist-credentials: false
 
       - name: Make a scratch directory outside the checkout

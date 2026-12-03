@@ -63,8 +63,11 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.checkout_depth }}
-          # Nothing in this job fetches after the checkout, so the job's
-          # token is not left in the checkout's git config for the model.
+          # Nothing in this job fetches after the checkout, so the checkout
+          # keeps no credential of its own. That is not what keeps a token
+          # that can write from the model: the action sets git up with the
+          # token it is given whatever this says, and here that token is
+          # this job's, which can only read (see the jobs comment at the top).
           persist-credentials: false
 
       # The Claude Code CLI this lane runs, installed at the version the job's
@@ -718,6 +721,12 @@ jobs:
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Read the PR with `gh pr diff <number>` and
+            `gh pr view <number> --json title,body,author,labels,files`. This
+            job's GitHub token can read the PR and the code and nothing else: a
+            plain `gh pr view <number>` also asks for check results and
+            projects, which the token may not be allowed to read.
 
             This is the SECOND review pass. The first pass already covered general
             bug-hunting. Your job is narrower: find REGRESSIONS that the first

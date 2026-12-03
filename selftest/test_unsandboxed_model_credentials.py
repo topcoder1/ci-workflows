@@ -1590,11 +1590,14 @@ CLAUDE_LANES = {
 
 
 def claude_steps(job):
-    return [
-        step
-        for step in job.get("steps") or []
-        if str(step.get("uses", "")).split("@")[0] == CLAUDE_ACTION
-    ]
+    """The job's steps that run the action, or any action of its repository
+    (its base-action included)."""
+    found = []
+    for step in job.get("steps") or []:
+        action = str(step.get("uses", "")).split("@")[0]
+        if action == CLAUDE_ACTION or action.startswith(f"{CLAUDE_ACTION}/"):
+            found.append(step)
+    return found
 
 
 def claude_jobs(workflow):
@@ -1624,14 +1627,31 @@ def reads_only(workflow, job, step):
     return not write_grants(workflow, job) and token == "${{ github.token }}"
 
 
+# The one tool the locked shape allows: posting inline comments.
+LOCKED_ALLOWED = {"mcp__github_inline_comment__create_inline_comment"}
+# Flags that reach past the deny rules or outside the checkout.
+WIDENING_FLAGS = {
+    "--add-dir",
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--permission-prompt-tool",
+}
+
+
 def locked(step):
+    """No shell, nothing read inside .git, no tool allowed but the inline
+    comment, in the permission mode that keeps the allowlist binding, and no
+    flag that widens what the model may reach."""
     args = str((step.get("with") or {}).get("claude_args", ""))
     denied = tool_rules(args, "--disallowedTools")
     allowed = tool_rules(args, "--allowedTools")
+    flags = {word.partition("=")[0] for word in shlex.split(args)}
     return (
         "Bash" in denied
         and GIT_DIR_DENIED in denied
-        and not any(rule == "Bash" or rule.startswith("Bash(") for rule in allowed)
+        and set(allowed) <= LOCKED_ALLOWED
+        and tool_rules(args, "--permissionMode") == ["default"]
+        and not flags & WIDENING_FLAGS
     )
 
 
@@ -1662,7 +1682,8 @@ def claude_violations(workflow, name):
             found.append(
                 f"{where} in '{step.get('name')}', whose model can read the action's token, and {why}. "
                 "Give the job read-only permissions and the action that token, and post from a job that "
-                f"runs no model; or, for a model that must post while it runs, disallow Bash and {GIT_DIR_DENIED}"
+                f"runs no model; or, for a model that must post while it runs, disallow Bash and {GIT_DIR_DENIED}, "
+                "allow only the inline-comment tool, keep --permission-mode default and add no directory"
             )
     return found
 
@@ -1693,6 +1714,19 @@ def test_the_detector_finds_each_shipped_claude_lane_in_its_shape():
             assert locked(step) and not reads_only(workflow, job, step)
         else:
             assert reads_only(workflow, job, step) and not locked(step)
+
+
+def test_the_detector_sees_any_action_of_the_claude_action_repository():
+    job = {
+        "permissions": {"pull-requests": "write"},
+        "steps": [{"uses": "anthropics/claude-code-action/base-action@v1"}],
+    }
+    workflow = {"jobs": {"lane": job}}
+    assert list(claude_jobs(workflow)) == ["lane"]
+    assert claude_violations(workflow, "x.yml")
+    assert not claude_jobs(
+        {"jobs": {"lane": {"steps": [{"uses": "anthropics/claude-code-actions@v1"}]}}}
+    )
 
 
 @pytest.mark.parametrize(
@@ -1833,6 +1867,19 @@ def put_back_claude(name, part):
         )
     elif part == ".git readable":
         inputs["claude_args"] = inputs["claude_args"].replace(f",{GIT_DIR_DENIED}", "")
+    elif part == "reads outside the checkout allowed":
+        inputs["claude_args"] = inputs["claude_args"].replace(
+            '--allowedTools "mcp__github_inline_comment__create_inline_comment"',
+            '--allowedTools "mcp__github_inline_comment__create_inline_comment,Read(//**)"',
+        )
+    elif part == "a directory added":
+        inputs["claude_args"] += "--add-dir /home/runner\n"
+    elif part == "permission checks skipped":
+        inputs["claude_args"] += "--dangerously-skip-permissions\n"
+    elif part == "another permission mode":
+        inputs["claude_args"] = inputs["claude_args"].replace(
+            "--permission-mode default", "--permission-mode acceptEdits"
+        )
     else:
         raise AssertionError(f"unknown part {part!r}")
     assert workflow != load(name), f"putting back {part} changed nothing"
@@ -1860,6 +1907,10 @@ def put_back_claude(name, part):
                 "a shell allowed",
                 "Bash not disallowed",
                 ".git readable",
+                "reads outside the checkout allowed",
+                "a directory added",
+                "permission checks skipped",
+                "another permission mode",
             )
         ],
     ],
