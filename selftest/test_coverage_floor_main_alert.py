@@ -74,6 +74,7 @@ MEASURE_OUTPUTS = {
     "measured": "${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}",
     "floor": "${{ steps.floor.outputs.current }}",
     "commit": "${{ steps.measure_cached.outputs.measured && github.sha || steps.checkout.outputs.commit }}",
+    "floor_commit": "${{ steps.checkout.outputs.commit }}",
 }
 ALERT_ENV = {
     "GH_TOKEN": "${{ github.token }}",
@@ -82,6 +83,7 @@ ALERT_ENV = {
     "MEASURED": "${{ needs.measure.outputs.measured }}",
     "FLOOR": "${{ needs.measure.outputs.floor }}",
     "COMMIT": "${{ needs.measure.outputs.commit }}",
+    "FLOOR_COMMIT": "${{ needs.measure.outputs.floor_commit }}",
     "INPUT_WORKDIR": "${{ inputs.working_directory || '.' }}",
     "INPUT_FLOOR_FILE": "${{ inputs.floor_file || '.coverage-floor' }}",
     "ALERT_MENTION": "${{ inputs.alert_mention }}",
@@ -276,6 +278,20 @@ def test_the_reported_commit_is_the_one_the_run_measured(imported, want):
         "steps.checkout.outputs.commit": SHA,
     }
     assert Expr(inner, ctx, {}).value() == want, expr
+
+
+@pytest.mark.parametrize("imported", [None, "", "85.3"])
+def test_the_floor_commit_is_the_one_the_checkout_took(imported):
+    """The floor file is read from the checkout, whichever way coverage
+    arrived."""
+    expr = load()["jobs"]["measure"]["outputs"]["floor_commit"]
+    inner = expr.strip()[len("${{") : -len("}}")]
+    ctx = {
+        "steps.measure_cached.outputs.measured": imported,
+        "github.sha": PUSHED_SHA,
+        "steps.checkout.outputs.commit": SHA,
+    }
+    assert Expr(inner, ctx, {}).value() == SHA, expr
 
 
 def _main_step():
@@ -526,6 +542,7 @@ class Repo:
         measured="85.3",
         floor="86.0",
         commit=SHA,
+        floor_commit=None,  # None: the floor was read at the measured commit
         mention="topcoder1",
         actor="topcoder1",
         workdir=".",
@@ -546,6 +563,7 @@ class Repo:
             "MEASURED": measured,
             "FLOOR": floor,
             "COMMIT": commit,
+            "FLOOR_COMMIT": commit if floor_commit is None else floor_commit,
             "INPUT_WORKDIR": workdir,
             "INPUT_FLOOR_FILE": floor_file,
             "ALERT_MENTION": mention,
@@ -714,26 +732,54 @@ def test_a_failed_create_is_not_retried(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "below, measured, floor, commit",
+    "below, measured, floor, commit, floor_commit",
     [
-        ("", "85.3", "86.0", SHA),  # the measure job's output never arrived
-        ("yes", "85.3", "86.0", SHA),
-        ("true", "", "86.0", SHA),
-        ("true", "85.3%", "86.0", SHA),
-        ("false", "86.4", "n/a", SHA),
-        ("true", "85.3", "86.0", ""),  # the checkout step's output never arrived
-        ("false", "86.4", "86.0", SHA[:7]),
-        ("true", "85.3", "86.0", SHA.upper()),
+        ("", "85.3", "86.0", SHA, SHA),  # the measure job's output never arrived
+        ("yes", "85.3", "86.0", SHA, SHA),
+        ("true", "", "86.0", SHA, SHA),
+        ("true", "85.3%", "86.0", SHA, SHA),
+        ("false", "86.4", "n/a", SHA, SHA),
+        ("true", "85.3", "86.0", "", SHA),  # the checkout's output never arrived
+        ("false", "86.4", "86.0", SHA[:7], SHA),
+        ("true", "85.3", "86.0", SHA.upper(), SHA),
+        ("true", "85.3", "86.0", SHA, ""),
+        ("false", "86.4", "86.0", SHA, SHA[:7]),
     ],
 )
 def test_an_unreadable_value_fails_before_any_call(
-    tmp_path, below, measured, floor, commit
+    tmp_path, below, measured, floor, commit, floor_commit
 ):
     repo = Repo(tmp_path, issues=[_issue(4)], labels=(LABEL,))
-    run = repo.run(below, measured=measured, floor=floor, commit=commit)
+    run = repo.run(
+        below, measured=measured, floor=floor, commit=commit, floor_commit=floor_commit
+    )
     assert run.rc != 0, run.log
     assert "::error::" in run.log, run.log
     assert run.calls == [], run.calls
+
+
+@pytest.mark.parametrize(
+    "below, issues",
+    [
+        ("true", []),  # would open a false alert
+        ("true", [_issue(4)]),  # would rewrite it with a false comparison
+        ("false", [_issue(4)]),  # would close a real alert
+    ],
+)
+def test_coverage_and_floor_from_different_commits_change_nothing(
+    tmp_path, below, issues
+):
+    """Coverage handed over as a caller's artifact was measured on the
+    pushed commit, while the floor was read where this job checked out:
+    main's tip, which a later push can have moved. Comparing the two would
+    compare different commits, so the run leaves the issue alone; the
+    mentions are still checked, as on every run."""
+    repo = Repo(tmp_path, issues=issues, labels=(LABEL,))
+    run = repo.run(below, commit=PUSHED_SHA, floor_commit=SHA)
+    assert run.rc == 0, run.log
+    assert "::notice::" in run.log, run.log
+    assert run.calls == [["api", "users/topcoder1", "--jq", ".type"]], run.calls
+    assert repo.issues == issues
 
 
 def lookups(calls):
@@ -806,6 +852,10 @@ def test_a_mention_that_is_not_a_github_user_fails_before_any_listing(
         # Not offered: whether an issue a workflow opens notifies a team is
         # unverified, and a mention that may notify nobody must not pass.
         "whois-api-llc/devs",
+        # Named on purpose, an app is refused: its mention notifies nobody.
+        # Only a pusher that is an app is skipped.
+        "topcoder1, dependabot[bot]",
+        "topcoder1 @",  # a bare @ names nobody
     ],
 )
 def test_an_invalid_mention_fails_every_run_before_any_call(tmp_path, below, mention):
@@ -827,6 +877,43 @@ def test_the_title_names_the_floor_file(tmp_path):
         opened["title"]
         == "Coverage on main is below the floor in backend/.coverage-floor"
     )
+
+
+# The title before the floor path; GitHub refuses a title over 256 characters.
+TITLE_PREFIX = "Coverage on main is below the floor in "
+TITLE_LIMIT = 256
+
+
+def test_a_title_at_the_limit_is_used(tmp_path):
+    floor_file = "x" * (TITLE_LIMIT - len(TITLE_PREFIX))
+    repo = Repo(tmp_path)
+    run = repo.run("true", floor_file=floor_file)
+    assert run.rc == 0, run.log
+    (opened,) = repo.open_issues()
+    assert opened["title"] == TITLE_PREFIX + floor_file
+    assert len(opened["title"]) == TITLE_LIMIT
+
+
+@pytest.mark.parametrize("below", ["true", "false"])
+@pytest.mark.parametrize(
+    "floor_file",
+    [
+        "x" * (TITLE_LIMIT - len(TITLE_PREFIX) + 1),  # one past GitHub's limit
+        "cov|floor",  # splits the issue's table cell
+        "cov`floor",  # ends the code span around the path early
+        "cov\nfloor",  # a control character: splits the title
+    ],
+)
+def test_a_floor_path_the_issue_cannot_carry_fails_before_any_call(
+    tmp_path, below, floor_file
+):
+    """Checked on every run, so such a path turns the first main run after
+    opting in red, not the run that finally needs to open the issue."""
+    repo = Repo(tmp_path, issues=[_issue(4)], labels=(LABEL,))
+    run = repo.run(below, floor_file=floor_file)
+    assert run.rc != 0, run.log
+    assert "::error::" in run.log, run.log
+    assert run.calls == [], run.calls
 
 
 # --- negative controls -------------------------------------------------------

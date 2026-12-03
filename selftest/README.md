@@ -749,9 +749,9 @@ arbitrary helper scripts; that's a different kind of repo.
     - when the `alert` job runs, EVALUATED against a hardcoded truth table
       over opt-in, event, ref, mode, the `measure` result and cancellation;
     - the inputs, off by default;
-    - the outputs the job reads, and the commit it reports: the one the
-      checkout took, or the pushed one when coverage comes from a
-      caller's artifact;
+    - the outputs the job reads, and the commits it reports: coverage from
+      the one the checkout took, or the pushed one when it comes from a
+      caller's artifact; the floor always from the checkout;
     - the `main` step's verdict at the boundaries; it never fails the run.
   - the alert step's shipped bash, under `/bin/bash -eo pipefail` against a
     stub `gh` with an issue store:
@@ -763,10 +763,14 @@ arbitrary helper scripts; that's a different kind of repo.
     - duplicates: the oldest is refreshed, and recovery closes them all;
     - a failed listing files nothing and parses nothing;
     - a failed create is not retried;
-    - bad values and mentions fail before any call;
+    - bad values, mentions and floor paths fail before any call: a path
+      whose title would pass GitHub's 256 characters, or that holds a
+      backtick, a `|` or a control character (a title of exactly 256 is
+      used);
+    - coverage and floor from different commits change nothing;
     - mentions default to the pusher (also for a blank `alert_mention`),
-      skip bots, accept an Enterprise Managed User's underscore, and
-      refuse team names;
+      skip a pusher that is an app, accept an Enterprise Managed User's
+      underscore, and refuse team names, a named app and a bare `@`;
     - every login `alert_mention` names is looked up and must be a GitHub
       user: a typo or an organization fails before any issue is read; the
       pusher is not looked up.

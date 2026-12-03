@@ -213,7 +213,7 @@ on:
         type: boolean
         default: false
       alert_mention:
-        description: "GitHub logins the alert issue @mentions, separated by spaces or commas (e.g. 'octocat'). A new issue notifies only people who watch the repository or are mentioned in it. Each login is looked up on every run and must be a person's account, not an organization's or an app's: otherwise the alert job fails. Empty (default): the user who pushed the commit. Used only with alert_on_main_below_floor."
+        description: "GitHub logins the alert issue @mentions, separated by spaces or commas (e.g. 'octocat'): people who can read this repository. A new issue notifies only people who watch the repository or are mentioned in it. Each login is looked up on every run and must be a person's account, not an organization's or an app's: otherwise the alert job fails. Empty (default): the user who pushed the commit. Used only with alert_on_main_below_floor."
         required: false
         type: string
         default: ""
@@ -238,19 +238,22 @@ jobs:
       contents: write # post-merge seed branch + push
       pull-requests: write # sticky PR comment + open seed PR
     # Read by the alert job. main_below_floor is set only by a push run on
-    # main in enforce mode. commit is the commit the coverage was measured on:
-    # the checkout takes the tip of the branch, which a push landing before
-    # it moves past the pushed commit, while coverage from a caller's
-    # artifact was measured by the caller's own job on the pushed commit.
-    # That is a contract with the caller, which the artifact cannot prove:
-    # its job must check out github.sha (on 2026-12-02 both callers that
-    # pass an artifact did).
+    # main in enforce mode. commit is the commit the coverage was measured
+    # on, floor_commit the one the floor was read from. The checkout takes
+    # the tip of the branch, which a push landing before it moves past the
+    # pushed commit; coverage measured here comes from that checkout, so the
+    # two match. Coverage from a caller's artifact is credited to the pushed
+    # commit (github.sha): when main moved on before this job checked out,
+    # the two differ and the alert compares nothing. When they match, main
+    # did not move between the push and the checkout, so the caller's job,
+    # which ran in between, measured that commit.
     outputs:
       mode: ${{ steps.floor.outputs.mode }}
       main_below_floor: ${{ steps.main_floor.outputs.below_floor }}
       measured: ${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}
       floor: ${{ steps.floor.outputs.current }}
       commit: ${{ steps.measure_cached.outputs.measured && github.sha || steps.checkout.outputs.commit }}
+      floor_commit: ${{ steps.checkout.outputs.commit }}
     # A service starts only when its services_* input asks: GitHub skips a
     # service whose image is an empty string, so a caller that never uses a
     # service pulls nothing at all. Pinned by
@@ -974,9 +977,11 @@ jobs:
     # selftest/test_coverage_floor_main_alert.py.
     #
     # Re-running only this job, after it failed, reuses the old run's
-    # measurement; if main has moved on since, it can reopen or close the
+    # measurement: if main has moved on since, it can reopen or close the
     # issue against a main that no longer exists. "Re-run all jobs" measures
-    # main's current tip again.
+    # again: coverage measured here comes from main's current tip, and
+    # coverage from a caller's artifact comes from the pushed commit, which
+    # the alert then leaves alone if main has moved on.
     #
     # No `permissions:` block, on purpose: the job receives the caller's
     # grant. A called workflow cannot hold more than its caller grants, and
@@ -996,6 +1001,7 @@ jobs:
           MEASURED: ${{ needs.measure.outputs.measured }}
           FLOOR: ${{ needs.measure.outputs.floor }}
           COMMIT: ${{ needs.measure.outputs.commit }}
+          FLOOR_COMMIT: ${{ needs.measure.outputs.floor_commit }}
           INPUT_WORKDIR: ${{ inputs.working_directory || '.' }}
           INPUT_FLOOR_FILE: ${{ inputs.floor_file || '.coverage-floor' }}
           ALERT_MENTION: ${{ inputs.alert_mention }}
@@ -1021,10 +1027,39 @@ jobs:
             echo "::error::the measure job reported commit='$COMMIT', not a full commit SHA, so this run cannot say which commit it measured."
             exit 1
           fi
+          if ! [[ "$FLOOR_COMMIT" =~ $SHA_RE ]]; then
+            echo "::error::the measure job reported floor_commit='$FLOOR_COMMIT', not a full commit SHA, so this run cannot say which commit its floor came from."
+            exit 1
+          fi
+
+          FLOOR_PATH="$INPUT_FLOOR_FILE"
+          if [[ "$INPUT_WORKDIR" != "." ]]; then
+            FLOOR_PATH="${INPUT_WORKDIR%/}/$INPUT_FLOOR_FILE"
+          fi
+          # The issue shows the path in its title, in a table cell and in a
+          # code span, which a backtick, a '|' or a control character breaks.
+          BAD_PATH_RE='[`|[:cntrl:]]'
+          if [[ "$FLOOR_PATH" =~ $BAD_PATH_RE ]]; then
+            echo "::error::the floor file's path holds a backtick, a '|' or a control character, which would break the alert issue's text: rename it (working_directory, floor_file)."
+            exit 1
+          fi
+          LABEL="coverage-floor-alert"
+          # The title is the alert's identity. A caller that changes
+          # working_directory or floor_file while an alert is open leaves that
+          # issue open: close it by hand.
+          TITLE="Coverage on main is below the floor in $FLOOR_PATH"
+          if ((${#TITLE} > 256)); then
+            echo "::error::the alert issue's title would be ${#TITLE} characters long, and GitHub refuses a title over 256: shorten the floor file's path (working_directory, floor_file)."
+            exit 1
+          fi
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          COMMIT_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT"
+
           # A new issue notifies only people who watch the repository or are
           # mentioned in it (on 2026-12-02 the owner watched none of the
           # callers), so the issue @mentions alert_mention, else the pusher.
-          # An app account ([bot]) is skipped: mentioning it notifies nobody.
+          # Mentioning an app notifies nobody: a pusher that is an app
+          # ([bot]) is skipped, and one alert_mention names is refused.
           # Logins only: whether an issue a workflow opens notifies a team is
           # unverified. An underscore appears in Enterprise Managed Users'
           # logins.
@@ -1036,14 +1071,16 @@ jobs:
             CHECK_USERS=false
           fi
           MENTIONS=""
-          while IFS= read -r login; do
-            login="${login#@}"
-            if [[ -z "$login" || "$login" == *"[bot]" ]]; then
+          while IFS= read -r name; do
+            login="${name#@}"
+            if [[ -z "$name" ]]; then
+              continue
+            elif [[ "$CHECK_USERS" == false && "$login" == *"[bot]" ]]; then
               continue
             elif [[ "$login" =~ $LOGIN_RE ]]; then
               MENTIONS="$MENTIONS @$login"
             else
-              echo "::error::'$login' (from alert_mention, else the pusher) is not a GitHub login."
+              echo "::error::'$name' (from alert_mention, else the pusher) is not a person's GitHub login."
               exit 1
             fi
           done < <(printf '%s\n' "$NAMES" | tr ', \t' '\n\n\n')
@@ -1069,17 +1106,16 @@ jobs:
             done
           fi
 
-          FLOOR_PATH="$INPUT_FLOOR_FILE"
-          if [[ "$INPUT_WORKDIR" != "." ]]; then
-            FLOOR_PATH="${INPUT_WORKDIR%/}/$INPUT_FLOOR_FILE"
+          # Coverage from a caller's artifact is credited to the pushed
+          # commit, while the floor was read where the measure job checked
+          # out main (see its outputs). When main moved on in between, the
+          # two describe different commits, and comparing them could open a
+          # false alert or close a real one, so this run leaves the issue to
+          # a later run.
+          if [[ "$COMMIT" != "$FLOOR_COMMIT" ]]; then
+            echo "::notice::coverage was measured on ${COMMIT:0:7}, but main had moved on to ${FLOOR_COMMIT:0:7} when this run read the floor, so this run compares nothing and leaves the alert issue to a later run."
+            exit 0
           fi
-          LABEL="coverage-floor-alert"
-          # The title is the alert's identity. A caller that changes
-          # working_directory or floor_file while an alert is open leaves that
-          # issue open: close it by hand.
-          TITLE="Coverage on main is below the floor in $FLOOR_PATH"
-          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          COMMIT_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT"
 
           # The open alert issues with exactly this title, oldest first. The
           # REST issues endpoint reads the repository itself; `gh issue list
