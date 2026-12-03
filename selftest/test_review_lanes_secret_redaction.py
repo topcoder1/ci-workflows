@@ -1079,6 +1079,25 @@ def transcript(tmp_path, result, denials=()):
 
 SUMMARY = (REVIEW, "summary")
 VERDICT = (ADVERSARIAL, "verdict")
+# The adversarial lane takes its verdict in the model job (step `verdict`) and
+# posts it from the comment job, which runs no model; the hand-over between the
+# jobs is byte for byte (selftest/test_unsandboxed_model_credentials.py). Run as
+# shipped, its final message goes through both, in one RUNNER_TEMP, the post
+# only when the take left a verdict: an empty one is never handed over.
+ADVERSARIAL_POST = (("claude-adversarial-review.yml", "comment"), "Post adversarial verdict")
+
+
+def run_final_message(harness, lane, step_id, values, extra_env=None, script=None):
+    """Run the step that reads a lane's final message, then the step in another
+    job that posts it, when another job does. Returns the last process run."""
+    proc = harness.run(find(lane, step_id=step_id), values, extra_env, script=script)
+    if lane != ADVERSARIAL or proc.returncode != 0:
+        return proc
+    verdict = harness.runner_temp / "claude-adversarial-verdict.md"
+    if not verdict.exists() or not verdict.read_text().strip():
+        return proc
+    post_lane, name = ADVERSARIAL_POST
+    return harness.run(find(post_lane, name=name), values, extra_env)
 
 
 @pytest.mark.parametrize("lane, step_id", [SUMMARY, VERDICT], ids=["review-summary", "adversarial-verdict"])
@@ -1087,7 +1106,7 @@ def test_a_claude_lane_posts_and_logs_its_final_message_redacted(tmp_path, lane,
     harness = Harness(tmp_path)
     message, planted = planted_message()
     values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
-    proc = harness.run(find(lane, step_id=step_id), values, {"GH_COMMENT_FAIL": "1" if comment_api == "down" else "0"})
+    proc = run_final_message(harness, lane, step_id, values, {"GH_COMMENT_FAIL": "1" if comment_api == "down" else "0"})
     assert_gone(harness.everything(), planted)
     if comment_api == "healthy":
         assert proc.returncode == 0, harness.logs[-1]
@@ -1107,7 +1126,7 @@ def test_a_claude_lane_without_the_redactor_posts_nothing_and_fails(tmp_path, la
     harness = Harness(tmp_path, with_redactor=False)
     message, planted = planted_message()
     values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
-    proc = harness.run(find(lane, step_id=step_id), values)
+    proc = run_final_message(harness, lane, step_id, values)
     assert proc.returncode != 0
     assert harness.posts() == []
     assert "::error::" in harness.logs[-1]
@@ -1497,7 +1516,7 @@ def test_a_posting_step_without_its_redaction_is_caught(tmp_path, lane, step_id,
     harness = Harness(tmp_path)
     message, planted = planted_message()
     values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
-    harness.run(find(lane, step_id=step_id), values, script=mutant)
+    run_final_message(harness, lane, step_id, values, script=mutant)
     with pytest.raises(AssertionError):
         assert_gone(harness.everything(), planted)
 

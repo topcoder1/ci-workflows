@@ -8,17 +8,21 @@ Any step that fails before them (computing the diff, a checkout,
 classification, evidence materialization, the transcript check, redaction,
 upload), or a post that itself fails, creates no check-run. Branch protection then sits at
 "Expected — Waiting for status to be reported" instead of showing a failure.
-The job's last step, "Post check-run — verifier did not finish", posts the
-check as a failure in those runs.
+The report job's last step, "Post check-run — verifier did not finish", posts
+the check as a failure in those runs. The model job ("model / verifier-evidence-
+bound-runner") runs everything before the posts and hands the report job no
+result when one of its steps fails, so the report job's first step fails and
+this one runs (selftest/test_unsandboxed_model_credentials.py pins that
+hand-over).
 
-1. Structure: the step exists once, is the last step of the job, runs on
-   exactly `failure()` and has only the keys name, if, env and run. Not
+1. Structure: the step exists once, is the last step of the report job, runs
+   on exactly `failure()` and has only the keys name, if, env and run. Not
    `always()` or `cancelled()`: a run that a newer run of the same PR cancels
    must not post a failure that lands after the newer run's result on the same
    head SHA, and a cancel sets the job status that `failure()` reads to
-   cancelled. Only the model step continues on error: that is what keeps its
-   failure for the result step, and any other step doing so would skip this
-   one. Every step that posts a check-run posts
+   cancelled. Only the model step continues on error, in either job: that is
+   what keeps its failure for the result step, and any other step doing so
+   would skip this one. Every step that posts a check-run posts
    the name hardcoded here (not read from the workflow) and takes its token,
    head SHA and repository from the same expressions. The step's script says
    `conclusion=failure` and never `success`, and nothing a PR controls reaches
@@ -46,7 +50,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "verifier-on-high-risk.yml"
 SHIPPED = WORKFLOW.read_text()
-JOB = "verify"
+# The job that posts the check run; the model runs in MODEL_JOB.
+JOB = "report"
+MODEL_JOB = "verify"
 
 # Hardcoded, not read from the workflow: renaming the check in every step at
 # once would leave a required check that no post satisfies.
@@ -134,7 +140,10 @@ def placement_problems(text):
     if set(found[0]) != STEP_KEYS:
         problems.append(f"its keys are {sorted(found[0])}, not {sorted(STEP_KEYS)}")
     continuing = [
-        step.get("name") for step in steps if step.get("continue-on-error") is not None
+        step.get("name")
+        for job in yaml.safe_load(text)["jobs"].values()
+        for step in job.get("steps") or []
+        if step.get("continue-on-error") is not None
     ]
     if continuing != [MODEL_STEP]:
         problems.append(
@@ -492,7 +501,7 @@ MIN_MODEL_MINUTES = 5
 
 def model_timeout_problems(text):
     document = yaml.safe_load(text)
-    job = document["jobs"]["verify"]
+    job = document["jobs"][MODEL_JOB]
     (model,) = named(job["steps"], MODEL_STEP)
     problems = []
     if model.get("continue-on-error") is not True:

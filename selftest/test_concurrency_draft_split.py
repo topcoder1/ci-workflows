@@ -344,7 +344,7 @@ def test_sweep_catches_a_draft_gate_added_to_the_verifier(tmp_path):
     `draft == false` and the sweep must object."""
     shipped = (WORKFLOWS_DIR / "verifier-on-high-risk.yml").read_text()
     assert sweep(_copy(tmp_path, "verifier-on-high-risk.yml", shipped)) == []
-    anchor = "  verify:\n    name: verifier-evidence-bound-runner\n"
+    anchor = "  verify:\n    name: model / verifier-evidence-bound-runner\n"
     gated = shipped.replace(
         anchor, anchor + "    if: github.event.pull_request.draft == false\n", 1
     )

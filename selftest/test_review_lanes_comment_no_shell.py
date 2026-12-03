@@ -47,10 +47,25 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 ACTION = "anthropics/claude-code-action@"
 
-# workflow -> (job, id of the step that posts the model's final message)
+# workflow -> (job, id of the step that posts the model's final message, or
+# that takes it from the transcript for a step in another job to post)
 LANES = {
     "claude-review.yml": ("review", "summary"),
     "claude-adversarial-review.yml": ("adversarial-review", "verdict"),
+}
+# The adversarial lane takes its verdict in the model job (step `verdict`) and
+# posts it from the comment job, which runs no model (the jobs comment of
+# claude-adversarial-review.yml says why). Run as shipped, its posting step is
+# the two in sequence, in one RUNNER_TEMP, the post only when the take left a
+# verdict: the hand-over between the jobs is byte for byte, and an empty verdict
+# is never handed over (both pinned by
+# selftest/test_unsandboxed_model_credentials.py).
+POSTED_FROM = {
+    "claude-adversarial-review.yml": (
+        "comment",
+        "Post adversarial verdict",
+        "claude-adversarial-verdict.md",
+    ),
 }
 
 ALLOW_FLAGS = ("--allowedTools", "--allowed-tools")
@@ -198,6 +213,35 @@ def shipped_run(step):
     return run
 
 
+def posting_steps(workflow):
+    """The step that reads the model's final message, then the step in another
+    job that posts it, when another job does."""
+    steps = [post_step(workflow)]
+    if workflow in POSTED_FROM:
+        job, name, _ = POSTED_FROM[workflow]
+        (post,) = [
+            s for s in load(workflow)["jobs"][job]["steps"] if s.get("name") == name
+        ]
+        steps.append(post)
+    return steps
+
+
+def shipped_post_run(workflow):
+    """The script that takes the model's final message and posts it."""
+    take, *posts = posting_steps(workflow)
+    if not posts:
+        return shipped_run(take)
+    (post,) = posts
+    handed = POSTED_FROM[workflow][2]
+    return (
+        "(\n"
+        + shipped_run(take)
+        + "\n)\n"
+        + f"grep -q '[^[:space:]]' \"$RUNNER_TEMP/{handed}\" || exit 0\n"
+        + shipped_run(post)
+    )
+
+
 def write_executable(path, text):
     path.write_text(text)
     path.chmod(0o755)
@@ -241,8 +285,7 @@ def run_post_step(
     workflow, tmp_path, execution_file="", fail_post=False, run=None, outcome="success"
 ):
     """Run the lane's posting step the way the runner does, against stubs."""
-    step = post_step(workflow)
-    script = run if run is not None else shipped_run(step)
+    script = run if run is not None else shipped_post_run(workflow)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     write_executable(bin_dir / "gh", GH_STUB)
@@ -276,8 +319,11 @@ def run_post_step(
         "GH_CALLS": str(calls),
         "GH_COMMENT_FAIL": "1" if fail_post else "0",
     }
-    for name, value in (step.get("env") or {}).items():
-        environment[name] = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", evaluate, str(value))
+    for step in posting_steps(workflow):
+        for name, value in (step.get("env") or {}).items():
+            environment[name] = re.sub(
+                r"\$\{\{\s*(.*?)\s*\}\}", evaluate, str(value)
+            )
     script_file = tmp_path / "step.sh"
     script_file.write_text(script)
     proc = subprocess.run(
@@ -534,7 +580,7 @@ def test_the_post_step_follows_the_model_step_and_reads_its_transcript(workflow)
         assert want in condition, f"{workflow}: posting step `if:` lacks {want!r}"
     env = post.get("env") or {}
     assert env.get("EXECUTION_FILE") == "${{ steps.claude.outputs.execution_file }}"
-    run = shipped_run(post)
+    run = shipped_post_run(workflow)
     assert "--body-file" in run
     assert not re.search(r"\bgh\s+(?:pr|issue)\s+comment\b[^\n]*\s(?:--body|-b)\s", run), (
         f"{workflow}: the posting step passes the body on the command line"
@@ -620,7 +666,7 @@ LOG_MUTANTS = {
 def test_a_post_step_that_logs_the_message_raw_is_caught(workflow, mutant, tmp_path):
     """Mutation: drop either break from the log line and the check above
     fires. Proves it can see a workflow command, not just their absence."""
-    run = shipped_run(post_step(workflow))
+    run = shipped_post_run(workflow)
     pattern, replacement = LOG_MUTANTS[mutant]
     mutated, count = re.subn(pattern, replacement, run)
     assert count >= 1, "mutation did not apply; the anchor drifted"
@@ -712,7 +758,7 @@ def test_a_post_step_that_parses_the_body_in_a_shell_is_caught(workflow, tmp_pat
     """Mutation: hand the body to the shell the way the old prescription did,
     via eval, and the canary runs. Proves the byte-for-byte test above can see
     a shell parse, not just the absence of one."""
-    run = shipped_run(post_step(workflow))
+    run = shipped_post_run(workflow)
     mutated, count = re.subn(r'--body-file "([^"]+)"', EVAL_BODY, run)
     assert count == 1, "mutation did not apply; the anchor drifted"
     canary = tmp_path / "canary"

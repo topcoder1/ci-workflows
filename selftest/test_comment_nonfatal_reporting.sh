@@ -998,8 +998,25 @@ fi
 #    regressions found", nothing else — costs provenance only and degrades
 #    to a ::warning::. Anything else counts as findings, an off-format
 #    verdict included: it is the one a human most needs to read.
+#
+#    The lane runs in two jobs: the model job's "Take the adversarial
+#    verdict" reads and redacts the verdict, and the comment job's "Post
+#    adversarial verdict" posts what crossed over (byte for byte, pinned by
+#    selftest/test_unsandboxed_model_credentials.py). verdict.sh runs both
+#    in one RUNNER_TEMP, the post only when the take left a verdict: an empty
+#    one is never handed over.
 # ===========================================================================
-extract_run "$ADVERSARIAL_WF" "Post adversarial verdict" "$T/verdict.sh" || true
+extract_run "$ADVERSARIAL_WF" "Take the adversarial verdict" "$T/adv_take.sh" || true
+extract_run "$ADVERSARIAL_WF" "Post adversarial verdict" "$T/adv_post.sh" || true
+: > "$T/verdict.sh"
+if [ -s "$T/adv_take.sh" ] && [ -s "$T/adv_post.sh" ]; then
+  cat > "$T/verdict.sh" <<'TWO_JOBS'
+here=$(dirname "$0")
+bash "$here/adv_take.sh" || exit $?
+grep -q '[^[:space:]]' "$RUNNER_TEMP/claude-adversarial-verdict.md" || exit 0
+exec bash "$here/adv_post.sh"
+TWO_JOBS
+fi
 
 if [ -s "$T/verdict.sh" ]; then
   for clean in 'no regressions found' '"No regressions found."' '  NO REGRESSIONS FOUND  '; do

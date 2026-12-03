@@ -34,12 +34,20 @@ Codex job, so the check cannot pass by finding nothing; and putting each part of
 the old shape back into the shipped workflow must fail it. The rest of the file
 pins the split itself: where each check name lands, and that the verdict crosses
 from one job to the other byte for byte.
+
+The Claude Code lanes (claude-review.yml, claude-adversarial-review.yml,
+verifier-on-high-risk.yml) keep their permission checks on, but their models
+could still read the GitHub token claude-code-action holds, with tools their
+allowlists let run, and until 2026-12-03 that was the Claude App's token, which
+can write to pull requests. The last sections hold every job that runs the
+action to one of two shapes; see "Claude Code lanes" below.
 """
 
 import base64
 import json
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -1547,3 +1555,557 @@ def test_the_verdict_script_fetch_fails_closed_when_the_outage_lasts(tmp_path):
     assert len(calls) == 6 and naps == ["10", "20", "30", "40", "50"]
     assert (workdir / "github_env").read_text() == ""
     assert "after 6 attempts" in proc.stdout
+
+
+# -- Claude Code lanes -----------------------------------------------------------
+#
+# claude-code-action hands its model the GitHub token it holds: the model's
+# tools run beside it, and the action writes it where the checkout keeps its git
+# config. Without a `github_token` input that token is the Claude App's, which
+# the action mints through the job's OIDC token (`id-token: write`) and which
+# can write to pull requests whatever the job's `permissions:` say. Until
+# 2026-12-03 each Claude lane's model could read it with tools its allowlist let
+# run (checked with stand-in tokens in a copy of the runner's layout), so a diff
+# could have steered a review into printing it where a reader could use it.
+#
+# A job that runs the action must now take one of two shapes:
+# - READS ONLY: its token can only read (no write scope, no `id-token: write`),
+#   and the action gets that token as `github_token: ${{ github.token }}`, so
+#   it mints nothing. The adversarial and verifier lanes post from a second job
+#   that runs no model.
+# - LOCKED: its model has no shell (`Bash` disallowed, none allowed) and reads
+#   nothing inside any `.git` (`Read(**/.git/**)` disallowed, which covers Read,
+#   Grep and Glob, through a symlink too). claude-review.yml takes this one: its
+#   inline-comment tool posts with the action's token while the model runs.
+# Either way the job checks out with `persist-credentials: false` and names no
+# secret but the model's key.
+
+CLAUDE_ACTION = "anthropics/claude-code-action"
+GIT_DIR_DENIED = "Read(**/.git/**)"
+CLAUDE_LANES = {
+    "claude-review.yml": "review",
+    "claude-adversarial-review.yml": "adversarial-review",
+    "verifier-on-high-risk.yml": "verify",
+}
+
+
+def claude_steps(job):
+    return [
+        step
+        for step in job.get("steps") or []
+        if str(step.get("uses", "")).split("@")[0] == CLAUDE_ACTION
+    ]
+
+
+def claude_jobs(workflow):
+    return {
+        job_id: job
+        for job_id, job in (workflow.get("jobs") or {}).items()
+        if isinstance(job, dict) and claude_steps(job)
+    }
+
+
+def tool_rules(claude_args, flag):
+    """Every rule claude_args gives one tool flag, in either spelling (camelCase
+    or kebab-case, `--flag value` or `--flag=value`), split on commas."""
+    kebab = re.sub(r"[A-Z]", lambda m: "-" + m.group(0).lower(), flag)
+    words = shlex.split(claude_args or "")
+    rules = []
+    for at, word in enumerate(words):
+        name, equals, inline = word.partition("=")
+        if name in (flag, kebab):
+            for value in [inline] if equals else words[at + 1 : at + 2]:
+                rules += [rule.strip() for rule in value.split(",") if rule.strip()]
+    return rules
+
+
+def reads_only(workflow, job, step):
+    token = str((step.get("with") or {}).get("github_token", "")).strip()
+    return not write_grants(workflow, job) and token == "${{ github.token }}"
+
+
+def locked(step):
+    args = str((step.get("with") or {}).get("claude_args", ""))
+    denied = tool_rules(args, "--disallowedTools")
+    allowed = tool_rules(args, "--allowedTools")
+    return (
+        "Bash" in denied
+        and GIT_DIR_DENIED in denied
+        and not any(rule == "Bash" or rule.startswith("Bash(") for rule in allowed)
+    )
+
+
+def claude_violations(workflow, name):
+    """Each way a job's Claude model could read a GitHub token that writes."""
+    found = []
+    for job_id, job in claude_jobs(workflow).items():
+        where = f"{name}: job `{job_id}` runs {CLAUDE_ACTION}"
+        for step in job.get("steps") or []:
+            if saves_a_credential(step):
+                found.append(
+                    f"{where}, and its checkout '{step.get('name') or step.get('uses')}' saves the job token "
+                    "for git: set persist-credentials: false"
+                )
+        for secret in secrets_named(job, workflow):
+            found.append(
+                f"{where}, and it is handed {secret}: only the model's own key may reach the job"
+            )
+        for step in claude_steps(job):
+            if reads_only(workflow, job, step) or locked(step):
+                continue
+            grants = write_grants(workflow, job)
+            why = (
+                f"the job's token can write ({', '.join(grants)})"
+                if grants
+                else "the action mints the Claude App's token, as it is not given `github_token: ${{ github.token }}`"
+            )
+            found.append(
+                f"{where} in '{step.get('name')}', whose model can read the action's token, and {why}. "
+                "Give the job read-only permissions and the action that token, and post from a job that "
+                f"runs no model; or, for a model that must post while it runs, disallow Bash and {GIT_DIR_DENIED}"
+            )
+    return found
+
+
+def test_no_claude_model_can_read_a_github_token_that_writes():
+    found = [
+        v
+        for name, workflow in shipped_workflows().items()
+        for v in claude_violations(workflow, name)
+    ]
+    assert not found, "\n".join(found)
+
+
+def test_the_detector_finds_each_shipped_claude_lane_in_its_shape():
+    """Positive control: the rule must see the three lanes it is for, each in the
+    shape it was given, so it cannot pass by finding nothing."""
+    found = {
+        name: sorted(claude_jobs(workflow))
+        for name, workflow in shipped_workflows().items()
+        if claude_jobs(workflow)
+    }
+    assert found == {name: [job] for name, job in CLAUDE_LANES.items()}
+    for name, job_id in CLAUDE_LANES.items():
+        workflow = load(name)
+        job = workflow["jobs"][job_id]
+        (step,) = claude_steps(job)
+        if name == "claude-review.yml":
+            assert locked(step) and not reads_only(workflow, job, step)
+        else:
+            assert reads_only(workflow, job, step) and not locked(step)
+
+
+@pytest.mark.parametrize(
+    "args, flag, rules",
+    [
+        ('--allowedTools "A,Bash(x:*)" --x', "--allowedTools", ["A", "Bash(x:*)"]),
+        ("--allowed-tools=A,B", "--allowedTools", ["A", "B"]),
+        (
+            '--disallowedTools "Bash" --disallowedTools Y',
+            "--disallowedTools",
+            ["Bash", "Y"],
+        ),
+        ("--model m", "--disallowedTools", []),
+    ],
+)
+def test_the_detector_reads_each_spelling_of_a_tool_flag(args, flag, rules):
+    assert tool_rules(args, flag) == rules
+
+
+# Each lane as it stood on main at ci-workflows acb921f, cut to the parts the
+# rule reads.
+OLD_CLAUDE_SHAPES = {
+    "claude-review.yml": """
+jobs:
+  review:
+    name: Claude Review
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Claude Code Review
+        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ steps.caller.outputs.changed != 'false' && github.token || '' }}
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*)"
+            --disallowedTools "Task,Agent,Skill,Workflow"
+            --permission-mode default
+""",
+    "claude-adversarial-review.yml": """
+jobs:
+  adversarial-review:
+    name: Claude Adversarial Review
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Adversarial pass
+        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: |
+            --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(grep:*),Bash(git log:*)"
+            --permission-mode default
+      - name: Post adversarial verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr comment "$PR" -R "$REPO" --body-file "$comment"
+""",
+    "verifier-on-high-risk.yml": """
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+  id-token: write
+jobs:
+  verify:
+    name: verifier-evidence-bound-runner
+    steps:
+      - name: Checkout caller code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Run verifier (claude-code-action)
+        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: |
+            --allowedTools "Read,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(grep:*),Bash(cat:*)"
+            --disallowedTools "Write,Edit,MultiEdit,NotebookEdit,Read(//proc/**),Read(~/**)"
+            --permission-mode default
+""",
+}
+
+
+@pytest.mark.parametrize("name", sorted(OLD_CLAUDE_SHAPES))
+def test_each_claude_lane_before_the_fix_fails(name):
+    found = claude_violations(yaml.safe_load(OLD_CLAUDE_SHAPES[name]), name)
+    assert any("persist-credentials: false" in v for v in found), found
+    assert any("whose model can read the action's token" in v for v in found), found
+
+
+SECOND_JOB = {
+    "claude-adversarial-review.yml": "comment",
+    "verifier-on-high-risk.yml": "report",
+}
+
+
+def put_back_claude(name, part):
+    """A shipped Claude lane, with one part of its old shape restored."""
+    workflow = load(name)
+    job = workflow["jobs"][CLAUDE_LANES[name]]
+    (step,) = claude_steps(job)
+    inputs = step["with"]
+    if part == "the saved checkout credential":
+        for checkout in job["steps"]:
+            if str(checkout.get("uses", "")).startswith("actions/checkout@"):
+                del checkout["with"]["persist-credentials"]
+    elif part == "the App's token":
+        del inputs["github_token"]
+    elif part == "pull-requests: write":
+        job["permissions"]["pull-requests"] = "write"
+    elif part == "id-token: write":
+        job["permissions"]["id-token"] = "write"
+    elif part == "one job again":
+        second = workflow["jobs"].pop(SECOND_JOB[name])
+        job["permissions"] = {**job["permissions"], **second["permissions"]}
+        job["steps"] += second["steps"]
+    elif part == "a shell allowed":
+        inputs["claude_args"] = inputs["claude_args"].replace(
+            '--allowedTools "mcp__github_inline_comment__create_inline_comment"',
+            '--allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*)"',
+        )
+    elif part == "Bash not disallowed":
+        inputs["claude_args"] = inputs["claude_args"].replace(
+            "Workflow,Bash,", "Workflow,"
+        )
+    elif part == ".git readable":
+        inputs["claude_args"] = inputs["claude_args"].replace(f",{GIT_DIR_DENIED}", "")
+    else:
+        raise AssertionError(f"unknown part {part!r}")
+    assert workflow != load(name), f"putting back {part} changed nothing"
+    return workflow
+
+
+@pytest.mark.parametrize(
+    "name, part",
+    [
+        *[
+            (name, part)
+            for name in SECOND_JOB
+            for part in (
+                "the saved checkout credential",
+                "the App's token",
+                "pull-requests: write",
+                "id-token: write",
+                "one job again",
+            )
+        ],
+        *[
+            ("claude-review.yml", part)
+            for part in (
+                "the saved checkout credential",
+                "a shell allowed",
+                "Bash not disallowed",
+                ".git readable",
+            )
+        ],
+    ],
+)
+def test_putting_a_part_of_a_claude_lanes_old_shape_back_fails(name, part):
+    assert claude_violations(load(name), name) == [], "the shipped lane must pass first"
+    assert claude_violations(put_back_claude(name, part), name), (
+        f"putting back {part} in {name} went unnoticed"
+    )
+
+
+# -- the adversarial split -------------------------------------------------------
+
+ADVERSARIAL = "claude-adversarial-review.yml"
+ADV_TAKE = "Take the adversarial verdict"
+ADV_HANDOFF = "Hand the verdict to the comment job"
+ADV_COMMENT_TAKE = "Take the verdict from the model job"
+ADV_POST = "Post adversarial verdict"
+ADV_KEEP_FAILURE = "Fail as the model job failed"
+
+
+def adversarial_jobs():
+    return load(ADVERSARIAL)["jobs"]
+
+
+def test_the_adversarial_check_names_and_tokens_land_on_the_right_jobs():
+    model = adversarial_jobs()["adversarial-review"]
+    comment = adversarial_jobs()["comment"]
+    assert model["name"] == "model / Claude Adversarial Review"
+    assert comment["name"] == "Claude Adversarial Review"
+    assert model["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert comment["permissions"] == {"contents": "read", "pull-requests": "write"}
+    assert comment["needs"] == "adversarial-review"
+    assert comment["if"] == (
+        "${{ github.event.pull_request.draft == false && "
+        "(!cancelled() || needs.adversarial-review.result != 'success') }}"
+    )
+    assert not claude_steps(comment) and not any(
+        str(step.get("uses", "")).startswith("actions/checkout@")
+        for step in comment["steps"]
+    ), "the comment job runs no model and checks out no code"
+    assert [step["name"] for step in comment["steps"]] == [
+        ADV_COMMENT_TAKE,
+        ADV_POST,
+        ADV_KEEP_FAILURE,
+    ]
+    assert step_named(comment, ADV_KEEP_FAILURE)["if"] == (
+        "${{ success() && needs.adversarial-review.result != 'success' }}"
+    )
+    assert "gh pr comment" not in "\n".join(
+        str(step.get("run", "")) for step in model["steps"]
+    ), "the model job posts nothing"
+
+
+def adversarial_hand_over(tmp_path, verdict):
+    model_dir = tmp_path / "model-job"
+    model_dir.mkdir()
+    (model_dir / "claude-adversarial-verdict.md").write_bytes(verdict.encode())
+    proc = run_step(
+        step_named(adversarial_jobs()["adversarial-review"], ADV_HANDOFF), model_dir, {}
+    )
+    return proc, outputs(model_dir)
+
+
+def adversarial_take(tmp_path, result="success", handed=None):
+    handed = handed or {}
+    prefix = "needs.adversarial-review.outputs."
+    values = {"needs.adversarial-review.result": result}
+    step = step_named(adversarial_jobs()["comment"], ADV_COMMENT_TAKE)
+    for value in step["env"].values():
+        for expression in EXPRESSION.findall(str(value)):
+            if expression.startswith(prefix):
+                values[expression] = handed.get(expression.removeprefix(prefix), "")
+    workdir = tmp_path / "comment-job"
+    workdir.mkdir()
+    return run_step(step, workdir, values), workdir / "claude-adversarial-verdict.md"
+
+
+def test_the_adversarial_verdict_crosses_to_the_comment_job_byte_for_byte(tmp_path):
+    proc, handed = adversarial_hand_over(tmp_path, VERDICT)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert set(handed) == {"verdict_length", *PARTS}
+    proc, landed = adversarial_take(tmp_path, handed=handed)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert landed.read_bytes() == VERDICT.encode()
+
+
+def test_a_failed_model_job_still_gets_its_verdict_posted_and_the_check_fails(
+    tmp_path,
+):
+    """The one job posted a finished run's verdict when the action failed it
+    (past the turn cap), and was red: the take step lets that verdict through,
+    and "Fail as the model job failed" keeps the check red."""
+    _, handed = adversarial_hand_over(tmp_path, VERDICT)
+    proc, landed = adversarial_take(tmp_path, result="failure", handed=handed)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert landed.read_bytes() == VERDICT.encode()
+
+
+@pytest.mark.parametrize(
+    "result, handed, says",
+    [
+        ("cancelled", "whole", "was cancelled"),
+        ("failure", None, "ended failure without a verdict"),
+        ("", None, "ended with no result without a verdict"),
+        ("success", None, "no verdict arrived"),
+        ("success", {"verdict_length": "0"}, "no verdict arrived"),
+        ("success", "short", "did not arrive whole"),
+        ("success", {"verdict_length": "4", "verdict_0": "eA=!"}, "malformed"),
+        ("success", {"verdict_length": "3", "verdict_0": "eA="}, "malformed"),
+    ],
+)
+def test_the_adversarial_comment_job_posts_nothing_it_cannot_trust(
+    tmp_path, result, handed, says
+):
+    if handed in ("whole", "short"):
+        _, whole = adversarial_hand_over(tmp_path, VERDICT)
+        handed = (
+            whole
+            if handed == "whole"
+            else {**whole, "verdict_0": whole["verdict_0"][:-4]}
+        )
+    proc, landed = adversarial_take(tmp_path, result=result, handed=handed)
+    assert proc.returncode != 0
+    assert says in proc.stdout + proc.stderr
+    assert not landed.exists()
+    assert "VERDICT" not in proc.stdout + proc.stderr
+
+
+# -- the verifier split ----------------------------------------------------------
+
+VERIFIER = "verifier-on-high-risk.yml"
+VER_HANDOFF = "Hand the result to the report job"
+VER_TAKE = "Take the result from the model job"
+
+
+def verifier_jobs():
+    return load(VERIFIER)["jobs"]
+
+
+def test_the_verifier_check_names_and_tokens_land_on_the_right_jobs():
+    model = verifier_jobs()["verify"]
+    report = verifier_jobs()["report"]
+    assert model["name"] == "model / verifier-evidence-bound-runner"
+    assert report["name"] == "verifier-evidence-bound-runner"
+    assert load(VERIFIER)["permissions"] == {"contents": "read"}
+    assert model["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert report["permissions"] == {"checks": "write"}
+    assert report["needs"] == "verify"
+    # Not cancelled(): a run a newer run cancels must post nothing, and a
+    # failed model job must still be reported as one that did not finish.
+    assert report["if"] == "${{ !cancelled() }}"
+    assert not claude_steps(report) and not any(
+        str(step.get("uses", "")).startswith("actions/checkout@")
+        for step in report["steps"]
+    ), "the report job runs no model and checks out no code"
+    posts = [s for s in report["steps"] if "check-runs" in str(s.get("run", ""))]
+    assert [s["name"] for s in posts] == [
+        "Post check-run — skipped",
+        "Post check-run — verifier result",
+        "Post check-run — verifier did not finish",
+    ]
+    assert not any("check-runs" in str(s.get("run", "")) for s in model["steps"]), (
+        "the model job posts nothing"
+    )
+    for step in model["steps"]:
+        assert "GH_TOKEN" not in (step.get("env") or {}), step.get("name")
+
+
+GOOD_RESULT = {
+    "matched": "yes",
+    "changed_count": "7",
+    "matched_count": "2",
+    "verifier_outcome": "success",
+    "transcript_ok": "yes",
+    "verdict": "pass",
+}
+
+
+def verifier_take(tmp_path, result="success", handed=GOOD_RESULT):
+    step = step_named(verifier_jobs()["report"], VER_TAKE)
+    values = {"needs.verify.result": result}
+    for name in GOOD_RESULT:
+        values[f"needs.verify.outputs.{name}"] = handed.get(name, "")
+    return run_step(step, tmp_path, values)
+
+
+def test_the_verifier_result_crosses_to_the_report_job(tmp_path):
+    model_dir = tmp_path / "model-job"
+    model_dir.mkdir()
+    (model_dir / "matches.txt").write_text("auth/a.py\tauth/**\nauth/b.py\tauth/**\n")
+    proc = run_step(
+        step_named(verifier_jobs()["verify"], VER_HANDOFF),
+        model_dir,
+        {
+            "steps.classify.outputs.matched": "yes",
+            "steps.diff.outputs.changed_count": "7",
+            "steps.verifier.outcome": "success",
+            "steps.transcript_check.outputs.transcript_ok": "yes",
+            "steps.transcript_check.outputs.verdict": "pass",
+        },
+        {"VERIFIER_SCRATCH": str(model_dir)},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    handed = outputs(model_dir)
+    assert handed == GOOD_RESULT
+    report_dir = tmp_path / "report-job"
+    report_dir.mkdir()
+    assert verifier_take(report_dir, handed=handed).returncode == 0
+
+
+def test_a_skipped_verifier_result_is_taken_too(tmp_path):
+    skipped = {
+        "matched": "no",
+        "changed_count": "3",
+        "matched_count": "0",
+        "verifier_outcome": "skipped",
+        "transcript_ok": "",
+        "verdict": "",
+    }
+    proc = verifier_take(tmp_path, handed=skipped)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    "result, field, value",
+    [
+        ("failure", None, None),
+        ("cancelled", None, None),
+        ("", None, None),
+        ("success", "matched", ""),
+        ("success", "matched", "yes\nno"),
+        ("success", "changed_count", "-1"),
+        ("success", "matched_count", "2 "),
+        ("success", "verifier_outcome", "neutral"),
+        ("success", "transcript_ok", "maybe"),
+        ("success", "verdict", "PASS"),
+    ],
+)
+def test_the_report_job_fails_on_a_result_it_cannot_trust(
+    tmp_path, result, field, value
+):
+    handed = dict(GOOD_RESULT)
+    if field:
+        handed[field] = value
+    proc = verifier_take(tmp_path, result=result, handed=handed)
+    assert proc.returncode != 0
+    if field is None:
+        assert "model / verifier-evidence-bound-runner" in proc.stdout + proc.stderr
