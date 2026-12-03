@@ -672,10 +672,11 @@ arbitrary helper scripts; that's a different kind of repo.
   earlier attempt's. The newest comment check still running reads
   `pending` (its empty conclusion used to drop out and let an earlier
   run's success through), and a `codex_check_name` naming a model stage
-  switches the bypass off. Controls: a finished review is still trusted,
-  so is one whose comment job alone was re-run (GitHub copies the finished
-  model check with a new, higher id), and a skipped draft run holds
-  nothing.
+  switches the bypass off. It reads every page of check runs, and a read
+  that fails part way grants nothing. Controls: a finished review is still
+  trusted, so is one whose comment job alone was re-run (GitHub copies the
+  finished model check with a new, higher id, even onto another page), and
+  a skipped draft run holds nothing.
 - `test_review_lanes_comment_no_shell.py` — the Claude review lanes never
   put the model's comment text through a shell. Both lanes used to have the
   model post with `gh pr comment <N> --body "..."` through an allowed

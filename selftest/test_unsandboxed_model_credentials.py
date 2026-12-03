@@ -549,9 +549,13 @@ def test_the_quiet_gate_waits_for_the_model_job_and_the_bypass_never_trusts_it()
     assert jobs()[MODEL_JOB]["if"] == "github.event.pull_request.draft == false"
 
 
-def codex_bypass(tmp_path, check_runs, check_name="review / Codex Review"):
+def codex_bypass(
+    tmp_path, check_runs, check_name="review / Codex Review", pages=None, fail=False
+):
     """Run claude-author-automerge.yml's Option B step as shipped against a gh that
-    serves these check runs for the head commit, and return its outputs."""
+    serves these check runs for the head commit, and return its outputs. With
+    `pages`, gh serves the first page alone unless asked to `--paginate`; with
+    `fail`, it prints what it served and exits 1, as when a later page fails."""
     automerge = load("claude-author-automerge.yml")
     (step,) = [
         s
@@ -560,13 +564,20 @@ def codex_bypass(tmp_path, check_runs, check_name="review / Codex Review"):
     ]
     script = step["run"].replace("${{ github.repository }}", "o/r")
     assert "${{" not in script
-    served = tmp_path / "check-runs.json"
-    served.write_text(json.dumps({"check_runs": check_runs}))
+    pages = pages or [check_runs]
+    for n, page in enumerate(pages, 1):
+        (tmp_path / f"check-runs-{n}.json").write_text(
+            json.dumps({"total_count": sum(map(len, pages)), "check_runs": page})
+        )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "gh").write_text(
         "#!/usr/bin/env bash\n"
-        f'case "$*" in *check-runs*) cat "{served}" ;; *) echo \'{{"statuses":[]}}\' ;; esac\n'
+        'case "$*" in\n'
+        f'  *check-runs*--paginate*) cat "{tmp_path}"/check-runs-*.json ;;\n'
+        f'  *check-runs*) cat "{tmp_path}/check-runs-1.json" ;;\n'
+        "  *) echo '{\"statuses\":[]}'; exit 0 ;;\n"
+        "esac\n" + ("exit 1\n" if fail else "")
     )
     (bin_dir / "gh").chmod(0o755)
     (tmp_path / "github_output").touch()
@@ -775,6 +786,32 @@ def test_option_b_never_trusts_a_first_stage_by_name(tmp_path):
         check_name="review / model / Codex Review",
     )
     assert (found["bypass"], found["state"]) == ("0", "misconfigured")
+
+
+def test_option_b_reads_every_page_of_check_runs(tmp_path):
+    """GitHub lists 30 check runs a page by default, newest id first. "Re-run
+    failed jobs" copies the finished model check with a new, higher id, so on a
+    commit with many checks the copy can sit on page one and the comment check
+    that answers it on page two: a first page alone read `pending` for good
+    (Codex review round 4, 2026-12-03)."""
+    found = codex_bypass(
+        tmp_path,
+        None,
+        pages=[
+            [check(14, "model")],
+            [check(13, "comment", started=400, done=450)],
+        ],
+    )
+    assert (found["bypass"], found["state"]) == ("1", "success")
+
+
+def test_option_b_grants_nothing_on_a_failed_read(tmp_path):
+    """A read that fails part way may have left out a review still running, so
+    no part of it counts, however clean the pages that arrived look."""
+    found = codex_bypass(
+        tmp_path, [check(12, "comment"), check(10, "model")], fail=True
+    )
+    assert (found["bypass"], found["state"]) == ("0", "absent")
 
 
 def test_the_model_job_reads_only_and_hands_over_only_data():

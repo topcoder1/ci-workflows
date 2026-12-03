@@ -1563,13 +1563,19 @@ jobs:
           # check runs newest first, one per name in each run (the default
           # filter), so `head -1` reads the newest check of this name; one
           # still running reads `pending`, where its null conclusion used to
-          # drop out and let an earlier run's SUCCESS through.
+          # drop out and let an earlier run's SUCCESS through. Every page is
+          # read: after "Re-run failed jobs" the copied first stage can sit
+          # on page one and its answer on page two. A read that fails part
+          # way counts for nothing (the fallback has no list, so the pairing
+          # aborts), since the pages that arrived may leave out a review
+          # still running; the commit-status lookup below then decides.
           codex_state=$(
-            (gh api "/repos/${{ github.repository }}/commits/$HEAD_SHA/check-runs" 2>/dev/null \
-              || echo '{"check_runs":[]}') \
-            | jq -r --arg name "$CHECK_NAME" '
+            (gh api "/repos/${{ github.repository }}/commits/$HEAD_SHA/check-runs?per_page=100" --paginate 2>/dev/null \
+              || echo '{"check_runs":null}') \
+            | jq -rs --arg name "$CHECK_NAME" '
                 try (
-                  [.check_runs[] | select(.conclusion != "skipped")] as $live
+                  [.[] | .check_runs[]] as $runs
+                  | [$runs[] | select(.conclusion != "skipped")] as $live
                   | if any($live[]; .name != $name
                            and (.name | sub(" / model / "; " / ")) == $name
                            and (. as $m
@@ -1579,7 +1585,7 @@ jobs:
                                       and (.started_at // "") >= ($m.completed_at // "~"))
                                 | not))
                     then "pending"
-                    else (.check_runs[] | select(.name == $name) | (.conclusion // "pending"))
+                    else ($runs[] | select(.name == $name) | (.conclusion // "pending"))
                     end
                 ) // empty' \
             | head -1
