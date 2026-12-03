@@ -374,11 +374,23 @@ def issue(number):
 
 
 if argv[:1] == ["api"]:
-    flags, positional = parse(argv[1:], boolean=("--paginate",))
+    flags, positional = parse(argv[1:], valued=("--jq",), boolean=("--paginate",))
     if len(positional) != 1:
         unexpected()
     url = urlsplit(positional[0])
-    if url.path != "repos/o/r/issues":
+    if url.path.startswith("users/"):
+        # GET /users/{login}, read with --jq .type. Logins match in any case.
+        if flags != {"--jq": ".type"} or url.query:
+            unexpected()
+        login = url.path[len("users/"):].lower()
+        kinds = {name.lower(): kind for name, kind in store["users"].items()}
+        if login not in kinds:
+            # As gh reports it: the error's JSON body on STDOUT, even with
+            # --jq, and exit 1.
+            done(1, out='{"message":"Not Found","status":"404"}\n',
+                 err="gh: Not Found (HTTP 404)\n")
+        done(out=kinds[login] + "\n")
+    if url.path != "repos/o/r/issues" or "--jq" in flags:
         unexpected()
     if store.get("fail_list"):
         # How gh reports an HTTP error: the JSON body on STDOUT, exit 1.
@@ -456,6 +468,17 @@ unexpected()
 '''
 
 
+# The accounts GitHub knows, by type, as GET /users/{login} reports them.
+USERS = {
+    "topcoder1": "User",
+    "octo-pusher": "User",
+    "alice": "User",
+    "Bob": "User",
+    "jdoe_acme": "User",
+    "octo-org": "Organization",
+}
+
+
 def alert_script(workflow=None):
     (step,) = (workflow or load())["jobs"]["alert"]["steps"]
     return step["run"]
@@ -486,7 +509,14 @@ class Repo:
         self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
         self.store = tmp_path / "store.json"
         self.store.write_text(
-            json.dumps({"labels": list(labels), "issues": list(issues), **faults})
+            json.dumps(
+                {
+                    "labels": list(labels),
+                    "issues": list(issues),
+                    "users": USERS,
+                    **faults,
+                }
+            )
         )
         self.log = tmp_path / "gh.log"
 
@@ -706,21 +736,33 @@ def test_an_unreadable_value_fails_before_any_call(
     assert run.calls == [], run.calls
 
 
+def lookups(calls):
+    return [c[1] for c in calls if c[:1] == ["api"] and c[1].startswith("users/")]
+
+
 @pytest.mark.parametrize(
-    "mention, actor, present, absent",
+    "mention, actor, present, absent, looked_up",
     [
-        ("", "octo-pusher", ["@octo-pusher"], []),
-        ("alice, @bob", "octo-pusher", ["@alice", "@bob"], ["@octo-pusher", "@@"]),
-        ("", "dependabot[bot]", [], ["@dependabot"]),
+        ("", "octo-pusher", ["@octo-pusher"], [], []),
+        (
+            "alice, @bob",  # GitHub matches logins in any case ("Bob")
+            "octo-pusher",
+            ["@alice", "@bob"],
+            ["@octo-pusher", "@@"],
+            ["users/alice", "users/bob"],
+        ),
+        ("", "dependabot[bot]", [], ["@dependabot"], []),
         # An Enterprise Managed User's login carries an underscore.
-        ("", "jdoe_acme", ["@jdoe_acme"], []),
+        ("", "jdoe_acme", ["@jdoe_acme"], [], []),
         # Blank names nobody, so the pusher is mentioned.
-        (" , \t", "octo-pusher", ["@octo-pusher"], []),
+        (" , \t", "octo-pusher", ["@octo-pusher"], [], []),
     ],
 )
 def test_the_issue_mentions_the_named_logins_or_else_the_pusher(
-    tmp_path, mention, actor, present, absent
+    tmp_path, mention, actor, present, absent, looked_up
 ):
+    """Each name in alert_mention is looked up; the pusher, an account
+    GitHub itself names, is not."""
     repo = Repo(tmp_path)
     run = repo.run("true", mention=mention, actor=actor)
     assert run.rc == 0, run.log
@@ -730,6 +772,30 @@ def test_the_issue_mentions_the_named_logins_or_else_the_pusher(
     for text in absent:
         assert text not in opened["body"], (text, opened["body"])
     assert ("::warning::" in run.log) is (not present), run.log
+    assert lookups(run.calls) == looked_up, run.calls
+
+
+@pytest.mark.parametrize("below", ["true", "false"])
+@pytest.mark.parametrize(
+    "mention",
+    [
+        "alice, alcie",  # a typo: no such user, so its mention notifies nobody
+        "alice-",  # GitHub allows no login that ends in a hyphen
+        "octo-org",  # an organization: a mention notifies nobody
+    ],
+)
+def test_a_mention_that_is_not_a_github_user_fails_before_any_listing(
+    tmp_path, below, mention
+):
+    """Checked on every run, so a misspelt alert_mention turns the first
+    main run after opting in red, rather than leaving the alert to notify
+    nobody when main finally drops."""
+    repo = Repo(tmp_path, issues=[_issue(4)], labels=(LABEL,))
+    run = repo.run(below, mention=mention)
+    assert run.rc != 0, run.log
+    assert "::error::" in run.log, run.log
+    assert run.calls and lookups(run.calls) == [c[1] for c in run.calls], run.calls
+    assert repo.issues == [_issue(4)]
 
 
 @pytest.mark.parametrize("below", ["true", "false"])

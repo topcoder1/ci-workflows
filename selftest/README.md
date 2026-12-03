@@ -799,7 +799,10 @@ arbitrary helper scripts; that's a different kind of repo.
     - bad values and mentions fail before any call;
     - mentions default to the pusher (also for a blank `alert_mention`),
       skip bots, accept an Enterprise Managed User's underscore, and
-      refuse team names.
+      refuse team names;
+    - every login `alert_mention` names is looked up and must be a GitHub
+      user: a typo or an organization fails before any issue is read; the
+      pusher is not looked up.
   - negative controls: six script mutants must each be caught. They are a
     prefix title match, pull requests counted, closed issues listed, one
     page only, the label created without `--force`, and `create || create`.

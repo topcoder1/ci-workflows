@@ -213,7 +213,7 @@ on:
         type: boolean
         default: false
       alert_mention:
-        description: "GitHub logins the alert issue @mentions, separated by spaces or commas (e.g. 'octocat'). A new issue notifies only people who watch the repository or are mentioned in it. Empty (default): the user who pushed the commit. Used only with alert_on_main_below_floor."
+        description: "GitHub logins the alert issue @mentions, separated by spaces or commas (e.g. 'octocat'). A new issue notifies only people who watch the repository or are mentioned in it. Each login is looked up on every run and must be a person's account, not an organization's or an app's: otherwise the alert job fails. Empty (default): the user who pushed the commit. Used only with alert_on_main_below_floor."
         required: false
         type: string
         default: ""
@@ -242,6 +242,9 @@ jobs:
     # the checkout takes the tip of the branch, which a push landing before
     # it moves past the pushed commit, while coverage from a caller's
     # artifact was measured by the caller's own job on the pushed commit.
+    # That is a contract with the caller, which the artifact cannot prove:
+    # its job must check out github.sha (on 2026-12-02 both callers that
+    # pass an artifact did).
     outputs:
       mode: ${{ steps.floor.outputs.mode }}
       main_below_floor: ${{ steps.main_floor.outputs.below_floor }}
@@ -970,6 +973,11 @@ jobs:
     # reads no repository code. Pinned by
     # selftest/test_coverage_floor_main_alert.py.
     #
+    # Re-running only this job, after it failed, reuses the old run's
+    # measurement; if main has moved on since, it can reopen or close the
+    # issue against a main that no longer exists. "Re-run all jobs" measures
+    # main's current tip again.
+    #
     # No `permissions:` block, on purpose: the job receives the caller's
     # grant. A called workflow cannot hold more than its caller grants, and
     # on 2026-12-02 no caller granted issues: write, so asking for it here
@@ -993,9 +1001,9 @@ jobs:
           ALERT_MENTION: ${{ inputs.alert_mention }}
         run: |
           set -euo pipefail
-          # Check everything handed to this step before calling GitHub, so a
-          # bad value turns the first main run after opting in red, not the
-          # run that finally finds main below the floor.
+          # Check everything handed to this step before reading or writing any
+          # issue, so a bad value turns the first main run after opting in
+          # red, not the run that finally finds main below the floor.
           case "$BELOW_FLOOR" in
             true | false) ;;
             *)
@@ -1022,8 +1030,10 @@ jobs:
           # logins.
           LOGIN_RE='^[A-Za-z0-9][A-Za-z0-9_-]*$'
           NAMES="$ALERT_MENTION"
+          CHECK_USERS=true
           if [[ -z "${NAMES//[[:space:],]/}" ]]; then
             NAMES="$GITHUB_ACTOR"
+            CHECK_USERS=false
           fi
           MENTIONS=""
           while IFS= read -r login; do
@@ -1040,6 +1050,23 @@ jobs:
           MENTIONS="${MENTIONS# }"
           if [[ -z "$MENTIONS" ]]; then
             echo "::warning::nobody to @mention (alert_mention names nobody and the pusher, $GITHUB_ACTOR, is an app), so an alert issue notifies only people who watch this repository. Set alert_mention in the caller."
+          fi
+          # A misspelt login, or an organization's, would mention nobody, and
+          # the alert would notify nobody when main finally drops. So every
+          # login alert_mention names must be a GitHub user, on every run.
+          # The pusher's login comes from GitHub itself.
+          if [[ "$CHECK_USERS" == true ]]; then
+            for mention in $MENTIONS; do
+              login="${mention#@}"
+              if ! TYPE=$(gh api "users/$login" --jq .type); then
+                echo "::error::looking up '$login' (from alert_mention) failed: GitHub has no such user, or the lookup itself failed."
+                exit 1
+              fi
+              if [[ "$TYPE" != "User" ]]; then
+                echo "::error::alert_mention names '$login', a GitHub '$TYPE' account rather than a user, and mentioning it notifies nobody."
+                exit 1
+              fi
+            done
           fi
 
           FLOOR_PATH="$INPUT_FLOOR_FILE"
