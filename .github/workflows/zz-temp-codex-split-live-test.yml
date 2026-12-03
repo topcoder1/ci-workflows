@@ -1,0 +1,19 @@
+# TEMPORARY, removed before merge: runs this branch's codex-review.yml once on
+# its own PR, so the two-job split (check names, the hand-over, the comment)
+# is seen working on GitHub. pr-codex-review.yml calls codex-review.yml@main,
+# so it still runs the old one-job lane here.
+name: TEMP codex-review split live test
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  live_test:
+    uses: ./.github/workflows/codex-review.yml
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
