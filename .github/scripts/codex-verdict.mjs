@@ -353,8 +353,8 @@ for (const s of strictHits) console.log(`  - strict signal: ${s}`);
 if (enforce && state !== 'clean') {
   const hint =
     state === 'regression'
-      ? 'Address the finding, or reply on the PR explaining why it is declined and re-run all jobs of this run (re-running only the failed job reuses the same review).'
-      : 'The review produced no verdict at all — re-run all jobs of this run (re-running only the failed job reuses the same review), and check the workflow logs if it keeps coming back empty.';
+      ? 'Address the finding, or reply on the PR explaining why it is declined and re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review).'
+      : 'The review produced no verdict at all — re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review), and check the workflow logs if it keeps coming back empty.';
   console.log(`::error::Codex review did not come back clean (${state}). ${hint}`);
   process.exit(1);
 }
