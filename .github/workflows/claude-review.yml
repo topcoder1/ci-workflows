@@ -1269,9 +1269,11 @@ jobs:
           # Measured on 2.1.233 with stand-in tokens: each way in was refused,
           # and reading the checkout and the diff directory still worked.
           # `Read(//proc/**)` is a second guard: in this mode the CLI already
-          # refuses any read outside the checkout (measured the same way),
-          # and the rule keeps /proc out if that ever changes (the rule
-          # itself not measured).
+          # refuses any read outside the checkout, and the rule keeps /proc
+          # out if that ever changes. Both measured the same way; for the
+          # rule, /proc was opened to the model on purpose (an added
+          # directory), and a read through a symlink leaked the stand-in
+          # tokens without the rule and was refused with it.
           # What the shell fetched before is prepared ahead of the model:
           # the complete diff and the PR's fields ("Prepare complete local PR
           # diff"). A CLI bump must re-measure the deny rule and the refusal.
