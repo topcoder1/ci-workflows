@@ -433,6 +433,12 @@ if argv[:1] == ["api"]:
         if item.get("pr"):
             entry["pull_request"] = {"url": "https://api.github.com/repos/o/r/pulls/%d" % item["number"]}
         page.append(entry)
+    if "--paginate" in flags and store.get("page_arrays"):
+        # How gh printed pages before it merged them (2.92.0 merges): each
+        # page's array as the API sent it, back to back.
+        size = store.get("page_size", 100)
+        done(out="".join(json.dumps(page[i:i + size])
+                         for i in range(0, len(page), size)) or "[]")
     done(out=json.dumps(page) + "\n")
 
 if argv[:1] in (["issue"], ["label"]) and os.environ.get("GH_REPO") != "o/r":
@@ -667,17 +673,28 @@ def test_only_an_open_labelled_issue_with_the_exact_title_counts(tmp_path):
     assert all(i["body"] == "" for i in repo.issues if i["number"] <= 8), repo.issues
 
 
-def _paged_repo(tmp_path):
+def _paged_repo(tmp_path, page_arrays=False):
     # The alert is #1; ten newer labelled issues push it past the first page.
     others = [
         _issue(n, title=f"Coverage on main is below the floor in x{n}")
         for n in range(2, 12)
     ]
-    return Repo(tmp_path, issues=[_issue(1)] + others, labels=(LABEL,), page_size=4)
+    return Repo(
+        tmp_path,
+        issues=[_issue(1)] + others,
+        labels=(LABEL,),
+        page_size=4,
+        page_arrays=page_arrays,
+    )
 
 
-def test_the_listing_reads_every_page(tmp_path):
-    repo = _paged_repo(tmp_path)
+@pytest.mark.parametrize(
+    "page_arrays",
+    [False, True],
+    ids=["one merged array (gh 2.92.0)", "one array per page (older gh)"],
+)
+def test_the_listing_reads_every_page(tmp_path, page_arrays):
+    repo = _paged_repo(tmp_path, page_arrays=page_arrays)
     run = repo.run("true")
     assert run.rc == 0, run.log
     assert len(repo.issues) == 11, "a duplicate was filed"
@@ -927,10 +944,14 @@ def _near_miss_creates(tmp_path, script):
     ] == [TITLE]
 
 
-def _paged_alert_refreshed(tmp_path, script):
-    repo = _paged_repo(tmp_path)
+def _paged_alert_refreshed(tmp_path, script, page_arrays=False):
+    repo = _paged_repo(tmp_path, page_arrays=page_arrays)
     run = repo.run("true", script=script)
     return run.rc == 0 and len(repo.issues) == 11
+
+
+def _paged_alert_refreshed_from_page_arrays(tmp_path, script):
+    return _paged_alert_refreshed(tmp_path, script, page_arrays=True)
 
 
 def _cycle_reopens(tmp_path, script):
@@ -958,6 +979,12 @@ MUTANTS = [
     ("state=open", "state=all", _near_miss_creates),
     # One page of the listing misses an older alert.
     ("gh api --paginate ", "gh api ", _paged_alert_refreshed),
+    # So does a parser that reads only the first of the pages' arrays.
+    (
+        """jq -r --arg title "$TITLE" '.[]""",
+        """jq -r -n --arg title "$TITLE" 'input | .[]""",
+        _paged_alert_refreshed_from_page_arrays,
+    ),
     # The label already exists from the previous alert.
     (" --force", "", _cycle_reopens),
     # `create || create` files twice when gh fails after filing.

@@ -758,8 +758,9 @@ arbitrary helper scripts; that's a different kind of repo.
     - the open, refresh, close and reopen cycle;
     - only an open issue with the label and the exact title counts: closed,
       retitled, other-label and pull-request near misses are ignored;
-    - every page of the REST listing is read, and a listing that is not
-      JSON arrays files nothing;
+    - every page of the REST listing is read, whether gh merges the pages
+      into one array (2.92.0 does) or prints one array per page, and a
+      listing that is not JSON arrays files nothing;
     - duplicates: the oldest is refreshed, and recovery closes them all;
     - a failed listing files nothing and parses nothing;
     - a failed create is not retried;
@@ -774,9 +775,10 @@ arbitrary helper scripts; that's a different kind of repo.
     - every login `alert_mention` names is looked up and must be a GitHub
       user: a typo or an organization fails before any issue is read; the
       pusher is not looked up.
-  - negative controls: six script mutants must each be caught. They are a
+  - negative controls: seven script mutants must each be caught. They are a
     prefix title match, pull requests counted, closed issues listed, one
-    page only, the label created without `--force`, and `create || create`.
+    page only, a parser that reads only the first page's array, the label
+    created without `--force`, and `create || create`.
 - `test_claude_review_live_draft_gate.py` — `claude-review.yml` skips the
   review only while the PR is still a draft. GitHub judges a required check
   by the newest-created run of the caller on the head commit, and a
