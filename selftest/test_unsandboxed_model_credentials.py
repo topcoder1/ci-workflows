@@ -840,6 +840,87 @@ def test_option_b_trusts_no_earlier_review_while_a_newer_one_runs(
     assert (found["bypass"], found["state"]) == (bypass, state)
 
 
+# A check of the trusted name from a run with no model stage (suite 3 below)
+# is the one job's: a run that resolved `@main` before this change merged.
+@pytest.mark.parametrize(
+    "check_runs, bypass, state",
+    [
+        (
+            [
+                check(
+                    15, "comment", conclusion="failure", suite=3, started=400, done=500
+                ),
+                check(12, "comment"),
+                check(10, "model"),
+            ],
+            "0",
+            "failure",
+        ),
+        (
+            [
+                check(
+                    15, "comment", conclusion="skipped", suite=3, started=400, done=400
+                ),
+                check(12, "comment"),
+                check(10, "model"),
+            ],
+            "0",
+            "skipped",
+        ),
+        (
+            [
+                check(15, "comment", suite=3, started=400, done=500),
+                check(12, "comment", conclusion="failure"),
+                check(10, "model"),
+            ],
+            "1",
+            "success",
+        ),
+        (
+            [
+                check(12, "comment", started=401, done=450),
+                check(10, "model", started=300, done=400),
+                check(8, "comment", conclusion="failure", suite=3, started=0),
+            ],
+            "1",
+            "success",
+        ),
+        (
+            [
+                check(15, "comment", "in_progress", None, suite=3, started=400),
+                check(12, "comment"),
+                check(10, "model"),
+            ],
+            "0",
+            "pending",
+        ),
+    ],
+    ids=[
+        "one-job-failed-after-a-two-job-pass",
+        "one-job-skipped-after-a-two-job-pass",
+        "one-job-passed-after-a-two-job-failure",
+        "one-job-failed-before-a-two-job-pass",
+        "one-job-running-beside-a-two-job-pass",
+    ],
+)
+def test_option_b_lets_a_newer_one_job_review_decide(
+    tmp_path, check_runs, bypass, state
+):
+    """While this change rolls out, one commit can carry checks from both
+    lanes: a run that resolved `@main` before it merged, or a re-run of one,
+    publishes the one job's check under the trusted name with no model stage
+    in its run. Option B read only the model stages once any existed, so a
+    newer one-job run's failure or skip was ignored and an earlier two-job
+    pass granted the bypass, where the one job's newest check withheld it
+    (Codex review round 8, 2026-12-03). Such a check now counts as a run of
+    its own, ranked with the model stages by id, as the one job's checks
+    were. Controls: a newer one-job pass decides as it always did, an older
+    one-job failure does not outweigh a newer two-job pass, and a one-job
+    run still running holds the bypass."""
+    found = codex_bypass(tmp_path, check_runs)
+    assert (found["bypass"], found["state"]) == (bypass, state)
+
+
 def test_option_b_never_trusts_a_first_stage_by_name(tmp_path):
     """The model job's check (`<caller> / model / Codex Review`) succeeds before
     the comment job evaluates the verdict, so its SUCCESS says nothing about

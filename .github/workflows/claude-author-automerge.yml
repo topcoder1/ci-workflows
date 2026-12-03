@@ -1568,10 +1568,14 @@ jobs:
           # skipped first stage (a draft run) has no review to wait for, but
           # when it is the newest the state reads `skipped`, as the one job's
           # skipped check did: a draft run after a review withholds the
-          # bypass, as it always has. A lane with no first stage (the one
-          # job) reads the newest check of this name: GitHub lists check
-          # runs newest first, one per name in each run
-          # (the default filter), so `head -1`; one still running reads
+          # bypass, as it always has. A check of this name from a run with no
+          # first stage is the one job's (a run that resolved `@main` before
+          # the split, or a re-run of one): it is a run of its own, ranked
+          # with the first stages by id, as the one job's checks always were,
+          # and its own conclusion decides when it is the newest. A lane with
+          # no first stage at all (the one job) reads the newest check of
+          # this name: GitHub lists check runs newest first, one per name in
+          # each run (the default filter), so `head -1`; one still running reads
           # `pending`, where its null conclusion used to drop out and let an
           # earlier run's SUCCESS through. Every page is read: after "Re-run
           # failed jobs" the copied first stage can sit on page one and its
@@ -1591,6 +1595,9 @@ jobs:
                   | [$runs[] | select(.name != $name
                                       and (.name | sub(" / model / "; " / ")) == $name)] as $stages
                   | [$stages[] | select(.conclusion != "skipped")] as $models
+                  | [$runs[] | select(.name == $name
+                                      and (.check_suite.id as $s
+                                           | all($stages[]; .check_suite.id != $s)))] as $one_job
                   | def answers($m): [$live[] | select(.name == $name
                                                       and .check_suite.id != null
                                                       and .check_suite.id == $m.check_suite.id
@@ -1599,8 +1606,9 @@ jobs:
                        or any($live[]; .name == $name and .status != "completed")
                     then "pending"
                     elif ($stages | length) > 0
-                    then ($stages | max_by(.id)) as $newest
+                    then ($stages + $one_job | max_by(.id)) as $newest
                          | if $newest.conclusion == "skipped" then "skipped"
+                           elif $newest.name == $name then ($newest.conclusion // "pending")
                            else ($newest | answers(.) | max_by(.id) | .conclusion // "pending") end
                     else ($runs[] | select(.name == $name) | (.conclusion // "pending"))
                     end
