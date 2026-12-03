@@ -12,8 +12,9 @@ A caller opts in with `alert_on_main_below_floor: true` and grants
 coverage-floor-alert, a fixed title): the first push run on main that
 measures below the floor opens it and @mentions `alert_mention` (default: the
 user who pushed; a new issue notifies nobody who does not watch the repo),
-later runs that are still below refresh its text, which notifies nobody, and
-the first run at or above the floor closes it with a comment.
+later runs that are still below rewrite its text instead of commenting, and
+the first run at or above the floor closes it with a comment. The issue names
+the commit the run measured, which can be newer than the pushed one.
 
 Three layers:
 
@@ -50,7 +51,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from selftest.test_claude_review_live_draft_gate import job_runs
+from selftest.test_claude_review_live_draft_gate import Expr, job_runs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "coverage-floor.yml"
@@ -61,7 +62,10 @@ LEVEL = {"none": 0, "read": 1, "write": 2}
 
 LABEL = "coverage-floor-alert"
 TITLE = "Coverage on main is below the floor in .coverage-floor"
+# The commit the run measured, and a different one that started the run: a
+# push run checks out the tip of main, which a later push can have moved.
 SHA = "0123456789abcdef0123456789abcdef01234567"
+PUSHED_SHA = "fedcba9876543210fedcba9876543210fedcba98"
 RUN_URL = "https://github.com/o/r/actions/runs/4242"
 
 MEASURE_OUTPUTS = {
@@ -69,6 +73,7 @@ MEASURE_OUTPUTS = {
     "main_below_floor": "${{ steps.main_floor.outputs.below_floor }}",
     "measured": "${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}",
     "floor": "${{ steps.floor.outputs.current }}",
+    "commit": "${{ steps.measure_cached.outputs.measured && github.sha || steps.checkout.outputs.commit }}",
 }
 ALERT_ENV = {
     "GH_TOKEN": "${{ github.token }}",
@@ -76,6 +81,7 @@ ALERT_ENV = {
     "BELOW_FLOOR": "${{ needs.measure.outputs.main_below_floor }}",
     "MEASURED": "${{ needs.measure.outputs.measured }}",
     "FLOOR": "${{ needs.measure.outputs.floor }}",
+    "COMMIT": "${{ needs.measure.outputs.commit }}",
     "INPUT_WORKDIR": "${{ inputs.working_directory || '.' }}",
     "INPUT_FLOOR_FILE": "${{ inputs.floor_file || '.coverage-floor' }}",
     "ALERT_MENTION": "${{ inputs.alert_mention }}",
@@ -140,6 +146,12 @@ def _alert_asks_for_issues(w):
     w["jobs"]["alert"]["permissions"] = {"issues": "write"}
 
 
+def _alert_downgraded(w):
+    # Inside every caller's grant, so only the inherit rule catches it: the
+    # block would drop an opted-in caller's issues: write.
+    w["jobs"]["alert"]["permissions"] = {"contents": "read"}
+
+
 def _measure_inherits(w):
     del w["jobs"]["measure"]["permissions"]
 
@@ -157,6 +169,7 @@ def _measure_write_all(w):
     [
         _top_level_block,
         _alert_asks_for_issues,
+        _alert_downgraded,
         _measure_inherits,
         _measure_widened,
         _measure_write_all,
@@ -223,17 +236,52 @@ def test_the_alert_reads_what_the_measure_job_exports():
     """The behaviour tests below inject the step's env themselves, so they
     cannot see a broken mapping: an empty verdict would fail every alert."""
     jobs = load()["jobs"]
-    assert jobs["measure"].get("outputs") == MEASURE_OUTPUTS, jobs["measure"].get("outputs")
+    assert jobs["measure"].get("outputs") == MEASURE_OUTPUTS, jobs["measure"].get(
+        "outputs"
+    )
     step_ids = {s.get("id") for s in jobs["measure"]["steps"]}
-    assert {"floor", "main_floor", "measure_fresh", "measure_cached"} <= step_ids, step_ids
+    assert {
+        "checkout",
+        "floor",
+        "main_floor",
+        "measure_fresh",
+        "measure_cached",
+    } <= step_ids, step_ids
+    (checkout,) = [s for s in jobs["measure"]["steps"] if s.get("id") == "checkout"]
+    assert checkout["uses"].startswith("actions/checkout@"), checkout
     (step,) = jobs["alert"]["steps"]
     assert step.get("env") == ALERT_ENV, step.get("env")
     minutes = jobs["alert"].get("timeout-minutes")
     assert isinstance(minutes, int) and 0 < minutes <= 10, minutes
 
 
+@pytest.mark.parametrize(
+    "imported, want",
+    [
+        (None, SHA),  # measured here: the commit the checkout step checked out
+        ("", SHA),
+        ("85.3", PUSHED_SHA),  # read from the caller's artifact: the pushed commit
+    ],
+)
+def test_the_reported_commit_is_the_one_the_run_measured(imported, want):
+    """A push run checks out the tip of main (`ref: github.ref`), which a
+    push that lands before the checkout has moved past the pushed commit.
+    Coverage read from a caller's artifact was measured by the caller's own
+    job, which checked out the pushed commit."""
+    expr = load()["jobs"]["measure"]["outputs"]["commit"]
+    inner = expr.strip()[len("${{") : -len("}}")]
+    ctx = {
+        "steps.measure_cached.outputs.measured": imported,
+        "github.sha": PUSHED_SHA,
+        "steps.checkout.outputs.commit": SHA,
+    }
+    assert Expr(inner, ctx, {}).value() == want, expr
+
+
 def _main_step():
-    (step,) = [s for s in load()["jobs"]["measure"]["steps"] if s.get("id") == "main_floor"]
+    (step,) = [
+        s for s in load()["jobs"]["measure"]["steps"] if s.get("id") == "main_floor"
+    ]
     return step
 
 
@@ -247,7 +295,9 @@ def _main_step():
         ("9.9", "10.0", "true"),
     ],
 )
-def test_the_main_run_reports_its_verdict_and_never_fails(tmp_path, measured, floor, below):
+def test_the_main_run_reports_its_verdict_and_never_fails(
+    tmp_path, measured, floor, below
+):
     step = _main_step()
     assert step["if"] == (
         "steps.floor.outputs.mode == 'enforce' && github.event_name == 'push' "
@@ -334,6 +384,9 @@ if argv[:1] == ["api"]:
         # How gh reports an HTTP error: the JSON body on STDOUT, exit 1.
         done(1, out='{"message":"Resource not accessible by integration","status":"403"}\n',
              err="gh: Resource not accessible by integration (HTTP 403)\n")
+    if "list_output" in store:
+        # An answer that exits 0 but holds no list of issues.
+        done(out=store["list_output"])
     query = parse_qs(url.query)
     state = query.get("state", ["open"])[0]
     wanted = [name for name in query.get("labels", [""])[0].split(",") if name]
@@ -442,6 +495,7 @@ class Repo:
         below,
         measured="85.3",
         floor="86.0",
+        commit=SHA,
         mention="topcoder1",
         actor="topcoder1",
         workdir=".",
@@ -461,11 +515,12 @@ class Repo:
             "BELOW_FLOOR": below,
             "MEASURED": measured,
             "FLOOR": floor,
+            "COMMIT": commit,
             "INPUT_WORKDIR": workdir,
             "INPUT_FLOOR_FILE": floor_file,
             "ALERT_MENTION": mention,
             "GITHUB_ACTOR": actor,
-            "GITHUB_SHA": SHA,
+            "GITHUB_SHA": PUSHED_SHA,
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "o/r",
             "GITHUB_RUN_ID": "4242",
@@ -503,9 +558,12 @@ def test_the_first_run_below_the_floor_opens_one_issue_that_mentions_someone(tmp
     assert opened["labels"] == [LABEL]
     for fact in ("@topcoder1", "85.3%", "86.0%", RUN_URL, SHA, ".coverage-floor"):
         assert fact in opened["body"], (fact, opened["body"])
+    assert PUSHED_SHA not in opened["body"], "names a commit the run did not measure"
 
 
-def test_later_runs_below_the_floor_refresh_the_issue_instead_of_filing_another(tmp_path):
+def test_later_runs_below_the_floor_refresh_the_issue_instead_of_filing_another(
+    tmp_path,
+):
     repo = Repo(tmp_path)
     assert repo.run("true").rc == 0
     run = repo.run("true", measured="84.9")
@@ -513,7 +571,7 @@ def test_later_runs_below_the_floor_refresh_the_issue_instead_of_filing_another(
     (still_open,) = repo.open_issues()
     assert "84.9%" in still_open["body"], still_open["body"]
     assert [c[:2] for c in writes(run.calls)] == [["issue", "edit"]], run.calls
-    assert still_open["comments"] == [], "a refresh must notify nobody"
+    assert still_open["comments"] == [], "a refresh edits the text; it must not comment"
 
 
 def test_recovery_closes_the_issue_and_the_next_drop_opens_a_new_one(tmp_path):
@@ -524,8 +582,9 @@ def test_recovery_closes_the_issue_and_the_next_drop_opens_a_new_one(tmp_path):
     assert repo.open_issues() == []
     (closed,) = repo.issues
     (comment,) = closed["comments"]
-    for fact in ("86.4%", "86.0%", RUN_URL):
+    for fact in ("86.4%", "86.0%", RUN_URL, SHA):
         assert fact in comment, (fact, comment)
+    assert PUSHED_SHA not in comment, "names a commit the run did not measure"
     again = repo.run("true", measured="85.0")
     assert again.rc == 0, again.log
     (reopened,) = repo.open_issues()
@@ -562,7 +621,10 @@ def test_only_an_open_labelled_issue_with_the_exact_title_counts(tmp_path):
 
 def _paged_repo(tmp_path):
     # The alert is #1; ten newer labelled issues push it past the first page.
-    others = [_issue(n, title=f"Coverage on main is below the floor in x{n}") for n in range(2, 12)]
+    others = [
+        _issue(n, title=f"Coverage on main is below the floor in x{n}")
+        for n in range(2, 12)
+    ]
     return Repo(tmp_path, issues=[_issue(1)] + others, labels=(LABEL,), page_size=4)
 
 
@@ -593,6 +655,26 @@ def test_a_failed_listing_files_nothing(tmp_path):
     assert repo.issues == []
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "",  # jq reads no input as an empty list and succeeds
+        "null\n",
+        '{"message": "Moved Permanently"}\n',
+        '[]\n{"message": "Bad credentials"}\n',
+    ],
+)
+def test_a_listing_that_is_not_json_arrays_files_nothing(tmp_path, answer):
+    """An answer that exits 0 without a list of issues would read as "no
+    alert open" and file a duplicate beside the open one."""
+    repo = Repo(tmp_path, issues=[_issue(4)], labels=(LABEL,), list_output=answer)
+    run = repo.run("true")
+    assert run.rc != 0, run.log
+    assert "::error::" in run.log, run.log
+    assert writes(run.calls) == [], run.calls
+    assert repo.issues == [_issue(4)]
+
+
 def test_a_failed_create_is_not_retried(tmp_path):
     repo = Repo(tmp_path, fail_create_after_filing=True)
     run = repo.run("true")
@@ -602,18 +684,23 @@ def test_a_failed_create_is_not_retried(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "below, measured, floor",
+    "below, measured, floor, commit",
     [
-        ("", "85.3", "86.0"),  # the measure job's output never arrived
-        ("yes", "85.3", "86.0"),
-        ("true", "", "86.0"),
-        ("true", "85.3%", "86.0"),
-        ("false", "86.4", "n/a"),
+        ("", "85.3", "86.0", SHA),  # the measure job's output never arrived
+        ("yes", "85.3", "86.0", SHA),
+        ("true", "", "86.0", SHA),
+        ("true", "85.3%", "86.0", SHA),
+        ("false", "86.4", "n/a", SHA),
+        ("true", "85.3", "86.0", ""),  # the checkout step's output never arrived
+        ("false", "86.4", "86.0", SHA[:7]),
+        ("true", "85.3", "86.0", SHA.upper()),
     ],
 )
-def test_an_unreadable_verdict_or_number_fails_before_any_call(tmp_path, below, measured, floor):
+def test_an_unreadable_value_fails_before_any_call(
+    tmp_path, below, measured, floor, commit
+):
     repo = Repo(tmp_path, issues=[_issue(4)], labels=(LABEL,))
-    run = repo.run(below, measured=measured, floor=floor)
+    run = repo.run(below, measured=measured, floor=floor, commit=commit)
     assert run.rc != 0, run.log
     assert "::error::" in run.log, run.log
     assert run.calls == [], run.calls
@@ -624,8 +711,11 @@ def test_an_unreadable_verdict_or_number_fails_before_any_call(tmp_path, below, 
     [
         ("", "octo-pusher", ["@octo-pusher"], []),
         ("alice, @bob", "octo-pusher", ["@alice", "@bob"], ["@octo-pusher", "@@"]),
-        ("whois-api-llc/devs", "octo-pusher", ["@whois-api-llc/devs"], []),
         ("", "dependabot[bot]", [], ["@dependabot"]),
+        # An Enterprise Managed User's login carries an underscore.
+        ("", "jdoe_acme", ["@jdoe_acme"], []),
+        # Blank names nobody, so the pusher is mentioned.
+        (" , \t", "octo-pusher", ["@octo-pusher"], []),
     ],
 )
 def test_the_issue_mentions_the_named_logins_or_else_the_pusher(
@@ -643,11 +733,20 @@ def test_the_issue_mentions_the_named_logins_or_else_the_pusher(
 
 
 @pytest.mark.parametrize("below", ["true", "false"])
-def test_an_invalid_mention_fails_every_run_before_any_call(tmp_path, below):
+@pytest.mark.parametrize(
+    "mention",
+    [
+        "topcoder1 not-a-login!",
+        # Not offered: whether an issue a workflow opens notifies a team is
+        # unverified, and a mention that may notify nobody must not pass.
+        "whois-api-llc/devs",
+    ],
+)
+def test_an_invalid_mention_fails_every_run_before_any_call(tmp_path, below, mention):
     """Checked on every run, so a bad alert_mention turns the first main run
     after opting in red, not the run that finally finds main below."""
     repo = Repo(tmp_path)
-    run = repo.run(below, mention="topcoder1 not-a-login!")
+    run = repo.run(below, mention=mention)
     assert run.rc != 0, run.log
     assert "::error::" in run.log, run.log
     assert run.calls == [], run.calls
@@ -658,7 +757,10 @@ def test_the_title_names_the_floor_file(tmp_path):
     run = repo.run("true", workdir="backend", floor_file=".coverage-floor")
     assert run.rc == 0, run.log
     (opened,) = repo.open_issues()
-    assert opened["title"] == "Coverage on main is below the floor in backend/.coverage-floor"
+    assert (
+        opened["title"]
+        == "Coverage on main is below the floor in backend/.coverage-floor"
+    )
 
 
 # --- negative controls -------------------------------------------------------
@@ -667,7 +769,9 @@ def test_the_title_names_the_floor_file(tmp_path):
 def _near_miss_creates(tmp_path, script):
     repo = Repo(tmp_path, issues=NEAR_MISSES, labels=(LABEL, "bug"))
     run = repo.run("true", script=script)
-    return run.rc == 0 and [i["title"] for i in repo.open_issues() if i["number"] > 8] == [TITLE]
+    return run.rc == 0 and [
+        i["title"] for i in repo.open_issues() if i["number"] > 8
+    ] == [TITLE]
 
 
 def _paged_alert_refreshed(tmp_path, script):
@@ -708,7 +812,9 @@ MUTANTS = [
 ]
 
 
-@pytest.mark.parametrize("old, new, holds", MUTANTS, ids=[m[1] or m[0] for m in MUTANTS])
+@pytest.mark.parametrize(
+    "old, new, holds", MUTANTS, ids=[m[1] or m[0] for m in MUTANTS]
+)
 def test_the_harness_catches_each_script_regression(tmp_path, old, new, holds):
     script = alert_script()
     assert old in script, f"re-point this control: {old!r} is not in the step"

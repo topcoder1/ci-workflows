@@ -777,24 +777,29 @@ arbitrary helper scripts; that's a different kind of repo.
     - the `alert` job with no block, so it inherits the caller's grant.
       Asking for `issues: write`, which no caller grants, would fail every
       caller's run at startup;
-    - five layout mutants must each be caught.
+    - six layout mutants must each be caught.
   - wiring:
     - when the `alert` job runs, EVALUATED against a hardcoded truth table
       over opt-in, event, ref, mode, the `measure` result and cancellation;
     - the inputs, off by default;
-    - the outputs the job reads;
+    - the outputs the job reads, and the commit it reports: the one the
+      checkout took, or the pushed one when coverage comes from a
+      caller's artifact;
     - the `main` step's verdict at the boundaries; it never fails the run.
   - the alert step's shipped bash, under `/bin/bash -eo pipefail` against a
     stub `gh` with an issue store:
     - the open, refresh, close and reopen cycle;
     - only an open issue with the label and the exact title counts: closed,
       retitled, other-label and pull-request near misses are ignored;
-    - every page of the REST listing is read;
+    - every page of the REST listing is read, and a listing that is not
+      JSON arrays files nothing;
     - duplicates: the oldest is refreshed, and recovery closes them all;
     - a failed listing files nothing and parses nothing;
     - a failed create is not retried;
     - bad values and mentions fail before any call;
-    - mentions default to the pusher and skip bots.
+    - mentions default to the pusher (also for a blank `alert_mention`),
+      skip bots, accept an Enterprise Managed User's underscore, and
+      refuse team names.
   - negative controls: six script mutants must each be caught. They are a
     prefix title match, pull requests counted, closed issues listed, one
     page only, the label created without `--force`, and `create || create`.
