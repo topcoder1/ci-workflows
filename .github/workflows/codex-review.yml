@@ -1289,7 +1289,7 @@ jobs:
             exit 0
           fi
           if [ "$SHOULD_RUN" != true ]; then
-            echo "::error::codex-review: the Codex cost gate's decision did not arrive from the model job; failing closed with nothing posted. Re-run the failed jobs."
+            echo "::error::codex-review: the Codex cost gate's decision did not arrive from the model job; failing closed with nothing posted. Re-run all jobs of this run: re-running only the failed job reads the same missing output."
             exit 1
           fi
           # The parts joined must come to the length the model job declared.

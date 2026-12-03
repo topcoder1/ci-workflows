@@ -2736,7 +2736,14 @@ jobs:
               echo "- Apply the \`$BYPASS_LABEL\` label to this PR. The workflow will re-run on"
               echo "  the label event and enable auto-merge. One click from the PR list page."
             fi
-            if [ -n "$CODEX_CHECK" ]; then
+            if [ -n "$CODEX_CHECK" ] && [ "${CODEX_STATE:-}" = misconfigured ]; then
+              # bypass_codex never trusts a review's first stage (see there).
+              echo "- Codex-trusted bypass: off. This caller's \`codex_check_name\`"
+              echo "  (\`$CODEX_CHECK\`) names a review's first stage, which succeeds before the"
+              echo "  verdict is judged, so this workflow never trusts it. Set"
+              echo "  \`codex_check_name\` to the review's comment check, such as"
+              echo "  \`review / Codex Review\`, to use this bypass."
+            elif [ -n "$CODEX_CHECK" ]; then
               echo "- Codex-trusted bypass: a SUCCESS from the \`$CODEX_CHECK\` check lets a"
               echo "  LATER run of this workflow arm auto-merge — but a check completing fires"
               echo "  no run by itself, and bot label writes fire nothing (GITHUB_TOKEN events"

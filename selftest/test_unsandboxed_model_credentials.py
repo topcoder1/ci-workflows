@@ -788,6 +788,61 @@ def test_option_b_never_trusts_a_first_stage_by_name(tmp_path):
     assert (found["bypass"], found["state"]) == ("0", "misconfigured")
 
 
+def risk_comment(tmp_path, codex_check, codex_state, bypass_label=""):
+    """Run claude-author-automerge.yml's risk-tier comment step as shipped, against
+    a gh that finds no earlier comment, and return the comment it posts."""
+    automerge = load("claude-author-automerge.yml")
+    step = step_named(automerge["jobs"]["automerge"], "Comment + skip when risky")
+    script = step["run"].replace("${{ github.repository }}", "o/r")
+    assert "${{" not in script
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1 $2" = "pr comment" ]; then\n'
+        f'  cp "$5" "{tmp_path}/posted.md"\n'
+        "fi\n"
+    )
+    (bin_dir / "gh").chmod(0o755)
+    path = tmp_path / "comment.sh"
+    path.write_text(script.replace("/tmp/", f"{tmp_path}/"))
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(path)],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_TOKEN": "ghs_fixturetoken",
+            "PR": "7",
+            "MATCHED": ".github/workflows/deploy.yml",
+            "BYPASS_LABEL": bypass_label,
+            "CODEX_CHECK": codex_check,
+            "CODEX_STATE": codex_state,
+        },
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return (tmp_path / "posted.md").read_text()
+
+
+def test_the_risk_comment_offers_no_bypass_the_gate_refuses(tmp_path):
+    """A `codex_check_name` naming a first stage switches the bypass off, so the
+    risk-tier comment must say to fix that name, not offer a SUCCESS from it as
+    a way through (Codex review round 5, 2026-12-03)."""
+    posted = risk_comment(tmp_path, "review / model / Codex Review", "misconfigured")
+    assert "a SUCCESS from" not in posted
+    assert "`codex_check_name`" in posted
+    assert "`review / Codex Review`" in posted
+
+
+def test_the_risk_comment_still_offers_a_bypass_the_gate_trusts(tmp_path):
+    """Control: a well-named check keeps its bypass line."""
+    posted = risk_comment(tmp_path, "review / Codex Review", "pending")
+    assert "a SUCCESS from the `review / Codex Review` check" in posted
+    assert "decision time: `pending`" in posted
+
+
 def test_option_b_reads_every_page_of_check_runs(tmp_path):
     """GitHub lists 30 check runs a page by default, newest id first. "Re-run
     failed jobs" copies the finished model check with a new, higher id, so on a
@@ -985,14 +1040,19 @@ def test_the_comment_job_fails_unless_the_cost_gate_decided(tmp_path, should_run
     step. Anything else means the decision never arrived (GitHub can drop a job's
     outputs past its limit): read as a skip, the check would pass with nothing
     posted or evaluated, and Option B trusts that pass (independent review,
-    2026-12-03)."""
+    2026-12-03). The model job succeeded here, so re-running only the failed
+    job would read the same missing output: the advice is to re-run all jobs
+    (Codex review round 5, 2026-12-03)."""
     proc = run_step(
         step_named(jobs()[COMMENT_JOB], TAKE),
         tmp_path,
         take_values(should_run=should_run),
     )
     assert proc.returncode != 0
-    assert "cost gate" in proc.stdout + proc.stderr
+    log = proc.stdout + proc.stderr
+    assert "cost gate" in log
+    assert "re-run all jobs" in log.lower()
+    assert "re-run the failed jobs" not in log.lower()
     assert not (tmp_path / "codex.verdict.full").exists()
 
 
