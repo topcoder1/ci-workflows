@@ -1151,9 +1151,13 @@ jobs:
         #     (src/github/validation/untrusted-pr.ts,
         #     src/github/operations/tool-config.ts). Each lane's allowlist
         #     must still work there. That config comes from the base branch,
-        #     or for a person's PR that targets another branch from the
-        #     default branch (src/github/operations/config-branch.ts), which
-        #     the other two lanes' submodule step does not read. The step now
+        #     except when such a PR targets a branch other than the default
+        #     one: then from the default branch, unless the author is a bot
+        #     in this repository and the base is no `pr-<n>` branch
+        #     (src/github/operations/config-branch.ts). The other two lanes'
+        #     submodule step reads only the base branch, so it can then miss
+        #     an `ignore` that only the default branch's .gitmodules sets (a
+        #     failed access lookup is enough; no fork is needed). The step now
         #     also fails when a `[bot]` actor acts on a PR whose author it may
         #     not act for (src/entrypoints/run.ts), or when a restore fails.
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
@@ -1270,10 +1274,10 @@ jobs:
           # up to 0.3.276; 0.3.300 and 0.3.332 send no mode, and the CLI then
           # takes `permissions.defaultMode` from the caller's
           # .claude/settings.json, which the action restores from the PR's
-          # base branch (not always the default branch; since v1.0.290, for a
-          # person without write access whose PR targets another branch, the
-          # default branch). `bypassPermissions` or `acceptEdits` there would
-          # let tools outside the allowlist run.
+          # base branch (not always the default branch), or since v1.0.290 in
+          # some cases from the default branch (see the bump checklist
+          # above). `bypassPermissions` or `acceptEdits` there would let
+          # tools outside the allowlist run.
           # Not `auto` either: it runs whatever its classifier approves,
           # allowlisted or not. Since v1.0.290 the action passes `auto` itself
           # ahead of claude_args unless the run opts out; this lane opts out

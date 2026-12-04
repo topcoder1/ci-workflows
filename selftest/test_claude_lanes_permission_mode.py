@@ -6,9 +6,9 @@ whenever the caller set no mode; from 0.3.286 (first in action v1.0.238;
 v1.0.290 bundles 0.3.332) it passes nothing, and the CLI takes its mode from the settings it loads. The action
 loads the user, project and local sources, and the project's
 .claude/settings.json is the caller's, restored from the PR's base branch,
-which is not always the default branch (since v1.0.290, for a person
-without write access whose PR targets another branch, the default branch).
-A `permissions.defaultMode` there
+which is not always the default branch, or since v1.0.290 in some cases
+from the default branch (see the bump checklist in claude-review.yml). A
+`permissions.defaultMode` there
 (`bypassPermissions`, `acceptEdits`, `auto`, ...) would then pick the
 reviewer's mode, and `bypassPermissions`, `acceptEdits` and `auto` each let
 some tool outside the lane's --allowedTools run (`plan` and `dontAsk` are

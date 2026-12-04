@@ -136,11 +136,11 @@ jobs:
       # for every name that has an ignore key in the .gitmodules of the base
       # commit, the PR head, the merge commit, or the base branch's tip in
       # this checkout (the action restores from the branch, which can have
-      # moved past the event's base commit). Since v1.0.290, for a person
-      # without write access whose PR targets another branch, the action
-      # restores from the default branch instead, which this step does not
-      # read: rare while the action refuses forks (allow_fork_prs), but to
-      # be read before forks are allowed. It is config, not environment,
+      # moved past the event's base commit). Since v1.0.290 the action
+      # restores from the default branch instead when an author without
+      # write access, or whose access lookup failed, targets another branch
+      # (the exact rule is in claude-review.yml's bump checklist). This step
+      # does not read that branch yet. It is config, not environment,
       # because git reads .git/config whatever environment the model's shell
       # is given. Nothing is written when no .gitmodules sets ignore. The
       # names are PR input: an empty one, one longer than 255 bytes or with a
@@ -788,8 +788,8 @@ jobs:
           # SDK the action bundles stopped sending it at 0.3.286 (first in
           # v1.0.238; v1.0.290 bundles 0.3.332), which leaves the mode to the
           # .claude/settings.json the action restores: the base branch's, or
-          # since v1.0.290 the default branch's for a person without write
-          # access whose PR targets another branch. Not `auto`,
+          # since v1.0.290 in some cases the default branch's (see the bump
+          # checklist in claude-review.yml). Not `auto`,
           # which v1.0.290 passes ahead of claude_args unless a run opts out,
           # as this one does by setting path_to_claude_code_executable; the
           # last mode given wins. claude-review.yml's claude_args comment says
