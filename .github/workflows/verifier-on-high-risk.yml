@@ -606,7 +606,9 @@ jobs:
           # --permission-mode default keeps the allowlist and denylist above
           # binding: the Agent SDK the action bundles stopped sending it at
           # 0.3.286 (first in v1.0.238; v1.0.290 bundles 0.3.332), which leaves
-          # the mode to the base branch's .claude/settings.json. Not `auto`,
+          # the mode to the .claude/settings.json the action restores: the
+          # base branch's, or since v1.0.290 the default branch's for a person
+          # without write access whose PR targets another branch. Not `auto`,
           # which v1.0.290 passes ahead of claude_args unless a run opts out,
           # as this one does by setting path_to_claude_code_executable; the
           # last mode given wins. claude-review.yml's claude_args comment says

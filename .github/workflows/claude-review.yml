@@ -1097,8 +1097,9 @@ jobs:
         # leaves some inline comments unposted, though: the action buffers
         # every one the model does not mark confirmed
         # (classify_inline_comments, on by default), since v1.0.290 posts
-        # them only after the session ends, and leaves the guard no
-        # transcript after such a cut (see the guard's ORDERING NOTE).
+        # them from its run step itself, after the session, so such a cut
+        # ends the step before it posts them, and leaves the guard no
+        # transcript (see the guard's ORDERING NOTE).
         timeout-minutes: 30
         # Pinned by full SHA and bumped by manual PR, for this lane and the
         # adversarial and verifier lanes alike; the pin moved off @v1 after
@@ -1114,9 +1115,11 @@ jobs:
         #     validation skip exits 0 with no `conclusion`
         #     (src/entrypoints/run.ts). Since v1.0.290 so does a PR from a
         #     fork (allow_fork_prs, off by default;
-        #     src/github/validation/fork-pr.ts): every lane fails closed on
-        #     it, though none of their messages names that cause. Then move
-        #     the pin in selftest/test_claude_review_ran_check.sh;
+        #     src/github/validation/fork-pr.ts), unless the event has
+        #     credentials and the actor checks refuse it, which fails the
+        #     step. Every lane fails closed either way, though none of their
+        #     messages names a fork as the cause. Then move the pin in
+        #     selftest/test_claude_review_ran_check.sh;
         #   - where the buffered inline comments are posted: since v1.0.290 at
         #     the end of this step's own run (src/entrypoints/run.ts), after
         #     the session, so before the lost-findings guard; a cancel or
@@ -1139,13 +1142,20 @@ jobs:
         #     `github_token` input must still be the only token the
         #     adversarial and verifier lanes' models run beside
         #     (selftest/test_unsandboxed_model_credentials.py);
-        #   - what a run does for a PR whose author has no write access, every
-        #     `[bot]` author included (dependabot, renovate, webcat-agents):
-        #     since v1.0.290 it denies shells and interpreters, turns git
-        #     hooks off and takes the base branch's tool config
+        #   - what a run does for a PR whose author has no write access, or
+        #     whose access lookup fails, every `[bot]` author included
+        #     (dependabot, renovate, webcat-agents): since v1.0.290 it denies
+        #     commands that run checkout code (shells, interpreters, package
+        #     managers, build tools, `git config`), turns git hooks off and
+        #     restores tool config with the rest of the config
         #     (src/github/validation/untrusted-pr.ts,
         #     src/github/operations/tool-config.ts). Each lane's allowlist
-        #     must still work there.
+        #     must still work there. That config comes from the base branch,
+        #     or for a person's PR that targets another branch from the
+        #     default branch (src/github/operations/config-branch.ts), which
+        #     the other two lanes' submodule step does not read. The step now
+        #     also fails when a `[bot]` actor acts on a PR whose author it may
+        #     not act for (src/entrypoints/run.ts), or when a restore fails.
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -1610,9 +1620,10 @@ jobs:
       # (base-action/src/run-claude-sdk.ts), and its cancel handler exits
       # before that (base-action/src/cancel.ts). The unposted bodies stay in
       # /tmp/inline-comments-buffer.jsonl, which this step does not read.
-      # After the session the action ignores the runner's first signal, so
-      # a cut then leaves `execution_file` set and the posting 7.5 s, until
-      # the second. A cancelled run skips this step.
+      # Once its final cleanup has started, after the session, the action
+      # ignores the runner's first signal: a cut then finds `execution_file`
+      # set, if the session wrote one, and the posting has until the second
+      # signal, 7.5 s later. A cancelled run skips this step.
       - name: Lost-findings guard (summary claim vs inline comments posted)
         id: guard
         if: ${{ !cancelled() && steps.bot_check.outputs.skipped != 'true' && steps.claude.outcome != 'skipped' }}
@@ -1803,10 +1814,12 @@ jobs:
               || warn "transcript: could not read errored inline-comment calls (unexpected shape)"
             # (b2) inline-comment calls that SUCCEEDED but never landed: with
             #      classify_inline_comments the first call is only buffered, and
-            #      the action's end-of-run posting can drop it (the call set
-            #      confirmed=false, or the classifier says "probe") or fail.
-            #      Their bodies are still in tool_use.input; keep the ones no
-            #      posted comment carries. The redaction hook rewrote
+            #      the action's end-of-run posting can drop it (the classifier
+            #      says "probe") or fail. Their bodies are still in
+            #      tool_use.input; keep the ones no posted comment carries.
+            #      (The action also never posts a call that set
+            #      confirmed=false; this step does not yet tell those apart,
+            #      so it would recover one.) The redaction hook rewrote
             #      what was posted while the transcript keeps what the model
             #      wrote, so the calls are redacted before the comparison, or a
             #      redacted comment that landed would read as lost.
