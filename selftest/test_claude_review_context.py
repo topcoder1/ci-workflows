@@ -1,5 +1,6 @@
 """Exercise the workflow's actual local-context step with committed Git fixtures."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,20 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/claude-review.yml"
+# The pull_request event the runner hands the job. The step copies the PR's own
+# fields from it into pr.json, since the model has no shell to ask GitHub for
+# them. The title and body try to run commands: they must arrive as text.
+PULL_REQUEST = {
+    "number": 7,
+    "title": "Fix the $(touch title-ran) parser",
+    "body": "Line one\n`touch body-ran`\n\"quoted\" and 'single'",
+    "user": {"login": "fixture-author", "id": 1},
+    "draft": False,
+    "base": {"ref": "main", "sha": "0" * 40},
+    "head": {"ref": "topic/branch", "sha": "1" * 40},
+    "labels": [{"name": "manual-merge", "color": "ffffff"}, {"name": "risk:standard"}],
+    "merged": False,
+}
 
 
 class ReviewContextTests(unittest.TestCase):
@@ -21,6 +36,8 @@ class ReviewContextTests(unittest.TestCase):
         self.repo = self.directory / "repository"
         self.repo.mkdir()
         self.output = self.directory / "github-output"
+        self.event = self.directory / "event.json"
+        self.event.write_text(json.dumps({"pull_request": PULL_REQUEST}))
         self.document = yaml.safe_load(WORKFLOW.read_text())
         self.step = next(
             s
@@ -62,6 +79,7 @@ class ReviewContextTests(unittest.TestCase):
             HEAD_SHA=head or self.head,
             GITHUB_WORKSPACE=str(self.repo),
             GITHUB_OUTPUT=str(self.output),
+            GITHUB_EVENT_PATH=str(self.event),
         )
         return subprocess.run(
             ["bash", "-c", script or self.step["run"]],
@@ -101,8 +119,33 @@ class ReviewContextTests(unittest.TestCase):
         )
         prompt = review["with"]["prompt"]
         self.assertIn("${{ steps.review_context.outputs.directory }}", prompt)
-        for artifact in ("source.txt", "files.tsv", "index.tsv", "diff.patch"):
+        for artifact in (
+            "source.txt",
+            "files.tsv",
+            "index.tsv",
+            "diff.patch",
+            "pr.json",
+        ):
             self.assertIn(artifact, prompt)
+
+    def test_the_prs_own_fields_reach_the_review_as_pr_json(self):
+        result = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads((self.context() / "pr.json").read_text()),
+            {
+                "number": 7,
+                "title": PULL_REQUEST["title"],
+                "body": PULL_REQUEST["body"],
+                "author": "fixture-author",
+                "draft": False,
+                "base": "main",
+                "head": "topic/branch",
+                "labels": ["manual-merge", "risk:standard"],
+            },
+        )
+        self.assertFalse((self.repo / "title-ran").exists())
+        self.assertFalse((self.repo / "body-ran").exists())
 
     def test_large_diff_and_more_than_100_files_are_complete(self):
         for number in range(101):

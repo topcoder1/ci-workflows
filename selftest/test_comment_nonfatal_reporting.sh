@@ -131,9 +131,14 @@ case "${1:-}" in
         exit 0
         ;;
       view)
-        # The step's own --jq filter over the PR's arm state.
+        # The step's own --jq filter: the adversarial post reads the PR's
+        # head before each attempt, the revoke step its arm state.
         filter="" prev=""
         for a in "$@"; do [ "$prev" = "--jq" ] && filter="$a"; prev="$a"; done
+        if [ "$filter" = .headRefOid ]; then
+          echo "${GH_HEAD:-EVENTSHA}"
+          exit 0
+        fi
         jq -n --argjson armed "$(cat "$GH_ARM_FILE")" \
           '{autoMergeRequest: (if $armed then {} else null end)}' | jq -r "$filter"
         ;;
@@ -933,6 +938,9 @@ fi
 # redacts the message through the redactor "Install the secret redactor"
 # puts in RUNNER_TEMP, so each case installs it first, as the job does.
 extract_run "$REVIEW_WF" "Install the secret redactor" "$T/install_redactor.sh" || true
+# The commit each lane case's run reviewed, still the PR's head: the
+# adversarial post reads the head before each attempt.
+LANE_HEAD=$(printf 'c0c0%036d' 2)
 lane_case() {
   local label="$1" script="$2" result="$3" comment_fail="$4" outcome="${5:-success}"
   echo "· scenario $label"
@@ -951,6 +959,7 @@ lane_case() {
     GITHUB_OUTPUT="$T/out" RUNNER_TEMP="$T/runner_temp" GH_TOKEN=stub \
     REPO='whois-api-llc/wxa-jake-ai' PR=1054 EXECUTION_FILE="$T/transcript.json" \
     CLAUDE_OUTCOME="$outcome" RUN_URL='https://example.test/run/1' \
+    HEAD_SHA="$LANE_HEAD" GH_HEAD="$LANE_HEAD" \
     bash "$script"
   ) > "$T/stdout" 2>&1 || rc=$?
   posts=$(grep -c '^gh pr comment' "$T/ghlog" || true)
@@ -998,8 +1007,25 @@ fi
 #    regressions found", nothing else — costs provenance only and degrades
 #    to a ::warning::. Anything else counts as findings, an off-format
 #    verdict included: it is the one a human most needs to read.
+#
+#    The lane runs in two jobs: the model job's "Take the adversarial
+#    verdict" reads and redacts the verdict, and the comment job's "Post
+#    adversarial verdict" posts what crossed over (byte for byte, pinned by
+#    selftest/test_unsandboxed_model_credentials.py). verdict.sh runs both
+#    in one RUNNER_TEMP, the post only when the take left a verdict: an empty
+#    one is never handed over.
 # ===========================================================================
-extract_run "$ADVERSARIAL_WF" "Post adversarial verdict" "$T/verdict.sh" || true
+extract_run "$ADVERSARIAL_WF" "Take the adversarial verdict" "$T/adv_take.sh" || true
+extract_run "$ADVERSARIAL_WF" "Post adversarial verdict" "$T/adv_post.sh" || true
+: > "$T/verdict.sh"
+if [ -s "$T/adv_take.sh" ] && [ -s "$T/adv_post.sh" ]; then
+  cat > "$T/verdict.sh" <<'TWO_JOBS'
+here=$(dirname "$0")
+bash "$here/adv_take.sh" || exit $?
+grep -q '[^[:space:]]' "$RUNNER_TEMP/claude-adversarial-verdict.md" || exit 0
+exec bash "$here/adv_post.sh"
+TWO_JOBS
+fi
 
 if [ -s "$T/verdict.sh" ]; then
   for clean in 'no regressions found' '"No regressions found."' '  NO REGRESSIONS FOUND  '; do
