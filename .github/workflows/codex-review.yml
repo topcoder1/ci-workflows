@@ -464,6 +464,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -471,14 +472,21 @@ jobs:
           name_re='^[^[:cntrl:]]{1,255}$'
           : > "$tmp/gitmodules-ignore-names"
           # claude-code-action restores .gitmodules from the base branch as it
-          # stands when the action runs, which can be past BASE_SHA, so the
-          # branch's tip in this checkout is read too.
+          # stands when the action runs, which can be past BASE_SHA, or since
+          # v1.0.290, for some PRs to another branch, from the default branch
+          # (see the bump checklist in claude-review.yml). So both branches'
+          # tips in this checkout are read too.
           if ! git check-ref-format "refs/heads/${BASE_REF}" \
             || ! tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}"); then
             echo "::error::the PR's base branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the base branch fetched (fetch-depth 0)."
             exit 1
           fi
-          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip"; do
+          if ! git check-ref-format "refs/heads/${DEFAULT_REF}" \
+            || ! default_tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_REF}^{commit}"); then
+            echo "::error::the repository's default branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the default branch fetched (fetch-depth 0)."
+            exit 1
+          fi
+          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip" "$default_tip"; do
             if ! git cat-file -e "${rev}^{commit}"; then
               echo "::error::commit ${rev} is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the PR's base and head commits (fetch-depth 0)."
               exit 1
