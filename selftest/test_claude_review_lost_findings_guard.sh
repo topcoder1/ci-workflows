@@ -645,9 +645,9 @@ else
   fail "S16b (rc=$RC):"; sed 's/^/    /' "$T/out.s16b.txt"; [ -s "$T/posted.md" ] && sed 's/^/    | /' "$T/posted.md"
 fi
 
-# --- S18: buffered inline calls that the action's post-step dropped are recovered -----------
+# --- S18: buffered inline calls that the action's end-of-run posting dropped are recovered ---
 # With classify_inline_comments the first call only buffers; if the classifier
-# drops it as a "probe" (or the post-step fails) the body exists only in the
+# drops it as a "probe" (or the posting fails) the body exists only in the
 # transcript's tool_use.input. Two successful (non-error) calls, nothing
 # posted: both bodies must come back (Codex round 4).
 jq -nc --arg t "$INLINE_TOOL" --arg f1 "$FINDING1" --arg f2 "$FINDING2" '[

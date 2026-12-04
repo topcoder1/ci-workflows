@@ -1093,7 +1093,12 @@ jobs:
         # min (fleet baseline p90 ~7 min; the longest on record 18 min); the
         # Aug-14 fan-out ran 25-134 min and one run 629 min. Step-level, not
         # job-level, so a timed-out review still reaches the lost-findings
-        # guard below, which recovers whatever was posted before the cut.
+        # guard below, and the check goes red. Its inline comments are lost
+        # at the cut, though: the action buffers every one the model does not
+        # mark confirmed (classify_inline_comments, on by default), and since
+        # v1.0.290 it posts them only at the end of a run that was neither
+        # cancelled nor timed out, and leaves the guard no transcript to
+        # recover them from (see the guard's ORDERING NOTE).
         timeout-minutes: 30
         # Pinned by full SHA and bumped by manual PR, for this lane and the
         # adversarial and verifier lanes alike; the pin moved off @v1 after
@@ -1109,21 +1114,28 @@ jobs:
         #     validation skip exits 0 with no `conclusion`
         #     (src/entrypoints/run.ts). Then move the pin in
         #     selftest/test_claude_review_ran_check.sh;
-        #   - the composite's step order: "Post buffered inline comments"
-        #     still runs inside this step, before the lost-findings guard;
-        #   - the permission mode the bundled Agent SDK sends. Up to 0.3.276
-        #     (v1.0.229) it sent `--permission-mode default` on its own;
-        #     0.3.300 (v1.0.250) sends none, which is why every lane's
-        #     claude_args carries it (see below), and claude_args must still
-        #     reach the CLI as `--permission-mode default`
+        #   - where the buffered inline comments are posted: since v1.0.290 at
+        #     the end of this step's own run (src/entrypoints/run.ts), so
+        #     before the lost-findings guard, and not at all when the run is
+        #     cancelled or times out (base-action/src/cancel.ts);
+        #   - the permission mode the CLI ends up with. Up to 0.3.276
+        #     (v1.0.229) the bundled Agent SDK sent `--permission-mode
+        #     default` on its own; 0.3.300 (v1.0.250) and 0.3.332 (v1.0.290)
+        #     send none, which is why every lane's claude_args carries it (see
+        #     below). Since v1.0.290 the action itself puts `--permission-mode
+        #     auto` ahead of claude_args unless the run opts out
+        #     (src/modes/permission-mode.ts; path_to_claude_code_executable,
+        #     which every lane sets, opts out). claude_args must still reach
+        #     the CLI with `--permission-mode default` as the last mode given
         #     (base-action/src/parse-sdk-options.ts);
-        #   - where the action puts the token it holds (src/github/token.ts and
-        #     the git setup in src/entrypoints/run.ts): this lane's model must
+        #   - where the action puts the token it holds (src/github/token.ts,
+        #     src/entrypoints/run.ts, and git's credentials in
+        #     src/github/operations/git-config.ts): this lane's model must
         #     still have no way to read it (see claude_args), and a
         #     `github_token` input must still be the only token the
         #     adversarial and verifier lanes' models run beside
         #     (selftest/test_unsandboxed_model_credentials.py).
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           # The job token when this PR changes its calling workflow, or when
@@ -1234,13 +1246,17 @@ jobs:
           # In it a tool that needs permission (Bash, edits, MCP tools) runs
           # only when --allowedTools allows it, since a headless run has no one
           # to ask. The Agent SDK the action bundles sent this flag on its own
-          # up to 0.3.276; 0.3.300 sends no mode, and the CLI then takes
-          # `permissions.defaultMode` from the caller's .claude/settings.json,
-          # which the action restores from the PR's base branch (not always
-          # the default branch). `bypassPermissions` or `acceptEdits` there
-          # would let tools outside the allowlist run. Not `auto` either: it
-          # runs whatever its classifier approves, allowlisted or not. The
-          # adversarial and verifier lanes pass the same flag. Guarded by
+          # up to 0.3.276; 0.3.300 and 0.3.332 send no mode, and the CLI then
+          # takes `permissions.defaultMode` from the caller's
+          # .claude/settings.json, which the action restores from the PR's
+          # base branch (not always the default branch). `bypassPermissions`
+          # or `acceptEdits` there would let tools outside the allowlist run.
+          # Not `auto` either: it runs whatever its classifier approves,
+          # allowlisted or not. Since v1.0.290 the action passes `auto` itself
+          # ahead of claude_args unless the run opts out; this lane opts out
+          # twice (path_to_claude_code_executable, allowed_bots), and as the
+          # last mode given, this flag would win anyway. The adversarial and
+          # verifier lanes pass the same flag. Guarded by
           # selftest/test_claude_lanes_permission_mode.py.
           #
           # --settings: the PreToolUse hook that redacts an inline comment
@@ -1262,10 +1278,15 @@ jobs:
           # cannot move to a second job as the adversarial and verifier
           # lanes' write did. The action puts that token where its model
           # could read it: in the environment of every command a shell runs,
-          # and in the checkout's git config. So `Bash` is disallowed outright
-          # (nothing in the allowlist runs a shell either), and
-          # `Read(**/.git/**)` denies Read, Grep and Glob every path inside
-          # any `.git` directory, through a symlink the PR commits as well.
+          # and, up to v1.0.250, in the checkout's git config. (Since v1.0.290
+          # a run with allowed_bots, as this one, gives git a credential
+          # helper that reads the token from the environment, so .git/config
+          # holds none; the rule below stays for a run without allowed_bots,
+          # which still gets the token in its origin URL, and for a release
+          # that moves it back.) So `Bash` is disallowed outright (nothing in
+          # the allowlist runs a shell either), and `Read(**/.git/**)` denies
+          # Read, Grep and Glob every path inside any `.git` directory,
+          # through a symlink the PR commits as well.
           # Measured on 2.1.233 with stand-in tokens: each way in was refused,
           # and reading the checkout and the diff directory still worked.
           # `Read(//proc/**)` is a second guard: in this mode the CLI already
@@ -1497,7 +1518,7 @@ jobs:
       # When the two disagree in the losing direction the check used to stay
       # green and the findings were gone: the action hides the SDK stream
       # (`show_full_output: false`), so the run log holds only a
-      # `permission_denials_count` and the post-step's "No buffered inline
+      # `permission_denials_count` and the comment poster's "No buffered inline
       # comments" — nothing that says WHICH tool was denied or WHAT the
       # findings were (wxa-graph#403, 2026-08-16 04:44Z: "Flagged 6 issues
       # inline", zero inline comments, SUCCESS; four of the six were
@@ -1509,8 +1530,8 @@ jobs:
       #      and input, plus inline-comment / subagent call counts;
       #   2. reads the FACT from GitHub — inline review comments the bot
       #      created since the anchor above (the buffered
-      #      classify_inline_comments path posts inside the action's own
-      #      post-step, which has already run, so both paths are visible);
+      #      classify_inline_comments path posts at the end of the action's
+      #      own step, which has already finished, so both paths are visible);
       #   3. reads the CLAIM from the summary ("Flagged N issues inline", the
       #      exact shape the prompt mandates): the model's final message,
       #      which the step above posted and wrote to SUMMARY_FILE;
@@ -1566,12 +1587,15 @@ jobs:
       # third run on one group cancels a waiting one, and a cancelled
       # newest run blocks the required check.
       #
-      # ORDERING NOTE: claude-code-action's "Post buffered inline comments"
-      # is a regular composite step (composite actions have no `post:`
-      # hook), so by the time this step starts, both the live and the
-      # buffered posts have already landed — run 31925279662's log shows it
-      # (`__anthropics_claude-code-action.__run_8`) before the composite's
-      # own post phase (`...setup-bun` cache save).
+      # ORDERING NOTE: since v1.0.290 claude-code-action posts the buffered
+      # inline comments at the end of its own run step
+      # (src/entrypoints/run.ts), no longer in a composite step of their
+      # own, so by the time this step starts, both the live and the buffered
+      # posts have already landed. A run that is cancelled or times out
+      # posts none of the buffered ones and sets no `execution_file`
+      # (base-action/src/cancel.ts exits first), so after a timeout this
+      # step has no transcript to recover them from; a cancelled run skips
+      # this step.
       - name: Lost-findings guard (summary claim vs inline comments posted)
         id: guard
         if: ${{ !cancelled() && steps.bot_check.outputs.skipped != 'true' && steps.claude.outcome != 'skipped' }}
@@ -1762,8 +1786,8 @@ jobs:
               || warn "transcript: could not read errored inline-comment calls (unexpected shape)"
             # (b2) inline-comment calls that SUCCEEDED but never landed: with
             #      classify_inline_comments the first call is only buffered, and
-            #      the action's post-step can drop it (classifier says "probe")
-            #      or fail. Their bodies are still in tool_use.input; keep the
+            #      the action's end-of-run posting can drop it (classifier says
+            #      "probe") or fail. Their bodies are still in tool_use.input; keep the
             #      ones no posted comment carries. The redaction hook rewrote
             #      what was posted while the transcript keeps what the model
             #      wrote, so the calls are redacted before the comparison, or a
