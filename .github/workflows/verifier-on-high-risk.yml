@@ -464,6 +464,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -471,14 +472,21 @@ jobs:
           name_re='^[^[:cntrl:]]{1,255}$'
           : > "$tmp/gitmodules-ignore-names"
           # claude-code-action restores .gitmodules from the base branch as it
-          # stands when the action runs, which can be past BASE_SHA, so the
-          # branch's tip in this checkout is read too.
+          # stands when the action runs, which can be past BASE_SHA, or since
+          # v1.0.290, for some PRs to another branch, from the default branch
+          # (see the bump checklist in claude-review.yml). So both branches'
+          # tips in this checkout are read too.
           if ! git check-ref-format "refs/heads/${BASE_REF}" \
             || ! tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}"); then
             echo "::error::the PR's base branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the base branch fetched (fetch-depth 0)."
             exit 1
           fi
-          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip"; do
+          if ! git check-ref-format "refs/heads/${DEFAULT_REF}" \
+            || ! default_tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_REF}^{commit}"); then
+            echo "::error::the repository's default branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the default branch fetched (fetch-depth 0)."
+            exit 1
+          fi
+          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip" "$default_tip"; do
             if ! git cat-file -e "${rev}^{commit}"; then
               echo "::error::commit ${rev} is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the PR's base and head commits (fetch-depth 0)."
               exit 1
@@ -529,7 +537,7 @@ jobs:
         # CLI install and well under 1 more on real runs) and the reporting
         # after it. Real runs take about 2 minutes in all.
         timeout-minutes: 10
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         # Attributes come from the base commit, never from the PR. The model
         # reads each file with `git diff` in the PR checkout, and git takes
         # .gitattributes from that checkout: a path the PR itself marks
@@ -605,11 +613,14 @@ jobs:
           #
           # --permission-mode default keeps the allowlist and denylist above
           # binding: the Agent SDK the action bundles stopped sending it at
-          # 0.3.286 (first in v1.0.238; v1.0.250 bundles 0.3.300), which leaves
-          # the mode to the base branch's
-          # .claude/settings.json. Not `auto`. claude-review.yml's claude_args
-          # comment says why. Guarded by
-          # selftest/test_claude_lanes_permission_mode.py.
+          # 0.3.286 (first in v1.0.238; v1.0.290 bundles 0.3.332), which leaves
+          # the mode to the .claude/settings.json the action restores: the
+          # base branch's, or since v1.0.290 in some cases the default
+          # branch's (see the bump checklist in claude-review.yml). Not `auto`,
+          # which v1.0.290 passes ahead of claude_args unless a run opts out,
+          # as this one does by setting path_to_claude_code_executable; the
+          # last mode given wins. claude-review.yml's claude_args comment says
+          # why. Guarded by selftest/test_claude_lanes_permission_mode.py.
           claude_args: |
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","transcript_markdown"],"properties":{"verdict":{"type":"string","enum":["PASS","FAIL"]},"transcript_markdown":{"type":"string","minLength":200,"maxLength":50000}}}'
             --allowedTools "Read,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git ls-files:*),Bash(grep:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(find:*),Bash(file:*)"

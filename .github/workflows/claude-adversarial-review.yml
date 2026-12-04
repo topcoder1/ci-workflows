@@ -13,7 +13,7 @@ on:
   workflow_call:
     inputs:
       checkout_depth:
-        description: "git fetch-depth. Must be 0 (full history): the diff against base needs it, and the step that keeps submodule changes visible fails closed without the PR's base and head commits and the base branch."
+        description: "git fetch-depth. Must be 0 (full history): the diff against base needs it, and the step that keeps submodule changes visible fails closed without the PR's base and head commits, the base branch and the default branch."
         required: false
         type: number
         default: 0
@@ -128,30 +128,39 @@ jobs:
       # git leaves a submodule's pointer change out of `git log -p` (and out
       # of every other diff it prints) when the .gitmodules it reads sets
       # `submodule.<name>.ignore`, and that file is the PR's. claude-code-action
-      # restores .gitmodules from the base before the model starts, but where
-      # the base has none, git falls back to the PR's copy in the index.
-      # `diff.ignoreSubmodules` cannot override .gitmodules; a
-      # `submodule.<name>.ignore` setting in any config scope does. So this
-      # step writes `ignore = none` into .git/config, which no PR controls,
-      # for every name that has an ignore key in the .gitmodules of the base
-      # commit, the PR head, the merge commit, or the base branch's tip in
-      # this checkout (the action restores from the branch, which can have
-      # moved past the event's base commit). It is config, not environment,
+      # restores .gitmodules from a branch before the model starts, but where
+      # that branch has none, git falls back to the PR's copy in the index.
+      # The branch is the base branch as it stands when the action runs,
+      # which can be past the event's base commit, or since v1.0.290 the
+      # default branch, when an author without write access, or whose access
+      # lookup failed, targets another branch (the exact rule is in
+      # claude-review.yml's bump checklist). `diff.ignoreSubmodules` cannot
+      # override .gitmodules; a `submodule.<name>.ignore` setting in any
+      # config scope does. So this step writes `ignore = none` into
+      # .git/config, which no PR controls, for every name that has an ignore
+      # key in the .gitmodules of the base commit, the PR head, the merge
+      # commit, or the tip in this checkout of the base branch or of the
+      # default branch. The action fetches its branch again just before it
+      # restores, so a push to that branch after this checkout, which takes
+      # write access, is not seen here. It is config, not environment,
       # because git reads .git/config whatever environment the model's shell
       # is given. Nothing is written when no .gitmodules sets ignore. The
       # names are PR input: an empty one, one longer than 255 bytes or with a
       # control character, more than 256 of them, a .gitmodules git cannot
-      # parse, or a base commit, head commit or base branch missing from the
-      # checkout (checkout_depth must be 0) fails the step. Each name reaches
-      # git config as one argument, and is printed only after fixed text, so
-      # no name can start a log line. codex-review.yml and
-      # verifier-on-high-risk.yml run the same script; every copy is pinned by
-      # selftest/test_review_lanes_submodule_ignore.py.
+      # parse, or a base commit, head commit, base branch or default branch
+      # missing from the checkout (checkout_depth must be 0) fails the step.
+      # Every .gitmodules read counts, the default branch's too in a run that
+      # never restores from it: skipping one could hide a change in a run
+      # that does. Each name reaches git config as one argument, and is
+      # printed only after fixed text, so no name can start a log line.
+      # codex-review.yml and verifier-on-high-risk.yml run the same script;
+      # every copy is pinned by selftest/test_review_lanes_submodule_ignore.py.
       - name: Keep submodule changes visible to the model's git
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -159,14 +168,21 @@ jobs:
           name_re='^[^[:cntrl:]]{1,255}$'
           : > "$tmp/gitmodules-ignore-names"
           # claude-code-action restores .gitmodules from the base branch as it
-          # stands when the action runs, which can be past BASE_SHA, so the
-          # branch's tip in this checkout is read too.
+          # stands when the action runs, which can be past BASE_SHA, or since
+          # v1.0.290, for some PRs to another branch, from the default branch
+          # (see the bump checklist in claude-review.yml). So both branches'
+          # tips in this checkout are read too.
           if ! git check-ref-format "refs/heads/${BASE_REF}" \
             || ! tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}"); then
             echo "::error::the PR's base branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the base branch fetched (fetch-depth 0)."
             exit 1
           fi
-          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip"; do
+          if ! git check-ref-format "refs/heads/${DEFAULT_REF}" \
+            || ! default_tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_REF}^{commit}"); then
+            echo "::error::the repository's default branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the default branch fetched (fetch-depth 0)."
+            exit 1
+          fi
+          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip" "$default_tip"; do
             if ! git cat-file -e "${rev}^{commit}"; then
               echo "::error::commit ${rev} is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the PR's base and head commits (fetch-depth 0)."
               exit 1
@@ -700,7 +716,7 @@ jobs:
         id: claude
         # Pinned by full SHA; claude-review.yml's action step says why this
         # version and how the pin moves.
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         # Attributes come from the base commit, never from the PR. `gh pr diff`
         # is GitHub's server-side diff, which ignores .gitattributes, but the
         # allowlisted `git log` prints patches too (-p), and git takes
@@ -782,10 +798,14 @@ jobs:
           #
           # --permission-mode default keeps that allowlist binding: the Agent
           # SDK the action bundles stopped sending it at 0.3.286 (first in
-          # v1.0.238; v1.0.250 bundles 0.3.300), which leaves
-          # the mode to the base branch's .claude/settings.json. Not `auto`.
-          # claude-review.yml's claude_args comment says why. Guarded by
-          # selftest/test_claude_lanes_permission_mode.py.
+          # v1.0.238; v1.0.290 bundles 0.3.332), which leaves the mode to the
+          # .claude/settings.json the action restores: the base branch's, or
+          # since v1.0.290 in some cases the default branch's (see the bump
+          # checklist in claude-review.yml). Not `auto`,
+          # which v1.0.290 passes ahead of claude_args unless a run opts out,
+          # as this one does by setting path_to_claude_code_executable; the
+          # last mode given wins. claude-review.yml's claude_args comment says
+          # why. Guarded by selftest/test_claude_lanes_permission_mode.py.
           claude_args: |
             --model claude-sonnet-4-6
             --max-turns 40
