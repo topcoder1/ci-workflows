@@ -13,7 +13,7 @@ on:
   workflow_call:
     inputs:
       checkout_depth:
-        description: "git fetch-depth. Must be 0 (full history): the diff against base needs it, and the step that keeps submodule changes visible fails closed without the PR's base and head commits and the base branch."
+        description: "git fetch-depth. Must be 0 (full history): the diff against base needs it, and the step that keeps submodule changes visible fails closed without the PR's base and head commits, the base branch and the default branch."
         required: false
         type: number
         default: 0
@@ -140,17 +140,21 @@ jobs:
       # .git/config, which no PR controls, for every name that has an ignore
       # key in the .gitmodules of the base commit, the PR head, the merge
       # commit, or the tip in this checkout of the base branch or of the
-      # default branch. It is config, not environment, because git reads
-      # .git/config whatever environment the model's shell is given. Nothing
-      # is written when no .gitmodules sets ignore. The names are PR input:
-      # an empty one, one longer than 255 bytes or with a control character,
-      # more than 256 of them, a .gitmodules git cannot parse, or a base
-      # commit, head commit, base branch or default branch missing from the
-      # checkout (checkout_depth must be 0) fails the step. Each name reaches
-      # git config as one argument, and is printed only after fixed text, so
-      # no name can start a log line. codex-review.yml and
-      # verifier-on-high-risk.yml run the same script; every copy is pinned by
-      # selftest/test_review_lanes_submodule_ignore.py.
+      # default branch. The action fetches its branch again just before it
+      # restores, so a push to that branch after this checkout, which takes
+      # write access, is not seen here. It is config, not environment,
+      # because git reads .git/config whatever environment the model's shell
+      # is given. Nothing is written when no .gitmodules sets ignore. The
+      # names are PR input: an empty one, one longer than 255 bytes or with a
+      # control character, more than 256 of them, a .gitmodules git cannot
+      # parse, or a base commit, head commit, base branch or default branch
+      # missing from the checkout (checkout_depth must be 0) fails the step.
+      # Every .gitmodules read counts, the default branch's too in a run that
+      # never restores from it: skipping one could hide a change in a run
+      # that does. Each name reaches git config as one argument, and is
+      # printed only after fixed text, so no name can start a log line.
+      # codex-review.yml and verifier-on-high-risk.yml run the same script;
+      # every copy is pinned by selftest/test_review_lanes_submodule_ignore.py.
       - name: Keep submodule changes visible to the model's git
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

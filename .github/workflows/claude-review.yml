@@ -1158,7 +1158,7 @@ jobs:
         #     lookup is enough, no fork is needed. So the other two lanes'
         #     submodule step reads the .gitmodules at both branches' tips: if
         #     a lane sets the action's `base_branch` input (none does), which
-        #     takes the default branch's place there, or a release restores
+        #     can take the default branch's place there, or a release restores
         #     config from anywhere else, that step must read that branch
         #     too. The action's step now also fails when a `[bot]` actor acts
         #     on a PR whose author it may not act for (src/entrypoints/run.ts),
