@@ -262,14 +262,16 @@ if (typeof rules !== 'object' || Object.getPrototypeOf(rules) !== Object.prototy
 // two edits of a known one, lets 'SENSITIVE:' (nine edits away) and
 // 'blocked_paths:' (six) through. It holds the eight keys this script reads
 // plus sensitive_deploy_gated, a mapping that dotclaude's /babysit-prs tooling
-// reads (bb-pr-deploy-gated-derive.mjs) and this script ignores. The cost is
+// reads (bb-pr-deploy-gated-derive.mjs) and this script ignores, and
+// review_gate, a 'shadow' or 'enforce' string that the review gate reads and
+// this script only validates. The cost is
 // coupling, taken on purpose: a tool that starts reading a NEW key from this
 // file must add it here first. Until it does, the PR that adds the key to a
 // repo fails its own classify check (pr-classify.yml reads the PR's
 // test-merge), and once merged, both auto-merge lanes stop arming in that repo
 // (they read the base branch's rules). exclude: already refuses a class name it
 // does not know, for the same reason.
-const KNOWN_KEYS = [...PATTERN_CLASSES, 'always_review', EXCLUDE_KEY, 'sensitive_deploy_gated'];
+const KNOWN_KEYS = [...PATTERN_CLASSES, 'always_review', EXCLUDE_KEY, 'sensitive_deploy_gated', 'review_gate'];
 const unknownKeys = Object.keys(rules).filter((k) => !KNOWN_KEYS.includes(k));
 if (unknownKeys.length > 0) {
 	fail(
@@ -281,6 +283,16 @@ if (unknownKeys.length > 0) {
 				? ` 'standard' is not a key: it is the fallback for any path no class matches, and takes no list.`
 				: '') +
 			` A tool that reads a new key must add it to classify.mjs first.`
+	);
+}
+
+// review_gate: is read by the review gate, not here, but a misspelt value
+// ('on', 'Enforce', a list) must not pass as a mode the gate then guesses at.
+// The key being present with no value is rejected too: YAML reads it as null.
+if (Object.hasOwn(rules, 'review_gate') && !['shadow', 'enforce'].includes(rules.review_gate)) {
+	fail(
+		`${RULES_PATH}: review_gate must be shadow or enforce, got ` +
+			`${JSON.stringify(rules.review_gate)}. The value is case-sensitive and a single word.`
 	);
 }
 

@@ -56,6 +56,7 @@ _SHELL_SELFTESTS = [
     "selftest/test_classify_negation_guard.sh",
     "selftest/test_classify_nocase.sh",
     "selftest/test_classify_padded_paths.sh",
+    "selftest/test_classify_review_gate_key.sh",
     "selftest/test_classify_rules_shape_guard.sh",
     "selftest/test_claude_review_cost_guardrails.sh",
     "selftest/test_claude_review_lost_findings_guard.sh",
