@@ -1,0 +1,467 @@
+// The review gate's decisions, as pure functions: no I/O, no clock, no globals.
+//
+// review-gate.mjs reads GitHub, builds a GateInput and calls decide(); the result's
+// conclusion and title become the `review-gate` check run (`review-gate (shadow)` in
+// shadow mode), its summary the check's summary, and writeLedger(result.ledger) the
+// check's text. The ledger is the gate's record of every finding the review lanes have
+// posted on a PR, kept in its own check-run output; review-gate.mjs reads it back with
+// readLedger, merges ledgers from earlier heads with mergeLedgers, and stamps
+// `updated_at` before writing (decide leaves it as given).
+//
+// What blocks: Codex [P0]-[P2] items, Codex `regression:` findings, a Codex
+// `VERDICT: REGRESSION` with nothing else blocking, and every Claude finding. [P3] never
+// blocks; the summary lists it. An earlier blocking finding is re-checked once per new
+// head (never at the head that raised it) and closes only when both re-check runs say
+// `fixed` or `obsolete`.
+//
+// Fail closed: a lane result, re-check result or ledger the gate can't read yields
+// pending or failure, never success.
+
+export const LEDGER_MARKER = '<!-- review-gate-ledger v1 -->';
+
+const TEXT_LIMIT = 1500;
+const EVIDENCE_LIMIT = 500;
+const RECHECK_CAP = 5;
+const SUMMARY_ROWS = 50;
+
+const LANES = ['claude', 'codex'];
+const LANE_NAME = { claude: 'Claude', codex: 'Codex' };
+// The skips each lane may report (ruling R10); any other skip is a lane error.
+const SKIP_REASONS = { claude: ['docs_only', 'bot_pr'], codex: ['cost_gate_small', 'cost_gate_docs_tests'] };
+
+// A Codex item as the dotclaude merge guard reads one (hooks/guard_merge_findings.py,
+// _CODEX_ITEM), widened to [P0]-[P3]: a `-`, `*` or `+` bullet holding `[Pn]`, with its
+// text on the same line, on a line indented under the bullet (past blank lines), or on
+// the very next line unindented, unless that line starts another item or a heading.
+const CODEX_ITEM =
+  /^([ \t]*)[-*+][ \t]*\[P([0-3])\](?:[ \t]*(\S.*)|[ \t]*\n(?:[ \t]*\n)*\1[ \t]+(\S.*)|[ \t]*\n[ \t]*(?![-*+](?:[ \t]|$)|\d+[.)](?:[ \t]|$)|#{1,6}(?:[ \t]|$))(\S.*))?$/gm;
+// An item that says only that there is nothing (`- [P1] None found`) is an empty
+// bucket, also as the guard reads it (_EMPTY_BUCKET). The whole item must say so:
+// `- [P1] Nothing checks the exit status` is a finding.
+const EMPTY_BUCKET =
+  /^(?:none|nothing|n\/a|not applicable|no (?:findings|issues)|(?:0|zero) (?:findings?|issues?))(?: (?:found|identified|noted|reported|flagged|remain|to report|to flag))?[.!]?$/i;
+// Codex's review format ends an item's title with its place: `<title> — <path>:<lines>`.
+const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
+
+// The regression rule (rulings R14, R14a, R14b, R14c), one rule with the dotclaude merge
+// guard, which reads findings through dotclaude's detector (bb-unaddressed-findings.sh);
+// both repos pin the same corpus. Per line: strip leading block markers as the
+// detector's _BLOCK_PREFIX does, split on `;`, and in each part, after its leading
+// whitespace, rewrite the marker as the detector's _MARKER_CANON does. A part that then
+// starts with `regression:` is a finding unless its description says there is none.
+//
+// Block markers, in any combination, each with or without blanks after it: `>`, `|`,
+// `#`, `•`, `–`, `—`, `-`, `*`, `+`, a `[ ]`/`[x]`/`[X]` checkbox, `N.`/`N)`.
+const BLOCK_PREFIX = /^[ \t]*(?:(?:[>|#•–—]|[-*+]|\[[ xX]\]|[0-9]{1,9}[.)])[ \t]*)*/;
+// The marker: wrapping before the word (`*` `_` `` ` `` `"` `'` `(` `[` `<` and the four
+// smart quotes), emphasis before its colon, and blanks and wrapping after it.
+const MARKER_CANON = /^[*_`"'(\[<“”‘’]*regression[*_`]*:(?:[ \t]|[*_`"'(\[<“”‘’])*/i;
+// No finding when the description's first token, its wrapping trimmed, is one of these.
+const NONE_WORDS = new Set(['none', 'nothing', 'n/a', 'na', 'no']);
+const DESCRIPTION_OPENING = /^[\s`*_"'(\[<“”‘’]+/;
+const TOKEN_CLOSING = /[`*_"'.,:;!)\]>”’]+$/;
+const VERDICT_REGRESSION = /verdict:\s*regression/i;
+
+// Codex's output read into items ([P0]-[P3]), regression findings and the verdict.
+// `verdict_regression` is true when `VERDICT: REGRESSION` appears and no [P0]-[P2] item
+// or regression finding does; `verdict_line` is the line holding the verdict ('' when
+// there is none). The lane prints its review twice over, so a repeated item or
+// regression finding counts once.
+export function parseCodexItems(text) {
+  const body = String(text ?? '').replace(/\r\n?/g, '\n');
+  const items = [];
+  const seenItems = new Set();
+  for (const m of body.matchAll(CODEX_ITEM)) {
+    const raw = (m[3] || m[4] || m[5] || '').trim();
+    const words = raw.split(/\s+/).join(' ');
+    if (!raw || EMPTY_BUCKET.test(words) || seenItems.has(`${m[2]} ${words}`)) continue;
+    seenItems.add(`${m[2]} ${words}`);
+    const at = raw.match(LOCATION);
+    items.push({ prio: Number(m[2]), title: at ? at[1] : raw, where: at ? at[2] : '', raw });
+  }
+  const regression = [];
+  const seenLines = new Set();
+  for (const line of body.split('\n')) {
+    for (const piece of line.replace(BLOCK_PREFIX, '').split(';')) {
+      const part = piece.replace(/^\s+/, '').replace(MARKER_CANON, 'regression: ').trimEnd();
+      if (!part.startsWith('regression:')) continue;
+      const described = part.slice('regression:'.length).replace(DESCRIPTION_OPENING, '');
+      const token = described.split(/\s+/)[0].replace(TOKEN_CLOSING, '').toLowerCase();
+      const words = part.split(/\s+/).join(' ');
+      if (!described || NONE_WORDS.has(token) || seenLines.has(words)) continue;
+      seenLines.add(words);
+      regression.push(part);
+    }
+  }
+  const verdict = body.match(VERDICT_REGRESSION);
+  const blocks = items.some((item) => item.prio <= 2) || regression.length > 0;
+  return {
+    items,
+    regression,
+    verdict_regression: verdict !== null && !blocks,
+    verdict_line: verdict ? lineAround(body, verdict.index, verdict[0].length) : '',
+  };
+}
+
+function lineAround(body, start, length) {
+  const end = body.indexOf('\n', start + length);
+  return body.slice(body.lastIndexOf('\n', start) + 1, end < 0 ? body.length : end).trim();
+}
+
+// How many blocking findings a parsed Codex output holds.
+export function codexBlocking(parsed) {
+  const items = parsed.items.filter((item) => item.prio <= 2).length;
+  return items + parsed.regression.length + (parsed.verdict_regression ? 1 : 0);
+}
+
+// One open finding per item (id `<prefix>:<index>`; [P3] non-blocking), then one per
+// regression finding (`<prefix>:r<index>`), then one for a lone VERDICT: REGRESSION
+// (`<prefix>:v`). The prefix is `codex:<run id>` or `codex:c<comment id>`.
+export function codexFindings(parsed, prefix, firstHead) {
+  const make = (id, prio, where, text) => newFinding({ id, lane: 'codex', prio, where, text, first_head: firstHead });
+  const findings = parsed.items.map((item, i) => make(`${prefix}:${i}`, item.prio, item.where, item.raw));
+  parsed.regression.forEach((line, i) => findings.push(make(`${prefix}:r${i}`, null, '', line)));
+  if (parsed.verdict_regression) {
+    findings.push(make(`${prefix}:v`, null, '', parsed.verdict_line || 'VERDICT: REGRESSION'));
+  }
+  return findings;
+}
+
+// A new open finding. Every Claude finding blocks; a Codex one blocks unless it is [P3].
+function newFinding({ id, lane, prio, where, text, first_head }) {
+  return {
+    id,
+    lane,
+    prio: prio ?? null,
+    blocking: lane === 'claude' || prio == null || prio <= 2,
+    where: where ?? '',
+    text: clip(text ?? '', TEXT_LIMIT),
+    first_head: first_head ?? null,
+    state: 'open',
+    rechecks: 0,
+    last_rechecked_head: null,
+    split: false,
+    disputed: false,
+    closed_head: null,
+    evidence: null,
+  };
+}
+
+// At most `limit` characters as JavaScript counts them (`length`, UTF-16 units), ending
+// in `…` when cut; a surrogate pair is never split.
+function clip(text, limit) {
+  if (text.length <= limit) return text;
+  let end = limit - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}…`;
+}
+
+export function writeLedger(l) {
+  return `${LEDGER_MARKER}\n\`\`\`json\n${JSON.stringify(l)}\n\`\`\`\n`;
+}
+
+// The ledger in a check run's text: null without the marker. A marker followed by
+// anything but a ledger throws, since a ledger read as empty would forget findings.
+export function readLedger(text) {
+  const body = String(text ?? '');
+  const at = body.indexOf(LEDGER_MARKER);
+  if (at < 0) return null;
+  const block = body.slice(at + LEDGER_MARKER.length).match(/^\s*```json\r?\n([\s\S]*?)\r?\n```/);
+  if (!block) throw new Error('readLedger: the ledger marker is not followed by a json block');
+  let ledger;
+  try {
+    ledger = JSON.parse(block[1]);
+  } catch (e) {
+    throw new Error(`readLedger: the ledger's JSON does not parse (${e.message})`);
+  }
+  const problem = ledgerProblem(ledger);
+  if (problem) throw new Error(`readLedger: ${problem}`);
+  return ledger;
+}
+
+function ledgerProblem(l) {
+  if (!l || typeof l !== 'object' || Array.isArray(l)) return 'the ledger is not an object';
+  if (l.v !== 1) return `unknown ledger version ${JSON.stringify(l.v)}`;
+  if (!Number.isInteger(l.pr)) return 'pr is not a number';
+  if (typeof l.updated_at !== 'string') return 'updated_at is not a string';
+  if (!Array.isArray(l.findings)) return 'findings is not a list';
+  const ids = new Set();
+  for (const f of l.findings) {
+    const field = badField(f);
+    if (field) return `finding ${JSON.stringify(f?.id)} has a bad ${field}`;
+    if (ids.has(f.id)) return `finding ${JSON.stringify(f.id)} appears twice`;
+    ids.add(f.id);
+  }
+  return null;
+}
+
+function badField(f) {
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return 'shape';
+  if (typeof f.id !== 'string' || f.id === '') return 'id';
+  if (!LANES.includes(f.lane)) return 'lane';
+  if (![0, 1, 2, 3, null].includes(f.prio)) return 'prio';
+  if (!['open', 'closed', 'capped'].includes(f.state)) return 'state';
+  if (!Number.isInteger(f.rechecks) || f.rechecks < 0) return 'rechecks';
+  for (const key of ['blocking', 'split', 'disputed']) if (typeof f[key] !== 'boolean') return key;
+  for (const key of ['where', 'text']) if (typeof f[key] !== 'string') return key;
+  for (const key of ['first_head', 'last_rechecked_head', 'closed_head', 'evidence']) {
+    if (f[key] !== null && typeof f[key] !== 'string') return key;
+  }
+  return null;
+}
+
+// The union of one PR's ledgers by finding id. An id in several takes its entry from
+// the ledger with the latest `updated_at`; no id is ever dropped. Callers pass only
+// the ledgers of one PR (a commit can head two PRs).
+export function mergeLedgers(ls) {
+  if (ls.length === 0) throw new Error('mergeLedgers: no ledgers to merge');
+  if (ls.some((l) => l.pr !== ls[0].pr)) throw new Error('mergeLedgers: the ledgers are of different PRs');
+  const time = (l) => {
+    const t = Date.parse(l.updated_at);
+    return Number.isNaN(t) ? -Infinity : t;
+  };
+  // Oldest first, so a later entry replaces an earlier one and keeps its place.
+  const byAge = ls
+    .map((l, order) => ({ l, order, t: time(l) }))
+    .sort((a, b) => (a.t === b.t ? a.order - b.order : a.t < b.t ? -1 : 1))
+    .map(({ l }) => l);
+  const findings = [];
+  const at = new Map();
+  for (const l of byAge) {
+    for (const f of l.findings) {
+      if (at.has(f.id)) {
+        findings[at.get(f.id)] = { ...f };
+      } else {
+        at.set(f.id, findings.length);
+        findings.push({ ...f });
+      }
+    }
+  }
+  const latest = byAge[byAge.length - 1];
+  return { v: 1, pr: latest.pr, updated_at: latest.updated_at, findings };
+}
+
+// Due for a re-check at `head`: open, blocking, raised at another head (an unknown
+// head counts as earlier) and not yet re-checked at this one.
+export function isDue(f, head) {
+  return f.state === 'open' && f.blocking === true && f.first_head !== head && f.last_rechecked_head !== head;
+}
+
+// One re-check (two independent runs) of a finding at `head`. A finding not due there
+// comes back unchanged, so the same result applied twice counts once. Both runs `fixed`
+// or `obsolete` close it; anything else, or a missing run, leaves it open, split when
+// exactly one run closed it and disputed when either disputed it. Left open by its
+// fifth re-check, it is capped and never re-checked again.
+export function applyRecheck(f, runs, head) {
+  if (!isDue(f, head)) return f;
+  const pair = [runs?.[0], runs?.[1]];
+  const closing = pair.filter((r) => r?.status === 'fixed' || r?.status === 'obsolete').length;
+  const rechecks = f.rechecks + 1;
+  if (closing === 2) {
+    const quotes = [...new Set(pair.map((r) => r.evidence).filter((e) => typeof e === 'string' && e.trim() !== ''))];
+    return {
+      ...f,
+      state: 'closed',
+      rechecks,
+      last_rechecked_head: head,
+      split: false,
+      disputed: false,
+      closed_head: head,
+      evidence: quotes.length > 0 ? clip(quotes.join(' | '), EVIDENCE_LIMIT) : null,
+    };
+  }
+  return {
+    ...f,
+    state: rechecks >= RECHECK_CAP ? 'capped' : 'open',
+    rechecks,
+    last_rechecked_head: head,
+    split: closing === 1,
+    disputed: pair.some((r) => r?.status === 'disputed'),
+  };
+}
+
+// A finding closed at a commit the current head doesn't descend from (a force-push
+// dropped it) is open again, its re-check count kept.
+export function reopenDropped(l, descends) {
+  return {
+    ...l,
+    findings: l.findings.map((f) =>
+      f.state === 'closed' && (f.closed_head === null || !descends(f.closed_head))
+        ? { ...f, state: 'open', closed_head: null, evidence: null }
+        : f
+    ),
+  };
+}
+
+// A done lane's result the gate can read (ruling R8): a skip, whose reason rule 8
+// judges, or a review carrying Claude's count of findings or Codex's verdict.
+function readableResult(lane, result) {
+  if (!result || typeof result !== 'object') return false;
+  if (result.outcome === 'skipped') return true;
+  if (result.outcome !== 'reviewed') return false;
+  return lane === 'claude'
+    ? Number.isInteger(result.claimed_count) && result.claimed_count >= 0
+    : typeof result.verdict_text === 'string' && result.verdict_text.trim() !== '';
+}
+
+function readableRecheck(result, lane, pr) {
+  return (
+    !!result &&
+    typeof result === 'object' &&
+    result.schema === 1 &&
+    result.lane === lane &&
+    result.pr === pr &&
+    typeof result.head_sha === 'string' &&
+    Array.isArray(result.results) &&
+    result.results.every((r) => !!r && typeof r === 'object' && typeof r.id === 'string')
+  );
+}
+
+// The gate's result for one PR at its current head.
+export function decide(input) {
+  const head = input.headSha;
+  const findings = input.ledger.findings.map((f) => ({ ...f }));
+  const at = new Map(findings.map((f, i) => [f.id, i]));
+  const record = (f) => {
+    if (at.has(f.id)) return;
+    at.set(f.id, findings.length);
+    findings.push(f);
+  };
+  for (const f of input.posted) record(newFinding(f));
+  const codex = input.lanes.codex;
+  if (codex?.state === 'done' && readableResult('codex', codex.result) && codex.result.outcome === 'reviewed') {
+    const parsed = parseCodexItems(codex.result.verdict_text);
+    for (const f of codexFindings(parsed, `codex:${codex.runId}`, head)) record(f);
+  }
+  const recheckFailed = new Set();
+  for (const lane of LANES) {
+    const result = input.rechecks?.[lane];
+    if (result === undefined) continue;
+    if (result === 'failed' || !readableRecheck(result, lane, input.ledger.pr)) {
+      recheckFailed.add(lane);
+      continue;
+    }
+    if (result.head_sha !== head) continue; // a re-check of another head
+    for (const { id, runs } of result.results) {
+      const i = at.get(id);
+      if (i !== undefined && findings[i].lane === lane) findings[i] = applyRecheck(findings[i], runs, head);
+    }
+  }
+  let { conclusion, title, due } = judge(input, findings, recheckFailed);
+  if (input.mode === 'shadow') {
+    title = `shadow, would be ${conclusion ?? 'pending'}: ${title}`;
+    conclusion = 'success';
+  }
+  return { conclusion, title, summary: summarize(title, findings), ledger: { ...input.ledger, findings }, due };
+}
+
+// The first rule that matches, in order. `due` lists findings only while the gate
+// waits on their re-check (rule 4), oldest first.
+function judge(input, findings, recheckFailed) {
+  const head = input.headSha;
+  const result = (conclusion, title, due = { claude: [], codex: [] }) => ({ conclusion, title, due });
+  if (input.draft) return result(null, 'waiting: draft');
+  if (input.callerFilesChanged.length > 0) {
+    return result('failure', `needs Jonathan: changes review workflow files (${input.callerFilesChanged.join(', ')})`);
+  }
+  if (input.depBotOnly) return result('success', 'skipped by design: dependency bot');
+
+  const due = {};
+  for (const lane of LANES) due[lane] = findings.filter((f) => f.lane === lane && isDue(f, head));
+  const failed = LANES.find((lane) => due[lane].length > 0 && recheckFailed.has(lane));
+  if (failed) {
+    return result('failure', `lane error: ${LANE_NAME[failed]} re-check failed; the next gate run retries`, due);
+  }
+  const dueCount = due.claude.length + due.codex.length;
+  if (dueCount > 0) return result(null, `waiting: re-check of ${dueCount} earlier finding(s)`, due);
+
+  const lanes = input.lanes;
+  const expected = { claude: true, codex: input.codexExpected.expected === true };
+  const state = (lane) => lanes[lane]?.state ?? 'none';
+  const waiting = LANES.find((lane) => expected[lane] && ['none', 'running'].includes(state(lane)));
+  if (waiting) return result(null, `waiting: ${LANE_NAME[waiting]} review`);
+  // Past rule 5, an expected lane that isn't done is in `error` (or a state the gate
+  // doesn't know); a done lane, expected or not, must have left a readable result.
+  const unreadable = LANES.find((lane) =>
+    state(lane) === 'done' ? !readableResult(lane, lanes[lane].result) : expected[lane]
+  );
+  if (unreadable) return result('failure', `lane error: ${LANE_NAME[unreadable]} left no readable result; re-run it`);
+
+  const claude = lanes.claude;
+  if (state('claude') === 'done' && claude.result.outcome === 'reviewed') {
+    const found = new Set(claude.found ?? []).size;
+    if (found < claude.result.claimed_count) {
+      return result('failure', `lane error: Claude claimed ${claude.result.claimed_count} findings, found ${found}`);
+    }
+  }
+
+  const skips = LANES.filter((lane) => state(lane) === 'done' && lanes[lane].result.outcome === 'skipped');
+  const reason = (lane) => lanes[lane].result.skip_reason;
+  const refused = skips.find(
+    (lane) =>
+      input.alwaysReviewHit.length > 0 ||
+      !SKIP_REASONS[lane].includes(reason(lane)) ||
+      (lane === 'claude' && reason(lane) === 'bot_pr' && !input.depBotOnly)
+  );
+  if (refused) return result('failure', `lane error: ${LANE_NAME[refused]} skipped (${reason(refused) || 'no reason'})`);
+
+  const blocking = findings.filter((f) => f.blocking === true);
+  const needsYou = blocking.filter((f) => f.state === 'capped' || (f.state === 'open' && f.disputed)).length;
+  if (needsYou > 0) {
+    return result('failure', `needs Jonathan: ${needsYou} finding(s) disputed or re-checked ${RECHECK_CAP} times`);
+  }
+  const open = blocking.filter((f) => f.state === 'open');
+  if (open.length > 0) {
+    return result('failure', `open findings: ${open.length}${open.some((f) => f.split) ? ' (re-check split)' : ''}`);
+  }
+
+  const byDesign = [];
+  if (skips.includes('claude')) byDesign.push(`Claude: ${reason('claude')}`);
+  if (!expected.codex) byDesign.push(`Codex: ${input.codexExpected.reason}`);
+  else if (skips.includes('codex')) byDesign.push(`Codex: ${reason('codex')}`);
+  if (byDesign.length > 0) return result('success', `skipped by design: ${byDesign.join('; ')}`);
+  return result('success', `clean: both reviews cleared ${head.slice(0, 7)}`);
+}
+
+// The title, then a table of findings: blocking ones still open first, then advisory
+// [P3] items, then closed ones with their commit and evidence. At most SUMMARY_ROWS
+// rows, each cell cut, so the summary stays far under the check-run output limit.
+function summarize(title, findings) {
+  if (findings.length === 0) return `${title}\n\nNo findings recorded on this PR.`;
+  const rank = (f) => (!f.blocking ? 1 : f.state === 'closed' ? 2 : 0);
+  const rows = [...findings].sort((a, b) => rank(a) - rank(b));
+  const lines = [
+    title,
+    '',
+    '| State | Lane | Priority | Where | Finding | Evidence |',
+    '| --- | --- | --- | --- | --- | --- |',
+  ];
+  for (const f of rows.slice(0, SUMMARY_ROWS)) {
+    const cells = [
+      stateText(f),
+      LANE_NAME[f.lane] ?? f.lane,
+      f.prio === null ? '—' : `P${f.prio}`,
+      cell(f.where, 100),
+      cell(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160),
+      cell(f.evidence ?? '', 160),
+    ];
+    lines.push(`| ${cells.join(' | ')} |`);
+  }
+  if (rows.length > SUMMARY_ROWS) lines.push('', `${rows.length - SUMMARY_ROWS} more finding(s) are in the ledger.`);
+  return lines.join('\n');
+}
+
+function stateText(f) {
+  if (!f.blocking) return 'advisory';
+  if (f.state === 'closed') return `closed at ${(f.closed_head ?? '').slice(0, 7)}`;
+  if (f.state === 'capped') return `capped after ${f.rechecks} re-checks`;
+  const notes = [f.rechecks > 0 && `re-checked ${f.rechecks}`, f.split && 'split', f.disputed && 'disputed'];
+  return ['open', ...notes.filter(Boolean)].join(', ');
+}
+
+// One table cell on one line, cut, with `|` and `<` escaped: a finding's text must not
+// split the row or open an HTML comment that hides the rest of the summary.
+function cell(text, limit) {
+  return clip(text.replace(/\s+/g, ' ').trim(), limit).replace(/\|/g, '\\|').replace(/</g, '\\<');
+}

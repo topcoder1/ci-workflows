@@ -1,0 +1,912 @@
+// The review gate's decisions (.github/scripts/review-gate-core.mjs), pinned with
+// synthetic fixtures only: ci-workflows is public, so no real review text appears here.
+// Run through selftest/test_review_gate_node.py, so the required "Tests (Python)" check
+// runs this file.
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  LEDGER_MARKER,
+  applyRecheck,
+  codexBlocking,
+  codexFindings,
+  decide,
+  isDue,
+  mergeLedgers,
+  parseCodexItems,
+  readLedger,
+  reopenDropped,
+  writeLedger,
+} from '../.github/scripts/review-gate-core.mjs';
+
+const A = 'a'.repeat(40); // an earlier head
+const B = 'b'.repeat(40); // the head being judged
+const C = 'c'.repeat(40); // a later head
+
+function finding(over = {}) {
+  return {
+    id: 'claude:101',
+    lane: 'claude',
+    prio: null,
+    blocking: true,
+    where: 'src/app.py:12',
+    text: 'The retry loop never stops on a 4xx reply.',
+    first_head: A,
+    state: 'open',
+    rechecks: 0,
+    last_rechecked_head: null,
+    split: false,
+    disputed: false,
+    closed_head: null,
+    evidence: null,
+    ...over,
+  };
+}
+
+function codexFinding(over = {}) {
+  return finding({
+    id: 'codex:902:0',
+    lane: 'codex',
+    prio: 1,
+    where: 'src/app.py:40-42',
+    text: 'Stop retrying on a 4xx reply — src/app.py:40-42',
+    ...over,
+  });
+}
+
+function ledger(findings = [], over = {}) {
+  return { v: 1, pr: 7, updated_at: '2026-12-05T20:00:00Z', findings, ...over };
+}
+
+function laneResult(lane, over) {
+  return {
+    schema: 1,
+    lane,
+    repo: 'example/app',
+    pr: 7,
+    head_sha: B,
+    run_id: lane === 'claude' ? 901 : 902,
+    run_attempt: 1,
+    outcome: 'reviewed',
+    skip_reason: null,
+    model: lane === 'claude' ? 'claude-sonnet-4-6' : 'gpt-5.6-sol',
+    ...over,
+  };
+}
+
+function claudeReviewed(claimed = 0, found = []) {
+  return { state: 'done', runId: 901, result: laneResult('claude', { claimed_count: claimed }), found };
+}
+
+function codexReviewed(verdict = 'No regressions found.\nVERDICT: CLEAN', runId = 902) {
+  return { state: 'done', runId, result: laneResult('codex', { verdict_text: verdict, run_id: runId }) };
+}
+
+function skipped(lane, reason) {
+  return {
+    state: 'done',
+    runId: lane === 'claude' ? 901 : 902,
+    result: laneResult(lane, { outcome: 'skipped', skip_reason: reason }),
+    found: [],
+  };
+}
+
+function input(over = {}) {
+  return {
+    mode: 'enforce',
+    draft: false,
+    headSha: B,
+    callerFilesChanged: [],
+    depBotOnly: false,
+    codexExpected: { expected: true, reason: 'class standard is reviewed by Codex' },
+    alwaysReviewHit: [],
+    posted: [],
+    lanes: { claude: claudeReviewed(), codex: codexReviewed() },
+    rechecks: {},
+    ledger: ledger(),
+    ...over,
+  };
+}
+
+function recheck(lane, head, results) {
+  return { schema: 1, pr: 7, lane, head_sha: head, results };
+}
+
+function run(status, evidence = '') {
+  return { status, remedy_asked: 'return before the retry on a 4xx reply', evidence };
+}
+
+function verdict(out) {
+  return { conclusion: out.conclusion, title: out.title };
+}
+
+const NO_DUE = { claude: [], codex: [] };
+
+// ---------------------------------------------------------------- parseCodexItems
+
+test('parseCodexItems reads an item on its bullet line and splits off where', () => {
+  const text = [
+    '### Codex review',
+    '',
+    'Review comment:',
+    '',
+    '- [P1] Stop retrying on a 4xx reply — /home/runner/work/example/example/src/app.py:40-42',
+    '  The loop retries every status, so a rejected request goes out five times.',
+  ].join('\n');
+  assert.deepEqual(parseCodexItems(text), {
+    items: [
+      {
+        prio: 1,
+        title: 'Stop retrying on a 4xx reply',
+        where: '/home/runner/work/example/example/src/app.py:40-42',
+        raw: 'Stop retrying on a 4xx reply — /home/runner/work/example/example/src/app.py:40-42',
+      },
+    ],
+    regression: [],
+    verdict_regression: false,
+    verdict_line: '',
+  });
+});
+
+test('parseCodexItems reads `*` and `+` bullets, indented or not', () => {
+  const text = ['* [P0] Free the lock on the error path — src/lock.py:9-9', '  + [P2] Count the skipped rows'].join(
+    '\n'
+  );
+  assert.deepEqual(parseCodexItems(text).items, [
+    { prio: 0, title: 'Free the lock on the error path', where: 'src/lock.py:9-9', raw: 'Free the lock on the error path — src/lock.py:9-9' },
+    { prio: 2, title: 'Count the skipped rows', where: '', raw: 'Count the skipped rows' },
+  ]);
+});
+
+test('parseCodexItems reads an item whose text is on the indented next line, past blank lines', () => {
+  assert.deepEqual(parseCodexItems('- [P2]\n  Check the exit status of the copy').items, [
+    { prio: 2, title: 'Check the exit status of the copy', where: '', raw: 'Check the exit status of the copy' },
+  ]);
+  assert.deepEqual(parseCodexItems('  - [P1]\n\n\n    Validate the signature first').items, [
+    { prio: 1, title: 'Validate the signature first', where: '', raw: 'Validate the signature first' },
+  ]);
+});
+
+test('parseCodexItems reads an item whose text is on the unindented next line', () => {
+  assert.deepEqual(parseCodexItems('+ [P3]\nRename the helper to match its use').items, [
+    { prio: 3, title: 'Rename the helper to match its use', where: '', raw: 'Rename the helper to match its use' },
+  ]);
+});
+
+test('parseCodexItems never takes another item, a numbered step or a heading as an item text', () => {
+  const text = ['- [P1]', '- [P2] Second item', '- [P0]', '1. a numbered step', '- [P1]', '## A heading'].join('\n');
+  assert.deepEqual(parseCodexItems(text).items, [
+    { prio: 2, title: 'Second item', where: '', raw: 'Second item' },
+  ]);
+});
+
+test('parseCodexItems drops "None found"-style buckets and bare items', () => {
+  const text = [
+    '- [P0] None found',
+    '- [P1] No issues found.',
+    '- [P2] nothing to report',
+    '- [P1] N/A',
+    '- [P2] 0 findings',
+    '- [P3] Zero issues remain!',
+    '- [P1]',
+  ].join('\n');
+  assert.deepEqual(parseCodexItems(text), { items: [], regression: [], verdict_regression: false, verdict_line: '' });
+  // The whole item must say there is nothing: this one is a finding.
+  assert.deepEqual(parseCodexItems('- [P1] Nothing checks the exit status').items, [
+    { prio: 1, title: 'Nothing checks the exit status', where: '', raw: 'Nothing checks the exit status' },
+  ]);
+});
+
+test('a lone [P3] item blocks nothing', () => {
+  const parsed = parseCodexItems('- [P3] Rename the helper — src/util.py:3-3\n\nVERDICT: CLEAN');
+  assert.deepEqual(parsed.items, [
+    { prio: 3, title: 'Rename the helper', where: 'src/util.py:3-3', raw: 'Rename the helper — src/util.py:3-3' },
+  ]);
+  assert.equal(parsed.verdict_regression, false);
+  assert.equal(codexBlocking(parsed), 0);
+});
+
+test('a review the lane printed twice gives each item and regression finding once', () => {
+  const once = [
+    'The change adds an input check.',
+    '',
+    'Review comment:',
+    '',
+    '- [P2] Add a test for the empty input — src/a.py:5-6',
+    '  Nothing exercises the new branch.',
+    'regression: src/a.py:5 - the empty input is not covered',
+  ].join('\n');
+  const parsed = parseCodexItems(`${once}\n${once}\n\nVERDICT: REGRESSION`);
+  assert.deepEqual(parsed, {
+    items: [
+      {
+        prio: 2,
+        title: 'Add a test for the empty input',
+        where: 'src/a.py:5-6',
+        raw: 'Add a test for the empty input — src/a.py:5-6',
+      },
+    ],
+    regression: ['regression: src/a.py:5 - the empty input is not covered'],
+    verdict_regression: false,
+    verdict_line: 'VERDICT: REGRESSION',
+  });
+  assert.equal(codexBlocking(parsed), 2);
+});
+
+// The regression rule's corpus (Global Constraints; rulings R14-R14c), shared with the
+// dotclaude merge guard.
+const COUNTED = [
+  ['regression: src/app.py:12 - drops the retry', 1],
+  ['- regression: src/app.py:12 - drops the retry', 1],
+  ['**regression:** src/app.py:12 - drops the retry', 1],
+  ['regression: `src/app.py:12` - drops the retry', 1],
+  ['regression: Dockerfile:12 - pins nothing', 1],
+  ['regression: src/a.py:1 - one; regression: src/b.py:2 - two', 2],
+  ['regression: none; **regression:** src/b.py:2 - two', 1],
+  ['regression: na/foo.py:3 - a path that opens like a none-word', 1],
+  ['regression: no_helpers/util.py:7 - another', 1],
+  ['regression: startup is 3 seconds slower', 1],
+  ['• regression: src/app.py:12 - drops the retry', 1],
+  ['-regression: src/app.py:12 - drops the retry', 1],
+  ['"regression: src/app.py:12 - drops the retry"', 1],
+  ['(regression: src/app.py:12 - drops the retry)', 1],
+  ['“regression: src/app.py:12 - drops the retry”', 1],
+];
+const NOT_COUNTED = [
+  'regression: none',
+  '• regression: none',
+  'regression: “none”',
+  'Regression: None found.',
+  'regression: **none**',
+  'regression: __none__',
+  'regression: (none)',
+  'no regressions found',
+  'regression: n/a',
+  'VERDICT: CLEAN',
+  'No regression: the change is additive',
+];
+
+for (const [line, count] of COUNTED) {
+  test(`regression corpus, counted ${count}: ${line}`, () => {
+    const parsed = parseCodexItems(line);
+    assert.equal(parsed.regression.length, count);
+    assert.equal(parsed.verdict_regression, false);
+    assert.equal(codexBlocking(parsed), count);
+  });
+}
+
+test('regression corpus, counted 1: a lone VERDICT: REGRESSION', () => {
+  const parsed = parseCodexItems('VERDICT: REGRESSION');
+  assert.deepEqual(parsed, {
+    items: [],
+    regression: [],
+    verdict_regression: true,
+    verdict_line: 'VERDICT: REGRESSION',
+  });
+  assert.equal(codexBlocking(parsed), 1);
+});
+
+for (const line of NOT_COUNTED) {
+  test(`regression corpus, not counted: ${line}`, () => {
+    const parsed = parseCodexItems(line);
+    assert.deepEqual(parsed.regression, []);
+    assert.equal(parsed.verdict_regression, false);
+    assert.equal(codexBlocking(parsed), 0);
+  });
+}
+
+test('a regression finding is the part as written, its marker rewritten', () => {
+  assert.deepEqual(parseCodexItems('**regression:** src/app.py:12 - drops the retry').regression, [
+    'regression: src/app.py:12 - drops the retry',
+  ]);
+  assert.deepEqual(parseCodexItems('“regression: src/app.py:12 - drops the retry”').regression, [
+    'regression: src/app.py:12 - drops the retry”',
+  ]);
+  assert.deepEqual(parseCodexItems('regression: src/a.py:1 - one; regression: src/b.py:2 - two').regression, [
+    'regression: src/a.py:1 - one',
+    'regression: src/b.py:2 - two',
+  ]);
+  assert.deepEqual(parseCodexItems('regression: none; **regression:** src/b.py:2 - two').regression, [
+    'regression: src/b.py:2 - two',
+  ]);
+});
+
+test('leading block markers in any combination come off before the marker', () => {
+  const text = [
+    '> 1. [x] **Regression:** src/x.py:3 - loses the header',
+    '| regression: src/x.py:4 - drops the row | P2 |',
+    '### regression: src/x.py:5 - skips the check',
+    '  * [ ] `regression:` src/x.py:6 - leaks the handle',
+    '2) __regression__: src/x.py:7 - reads a stale value',
+  ].join('\n');
+  assert.deepEqual(parseCodexItems(text).regression, [
+    'regression: src/x.py:3 - loses the header',
+    'regression: src/x.py:4 - drops the row | P2 |',
+    'regression: src/x.py:5 - skips the check',
+    'regression: src/x.py:6 - leaks the handle',
+    'regression: src/x.py:7 - reads a stale value',
+  ]);
+});
+
+test('a VERDICT: REGRESSION ending a prose line is the verdict line', () => {
+  const line = 'The cache key ignores the tenant, and no test covers it. VERDICT: REGRESSION';
+  const parsed = parseCodexItems(`Summary first.\n\n${line}`);
+  assert.deepEqual(parsed, { items: [], regression: [], verdict_regression: true, verdict_line: line });
+  assert.equal(codexBlocking(parsed), 1);
+});
+
+test('VERDICT: REGRESSION counts alone only when nothing else blocks', () => {
+  const withP3 = parseCodexItems('- [P3] Rename the flag — src/f.py:1-1\nVERDICT: REGRESSION');
+  assert.equal(withP3.verdict_regression, true);
+  assert.equal(codexBlocking(withP3), 1);
+  const withP2 = parseCodexItems('- [P2] Test the new branch — src/f.py:2-2\nVERDICT: REGRESSION');
+  assert.equal(withP2.verdict_regression, false);
+  assert.equal(codexBlocking(withP2), 1);
+  const withLine = parseCodexItems('regression: src/f.py:3 - drops the flag\nVERDICT: REGRESSION');
+  assert.equal(withLine.verdict_regression, false);
+  assert.equal(codexBlocking(withLine), 1);
+});
+
+// ---------------------------------------------------------------- codexFindings
+
+test('codexFindings makes one finding per item, then per regression finding', () => {
+  const parsed = parseCodexItems(
+    [
+      '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42',
+      '- [P3] Rename the helper — src/util.py:3-3',
+      'regression: src/b.py:2 - drops the header',
+    ].join('\n')
+  );
+  assert.deepEqual(codexFindings(parsed, 'codex:902', B), [
+    codexFinding({ first_head: B }),
+    codexFinding({
+      id: 'codex:902:1',
+      prio: 3,
+      blocking: false,
+      where: 'src/util.py:3-3',
+      text: 'Rename the helper — src/util.py:3-3',
+      first_head: B,
+    }),
+    codexFinding({
+      id: 'codex:902:r0',
+      prio: null,
+      where: '',
+      text: 'regression: src/b.py:2 - drops the header',
+      first_head: B,
+    }),
+  ]);
+});
+
+test('codexFindings makes a lone VERDICT: REGRESSION one blocking finding', () => {
+  const parsed = parseCodexItems('The cache key ignores the tenant.\n\nVERDICT: REGRESSION');
+  assert.deepEqual(codexFindings(parsed, 'codex:c55', null), [
+    codexFinding({ id: 'codex:c55:v', prio: null, where: '', text: 'VERDICT: REGRESSION', first_head: null }),
+  ]);
+});
+
+test('a finding text is cut to 1500 characters', () => {
+  const long = 'x'.repeat(2000);
+  const [f] = codexFindings(parseCodexItems(`- [P1] ${long}`), 'codex:902', B);
+  assert.equal(f.text.length, 1500);
+  assert.equal(f.text, `${'x'.repeat(1499)}…`);
+  // 1000 emoji are 2000 UTF-16 units: the cut counts `length` and never splits a pair.
+  const wide = '\u{1F600}'.repeat(1000);
+  const [g] = codexFindings(parseCodexItems(`- [P1] ${wide}`), 'codex:902', B);
+  assert.equal(g.text, `${'\u{1F600}'.repeat(749)}…`);
+  assert.equal(g.text.length, 1499);
+});
+
+// ---------------------------------------------------------------- the ledger
+
+test('the ledger marker is fixed', () => {
+  assert.equal(LEDGER_MARKER, '<!-- review-gate-ledger v1 -->');
+});
+
+test('writeLedger and readLedger round-trip a ledger behind the marker', () => {
+  const l = ledger([
+    finding(),
+    codexFinding({ text: 'A ``` fence, a | pipe and a <!-- comment', state: 'closed', closed_head: B, evidence: 'ok' }),
+  ]);
+  const text = writeLedger(l);
+  assert.ok(text.startsWith('<!-- review-gate-ledger v1 -->\n```json\n'), text);
+  assert.deepEqual(readLedger(`A summary first.\n\n${text}`), l);
+});
+
+test('readLedger returns null without the marker and throws on a marker followed by bad JSON', () => {
+  assert.equal(readLedger('no ledger in this output'), null);
+  assert.equal(readLedger(''), null);
+  assert.throws(() => readLedger('<!-- review-gate-ledger v1 -->\n```json\n{"v": 1,\n```\n'), /JSON/);
+  assert.throws(() => readLedger('<!-- review-gate-ledger v1 -->\nno block follows'), /json block/);
+});
+
+test('readLedger throws on JSON that is not a ledger, which would otherwise read as nothing open', () => {
+  const { state, ...noState } = finding();
+  assert.equal(state, 'open');
+  assert.throws(() => readLedger(writeLedger(ledger([noState]))), /state/);
+  assert.throws(() => readLedger(writeLedger(ledger([finding(), finding()]))), /twice/);
+  assert.throws(() => readLedger(writeLedger({ ...ledger(), v: 2 })), /version/);
+  assert.throws(() => readLedger(writeLedger({ ...ledger(), findings: {} })), /findings/);
+});
+
+test('mergeLedgers keeps an id present only in an older ledger', () => {
+  const older = ledger([finding({ id: 'claude:1' }), finding({ id: 'claude:2' })], {
+    updated_at: '2026-12-05T18:00:00Z',
+  });
+  const newer = ledger([finding({ id: 'claude:2', state: 'closed', closed_head: B, evidence: 'fixed' })], {
+    updated_at: '2026-12-05T19:00:00Z',
+  });
+  assert.deepEqual(
+    mergeLedgers([newer, older]),
+    ledger([finding({ id: 'claude:1' }), finding({ id: 'claude:2', state: 'closed', closed_head: B, evidence: 'fixed' })], {
+      updated_at: '2026-12-05T19:00:00Z',
+    })
+  );
+});
+
+test('mergeLedgers takes an id found in several ledgers from the latest one, whatever the order given', () => {
+  const at = (time, over) => ledger([finding(over)], { updated_at: time });
+  const early = at('2026-12-05T17:00:00Z', { rechecks: 1, last_rechecked_head: A });
+  const late = at('2026-12-05T21:00:00Z', { rechecks: 3, last_rechecked_head: C });
+  const middle = at('2026-12-05T19:00:00Z', { rechecks: 2, last_rechecked_head: B });
+  const expected = at('2026-12-05T21:00:00Z', { rechecks: 3, last_rechecked_head: C });
+  assert.deepEqual(mergeLedgers([early, late, middle]), expected);
+  assert.deepEqual(mergeLedgers([late, middle, early]), expected);
+});
+
+test('mergeLedgers refuses ledgers of different PRs, and an empty list', () => {
+  assert.throws(() => mergeLedgers([ledger(), ledger([], { pr: 8 })]), /different PRs/);
+  assert.throws(() => mergeLedgers([]), /no ledgers/);
+});
+
+// ---------------------------------------------------------------- isDue, applyRecheck, reopenDropped
+
+test('a finding raised at the current head is never due', () => {
+  assert.equal(isDue(finding({ first_head: B }), B), false);
+  assert.equal(isDue(finding({ first_head: A }), B), true);
+  assert.equal(isDue(finding({ first_head: null }), B), true);
+});
+
+test('only open blocking findings not yet re-checked at this head are due', () => {
+  assert.equal(isDue(finding({ last_rechecked_head: B, rechecks: 1 }), B), false);
+  assert.equal(isDue(finding({ last_rechecked_head: A, rechecks: 1 }), B), true);
+  assert.equal(isDue(finding({ state: 'closed', closed_head: A }), B), false);
+  assert.equal(isDue(finding({ state: 'capped', rechecks: 5 }), B), false);
+  assert.equal(isDue(codexFinding({ prio: 3, blocking: false }), B), false);
+});
+
+test('two closing runs close a finding at this head, with their evidence', () => {
+  const f = finding();
+  const out = applyRecheck(f, [run('fixed', 'returns on a 4xx reply'), run('obsolete', 'the loop is gone')], B);
+  assert.deepEqual(
+    out,
+    finding({
+      state: 'closed',
+      closed_head: B,
+      evidence: 'returns on a 4xx reply | the loop is gone',
+      rechecks: 1,
+      last_rechecked_head: B,
+    })
+  );
+  assert.deepEqual(f, finding());
+});
+
+test('a split re-check stays open and is marked split', () => {
+  assert.deepEqual(
+    applyRecheck(finding(), [run('fixed'), run('not_fixed')], B),
+    finding({ split: true, rechecks: 1, last_rechecked_head: B })
+  );
+});
+
+test('a disputed re-check stays open and is marked disputed', () => {
+  assert.deepEqual(
+    applyRecheck(finding(), [run('disputed'), run('not_fixed')], B),
+    finding({ disputed: true, rechecks: 1, last_rechecked_head: B })
+  );
+  assert.deepEqual(
+    applyRecheck(finding(), [run('fixed'), run('disputed')], B),
+    finding({ split: true, disputed: true, rechecks: 1, last_rechecked_head: B })
+  );
+});
+
+test('a missing run, invalid or not_fixed never closes a finding', () => {
+  assert.deepEqual(
+    applyRecheck(finding(), [run('fixed')], B),
+    finding({ split: true, rechecks: 1, last_rechecked_head: B })
+  );
+  assert.deepEqual(
+    applyRecheck(finding(), [run('obsolete'), run('invalid')], B),
+    finding({ split: true, rechecks: 1, last_rechecked_head: B })
+  );
+  assert.deepEqual(applyRecheck(finding(), [], B), finding({ rechecks: 1, last_rechecked_head: B }));
+});
+
+test('the fifth re-check that leaves a finding open caps it; one that closes it closes it', () => {
+  const fourth = finding({ rechecks: 4, last_rechecked_head: A });
+  assert.deepEqual(
+    applyRecheck(fourth, [run('not_fixed'), run('fixed')], B),
+    finding({ state: 'capped', split: true, rechecks: 5, last_rechecked_head: B })
+  );
+  assert.deepEqual(
+    applyRecheck(fourth, [run('fixed', 'guarded'), run('fixed', 'guarded')], B),
+    finding({ state: 'closed', closed_head: B, evidence: 'guarded', rechecks: 5, last_rechecked_head: B })
+  );
+});
+
+test('applyRecheck gives back a finding that is not due unchanged', () => {
+  const atHead = finding({ first_head: B });
+  assert.equal(applyRecheck(atHead, [run('fixed'), run('fixed')], B), atHead);
+  const capped = finding({ state: 'capped', rechecks: 5 });
+  assert.equal(applyRecheck(capped, [run('fixed'), run('fixed')], B), capped);
+});
+
+test('re-check evidence is cut to 500 characters', () => {
+  const out = applyRecheck(finding(), [run('fixed', 'e'.repeat(400)), run('fixed', 'f'.repeat(400))], B);
+  assert.equal(out.evidence.length, 500);
+  assert.equal(out.evidence, `${'e'.repeat(400)} | ${'f'.repeat(96)}…`);
+});
+
+test('reopenDropped reopens a finding closed at a non-ancestor and keeps one closed at an ancestor', () => {
+  const kept = finding({ id: 'claude:1', state: 'closed', closed_head: A, evidence: 'ok', rechecks: 2, last_rechecked_head: A });
+  const dropped = finding({ id: 'claude:2', state: 'closed', closed_head: C, evidence: 'ok', rechecks: 3, last_rechecked_head: C });
+  const asked = [];
+  const out = reopenDropped(ledger([kept, dropped]), (sha) => {
+    asked.push(sha);
+    return sha === A;
+  });
+  assert.deepEqual(out, ledger([kept, finding({ id: 'claude:2', rechecks: 3, last_rechecked_head: C })]));
+  assert.deepEqual(asked, [A, C]);
+  assert.equal(isDue(out.findings[1], B), true);
+});
+
+// ---------------------------------------------------------------- decide: one test per rule
+
+test('rule 1: a draft waits', () => {
+  const out = decide(
+    input({
+      draft: true,
+      callerFilesChanged: ['.github/workflows/review-gate.yml'],
+      ledger: ledger([finding()]),
+    })
+  );
+  assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: draft' });
+  assert.deepEqual(out.due, NO_DUE);
+});
+
+test('rule 2: a PR that changes review workflow files needs Jonathan', () => {
+  const out = decide(
+    input({
+      callerFilesChanged: ['.github/workflows/review-gate.yml', '.github/workflows/codex-review.yml'],
+      depBotOnly: true,
+    })
+  );
+  assert.deepEqual(verdict(out), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: changes review workflow files (.github/workflows/review-gate.yml, .github/workflows/codex-review.yml)',
+  });
+});
+
+test('rule 3: a dependency-bot PR is skipped by design', () => {
+  const out = decide(input({ depBotOnly: true, lanes: { claude: skipped('claude', 'bot_pr'), codex: { state: 'none' } } }));
+  assert.deepEqual(verdict(out), { conclusion: 'success', title: 'skipped by design: dependency bot' });
+});
+
+test('rule 4: a due finding whose lane re-check failed is a lane error', () => {
+  const due = finding();
+  const out = decide(input({ ledger: ledger([due]), rechecks: { claude: 'failed' } }));
+  assert.deepEqual(verdict(out), {
+    conclusion: 'failure',
+    title: 'lane error: Claude re-check failed; the next gate run retries',
+  });
+  assert.deepEqual(out.due, { claude: [due], codex: [] });
+});
+
+test('rule 4: a re-check result that is not one counts as failed', () => {
+  const out = decide(input({ ledger: ledger([codexFinding()]), rechecks: { codex: { schema: 2 } } }));
+  assert.deepEqual(verdict(out), {
+    conclusion: 'failure',
+    title: 'lane error: Codex re-check failed; the next gate run retries',
+  });
+});
+
+test('rule 4: due earlier findings wait for their re-check, oldest first', () => {
+  const c1 = finding({ id: 'claude:1' });
+  const x1 = codexFinding({ first_head: null });
+  const c2 = finding({ id: 'claude:2', first_head: null });
+  const fresh = finding({ id: 'claude:3', first_head: B });
+  // Codex still running: the re-check comes first
+  const lanes = { claude: claudeReviewed(), codex: { state: 'running' } };
+  const out = decide(input({ ledger: ledger([c1, x1, c2, fresh]), lanes }));
+  assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 3 earlier finding(s)' });
+  assert.deepEqual(out.due, { claude: [c1, c2], codex: [x1] });
+  // a lane whose re-check failed, with nothing due in that lane, changes nothing
+  const otherLane = decide(input({ ledger: ledger([c1]), rechecks: { codex: 'failed' } }));
+  assert.deepEqual(verdict(otherLane), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
+  assert.deepEqual(otherLane.due, { claude: [c1], codex: [] });
+});
+
+test('rule 5: an expected lane not started or still running waits', () => {
+  const codexRunning = decide(input({ lanes: { claude: claudeReviewed(), codex: { state: 'running' } } }));
+  assert.deepEqual(verdict(codexRunning), { conclusion: null, title: 'waiting: Codex review' });
+  assert.deepEqual(codexRunning.due, NO_DUE);
+  const claudeNone = decide(input({ lanes: { claude: { state: 'none' }, codex: { state: 'error' } } }));
+  assert.deepEqual(verdict(claudeNone), { conclusion: null, title: 'waiting: Claude review' });
+  // Codex not expected: its lane is not waited for
+  const notExpected = decide(
+    input({
+      codexExpected: { expected: false, reason: 'class trivial is not reviewed by Codex' },
+      lanes: { claude: claudeReviewed(), codex: { state: 'none' } },
+    })
+  );
+  assert.deepEqual(verdict(notExpected), {
+    conclusion: 'success',
+    title: 'skipped by design: Codex: class trivial is not reviewed by Codex',
+  });
+});
+
+test('rule 6: an expected lane error or an unreadable lane result is a lane error', () => {
+  const title = (lane) => ({ conclusion: 'failure', title: `lane error: ${lane} left no readable result; re-run it` });
+  const lanes = (claude, codex) => input({ lanes: { claude, codex } });
+  assert.deepEqual(verdict(decide(lanes(claudeReviewed(), { state: 'error' }))), title('Codex'));
+  assert.deepEqual(verdict(decide(lanes({ state: 'done', runId: 901, found: [] }, codexReviewed()))), title('Claude'));
+  const noCount = { ...claudeReviewed(), result: laneResult('claude', { claimed_count: '2' }) };
+  assert.deepEqual(verdict(decide(lanes(noCount, codexReviewed()))), title('Claude'));
+  const missingCount = { ...claudeReviewed(), result: laneResult('claude', {}) };
+  assert.deepEqual(verdict(decide(lanes(missingCount, codexReviewed()))), title('Claude'));
+  assert.deepEqual(verdict(decide(lanes(claudeReviewed(), codexReviewed('')))), title('Codex'));
+  assert.deepEqual(verdict(decide(lanes(claudeReviewed(), codexReviewed(' \n ')))), title('Codex'));
+  // Codex not expected: its lane error doesn't matter, but a done lane with no result still does
+  const notExpected = { expected: false, reason: 'class trivial is not reviewed by Codex' };
+  assert.deepEqual(
+    verdict(decide(input({ codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex: { state: 'error' } } }))),
+    { conclusion: 'success', title: 'skipped by design: Codex: class trivial is not reviewed by Codex' }
+  );
+  assert.deepEqual(
+    verdict(decide(input({ codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex: { state: 'done', runId: 902 } } }))),
+    title('Codex')
+  );
+});
+
+test('rule 7: Claude claiming more findings than were found is a lane error', () => {
+  const out = decide(input({ lanes: { claude: claudeReviewed(3, ['claude:1', 'claude:1']), codex: codexReviewed() } }));
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Claude claimed 3 findings, found 1' });
+});
+
+test('rule 8: a skip that is not allowed is a lane error', () => {
+  const title = (text) => ({ conclusion: 'failure', title: `lane error: ${text}` });
+  const lanes = (claude, codex, over = {}) => verdict(decide(input({ lanes: { claude, codex }, ...over })));
+  assert.deepEqual(
+    lanes(skipped('claude', 'docs_only'), codexReviewed(), { alwaysReviewHit: ['src/auth/login.py'] }),
+    title('Claude skipped (docs_only)')
+  );
+  assert.deepEqual(
+    lanes(claudeReviewed(), skipped('codex', 'cost_gate_small'), { alwaysReviewHit: ['src/auth/login.py'] }),
+    title('Codex skipped (cost_gate_small)')
+  );
+  assert.deepEqual(lanes(skipped('claude', 'bot_pr'), codexReviewed()), title('Claude skipped (bot_pr)'));
+  assert.deepEqual(lanes(skipped('claude', 'cost_gate_small'), codexReviewed()), title('Claude skipped (cost_gate_small)'));
+  assert.deepEqual(lanes(claudeReviewed(), skipped('codex', 'docs_only')), title('Codex skipped (docs_only)'));
+  assert.deepEqual(lanes(claudeReviewed(), skipped('codex', null)), title('Codex skipped (no reason)'));
+});
+
+test('rule 9: a disputed or capped finding needs Jonathan', () => {
+  const disputed = finding({ id: 'claude:1', disputed: true, rechecks: 1, last_rechecked_head: B });
+  const capped = codexFinding({ state: 'capped', rechecks: 5, last_rechecked_head: B });
+  const open = finding({ id: 'claude:3', first_head: B });
+  const out = decide(input({ ledger: ledger([disputed, capped, open]) }));
+  assert.deepEqual(verdict(out), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: 2 finding(s) disputed or re-checked 5 times',
+  });
+});
+
+test('rule 10: an open blocking finding fails, marked when its re-check split', () => {
+  const fresh = finding({ id: 'claude:1', first_head: B });
+  assert.deepEqual(verdict(decide(input({ ledger: ledger([fresh]) }))), {
+    conclusion: 'failure',
+    title: 'open findings: 1',
+  });
+  const split = codexFinding({ split: true, rechecks: 1, last_rechecked_head: B });
+  assert.deepEqual(verdict(decide(input({ ledger: ledger([fresh, split]) }))), {
+    conclusion: 'failure',
+    title: 'open findings: 2 (re-check split)',
+  });
+});
+
+test('rule 11: both reviews clean pass, naming the head', () => {
+  const out = decide(input({ ledger: ledger([codexFinding({ prio: 3, blocking: false, first_head: B })]) }));
+  assert.deepEqual(verdict(out), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' });
+  assert.deepEqual(out.due, NO_DUE);
+});
+
+test('rule 11: an allowed skip passes, skipped by design, with its reason', () => {
+  const pass = (claude, codex, over = {}) => verdict(decide(input({ lanes: { claude, codex }, ...over })));
+  assert.deepEqual(pass(skipped('claude', 'docs_only'), codexReviewed()), {
+    conclusion: 'success',
+    title: 'skipped by design: Claude: docs_only',
+  });
+  assert.deepEqual(pass(claudeReviewed(), skipped('codex', 'cost_gate_small')), {
+    conclusion: 'success',
+    title: 'skipped by design: Codex: cost_gate_small',
+  });
+  assert.deepEqual(pass(skipped('claude', 'docs_only'), skipped('codex', 'cost_gate_docs_tests')), {
+    conclusion: 'success',
+    title: 'skipped by design: Claude: docs_only; Codex: cost_gate_docs_tests',
+  });
+  assert.deepEqual(
+    pass(claudeReviewed(), { state: 'none' }, { codexExpected: { expected: false, reason: 'every path is ignored by Codex' } }),
+    { conclusion: 'success', title: 'skipped by design: Codex: every path is ignored by Codex' }
+  );
+});
+
+test('shadow mode passes and names the result it would have had', () => {
+  const shadow = (over) => verdict(decide(input({ mode: 'shadow', ...over })));
+  assert.deepEqual(shadow({ draft: true }), { conclusion: 'success', title: 'shadow, would be pending: waiting: draft' });
+  assert.deepEqual(shadow({ ledger: ledger([finding({ first_head: B })]) }), {
+    conclusion: 'success',
+    title: 'shadow, would be failure: open findings: 1',
+  });
+  assert.deepEqual(shadow({}), {
+    conclusion: 'success',
+    title: 'shadow, would be success: clean: both reviews cleared bbbbbbb',
+  });
+  const due = decide(input({ mode: 'shadow', ledger: ledger([finding()]) }));
+  assert.deepEqual(due.due, { claude: [finding()], codex: [] });
+});
+
+// ---------------------------------------------------------------- decide: the ledger
+
+test('decide adds posted findings, then the current Codex verdict, keeping recorded ids as they are', () => {
+  const recorded = finding({ id: 'claude:101', first_head: B });
+  const posted = [
+    finding({ id: 'claude:101', first_head: B, text: 'An edited copy of the comment.' }),
+    finding({ id: 'claude:202', first_head: B, text: 'Second finding.' }),
+  ];
+  const verdictText = [
+    '- [P2] Add a test for the empty input — src/a.py:5-6',
+    '- [P3] Rename the helper — src/u.py:1-1',
+    'regression: src/b.py:2 - drops the header',
+    'VERDICT: REGRESSION',
+  ].join('\n');
+  const given = input({
+    ledger: ledger([recorded], { updated_at: '2026-12-05T19:00:00Z' }),
+    posted,
+    lanes: { claude: claudeReviewed(2, ['claude:101', 'claude:202']), codex: codexReviewed(verdictText, 903) },
+  });
+  const before = structuredClone(given);
+  const out = decide(given);
+  assert.deepEqual(out.ledger, {
+    v: 1,
+    pr: 7,
+    updated_at: '2026-12-05T19:00:00Z',
+    findings: [
+      recorded,
+      finding({ id: 'claude:202', first_head: B, text: 'Second finding.' }),
+      codexFinding({
+        id: 'codex:903:0',
+        prio: 2,
+        where: 'src/a.py:5-6',
+        text: 'Add a test for the empty input — src/a.py:5-6',
+        first_head: B,
+      }),
+      codexFinding({
+        id: 'codex:903:1',
+        prio: 3,
+        blocking: false,
+        where: 'src/u.py:1-1',
+        text: 'Rename the helper — src/u.py:1-1',
+        first_head: B,
+      }),
+      codexFinding({ id: 'codex:903:r0', prio: null, where: '', text: 'regression: src/b.py:2 - drops the header', first_head: B }),
+    ],
+  });
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 4' });
+  assert.deepEqual(given, before);
+});
+
+test('decide makes a lone VERDICT: REGRESSION on the current head an open finding', () => {
+  const out = decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed('Some prose.\nVERDICT: REGRESSION', 904) } }));
+  assert.deepEqual(out.ledger.findings, [
+    codexFinding({ id: 'codex:904:v', prio: null, where: '', text: 'VERDICT: REGRESSION', first_head: B }),
+  ]);
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
+test("a recorded finding missing from this run's comments stays open", () => {
+  const recorded = finding({ rechecks: 1, last_rechecked_head: B });
+  const out = decide(input({ ledger: ledger([recorded]), posted: [] }));
+  assert.deepEqual(out.ledger.findings, [recorded]);
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
+test('Codex no longer expected with a Codex finding open: due at each new head, open until two closing runs', () => {
+  const notExpected = { expected: false, reason: 'class trivial is not reviewed by Codex' };
+  const base = { codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex: { state: 'none' } } };
+  const open = codexFinding({ first_head: A });
+  const first = decide(input({ ...base, ledger: ledger([open]) }));
+  assert.deepEqual(verdict(first), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
+  assert.deepEqual(first.due, { claude: [], codex: [open] });
+  const split = decide(
+    input({
+      ...base,
+      ledger: first.ledger,
+      rechecks: { codex: recheck('codex', B, [{ id: 'codex:902:0', runs: [run('fixed'), run('not_fixed')] }]) },
+    })
+  );
+  assert.deepEqual(verdict(split), { conclusion: 'failure', title: 'open findings: 1 (re-check split)' });
+  const atC = decide(input({ ...base, headSha: C, ledger: split.ledger }));
+  assert.deepEqual(verdict(atC), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
+  const closed = decide(
+    input({
+      ...base,
+      headSha: C,
+      ledger: split.ledger,
+      rechecks: {
+        codex: recheck('codex', C, [{ id: 'codex:902:0', runs: [run('fixed', 'returns on 4xx'), run('fixed', 'returns on 4xx')] }]),
+      },
+    })
+  );
+  assert.deepEqual(verdict(closed), {
+    conclusion: 'success',
+    title: 'skipped by design: Codex: class trivial is not reviewed by Codex',
+  });
+  assert.deepEqual(closed.ledger.findings, [
+    codexFinding({
+      first_head: A,
+      state: 'closed',
+      closed_head: C,
+      evidence: 'returns on 4xx',
+      rechecks: 2,
+      last_rechecked_head: C,
+    }),
+  ]);
+});
+
+test('the same RecheckResult applied twice changes nothing the second time', () => {
+  const rechecks = { claude: recheck('claude', B, [{ id: 'claude:101', runs: [run('fixed'), run('not_fixed')] }]) };
+  const once = decide(input({ ledger: ledger([finding()]), rechecks }));
+  assert.deepEqual(once.ledger.findings, [finding({ split: true, rechecks: 1, last_rechecked_head: B })]);
+  const twice = decide(input({ ledger: once.ledger, rechecks }));
+  assert.deepEqual(twice, once);
+});
+
+test('a re-check result for another head, lane or finding changes nothing', () => {
+  const l = ledger([finding(), codexFinding()]);
+  const closing = [run('fixed'), run('fixed')];
+  const out = decide(
+    input({
+      ledger: l,
+      rechecks: {
+        claude: recheck('claude', C, [{ id: 'claude:101', runs: closing }]),
+        codex: recheck('codex', B, [
+          { id: 'claude:101', runs: closing },
+          { id: 'codex:999:0', runs: closing },
+        ]),
+      },
+    })
+  );
+  assert.deepEqual(out.ledger, l);
+  assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 2 earlier finding(s)' });
+});
+
+test('the summary lists every finding: open, advisory P3 and closed with its commit and evidence', () => {
+  const l = ledger([
+    finding({ id: 'claude:303', state: 'closed', closed_head: B, evidence: 'returns on a 4xx reply', rechecks: 1, last_rechecked_head: B }),
+    codexFinding({ id: 'codex:902:1', prio: 3, blocking: false, where: 'src/u.py:1-1', text: 'Rename the helper | <b>now</b>', first_head: B }),
+    finding({ id: 'claude:101', first_head: B, text: 'First line.\nSecond line.' }),
+    codexFinding({ rechecks: 2, split: true, last_rechecked_head: B }),
+  ]);
+  assert.equal(
+    decide(input({ ledger: l })).summary,
+    [
+      'open findings: 2 (re-check split)',
+      '',
+      '| State | Lane | Priority | Where | Finding | Evidence |',
+      '| --- | --- | --- | --- | --- | --- |',
+      '| open | Claude | — | src/app.py:12 | First line. |  |',
+      '| open, re-checked 2, split | Codex | P1 | src/app.py:40-42 | Stop retrying on a 4xx reply — src/app.py:40-42 |  |',
+      '| advisory | Codex | P3 | src/u.py:1-1 | Rename the helper \\| \\<b>now\\</b> |  |',
+      '| closed at bbbbbbb | Claude | — | src/app.py:12 | The retry loop never stops on a 4xx reply. | returns on a 4xx reply |',
+    ].join('\n')
+  );
+  assert.equal(decide(input()).summary, 'clean: both reviews cleared bbbbbbb\n\nNo findings recorded on this PR.');
+});
