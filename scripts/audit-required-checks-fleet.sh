@@ -18,10 +18,15 @@
 #          check applies to main, so its PRs merge ungated. Only with the
 #          validator's `==> MISSING` verdict line, as for exit 1; 5 is also
 #          jq's runtime-error code.
+#   6      REVIEW GATE NOT REQUIRED: the repo's base risk-paths.yml says
+#          `review_gate: enforce`, but its rules do not require `review-gate`
+#          pinned to the GitHub Actions app (15368). Only with the validator's
+#          `==> FAIL: review_gate` verdict line, as for 1 and 5. Filed as its
+#          own class and counted with the findings for the exit code (1).
 #   other  ERROR: the audit could not check the repo (3 = GitHub API error,
 #          4 = validator crashed, 2 = usage / missing tool, anything else =
 #          unexpected exit code)
-# Findings, missing required checks and errors get differently worded digest
+# Findings, missing required checks, unrequired review gates and errors get differently worded digest
 # headings and stderr lines, so "the audit found something" never reads like
 # "the audit broke".
 #
@@ -46,8 +51,8 @@
 # Exit codes (audit-required-checks.yml fails the org's job on any non-zero):
 #   0  every audited repo clean (allowlisted repos without required checks
 #      included)
-#   1  at least one finding; every repo was audited, and none is filed
-#      under 4
+#   1  at least one finding, or a review gate that is enforced and not
+#      required; every repo was audited, and none is filed under 4
 #   2  usage error, validator not found, an allowlist that is missing or
 #      malformed, or no repo left after the skip
 #   3  at least one repo could not be audited (anything else may exist as
@@ -176,10 +181,12 @@ TOTAL=0
 CLEAN=0
 FINDINGS=0
 MISSING=0
+GATES=0
 STALE=0
 ERRORS=0
 FINDING_REPOS=""
 MISSING_REPOS=""
+GATE_REPOS=""
 STALE_REPOS=""
 ALLOWED_REPOS=""
 ERROR_REPOS=""
@@ -221,6 +228,13 @@ for repo in $REPOS; do
         why="no MISSING verdict in the output"
       fi
       ;;
+    6)
+      if grep -q '^==> FAIL: review_gate' <<< "$out"; then
+        kind=gate
+      else
+        why="no review_gate FAIL verdict in the output"
+      fi
+      ;;
     2) why="usage error or missing tool" ;;
     3) why="GitHub API error" ;;
     4) why="validator crashed" ;;
@@ -239,9 +253,16 @@ for repo in $REPOS; do
       STALE_REPOS="${STALE_REPOS:+$STALE_REPOS, }$repo"
       DIGEST="$DIGEST"$'\n'"### $repo — STALE ALLOWLIST ENTRY: allowed to run the fleet's CI without required checks, but has them or no fleet CI now; delete its line from $ALLOWLIST_SHOWN"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
       ;;
-    finding)
-      FINDINGS=$((FINDINGS + 1))
-      FINDING_REPOS="${FINDING_REPOS:+$FINDING_REPOS, }$repo"
+    finding | gate)
+      if [[ "$kind" == gate ]]; then
+        GATES=$((GATES + 1))
+        GATE_REPOS="${GATE_REPOS:+$GATE_REPOS, }$repo"
+        heading="REVIEW GATE NOT REQUIRED: it enforces the review gate, but its rules do not require review-gate pinned to GitHub Actions (15368)"
+      else
+        FINDINGS=$((FINDINGS + 1))
+        FINDING_REPOS="${FINDING_REPOS:+$FINDING_REPOS, }$repo"
+        heading="FINDING: a required check will never report on PRs"
+      fi
       # A finding means required checks exist, so an entry is stale here too:
       # left in place, it would allow the repo again once the rule is deleted
       # to clear the finding.
@@ -249,7 +270,7 @@ for repo in $REPOS; do
         STALE=$((STALE + 1))
         STALE_REPOS="${STALE_REPOS:+$STALE_REPOS, }$repo"
       fi
-      DIGEST="$DIGEST"$'\n'"### $repo — FINDING: a required check will never report on PRs"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
+      DIGEST="$DIGEST"$'\n'"### $repo — $heading"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
       ;;
     missing)
       MISSING=$((MISSING + 1))
@@ -285,6 +306,8 @@ if [[ -n "$STALE_REPOS" ]]; then
   STALE_NOTE="Stale allowlist entries, which fail this run until their lines are deleted from $ALLOWLIST_SHOWN: $STALE_REPOS."
 fi
 
+GATE_NOTE_COUNT=""
+if [[ $GATES -gt 0 ]]; then GATE_NOTE_COUNT=" $GATES with the review gate not required,"; fi
 ISO_DATE="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 if [[ -z "$DIGEST" ]]; then
   {
@@ -297,7 +320,7 @@ else
     echo "# Required-checks audit digest"
     echo
     echo "Run: $ISO_DATE"
-    echo "Fleet: $TOTAL repos audited ($CLEAN clean, $FINDINGS with findings, $MISSING with required checks missing, $ERRORS could not be audited)"
+    echo "Fleet: $TOTAL repos audited ($CLEAN clean, $FINDINGS with findings, $MISSING with required checks missing,${GATE_NOTE_COUNT} $ERRORS could not be audited)"
     if [[ -n "$SKIP_NOTE" ]]; then echo "$SKIP_NOTE"; fi
     if [[ -n "$ALLOW_NOTE" ]]; then echo "$ALLOW_NOTE"; fi
     if [[ -n "$STALE_NOTE" ]]; then echo "$STALE_NOTE"; fi
@@ -308,6 +331,9 @@ fi
 
 if [[ $FINDINGS -gt 0 ]]; then
   echo "audit-required-checks-fleet: FINDINGS in $FINDINGS repo(s), a required check that will never report on PRs: $FINDING_REPOS" >&2
+fi
+if [[ $GATES -gt 0 ]]; then
+  echo "audit-required-checks-fleet: REVIEW GATE NOT REQUIRED in $GATES repo(s), which enforce review_gate without a pinned required review-gate: $GATE_REPOS" >&2
 fi
 if [[ $MISSING -gt 0 ]]; then
   echo "audit-required-checks-fleet: REQUIRED CHECKS MISSING in $MISSING repo(s), which run the fleet's CI with no required status check: $MISSING_REPOS" >&2
@@ -322,7 +348,7 @@ fi
 if [[ $MISSING -gt 0 || $STALE -gt 0 ]]; then
   exit 4
 fi
-if [[ $FINDINGS -gt 0 ]]; then
+if [[ $FINDINGS -gt 0 || $GATES -gt 0 ]]; then
   exit 1
 fi
 exit 0

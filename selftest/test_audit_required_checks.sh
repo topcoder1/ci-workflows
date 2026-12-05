@@ -71,6 +71,19 @@
 #      3 with the endpoint and nothing else; through the fleet they are
 #      ERRORs, and the digest step opens the issue. A full answer, and a rule
 #      with an empty list, still exit 0
+#   k  the review gate (2026-12-05): a required `review-gate` has no job of
+#      that name, so a job that calls topcoder1/ci-workflows' review-gate.yml
+#      produces it, and without one it is a phantom (exit 1). Where the base
+#      branch's .github/risk-paths.yml has `review_gate: enforce` (a comment
+#      and quotes around the value are fine), the rules must require
+#      `review-gate` with integration_id 15368, else exit 6 with the FAIL
+#      line: no rule for it, no pin, another app's id, `review-gate (shadow)`
+#      pinned, and no required check at all each exit 6. `shadow`, no key, a
+#      commented key, a nested key, `enforced` and no file add nothing. A
+#      file that cannot be read is never "not enforce": a 403 or content that
+#      is not base64 exits 3, one that is no YAML mapping exits 4. A finding
+#      outranks 6 (exit 1, both FAIL lines). The fleet files 6 as its own
+#      class and exits 1.
 # Negative controls (the shim reproduces each old failure, run verbatim):
 #   n1 the old rules fetch + filter dies with jq exit 5 on case a's 401
 #   n4 the old rules fetch reads case a's no-response failure as "no branch
@@ -315,6 +328,14 @@ case "$path" in
     fi ;;
   contents)
     echo '[{"name":"README.md","type":"file"}]' | respond ;;
+  contents/.github/risk-paths.yml)
+    if [ -f "$dir/answers/risk-paths.yml" ]; then
+      respond < "$dir/answers/risk-paths.yml"
+    else
+      [ -f "$dir/risk-paths.yml" ] || fail_with 404
+      jq -n --arg c "$(base64 < "$dir/risk-paths.yml")" \
+        '{type: "file", name: "risk-paths.yml", encoding: "base64", content: $c}' | respond
+    fi ;;
   contents/.github/workflows)
     [ -d "$dir/workflows" ] || fail_with 404
     if [ -f "$dir/listing.json" ]; then
@@ -1344,6 +1365,235 @@ else
   fail "s4: '50%.yml' should fail in gh with rc 1 and no answer (got rc $SHRC)"
   show "$T/s.out" "$T/s.err"
 fi
+
+# ---------------------------------------------------------------------------
+# k. The review gate. Fixtures are synthetic (placeholder repos).
+# ---------------------------------------------------------------------------
+cat > "$T/wf/gate-caller.yml" <<'YML'
+name: Review gate
+on:
+  pull_request_target:
+jobs:
+  gate:
+    uses: topcoder1/ci-workflows/.github/workflows/review-gate.yml@main
+YML
+cat > "$T/wf/gate-push-only.yml" <<'YML'
+name: Review gate
+on:
+  push:
+jobs:
+  gate:
+    if: github.event_name == 'push'
+    uses: topcoder1/ci-workflows/.github/workflows/review-gate.yml@main
+YML
+cat > "$T/wf/shadow-job.yml" <<'YML'
+name: Shadow
+on:
+  pull_request:
+jobs:
+  shadow:
+    name: review-gate (shadow)
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+YML
+rules_ids() { # "context:integration_id" ... (id may be empty: no key) -> a rules answer
+  local out="" e c i
+  for e in "$@"; do
+    c="${e%%:*}"
+    i="${e#*:}"
+    if [[ -n "$i" ]]; then
+      out="$out${out:+,}{\"context\":\"$c\",\"integration_id\":$i}"
+    else
+      out="$out${out:+,}{\"context\":\"$c\"}"
+    fi
+  done
+  printf '[{"type":"required_status_checks","parameters":{"required_status_checks":[%s]},"ruleset_source_type":"Repository","ruleset_source":"o/r","ruleset_id":1}]\n' "$out"
+}
+risk() { # owner/repo, file content -> the repo's base risk-paths.yml
+  printf '%s\n' "$2" > "$T/gh/$1/risk-paths.yml"
+}
+GATE_FAIL_LINE="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
+
+fake_repo acme/gate-ok "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+fake_repo acme/gate-nocaller "$(rules_ids test: review-gate:15368)" ci.yml
+fake_repo acme/gate-pushonly "$(rules_ids test: review-gate:15368)" ci.yml gate-push-only.yml
+run_validator acme/gate-ok
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  review-gate" && ! has "$T/v.out" "FAIL"; then
+  pass "k1: a required review-gate with a caller of the reusable is no phantom (exit 0)"
+else
+  fail "k1: review-gate with a caller should exit 0 with a ✓ (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+for r in gate-nocaller gate-pushonly; do
+  run_validator "acme/$r"
+  if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" && has "$T/v.out" "✓  test"; then
+    pass "k1: acme/$r: a required review-gate with no usable caller is a phantom (exit 1)"
+  else
+    fail "k1: acme/$r should exit 1 with a ✗ review-gate (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+
+# enforce: each way the rules can fail to require the pinned gate.
+gate_exit6() { # repo, label
+  run_validator "acme/$1"
+  if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && ! has "$T/v.out" "==> OK" &&
+    ! grep -q "internal error" "$T/v.err"; then
+    pass "k2: $2: enforce without the pinned required review-gate exits 6"
+  else
+    fail "k2: $2: should exit 6 with the FAIL line (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+fake_repo acme/e-norule "$(rules_ids test:)" ci.yml gate-caller.yml
+risk acme/e-norule "review_gate: enforce"
+gate_exit6 e-norule "no review-gate rule"
+fake_repo acme/e-nopin "$(rules_ids test: review-gate:)" ci.yml gate-caller.yml
+risk acme/e-nopin "review_gate: enforce"
+gate_exit6 e-nopin "required, no integration_id"
+fake_repo acme/e-otherapp "$(rules_ids test: review-gate:99)" ci.yml gate-caller.yml
+risk acme/e-otherapp "review_gate: enforce"
+gate_exit6 e-otherapp "pinned to another app"
+fake_repo acme/e-strid '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"review-gate","integration_id":"15368"}]}}]' ci.yml gate-caller.yml
+risk acme/e-strid "review_gate: enforce"
+gate_exit6 e-strid "integration_id as a string"
+fake_repo acme/e-shadow "$(rules_ids test: "review-gate (shadow):15368")" ci.yml gate-caller.yml shadow-job.yml
+risk acme/e-shadow "review_gate: enforce"
+gate_exit6 e-shadow "only review-gate (shadow) pinned"
+fake_repo acme/e-norequired '[]' ci.yml gate-caller.yml
+risk acme/e-norequired "review_gate: enforce"
+gate_exit6 e-norequired "no required check at all"
+fake_repo acme/e-quoted "$(rules_ids test:)" ci.yml
+risk acme/e-quoted "# header
+review_gate: \"enforce\"   # comment
+other: 1"
+gate_exit6 e-quoted "quoted value with a comment"
+
+# enforce with the pinned rule and a caller is clean; the pin may sit beside others.
+fake_repo acme/e-ok "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+risk acme/e-ok "review_gate: enforce"
+run_validator acme/e-ok
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  review-gate" && has "$T/v.out" "==> OK"; then
+  pass "k3: enforce with review-gate pinned to 15368 and a caller exits 0"
+else
+  fail "k3: enforce with the pinned rule should exit 0 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# Nothing that is not exactly `review_gate: enforce` adds a check.
+no_new_check() { # repo, label, file content
+  fake_repo "acme/$1" "$(rules_ids test:)" ci.yml
+  risk "acme/$1" "$3"
+  run_validator "acme/$1"
+  if [[ $VRC -eq 0 ]] && has "$T/v.out" "==> OK"; then
+    pass "k4: $2 adds no check (exit 0)"
+  else
+    fail "k4: $2 should exit 0 (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+no_new_check s-shadow "review_gate: shadow" "review_gate: shadow"
+no_new_check s-none "no review_gate key" "risk:
+  blocked: ['**/auth/**']"
+no_new_check s-comment "a commented-out key" "# review_gate: enforce"
+no_new_check s-nested "a nested review_gate key" "other:
+  review_gate: enforce"
+no_new_check s-longer "review_gate: enforced" "review_gate: enforced"
+no_new_check s-empty "an empty file" ""
+fake_repo acme/s-nofile "$(rules_ids test:)" ci.yml
+run_validator acme/s-nofile
+if [[ $VRC -eq 0 ]] && has "$T/gh/calls.log" "contents/.github/risk-paths.yml?ref=main"; then
+  pass "k4: no risk-paths.yml (404) adds no check, and the base branch's file was asked for"
+else
+  fail "k4: a repo with no risk-paths.yml should exit 0 (got $VRC)"
+  show "$T/v.out" "$T/v.err" "$T/gh/calls.log"
+fi
+
+# A risk-paths.yml that cannot be read is never "not enforce".
+fake_repo acme/u-403 "$(rules_ids test:)" ci.yml
+echo "contents/.github/risk-paths.yml?ref=main 403" > "$T/gh/acme/u-403/fail"
+run_validator acme/u-403
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "API error: GET /repos/acme/u-403/contents/.github/risk-paths.yml?ref=main failed (HTTP 403)" &&
+  api_error_only; then
+  pass "k5: a 403 on risk-paths.yml exits 3"
+else
+  fail "k5: a 403 on risk-paths.yml should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/u-b64 "$(rules_ids test:)" ci.yml
+answer acme/u-b64 risk-paths.yml '{"type":"file","name":"risk-paths.yml","encoding":"base64","content":"PRIVATE-BODY-CANARY not base64!"}'
+run_validator acme/u-b64
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer base64 file content" && no_body_bytes && api_error_only; then
+  pass "k5: risk-paths.yml content that is not base64 exits 3, echoing none of it"
+else
+  fail "k5: non-base64 risk-paths.yml should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/u-yaml "$(rules_ids test:)" ci.yml
+risk acme/u-yaml "review_gate: [enforce
+  PRIVATE-BODY-CANARY: : :"
+run_validator acme/u-yaml
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "risk-paths.yml" && no_body_bytes; then
+  pass "k5: a risk-paths.yml that does not parse exits 4, echoing none of it"
+else
+  fail "k5: an unparseable risk-paths.yml should exit 4 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/u-list "$(rules_ids test:)" ci.yml
+risk acme/u-list "- review_gate
+- enforce"
+run_validator acme/u-list
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "not a YAML mapping"; then
+  pass "k5: a risk-paths.yml that is no mapping exits 4"
+else
+  fail "k5: a non-mapping risk-paths.yml should exit 4 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# A finding outranks 6; both FAIL lines print.
+fake_repo acme/both "$(rules_ids test: "plan-proofs / verify:")" ci.yml
+risk acme/both "review_gate: enforce"
+run_validator acme/both
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  plan-proofs / verify" && has "$T/v.out" "$GATE_FAIL_LINE" &&
+  has "$T/v.out" "==> FAIL: one or more required contexts will never report on PRs."; then
+  pass "k6: a finding outranks the review gate (exit 1, both FAIL lines)"
+else
+  fail "k6: finding + unpinned gate should exit 1 with both FAIL lines (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# The fleet files exit 6 as its own class, and exits 1.
+run_fleet "acme/gate-ok acme/e-norule"
+if [[ $FRC -eq 1 ]] &&
+  has "$T/digest.md" "### acme/e-norule — REVIEW GATE NOT REQUIRED: it enforces the review gate, but its rules do not require review-gate pinned to GitHub Actions (15368)" &&
+  has "$T/digest.md" "$GATE_FAIL_LINE" &&
+  has "$T/digest.md" "Fleet: 2 repos audited (1 clean, 0 with findings, 0 with required checks missing, 1 with the review gate not required, 0 could not be audited)" &&
+  ! has "$T/digest.md" "FINDING" && ! has "$T/digest.md" "ERROR" && ! has "$T/digest.md" "### acme/gate-ok" &&
+  has "$T/f.err" "audit-required-checks-fleet: REVIEW GATE NOT REQUIRED in 1 repo(s), which enforce review_gate without a pinned required review-gate: acme/e-norule" &&
+  ! has "$T/f.err" "ERRORS"; then
+  pass "k7: the fleet files exit 6 as REVIEW GATE NOT REQUIRED, its own class, and exits 1"
+else
+  fail "k7: the fleet should file acme/e-norule as REVIEW GATE NOT REQUIRED and exit 1 (got $FRC)"
+  show "$T/digest.md" "$T/f.err"
+fi
+# Exit 6 without its verdict line is an ERROR, like 1 and 5.
+mkdir -p "$T/stubbin6"
+cat > "$T/stubbin6/validate-required-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "==> Validating required status checks for $1 (branch: main)"
+exit 6
+STUB
+chmod +x "$T/stubbin6/validate-required-checks.sh"
+SRC=0
+PATH="$T/stubbin6:$PATH" bash "$FLEET" --repos "acme/x" --out "$T/digest-k.md" > /dev/null 2> "$T/k.err" < /dev/null || SRC=$?
+if [[ $SRC -eq 3 ]] && has "$T/digest-k.md" "### acme/x — ERROR: not audited (exit 6: no review_gate FAIL verdict in the output)"; then
+  pass "k7: exit 6 without the review_gate FAIL line is an ERROR"
+else
+  fail "k7: exit 6 without its verdict line should be an ERROR (got $SRC)"
+  show "$T/digest-k.md" "$T/k.err"
+fi
+
 
 echo
 if [[ $failed -ne 0 ]]; then

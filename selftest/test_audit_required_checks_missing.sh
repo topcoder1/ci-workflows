@@ -145,6 +145,10 @@ case "$path" in
     else
       echo '[{"name":"README.md","type":"file"}]'
     fi ;;
+  contents/.github/risk-paths.yml*)
+    [ -f "$dir/risk-paths.yml" ] || fail_with 404
+    jq -n --arg c "$(base64 < "$dir/risk-paths.yml")" \
+      '{type: "file", name: "risk-paths.yml", encoding: "base64", content: $c}' ;;
   contents/.github/workflows)
     [ -d "$dir/workflows" ] || fail_with 404
     (cd "$dir/workflows" && ls -A) | jq -R . | jq -s 'map({name: ., type: "file"})' ;;

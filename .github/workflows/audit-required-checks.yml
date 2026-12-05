@@ -9,7 +9,9 @@ name: Audit required checks
 # has a FINDING (a required check that will never report on PRs), REQUIRED
 # CHECKS MISSING (it runs the fleet's CI with no required check, so its PRs
 # merge ungated; scripts/required-checks-missing-allowlist.txt names the
-# repos allowed that, and a stale entry there is filed the same way) or an
+# repos allowed that, and a stale entry there is filed the same way), REVIEW
+# GATE NOT REQUIRED (the repo's base risk-paths.yml says `review_gate: enforce`
+# but its rules do not require `review-gate` pinned to GitHub Actions, 15368) or an
 # ERROR (the audit could not check it, e.g. a GitHub API error). Any of them
 # also fails that org's job, so the run goes red; the digest words each
 # differently. If every repo is clean, the workflow exits silently (no issue
