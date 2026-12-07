@@ -153,8 +153,8 @@ jobs:
           # made `detect` choose another language would leave that job
           # skipped, and a skipped required check passes.
           # `github.repository` is the caller's repo in a called workflow, so
-          # this reaches no caller: a caller's `language:` is used as given,
-          # and an empty one still means `auto`.
+          # this reaches no caller in another repo: there a `language:` is
+          # used as given, and an empty one still means `auto`.
           # selftest/test_tests_runner_detect_fail_closed.py pins both halves.
           INPUT_LANGUAGE: ${{ inputs.language || (github.repository == 'topcoder1/ci-workflows' && 'python') || 'auto' }}
           INPUT_WORKDIR: ${{ inputs.working_directory || '.' }}
