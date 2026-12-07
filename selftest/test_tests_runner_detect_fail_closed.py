@@ -32,8 +32,10 @@ The rule now, which this module pins:
 - Nothing around the first step can switch that step off: no `shell:`
   default, no matrix, no `continue-on-error`.
 - A job that gets past its first step ends in the step that runs the tests.
-  Nothing skips that step, and when the tests fail it fails the job. Without
-  that, a green check would again say nothing about the tests.
+  Nothing skips that step, it is handed the caller's `test_command` and no
+  other, and when the tests fail it fails the job: with each JS runner, each
+  Python layout, and a caller's `test_command`. Without that, a green check
+  would again say nothing about the tests.
 - Every job has a time limit.
 
 The `if:` conditions are not compared as text. A small reader for the few
@@ -52,6 +54,7 @@ import functools
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 from typing import NamedTuple
@@ -73,16 +76,30 @@ JOB_NAMES = {
     "run-js": "Tests (JS)",
 }
 GUARD_NAME = "Fail unless language detection chose this job"
-# The step that runs the tests, the last one in each job. A green
-# `Tests (<lang>)` has to mean that this step ran and passed.
+# The step that runs the tests, the last one in each job: all of it but its
+# script. A green `Tests (<lang>)` has to mean that this step ran and passed.
+# Another key could skip it or let the job pass when it fails (`if`,
+# `continue-on-error`, `shell`), and another `env` could hand it a command
+# that is not the caller's.
+WORKDIR = "${{ inputs.working_directory || '.' }}"
+TEST_COMMAND = {"INPUT_TEST_COMMAND": "${{ inputs.test_command || '' }}"}
 TEST_STEP = {
-    "run-python": "Install deps and run tests",
-    "run-go": "Run tests",
-    "run-js": "Install deps and run tests",
+    "run-python": {
+        "name": "Install deps and run tests",
+        "working-directory": WORKDIR,
+        "env": TEST_COMMAND,
+    },
+    "run-go": {
+        "name": "Run tests",
+        "working-directory": WORKDIR,
+        "env": TEST_COMMAND,
+    },
+    "run-js": {
+        "name": "Install deps and run tests",
+        "working-directory": WORKDIR,
+        "env": TEST_COMMAND | {"RUNNER": "${{ needs.detect.outputs.runner }}"},
+    },
 }
-# Any key beyond these four could skip that step, or let the job pass when it
-# fails: `if`, `continue-on-error`, `shell`.
-TEST_STEP_KEYS = {"name", "working-directory", "env", "run"}
 DETECT_TIMEOUT = 10
 TEST_TIMEOUT = "${{ inputs.timeout_minutes || 180 }}"
 TIMEOUT_INPUT = {"required": False, "type": "number", "default": 180}
@@ -411,11 +428,16 @@ def _rendered(value, run):
 
 def _run_script(script, env, files=None):
     """Run a `run:` step's script as GitHub runs a step that sets no `shell:`
-    on a Linux runner, `bash -e {0}`. `files` (name -> text) are written to
-    its working directory first. (returncode, output)."""
+    on a Linux runner, `bash -e {0}`. `files` are put in its working directory
+    first: name -> text, or -> a path to link to. (returncode, output)."""
     with tempfile.TemporaryDirectory() as tmp:
-        for name, text in (files or {}).items():
-            (pathlib.Path(tmp) / name).write_text(text)
+        for name, content in (files or {}).items():
+            extra = pathlib.Path(tmp) / name
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, pathlib.Path):
+                extra.symlink_to(content)
+            else:
+                extra.write_text(content)
         path = pathlib.Path(tmp) / "step.sh"
         path.write_text(script)
         proc = subprocess.run(
@@ -449,35 +471,66 @@ def _is_the_guard(step):
 
 # Stand-ins for the tools a test step calls: shell functions, defined ahead of
 # its script. Each succeeds, except on the command that runs the tests, which
-# returns $TESTS_EXIT.
+# exits as $TESTS_EXIT says. $TESTS_BY names who runs them in this run: the
+# step's own command ("tool") or a caller's test_command ("caller"). The other
+# one succeeds, so a step that runs the wrong one passes when it must fail.
 STAND_INS = """\
-stand_in() {
-  case " $* " in
-    *" test "* | *" pytest "*) return "$TESTS_EXIT" ;;
-  esac
-}
-uv() { stand_in "$@"; }
-go() { stand_in "$@"; }
-npm() { stand_in "$@"; }
+tests_by() { if [[ "$TESTS_BY" == "$1" ]]; then return "$TESTS_EXIT"; fi; }
+uv() { if [[ "${1:-}" == run && " $* " == *" pytest "* ]]; then tests_by tool; fi; }
+go() { if [[ "${1:-}" == test ]]; then tests_by tool; fi; }
+npm() { if [[ "${1:-}" == test ]]; then tests_by tool; fi; }
+bun() { npm "$@"; }
+pnpm() { npm "$@"; }
+yarn() { npm "$@"; }
+python() { :; }
+callers_tests() { tests_by caller; }
 """
-# The step's own command, then a caller's `test_command` in its place.
-OWN_AND_OVERRIDE = (("", "its own command"), ("go test", "a test_command"))
+OWN = {"INPUT_TEST_COMMAND": "", "TESTS_BY": "tool"}
+CALLER = {"INPUT_TEST_COMMAND": "callers_tests", "TESTS_BY": "caller"}
+A_TEST_COMMAND = "a caller's test_command"
+# job -> every way into its test step: (as reported, the step's environment,
+# the files it finds). Each JS runner, each Python layout, and the override.
+TEST_STEP_RUNS = {
+    "run-python": (
+        ("pyproject.toml", OWN, ("pyproject.toml",)),
+        ("requirements.txt only", OWN, ("requirements.txt",)),
+        (A_TEST_COMMAND, CALLER, ()),
+    ),
+    "run-go": (
+        ("go test", OWN, ()),
+        (A_TEST_COMMAND, CALLER, ()),
+    ),
+    "run-js": (
+        ("npm", OWN | {"RUNNER": "npm"}, ()),
+        ("bun", OWN | {"RUNNER": "bun"}, ()),
+        ("pnpm", OWN | {"RUNNER": "pnpm"}, ()),
+        ("yarn", OWN | {"RUNNER": "yarn"}, ()),
+        (A_TEST_COMMAND, CALLER | {"RUNNER": "npm"}, ()),
+    ),
+}
+# What `python -m venv` and pip leave behind, where only requirements.txt
+# exists: a pip that succeeds and a pytest that exits as the tests do. They
+# are links to `true` and `false`, because a command with a slash in its name
+# is never a shell function.
+TRUE = pathlib.Path(shutil.which("true"))
+FALSE = pathlib.Path(shutil.which("false"))
 
 
-def _test_step_exit(step, tests_exit, test_command):
-    """The exit status of a job's test step when the tests exit `tests_exit`.
-
-    An empty pyproject.toml sends the Python step down its `uv` branch."""
-    env = {
-        "TESTS_EXIT": str(tests_exit),
-        "INPUT_TEST_COMMAND": test_command,
-        "RUNNER": "npm",
-        "RUNNER_TEMP": ".",
-    }
+def _test_step_exit(step, way_in, tests_exit):
+    """The exit status of a job's test step, entered one way (a row of
+    TEST_STEP_RUNS), when the tests exit `tests_exit`."""
+    _, env, found = way_in
+    files = dict.fromkeys(found, "")
+    if "requirements.txt" in found:
+        files |= {
+            ".venv/bin/pip": TRUE,
+            ".venv/bin/pytest": FALSE if tests_exit else TRUE,
+        }
+    env = {"TESTS_EXIT": str(tests_exit), "RUNNER_TEMP": ".", **env}
     script = STAND_INS + step["run"]
-    key = (script, tuple(sorted(env.items())))
+    key = (script, tuple(sorted(env.items())), tuple(files.items()))
     if key not in _SCRIPT_RUNS:
-        _SCRIPT_RUNS[key] = _run_script(script, env, {"pyproject.toml": ""})
+        _SCRIPT_RUNS[key] = _run_script(script, env, files)
     return _SCRIPT_RUNS[key][0]
 
 
@@ -590,27 +643,27 @@ def _test_step_problems(wf):
     """The step that runs the tests: last in its job, never skipped, and
     failing when the tests do."""
     out = []
-    for job, name in TEST_STEP.items():
+    for job, wanted in TEST_STEP.items():
         last = wf["jobs"][job]["steps"][-1]
-        if last.get("name") != name:
-            out.append(f"{job}: the last step must be {name!r}, which runs the tests")
-        elif set(last) != TEST_STEP_KEYS:
+        rest = {key: value for key, value in last.items() if key != "run"}
+        if last.get("name") != wanted["name"]:
             out.append(
-                f"{job}: the test step may only have {sorted(TEST_STEP_KEYS)}, "
-                f"not {sorted(last)}"
+                f"{job}: the last step must be {wanted['name']!r}, which runs the tests"
+            )
+        elif rest != wanted or "run" not in last:
+            out.append(
+                f"{job}: the test step, its script aside, must be {wanted!r}, not {rest!r}"
             )
         else:
-            for command, described in OWN_AND_OVERRIDE:
-                if _test_step_exit(last, 1, command) == 0:
+            for way_in in TEST_STEP_RUNS[job]:
+                if _test_step_exit(last, way_in, 1) == 0:
                     out.append(
-                        f"{job}: the test step passes when the tests fail, "
-                        f"with {described}"
+                        f"{job}: the test step passes when the tests fail ({way_in[0]})"
                     )
                 # The positive control: the stand-ins do not fail every run.
-                if _test_step_exit(last, 0, command) != 0:
+                if _test_step_exit(last, way_in, 0) != 0:
                     out.append(
-                        f"{job}: the test step fails when the tests pass, "
-                        f"with {described}"
+                        f"{job}: the test step fails when the tests pass ({way_in[0]})"
                     )
     return out
 
@@ -819,15 +872,19 @@ MUTANTS = {
     ),
     "test step switched off": (
         _test_step("run-js", **{"if": False}),
-        "run-js: the test step may only have",
+        "run-js: the test step, its script aside, must be",
     ),
     "test step allowed to fail": (
         _test_step("run-go", **{"continue-on-error": True}),
-        "run-go: the test step may only have",
+        "run-go: the test step, its script aside, must be",
+    ),
+    "test step handed a command of its own, not the caller's": (
+        _test_step("run-go", env={"INPUT_TEST_COMMAND": "true"}),
+        "run-go: the test step, its script aside, must be",
     ),
     "a failing `go test` swallowed": (
         _test_step_script("run-go", "go test ./...", "go test ./... || true"),
-        "run-go: the test step passes when the tests fail, with its own command",
+        "run-go: the test step passes when the tests fail (go test)",
     ),
     "a failing test_command swallowed": (
         _test_step_script(
@@ -835,11 +892,31 @@ MUTANTS = {
             'eval "$INPUT_TEST_COMMAND"',
             'eval "$INPUT_TEST_COMMAND" || true',
         ),
-        "run-python: the test step passes when the tests fail, with a test_command",
+        "run-python: the test step passes when the tests fail (a caller's test_command)",
+    ),
+    "a caller's test_command ignored": (
+        _test_step_script("run-go", 'eval "$INPUT_TEST_COMMAND"', "go test ./..."),
+        "run-go: the test step passes when the tests fail (a caller's test_command)",
+    ),
+    "an install where the tests were": (
+        _test_step_script("run-js", '"$RUNNER" test', '"$RUNNER" install test'),
+        "run-js: the test step passes when the tests fail (npm)",
+    ),
+    "one runner's tests dropped": (
+        _test_step_script(
+            "run-js", '"$RUNNER" test', '[[ "$RUNNER" == pnpm ]] || "$RUNNER" test'
+        ),
+        "run-js: the test step passes when the tests fail (pnpm)",
+    ),
+    "a failure swallowed where only requirements.txt exists": (
+        _test_step_script(
+            "run-python", ".venv/bin/pytest -q", ".venv/bin/pytest -q || true"
+        ),
+        "run-python: the test step passes when the tests fail (requirements.txt only)",
     ),
     "tests run by a tool with no stand-in here": (
         _test_step_script("run-go", "go test ./...", "no-such-test-tool ./..."),
-        "run-go: the test step fails when the tests pass, with its own command",
+        "run-go: the test step fails when the tests pass (go test)",
     ),
     "job given a matrix": (
         _job_key("run-go", "strategy", {"matrix": {"n": [1]}}),
