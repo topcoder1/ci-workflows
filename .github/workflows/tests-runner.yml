@@ -6,6 +6,8 @@ name: Tests
 #    typos in the reusable here get caught before they break every consumer.
 #    Self-test fixtures live in `selftest/` (NOT `tests/`, to make it clear
 #    they're verifying the reusable itself, not production tests).
+#    These runs test Python, as a caller passing `language: python` would:
+#    the language is not auto-detected here (see the `detect` job).
 #
 # 2. Reusable: other repos call it via
 #       jobs:
@@ -142,7 +144,19 @@ jobs:
           # `inputs.X` is empty on pull_request/push triggers (only populated
           # under workflow_call). Fall back to defaults explicitly so the
           # self-test on this repo behaves identically to a caller invocation.
-          INPUT_LANGUAGE: ${{ inputs.language || 'auto' }}
+          #
+          # The language is the one exception. On this repo's own runs it is
+          # Python, as if a caller had passed `language: python`, and it is
+          # not read from the checkout. This repo's ruleset requires
+          # `Tests (Python)`, and `auto` reads manifests that a pull request
+          # controls (see the pinned-gates note in the script below): one that
+          # made `detect` choose another language would leave that job
+          # skipped, and a skipped required check passes.
+          # `github.repository` is the caller's repo in a called workflow, so
+          # this reaches no caller in another repo: there a `language:` is
+          # used as given, and an empty one still means `auto`.
+          # selftest/test_tests_runner_detect_fail_closed.py pins both halves.
+          INPUT_LANGUAGE: ${{ inputs.language || (github.repository == 'topcoder1/ci-workflows' && 'python') || 'auto' }}
           INPUT_WORKDIR: ${{ inputs.working_directory || '.' }}
           INPUT_PINNED_GATE_FILES: ${{ inputs.pinned_gate_files || '' }}
         run: |
