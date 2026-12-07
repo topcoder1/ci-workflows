@@ -40,6 +40,11 @@ The rule now, which this module pins:
   them). A Python repo with no manifest and no `test_command` has nothing to
   test, and there the step fails. Without all that, a green check would
   again say nothing about the tests.
+- The script of that step is pinned here, line for line. The runs above try
+  what the script reads today (the manifests, the runner, the git credential,
+  the `test_command`), so a script that came to depend on anything else
+  would pass them untried. A change to how the tests are run therefore has to
+  be made here as well, where it is seen next to what the runs cover.
 - Every job has a time limit.
 
 The `if:` conditions are not compared as text. A small reader for the few
@@ -104,6 +109,61 @@ TEST_STEP = {
         "working-directory": WORKDIR,
         "env": TEST_COMMAND | {"RUNNER": "${{ needs.detect.outputs.runner }}"},
     },
+}
+# The script of each test step, comments and blank lines aside. `_commands`
+# compares it line by line, indentation aside.
+TEST_SCRIPT = {
+    "run-python": """
+        set -euo pipefail
+        CROSS_ORG_GITCONFIG="$RUNNER_TEMP/cross-org-gitconfig"
+        if [[ -f "$CROSS_ORG_GITCONFIG" ]]; then
+          export GIT_CONFIG_GLOBAL="$CROSS_ORG_GITCONFIG"
+        fi
+        if [[ -n "$INPUT_TEST_COMMAND" ]]; then
+          echo "Running override: $INPUT_TEST_COMMAND"
+          eval "$INPUT_TEST_COMMAND"
+          rm -f "$CROSS_ORG_GITCONFIG"; unset GIT_CONFIG_GLOBAL
+        elif [[ -f pyproject.toml ]]; then
+          uv sync --all-extras
+          [[ -f requirements.txt ]]     && uv pip install -r requirements.txt
+          [[ -f requirements-dev.txt ]] && uv pip install -r requirements-dev.txt
+          rm -f "$CROSS_ORG_GITCONFIG"; unset GIT_CONFIG_GLOBAL
+          uv run --no-sync pytest -q
+        elif [[ -f requirements.txt ]]; then
+          python -m venv .venv
+          .venv/bin/pip install -q -r requirements.txt
+          .venv/bin/pip install -q pytest
+          rm -f "$CROSS_ORG_GITCONFIG"; unset GIT_CONFIG_GLOBAL
+          .venv/bin/pytest -q
+        else
+          echo "::error::python language declared but no pyproject.toml or requirements.txt found"
+          exit 1
+        fi
+    """,
+    "run-go": """
+        set -euo pipefail
+        if [[ -n "$INPUT_TEST_COMMAND" ]]; then
+          echo "Running override: $INPUT_TEST_COMMAND"
+          eval "$INPUT_TEST_COMMAND"
+        else
+          go test ./...
+        fi
+    """,
+    "run-js": """
+        set -euo pipefail
+        case "$RUNNER" in
+          bun)   bun install --frozen-lockfile ;;
+          pnpm)  pnpm install --frozen-lockfile ;;
+          yarn)  yarn install --frozen-lockfile ;;
+          npm)   npm ci ;;
+        esac
+        if [[ -n "$INPUT_TEST_COMMAND" ]]; then
+          echo "Running override: $INPUT_TEST_COMMAND"
+          eval "$INPUT_TEST_COMMAND"
+        else
+          "$RUNNER" test
+        fi
+    """,
 }
 DETECT_TIMEOUT = 10
 TEST_TIMEOUT = "${{ inputs.timeout_minutes || 180 }}"
@@ -433,11 +493,14 @@ def _rendered(value, run):
 
 def _run_script(script, env, files=None):
     """Run a `run:` step's script as GitHub runs a step that sets no `shell:`
-    on a Linux runner, `bash -e {0}`. `files` (name -> text) are put in its
-    working directory first. (returncode, output)."""
+    on a Linux runner, `bash -e {0}`. `files` are put in its working directory
+    first: name -> text, or None for a folder. (returncode, output)."""
     with tempfile.TemporaryDirectory() as tmp:
         for name, content in (files or {}).items():
-            (pathlib.Path(tmp) / name).write_text(content)
+            if content is None:
+                (pathlib.Path(tmp) / name).mkdir()
+            else:
+                (pathlib.Path(tmp) / name).write_text(content)
         path = pathlib.Path(tmp) / "step.sh"
         path.write_text(script)
         proc = subprocess.run(
@@ -517,12 +580,16 @@ PYTHON_LAYOUTS = {
     ),
     "requirements.txt": (("requirements.txt",), ".venv/bin/pytest"),
 }
+# What an earlier step leaves in $RUNNER_TEMP for a caller that sets
+# use_pat_for_git_deps. The step exports it to git, then deletes it.
+CREDENTIAL = "cross-org-gitconfig"
 JS_RUNNERS = ("npm", "bun", "pnpm", "yarn")
 # job -> every way into its test step that has tests to run: (as reported, the
 # step's environment, the files it finds). The step's own command and a
 # caller's test_command, each with every Python layout and every JS runner: a
 # test_command honoured for one layout or one runner only runs the wrong suite
-# for the callers on another.
+# for the callers on another. Then each branch of the Python step once more,
+# with the git credential in place.
 TEST_STEP_RUNS = {
     "run-python": (
         *(
@@ -534,6 +601,17 @@ TEST_STEP_RUNS = {
             (f"{A_TEST_COMMAND}, {layout}", CALLER, found)
             for layout, (found, _) in PYTHON_LAYOUTS.items()
         ),
+        (
+            "pyproject.toml, with the git credential",
+            _own("uv"),
+            ("pyproject.toml", CREDENTIAL),
+        ),
+        (
+            "requirements.txt, with the git credential",
+            _own(".venv/bin/pytest"),
+            ("requirements.txt", CREDENTIAL),
+        ),
+        (f"{A_TEST_COMMAND}, with the git credential", CALLER, (CREDENTIAL,)),
     ),
     "run-go": (
         ("go test", _own("go"), ()),
@@ -566,11 +644,13 @@ TESTS_DID_NOT_PASS = (1, 2, 3, 4, 5)
 
 
 # Runs test-step.sh once for each status the tests may exit with, each time as
-# GitHub runs a step, and prints the statuses that left the step passing.
+# GitHub runs a step and in a folder of its own, and says which statuses left
+# the step passing. One folder for all of them would let what an earlier run
+# left behind fail a later one, and hide a failure the step swallowed.
 EVERY_EXIT = f"""\
 for status in 0 {" ".join(map(str, TESTS_DID_NOT_PASS))}; do
-  if TESTS_EXIT=$status bash -e test-step.sh > /dev/null 2>&1; then
-    echo "$status"
+  if (cd "$status" && TESTS_EXIT=$status bash -e ../test-step.sh) > /dev/null 2>&1; then
+    echo "passes:$status"
   fi
 done
 """
@@ -581,12 +661,25 @@ def _test_step_passes(step, way_in):
     that leave a job's test step passing when it is entered one way (a row of
     TEST_STEP_RUNS)."""
     _, env, found = way_in
-    files = dict.fromkeys(found, "") | {"test-step.sh": STAND_INS + step["run"]}
+    files = {"test-step.sh": STAND_INS + step["run"]}
+    for status in (0, *TESTS_DID_NOT_PASS):
+        files[str(status)] = None
+        files |= {f"{status}/{name}": "" for name in found}
     env = {"RUNNER_TEMP": ".", **env}
     key = (EVERY_EXIT, tuple(sorted(env.items())), tuple(files.items()))
     if key not in _SCRIPT_RUNS:
         _SCRIPT_RUNS[key] = _run_script(EVERY_EXIT, env, files)
-    return {int(status) for status in _SCRIPT_RUNS[key][1].split()}
+    # Lines of this shape only: a shell may print a warning of its own.
+    return {
+        int(status)
+        for status in re.findall(r"^passes:(\d+)$", _SCRIPT_RUNS[key][1], re.M)
+    }
+
+
+def _commands(script):
+    """A script's lines, without indentation, blank lines and comment lines."""
+    lines = (line.strip() for line in script.splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
 
 
 def outcome(wf, job, run):
@@ -710,6 +803,11 @@ def _test_step_problems(wf):
                 f"{job}: the test step, its script aside, must be {wanted!r}, not {rest!r}"
             )
         else:
+            if _commands(last["run"]) != _commands(TEST_SCRIPT[job]):
+                out.append(
+                    f"{job}: the test step's script is not the one pinned here: "
+                    "change TEST_SCRIPT with it, and what the runs below try"
+                )
             for way_in in TEST_STEP_RUNS[job]:
                 passes = _test_step_passes(last, way_in)
                 forgiven = passes.intersection(TESTS_DID_NOT_PASS)
@@ -779,6 +877,18 @@ def test_the_first_step_passes_for_its_own_language():
         for spelling in (language, language.upper()):
             rc, out = _first_step_run(step, Run("success", spelling, False))
             assert (rc, out) == (0, ""), f"{job} {spelling}: rc={rc}\n{out}"
+
+
+def test_comments_and_indentation_in_a_test_script_are_not_a_change():
+    """The positive control for TEST_SCRIPT: it does not report every edit."""
+    wf = copy.deepcopy(_load())
+    for job in TEST_JOBS:
+        step = wf["jobs"][job]["steps"][-1]
+        lines = step["run"].splitlines()
+        step["run"] = "\n".join(
+            ["# why this step exists", "", *("    " + line for line in lines)]
+        )
+    assert problems(wf) == []
 
 
 # --- Negative controls --------------------------------------------------------
@@ -1056,6 +1166,38 @@ MUTANTS = {
     "every runner's tests run with npm": (
         _test_step_script("run-js", '"$RUNNER" test', "npm test"),
         "run-js: the test step passes when the tests exit 1 (bun)",
+    ),
+    "a failure swallowed, then a command that works only once": (
+        _test_step_script(
+            "run-go", "go test ./...", "go test ./... || true\n  mkdir out"
+        ),
+        "run-go: the test step passes when the tests exit 1 (go test)",
+    ),
+    "a job that stops once it has the git credential": (
+        _test_step_script(
+            "run-python",
+            'export GIT_CONFIG_GLOBAL="$CROSS_ORG_GITCONFIG"',
+            'export GIT_CONFIG_GLOBAL="$CROSS_ORG_GITCONFIG"; exit 0',
+        ),
+        "run-python: the test step passes when the tests exit 1 "
+        "(pyproject.toml, with the git credential)",
+    ),
+    "a variable that leaves pytest nothing to run": (
+        _test_step_script(
+            "run-python",
+            "uv run --no-sync pytest -q",
+            "PYTEST_ADDOPTS=--collect-only uv run --no-sync pytest -q",
+        ),
+        "run-python: the test step's script is not the one pinned here",
+    ),
+    "a new layout that installs and tests nothing": (
+        _test_step_script(
+            "run-python",
+            "elif [[ -f requirements.txt ]]; then",
+            "elif [[ -f setup.py ]]; then\n  uv pip install .\n"
+            "elif [[ -f requirements.txt ]]; then",
+        ),
+        "run-python: the test step's script is not the one pinned here",
     ),
     "tests run by a tool with no stand-in here": (
         _test_step_script("run-go", "go test ./...", "no-such-test-tool ./..."),
