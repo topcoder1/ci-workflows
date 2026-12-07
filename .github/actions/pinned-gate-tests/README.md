@@ -29,7 +29,7 @@ webcrawl PR body):
 
 ## What this action does
 
-It runs the gate files **first in the job, before the project is installed**,
+It runs the gate files **early in the job, before the project is installed**,
 in a fresh venv holding only pytest and the packages the gates import, and
 **fails unless exactly `expected` tests pass**. Every flag is load-bearing —
 see the comments in [`action.yml`](action.yml) and the route table in the

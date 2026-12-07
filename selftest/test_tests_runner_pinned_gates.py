@@ -155,7 +155,7 @@ def problems(wf) -> list:
     return out
 
 
-def test_shipped_workflow_wires_the_gate_step_opt_in_pinned_and_first():
+def test_shipped_workflow_wires_the_gate_step_opt_in_pinned_and_early():
     assert problems(_load()) == []
 
 
