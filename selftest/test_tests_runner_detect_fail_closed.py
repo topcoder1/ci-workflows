@@ -33,7 +33,7 @@ The rule now, which this module pins:
   default, no matrix, no `continue-on-error`.
 - A job that gets past its first step ends in the step that runs the tests.
   Nothing skips that step. It is handed the caller's `test_command` and no
-  other, and runs it whole, as the command line it is. When the tests do not
+  other, and runs it whole, as a shell reads it. When the tests do not
   pass it fails the job: for the step's own command and for a caller's
   `test_command`, with each JS runner and each Python layout, and for each
   status pytest gives a run that did not pass (5, no tests collected, among
@@ -541,9 +541,11 @@ def _is_the_guard(step):
 # with it, on purpose. $TESTS_BY names whose run counts in this run: the tool
 # this way in calls for, or "caller" for a caller's test_command. Every other
 # stand-in succeeds, so a step that runs the wrong one passes when it must
-# fail. The two `.venv/bin` names are what `python -m venv` and pip leave
-# behind where only requirements.txt exists. bash calls a function by such a
-# name too, slashes and all, so they need no file here.
+# fail. `"$#:$*"` settles the arguments only while none of them has a space
+# in it, so the caller's stand-in, whose first argument has one, compares
+# them one by one. The two `.venv/bin` names are what `python -m venv` and
+# pip leave behind where only requirements.txt exists. bash calls a function
+# by such a name too, slashes and all, so they need no file here.
 STAND_INS = """\
 tests_by() { if [[ "$TESTS_BY" == "$1" ]]; then return "$TESTS_EXIT"; fi; }
 uv() { if [[ "$#:$*" == "4:run --no-sync pytest -q" ]]; then tests_by uv; fi; }
@@ -553,15 +555,22 @@ npm() { if [[ "$#:$*" == "1:test" ]]; then tests_by npm; fi; }
 bun() { if [[ "$#:$*" == "1:test" ]]; then tests_by bun; fi; }
 pnpm() { if [[ "$#:$*" == "1:test" ]]; then tests_by pnpm; fi; }
 yarn() { if [[ "$#:$*" == "1:test" ]]; then tests_by yarn; fi; }
-callers_tests() { if [[ "$#:$*" == "2:the suite -x" ]]; then tests_by caller; fi; }
+callers_setup() { :; }
+callers_tests() {
+  if [[ "$#" == 2 && "$1" == "the suite" && "$2" == -x ]]; then tests_by caller; fi
+}
 python() { :; }
 function .venv/bin/pip { :; }
 """
 A_TEST_COMMAND = "a caller's test_command"
-# A caller's command line. One argument has a space in it, so the step has to
-# run the line whole, as a shell reads it: split into words it is three
-# arguments, and as one word it is no command at all.
-CALLER = {"INPUT_TEST_COMMAND": 'callers_tests "the suite" -x', "TESTS_BY": "caller"}
+# A caller's command: two lines, and an argument with a space in it. The step
+# has to run it whole, as a shell reads it. Flattened to one line, the first
+# command takes the second as its arguments and no tests run. Split into
+# words, the argument breaks in two. As one word it is no command at all.
+CALLER = {
+    "INPUT_TEST_COMMAND": 'callers_setup\ncallers_tests "the suite" -x',
+    "TESTS_BY": "caller",
+}
 
 
 def _own(tool):
@@ -1198,6 +1207,28 @@ MUTANTS = {
             "elif [[ -f requirements.txt ]]; then",
         ),
         "run-python: the test step's script is not the one pinned here",
+    ),
+    "a caller's test_command flattened to one line": (
+        _test_step_script(
+            "run-go",
+            'eval "$INPUT_TEST_COMMAND"',
+            'INPUT_TEST_COMMAND=$(echo $INPUT_TEST_COMMAND)\n  eval "$INPUT_TEST_COMMAND"',
+        ),
+        "run-go: the test step passes when the tests exit 1 (a caller's test_command)",
+    ),
+    "a caller's test_command given to eval without its quotes": (
+        _test_step_script(
+            "run-python", 'eval "$INPUT_TEST_COMMAND"', "eval $INPUT_TEST_COMMAND"
+        ),
+        "run-python: the test step passes when the tests exit 1 "
+        "(a caller's test_command, no manifest)",
+    ),
+    "the caller's words, divided into other arguments": (
+        _test_step_script(
+            "run-js", 'eval "$INPUT_TEST_COMMAND"', 'callers_tests the "suite -x"'
+        ),
+        "run-js: the test step passes when the tests exit 1 "
+        "(a caller's test_command, npm)",
     ),
     "tests run by a tool with no stand-in here": (
         _test_step_script("run-go", "go test ./...", "no-such-test-tool ./..."),
