@@ -32,26 +32,27 @@ The rule now, which this module pins:
 - Nothing around the first step can switch that step off: no `shell:`
   default, no matrix, no `continue-on-error`.
 - A job that gets past its first step ends in the step that runs the tests.
-  Nothing skips that step, it is handed the caller's `test_command` and no
-  other, and when the tests do not pass it fails the job: for the step's own
-  command and for a caller's `test_command`, with each JS runner and each
-  Python layout, and for each status pytest gives a run that did not pass
-  (5, no tests collected, among them). A Python repo with no manifest and no
-  `test_command` has nothing to test, and there the step fails. Without all
-  that, a green check would again say nothing about the tests.
+  Nothing skips that step. It is handed the caller's `test_command` and no
+  other, and runs it whole, as the command line it is. When the tests do not
+  pass it fails the job: for the step's own command and for a caller's
+  `test_command`, with each JS runner and each Python layout, and for each
+  status pytest gives a run that did not pass (5, no tests collected, among
+  them). A Python repo with no manifest and no `test_command` has nothing to
+  test, and there the step fails. Without all that, a green check would
+  again say nothing about the tests.
 - Every job has a time limit.
 
 The `if:` conditions are not compared as text. A small reader for the few
 operators they use evaluates each one over a table of run states, and the
 shipped first step is executed with what it would receive in each state. The
 step that runs the tests is executed too, with stand-ins for the tools it
-calls. They answer only to the test command as shipped, so a command that
-merely names the tests, or a flag that leaves it nothing to test, is no test
-run here. Every expected result is a literal written here, never read from
-the workflow. The negative
-controls feed the same checks a set of plausible wrong edits, starting with
-the conditions as they were before the fix, and each must be reported for its
-own reason.
+calls. Each answers only to the test command as shipped, and only where its
+tool is the one to run the tests, so a command that merely names the tests, a
+flag that leaves it nothing to test, or another tool's run is no test run
+here. Every expected result is a literal written here, never read from the
+workflow. The negative controls feed the same checks a set of plausible wrong
+edits, starting with the conditions as they were before the fix, and each
+must be reported for its own reason.
 """
 
 import copy
@@ -474,38 +475,47 @@ def _is_the_guard(step):
 # argument for argument: `uv run --no-sync echo pytest -q` and
 # `go test -run '^$' ./...` test nothing, and here they are no test run
 # either. So a changed test command is reported until its stand-in is changed
-# with it, on purpose. $TESTS_BY names who runs the tests in this run: the
-# step's own command ("tool") or a caller's test_command ("caller"). The other
-# one succeeds, so a step that runs the wrong one passes when it must fail.
-# The two `.venv/bin` names are what `python -m venv` and pip leave behind
-# where only requirements.txt exists. bash calls a function by such a name
-# too, slashes and all, so they need no file here.
+# with it, on purpose. $TESTS_BY names whose run counts in this run: the tool
+# this way in calls for, or "caller" for a caller's test_command. Every other
+# stand-in succeeds, so a step that runs the wrong one passes when it must
+# fail. The two `.venv/bin` names are what `python -m venv` and pip leave
+# behind where only requirements.txt exists. bash calls a function by such a
+# name too, slashes and all, so they need no file here.
 STAND_INS = """\
 tests_by() { if [[ "$TESTS_BY" == "$1" ]]; then return "$TESTS_EXIT"; fi; }
-uv() { if [[ "$#:$*" == "4:run --no-sync pytest -q" ]]; then tests_by tool; fi; }
-go() { if [[ "$#:$*" == "2:test ./..." ]]; then tests_by tool; fi; }
-npm() { if [[ "$#:$*" == "1:test" ]]; then tests_by tool; fi; }
-bun() { npm "$@"; }
-pnpm() { npm "$@"; }
-yarn() { npm "$@"; }
+uv() { if [[ "$#:$*" == "4:run --no-sync pytest -q" ]]; then tests_by uv; fi; }
+function .venv/bin/pytest { if [[ "$#:$*" == "1:-q" ]]; then tests_by .venv/bin/pytest; fi; }
+go() { if [[ "$#:$*" == "2:test ./..." ]]; then tests_by go; fi; }
+npm() { if [[ "$#:$*" == "1:test" ]]; then tests_by npm; fi; }
+bun() { if [[ "$#:$*" == "1:test" ]]; then tests_by bun; fi; }
+pnpm() { if [[ "$#:$*" == "1:test" ]]; then tests_by pnpm; fi; }
+yarn() { if [[ "$#:$*" == "1:test" ]]; then tests_by yarn; fi; }
+callers_tests() { if [[ "$#:$*" == "2:the suite -x" ]]; then tests_by caller; fi; }
 python() { :; }
 function .venv/bin/pip { :; }
-function .venv/bin/pytest { if [[ "$#:$*" == "1:-q" ]]; then tests_by tool; fi; }
-callers_tests() { tests_by caller; }
 """
-OWN = {"INPUT_TEST_COMMAND": "", "TESTS_BY": "tool"}
-CALLER = {"INPUT_TEST_COMMAND": "callers_tests", "TESTS_BY": "caller"}
 A_TEST_COMMAND = "a caller's test_command"
-# Every file the Python step looks for is there in one layout and missing in
+# A caller's command line. One argument has a space in it, so the step has to
+# run the line whole, as a shell reads it: split into words it is three
+# arguments, and as one word it is no command at all.
+CALLER = {"INPUT_TEST_COMMAND": 'callers_tests "the suite" -x', "TESTS_BY": "caller"}
+
+
+def _own(tool):
+    """No test_command: the step's own command runs the tests, with `tool`."""
+    return {"INPUT_TEST_COMMAND": "", "TESTS_BY": tool}
+
+
+# layout -> (the manifests found, the tool that then runs the tests). Every
+# manifest the Python step looks for is there in one layout and missing in
 # another.
 PYTHON_LAYOUTS = {
-    "pyproject.toml": ("pyproject.toml",),
+    "pyproject.toml": (("pyproject.toml",), "uv"),
     "pyproject.toml with requirements files": (
-        "pyproject.toml",
-        "requirements.txt",
-        "requirements-dev.txt",
+        ("pyproject.toml", "requirements.txt", "requirements-dev.txt"),
+        "uv",
     ),
-    "requirements.txt": ("requirements.txt",),
+    "requirements.txt": (("requirements.txt",), ".venv/bin/pytest"),
 }
 JS_RUNNERS = ("npm", "bun", "pnpm", "yarn")
 # job -> every way into its test step that has tests to run: (as reported, the
@@ -515,19 +525,22 @@ JS_RUNNERS = ("npm", "bun", "pnpm", "yarn")
 # for the callers on another.
 TEST_STEP_RUNS = {
     "run-python": (
-        *((layout, OWN, found) for layout, found in PYTHON_LAYOUTS.items()),
+        *(
+            (layout, _own(tool), found)
+            for layout, (found, tool) in PYTHON_LAYOUTS.items()
+        ),
         (f"{A_TEST_COMMAND}, no manifest", CALLER, ()),
         *(
             (f"{A_TEST_COMMAND}, {layout}", CALLER, found)
-            for layout, found in PYTHON_LAYOUTS.items()
+            for layout, (found, _) in PYTHON_LAYOUTS.items()
         ),
     ),
     "run-go": (
-        ("go test", OWN, ()),
+        ("go test", _own("go"), ()),
         (A_TEST_COMMAND, CALLER, ()),
     ),
     "run-js": (
-        *((runner, OWN | {"RUNNER": runner}, ()) for runner in JS_RUNNERS),
+        *((runner, _own(runner) | {"RUNNER": runner}, ()) for runner in JS_RUNNERS),
         *(
             (f"{A_TEST_COMMAND}, {runner}", CALLER | {"RUNNER": runner}, ())
             for runner in JS_RUNNERS
@@ -537,7 +550,11 @@ TEST_STEP_RUNS = {
 # The one way in with nothing to test. The step must fail there, whatever
 # $TESTS_EXIT says: no command runs any tests.
 NOTHING_TO_TEST = {
-    "run-python": ("no pyproject.toml, no requirements.txt, no test_command", OWN, ()),
+    "run-python": (
+        "no pyproject.toml, no requirements.txt, no test_command",
+        _own("uv"),
+        (),
+    ),
 }
 # Every status pytest gives a run that did not pass: 1 tests failed, 2
 # interrupted or not collected (an import error), 3 internal error, 4 wrong
@@ -1014,6 +1031,31 @@ MUTANTS = {
     "a Python repo with nothing to test waved through": (
         _test_step_script("run-python", "exit 1", "exit 0"),
         "run-python: the test step passes with nothing to test",
+    ),
+    "an argument added to a caller's test_command": (
+        _test_step_script(
+            "run-go",
+            'eval "$INPUT_TEST_COMMAND"',
+            'eval "$INPUT_TEST_COMMAND --collect-only"',
+        ),
+        "run-go: the test step passes when the tests exit 1 (a caller's test_command)",
+    ),
+    "a caller's test_command split into words, quotes and all": (
+        _test_step_script(
+            "run-python", 'eval "$INPUT_TEST_COMMAND"', "$INPUT_TEST_COMMAND"
+        ),
+        "run-python: the test step passes when the tests exit 1 "
+        "(a caller's test_command, no manifest)",
+    ),
+    "a caller's test_command run as one word": (
+        _test_step_script(
+            "run-js", 'eval "$INPUT_TEST_COMMAND"', '"$INPUT_TEST_COMMAND"'
+        ),
+        "run-js: the test step fails when the tests pass (a caller's test_command, npm)",
+    ),
+    "every runner's tests run with npm": (
+        _test_step_script("run-js", '"$RUNNER" test', "npm test"),
+        "run-js: the test step passes when the tests exit 1 (bun)",
     ),
     "tests run by a tool with no stand-in here": (
         _test_step_script("run-go", "go test ./...", "no-such-test-tool ./..."),
