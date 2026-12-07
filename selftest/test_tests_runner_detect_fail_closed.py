@@ -1,25 +1,27 @@
 """Guard: tests-runner.yml's test jobs fail when no language was detected.
 
 The three test jobs (`Tests (Python)`, `Tests (Go)`, `Tests (JS)`) need the
-`detect` job. A job-level `if:` that names no status function gets an implicit
-`success()`, so when `detect` failed each of them was skipped, and GitHub
-reports a skipped job's check as passed. A ruleset that requires `Tests
-(Python)` would then let a pull request merge with no test run. The skip
-happened on seven runs in four repos between May and September 2026: GitHub
-never started `detect`, and all three test jobs were skipped. No pull request
-was found to have merged that way. An explicit `language:` that no job tests
-had the same effect: `detect` passed it on and succeeded.
+`detect` job. When `detect` failed they were skipped: the Go and JS jobs
+because a job-level `if:` that names no status function gets an implicit
+`success()`, the Python job because no language had been detected (with gates
+pinned it ran). GitHub reports a skipped job's check as passed, so a ruleset
+that requires `Tests (Python)` would then let a pull request merge with no
+test run. The skip happened on seven runs in four repos between May and
+September 2026: GitHub never started `detect`, and all three test jobs were
+skipped. No pull request was found to have merged that way. An explicit
+`language:` that no job tests had the same effect: `detect` passed it on and
+succeeded.
 
 The rule now, which this module pins:
 
 - `detect` did not succeed (it failed, timed out, was cancelled or never
   started): every test job starts and its first step fails it.
-- That includes a run cancelled before detection finished. GitHub normally
-  reports the test jobs of such a run as cancelled, which satisfies no
-  ruleset, but it reported them skipped once (August 2026, `detect` left
-  queued; it did not reproduce). A condition that is true leaves GitHub no
-  such choice wherever it evaluates the condition, at the cost of three short
-  jobs and three red checks on a run cancelled that early.
+- That includes a run cancelled before detection finished. With a false
+  condition GitHub normally reports the test jobs of such a run as cancelled,
+  which satisfies no ruleset, but it reported them skipped once (August 2026,
+  `detect` left queued; it did not reproduce). A condition that is true leaves
+  GitHub no such choice wherever it evaluates the condition, at the cost of
+  three short jobs and three red checks on a run cancelled that early.
 - `detect` succeeded but named no language that a job here tests: the same.
 - `detect` succeeded and named this job's language: the job runs the tests,
   and the other two are skipped, as before. That skip is wanted.
@@ -29,15 +31,20 @@ The rule now, which this module pins:
   not yet started, and a cancelled check does not satisfy a ruleset.
 - Nothing around the first step can switch that step off: no `shell:`
   default, no matrix, no `continue-on-error`.
+- A job that gets past its first step ends in the step that runs the tests.
+  Nothing skips that step, and when the tests fail it fails the job. Without
+  that, a green check would again say nothing about the tests.
 - Every job has a time limit.
 
 The `if:` conditions are not compared as text. A small reader for the few
 operators they use evaluates each one over a table of run states, and the
-shipped first step is executed with what it would receive in each state. Every
-expected result is a literal written here, never read from the workflow. The
-negative controls feed the same checks a set of plausible wrong edits,
-starting with the conditions as they were before the fix, and each must be
-reported for its own reason.
+shipped first step is executed with what it would receive in each state. The
+step that runs the tests is executed too, with stand-ins for the tools it
+calls, once with passing tests and once with failing ones. Every expected
+result is a literal written here, never read from the workflow. The negative
+controls feed the same checks a set of plausible wrong edits, starting with
+the conditions as they were before the fix, and each must be reported for its
+own reason.
 """
 
 import copy
@@ -66,6 +73,16 @@ JOB_NAMES = {
     "run-js": "Tests (JS)",
 }
 GUARD_NAME = "Fail unless language detection chose this job"
+# The step that runs the tests, the last one in each job. A green
+# `Tests (<lang>)` has to mean that this step ran and passed.
+TEST_STEP = {
+    "run-python": "Install deps and run tests",
+    "run-go": "Run tests",
+    "run-js": "Install deps and run tests",
+}
+# Any key beyond these four could skip that step, or let the job pass when it
+# fails: `if`, `continue-on-error`, `shell`.
+TEST_STEP_KEYS = {"name", "working-directory", "env", "run"}
 DETECT_TIMEOUT = 10
 TEST_TIMEOUT = "${{ inputs.timeout_minutes || 180 }}"
 TIMEOUT_INPUT = {"required": False, "type": "number", "default": 180}
@@ -392,10 +409,13 @@ def _rendered(value, run):
     return str(result)
 
 
-def _run_script(script, env):
+def _run_script(script, env, files=None):
     """Run a `run:` step's script as GitHub runs a step that sets no `shell:`
-    on a Linux runner, `bash -e {0}`. (returncode, output)."""
+    on a Linux runner, `bash -e {0}`. `files` (name -> text) are written to
+    its working directory first. (returncode, output)."""
     with tempfile.TemporaryDirectory() as tmp:
+        for name, text in (files or {}).items():
+            (pathlib.Path(tmp) / name).write_text(text)
         path = pathlib.Path(tmp) / "step.sh"
         path.write_text(script)
         proc = subprocess.run(
@@ -427,8 +447,43 @@ def _is_the_guard(step):
     return step.get("name") == GUARD_NAME and set(step) == {"name", "env", "run"}
 
 
+# Stand-ins for the tools a test step calls: shell functions, defined ahead of
+# its script. Each succeeds, except on the command that runs the tests, which
+# returns $TESTS_EXIT.
+STAND_INS = """\
+stand_in() {
+  case " $* " in
+    *" test "* | *" pytest "*) return "$TESTS_EXIT" ;;
+  esac
+}
+uv() { stand_in "$@"; }
+go() { stand_in "$@"; }
+npm() { stand_in "$@"; }
+"""
+# The step's own command, then a caller's `test_command` in its place.
+OWN_AND_OVERRIDE = (("", "its own command"), ("go test", "a test_command"))
+
+
+def _test_step_exit(step, tests_exit, test_command):
+    """The exit status of a job's test step when the tests exit `tests_exit`.
+
+    An empty pyproject.toml sends the Python step down its `uv` branch."""
+    env = {
+        "TESTS_EXIT": str(tests_exit),
+        "INPUT_TEST_COMMAND": test_command,
+        "RUNNER": "npm",
+        "RUNNER_TEMP": ".",
+    }
+    script = STAND_INS + step["run"]
+    key = (script, tuple(sorted(env.items())))
+    if key not in _SCRIPT_RUNS:
+        _SCRIPT_RUNS[key] = _run_script(script, env, {"pyproject.toml": ""})
+    return _SCRIPT_RUNS[key][0]
+
+
 def outcome(wf, job, run):
-    """What `job` does in `run`: "off", "fails" or "tests" (see TABLE)."""
+    """What `job` does in `run`: "off", "fails" or "tests" (see TABLE). What a
+    job goes on to after "tests" is `_test_step_problems`' business."""
     spec = wf["jobs"][job]
     if not starts(spec.get("if"), run):
         return "off"
@@ -531,10 +586,39 @@ def _behaviour_problems(wf):
     return out
 
 
+def _test_step_problems(wf):
+    """The step that runs the tests: last in its job, never skipped, and
+    failing when the tests do."""
+    out = []
+    for job, name in TEST_STEP.items():
+        last = wf["jobs"][job]["steps"][-1]
+        if last.get("name") != name:
+            out.append(f"{job}: the last step must be {name!r}, which runs the tests")
+        elif set(last) != TEST_STEP_KEYS:
+            out.append(
+                f"{job}: the test step may only have {sorted(TEST_STEP_KEYS)}, "
+                f"not {sorted(last)}"
+            )
+        else:
+            for command, described in OWN_AND_OVERRIDE:
+                if _test_step_exit(last, 1, command) == 0:
+                    out.append(
+                        f"{job}: the test step passes when the tests fail, "
+                        f"with {described}"
+                    )
+                # The positive control: the stand-ins do not fail every run.
+                if _test_step_exit(last, 0, command) != 0:
+                    out.append(
+                        f"{job}: the test step fails when the tests pass, "
+                        f"with {described}"
+                    )
+    return out
+
+
 def problems(wf) -> list:
     if set(wf["jobs"]) != set(JOB_NAMES):
         return [f"jobs are {sorted(wf['jobs'])}: a new job needs its own rows here"]
-    out = _shape_problems(wf)
+    out = _shape_problems(wf) + _test_step_problems(wf)
     try:
         out += _behaviour_problems(wf)
     except Unreadable as exc:
@@ -644,6 +728,26 @@ def _moved_after_checkout(wf):
     steps.insert(1, steps.pop(0))
 
 
+def _only_the_first_step(wf):
+    del wf["jobs"]["run-js"]["steps"][1:]
+
+
+def _test_step(job, **changes):
+    def mutate(wf):
+        wf["jobs"][job]["steps"][-1].update(changes)
+
+    return mutate
+
+
+def _test_step_script(job, old, new):
+    def mutate(wf):
+        step = wf["jobs"][job]["steps"][-1]
+        assert old in step["run"], f"the step no longer contains {old!r}"
+        step["run"] = step["run"].replace(old, new)
+
+    return mutate
+
+
 def _job_key(job, key, value):
     def mutate(wf):
         wf["jobs"][job][key] = value
@@ -708,6 +812,34 @@ MUTANTS = {
     "job allowed to fail": (
         _job_key("run-python", "continue-on-error", True),
         "run-python must not set continue-on-error",
+    ),
+    "every step after the first deleted: a green job that tested nothing": (
+        _only_the_first_step,
+        "run-js: the last step must be 'Install deps and run tests'",
+    ),
+    "test step switched off": (
+        _test_step("run-js", **{"if": False}),
+        "run-js: the test step may only have",
+    ),
+    "test step allowed to fail": (
+        _test_step("run-go", **{"continue-on-error": True}),
+        "run-go: the test step may only have",
+    ),
+    "a failing `go test` swallowed": (
+        _test_step_script("run-go", "go test ./...", "go test ./... || true"),
+        "run-go: the test step passes when the tests fail, with its own command",
+    ),
+    "a failing test_command swallowed": (
+        _test_step_script(
+            "run-python",
+            'eval "$INPUT_TEST_COMMAND"',
+            'eval "$INPUT_TEST_COMMAND" || true',
+        ),
+        "run-python: the test step passes when the tests fail, with a test_command",
+    ),
+    "tests run by a tool with no stand-in here": (
+        _test_step_script("run-go", "go test ./...", "no-such-test-tool ./..."),
+        "run-go: the test step fails when the tests pass, with its own command",
     ),
     "job given a matrix": (
         _job_key("run-go", "strategy", {"matrix": {"n": [1]}}),

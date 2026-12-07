@@ -1,11 +1,11 @@
-"""Guard: tests-runner.yml's opt-in pinned-gate step stays opt-in, pinned, and first.
+"""Guard: tests-runner.yml's opt-in pinned-gate step stays opt-in, pinned, and early.
 
 Repos whose tests run through this reusable have no job of their own to host
 the pinned-gate-tests action (.github/actions/pinned-gate-tests), so the
 reusable offers it: set `pinned_gate_files` / `pinned_gate_expected` (and
 `pinned_gate_imports` for bare-name helpers) and the Tests (Python) job runs
 the caller's merge gates a second time, isolated from its pytest config,
-conftests and look-alike modules, before anything else in the job.
+conftests and look-alike modules, before any PR code runs in the job.
 
 What makes that safe is all wiring, so this module pins the wiring:
 

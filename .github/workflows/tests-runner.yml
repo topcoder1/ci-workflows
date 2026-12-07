@@ -207,11 +207,12 @@ jobs:
     #   1. `detect` did not succeed. The first step then fails the job.
     #      Skipped, its check would read as passed, and a ruleset requiring
     #      `Tests (Python)` would let the pull request merge untested. A run
-    #      cancelled before detection finished is such a case too. GitHub
-    #      normally reports its test jobs as cancelled, which satisfies no
-    #      ruleset, but it reported them skipped once (August 2026, `detect`
-    #      left queued; it did not reproduce). A true condition leaves GitHub
-    #      no such choice wherever it evaluates the condition.
+    #      cancelled before detection finished is such a case too. With a
+    #      false condition GitHub normally reports that run's test jobs as
+    #      cancelled, which satisfies no ruleset, but it reported them skipped
+    #      once (August 2026, `detect` left queued; it did not reproduce). A
+    #      true condition leaves GitHub no such choice wherever it evaluates
+    #      the condition.
     #   2. `detect` succeeded but named a language that no job here tests (an
     #      explicit `language: rust`, or none at all). All three test jobs
     #      would be skipped, so all three start and fail at the first step.
@@ -221,12 +222,14 @@ jobs:
     #      second guard on that.
     # In a Go or JS repo the job is skipped, as before. A status function in
     # the condition (`always()` here, and `!cancelled()` further in) stops
-    # GitHub adding its implicit success(), which is what skipped this job
-    # after a failed `detect`. `!cancelled()` then keeps a run cancelled after
-    # detection from starting the tests, and lets GitHub cancel them while
-    # they run. In every such run observed (December 2026) the chosen test job
-    # was reported cancelled, running or not yet started, and a cancelled
-    # check satisfies no ruleset.
+    # GitHub adding its implicit success(). That implicit check is what
+    # skipped the Go and JS jobs after a failed `detect`. This job already
+    # named `!cancelled()`: it was skipped because no language had been
+    # detected, unless gates were pinned. `!cancelled()` also keeps a run
+    # cancelled after detection from starting the tests, and lets GitHub
+    # cancel them while they run. In every such run observed (December 2026)
+    # the chosen test job was reported cancelled, running or not yet started,
+    # and a cancelled check satisfies no ruleset.
     # selftest/test_tests_runner_detect_fail_closed.py pins this for all three
     # test jobs.
     if: ${{ always() && (needs.detect.result != 'success' || (needs.detect.outputs.language != 'python' && needs.detect.outputs.language != 'go' && needs.detect.outputs.language != 'js') || (!cancelled() && (needs.detect.outputs.language == 'python' || format('{0}', inputs.pinned_gate_files) != ''))) }}

@@ -96,7 +96,7 @@ change is needed.
 
 A repo whose tests run through the shared `tests-runner.yml` reusable has no job
 of its own to add the step to. The reusable runs it for you. Pass the list and
-the count on the `tests` job, and the step becomes the first step of the
+the count on the `tests` job, and the step runs early in the
 `Tests (Python)` job, before uv, the git-deps credential and any PR code:
 
 ```yaml
