@@ -46,6 +46,14 @@ The rule now, which this module pins:
   would pass them untried. A change to how the tests are run therefore has to
   be made here as well, where it is seen next to what the runs cover.
 - Every job has a time limit.
+- On this repository's own `pull_request` and `push` runs no caller passes a
+  `language:`, and `detect` used to read it from the manifests in the
+  checkout, which a pull request controls. The check this repository's
+  ruleset requires is `Tests (Python)`: with a checkout that made `detect`
+  choose another language that job was skipped, and a skipped check passes.
+  On those runs `detect` is now told `python`, as a caller would tell it, and
+  reads no manifest. For a caller nothing changes: its `language:` reaches
+  `detect` as given, and an empty one still means `auto`.
 
 The `if:` conditions are not compared as text. A small reader for the few
 operators they use evaluates each one over a table of run states, and the
@@ -54,14 +62,17 @@ step that runs the tests is executed too, with stand-ins for the tools it
 calls. Each answers only to the test command as shipped, and only where its
 tool is the one to run the tests, so a command that merely names the tests, a
 flag that leaves it nothing to test, or another tool's run is no test run
-here. Every expected result is a literal written here, never read from the
-workflow. The negative controls feed the same checks a set of plausible wrong
-edits, starting with the conditions as they were before the fix, and each
-must be reported for its own reason.
+here. The `detect` step's `env:` is read by the same reader, over a table of
+who runs the workflow, and its script is executed in a checkout that holds
+each set of manifests. Every expected result is a literal written here, never
+read from the workflow. The negative controls feed the same checks a set of
+plausible wrong edits, starting with the conditions as they were before the
+fix, and each must be reported for its own reason.
 """
 
 import copy
 import functools
+import itertools
 import os
 import pathlib
 import re
@@ -258,6 +269,89 @@ NO_JOB_TESTS = ("", "rust", "ruby", "typescript", "pyhton", "python3", "jsx", "a
 ANY_LANGUAGE = ("python", "go", "js", *NO_JOB_TESTS)
 ANY_PINNED = (None, "", GATES)
 
+# --- What `detect` is told, and what it then reports -------------------------
+# This repository, as `github.repository` reads on its own runs. In a called
+# workflow that context is the caller's repository, so no caller's run reads
+# this name. This repository's ruleset requires `Tests (Python)`.
+THIS_REPO = "topcoder1/ci-workflows"
+ANOTHER_REPO = "another-owner/a-caller"
+# The files `detect` looks for when it is told `auto`.
+MANIFESTS = ("pyproject.toml", "requirements.txt", "go.mod", "package.json")
+PYPROJECT, REQUIREMENTS, GO_MOD, PACKAGE_JSON = MANIFESTS
+
+
+class Start(NamedTuple):
+    """Who runs the workflow and what its checkout holds: all that the
+    `detect` step reads."""
+
+    repository: str  # github.repository
+    # inputs.language. None when no workflow called this one: on its own
+    # pull_request and push runs every input is null. A caller that leaves
+    # `language:` out sends the default, "auto".
+    language: str | None
+    manifests: tuple = ()  # the manifest files in the checkout
+
+
+# (repository, the `language:` passed, manifests in the checkout)
+#     -> the language `detect` reports, or "fails"
+DETECT_TABLE = [
+    # This repository's own run: Python, whatever the checkout holds. On a
+    # pull request the checkout is the pull request's, and the second row is
+    # one that swapped pyproject.toml for a package.json.
+    (Start(THIS_REPO, None, (PYPROJECT,)), "python"),
+    (Start(THIS_REPO, None, (PACKAGE_JSON,)), "python"),
+    (Start(THIS_REPO, None, (PYPROJECT, PACKAGE_JSON)), "python"),
+    (Start(THIS_REPO, None, (GO_MOD,)), "python"),
+    (Start(THIS_REPO, None, ()), "python"),
+    # A caller, as before. `auto` reads the manifests, and the caller's
+    # checkout decides.
+    (Start(ANOTHER_REPO, "auto", (PYPROJECT,)), "python"),
+    (Start(ANOTHER_REPO, "auto", (REQUIREMENTS,)), "python"),
+    (Start(ANOTHER_REPO, "auto", (GO_MOD,)), "go"),
+    (Start(ANOTHER_REPO, "auto", (PACKAGE_JSON,)), "js"),
+    (Start(ANOTHER_REPO, "auto", (PYPROJECT, PACKAGE_JSON)), "fails"),
+    (Start(ANOTHER_REPO, "auto", ()), "fails"),
+    # An empty `language:` has always meant `auto` there.
+    (Start(ANOTHER_REPO, "", (PACKAGE_JSON,)), "js"),
+    # A language the caller names is passed on as given, manifests unread.
+    (Start(ANOTHER_REPO, "python", (PACKAGE_JSON,)), "python"),
+    (Start(ANOTHER_REPO, "js", (PYPROJECT,)), "js"),
+    (Start(ANOTHER_REPO, "go", ()), "go"),
+    (Start(ANOTHER_REPO, "rust", (PYPROJECT,)), "rust"),
+    # A copy of this workflow on its own triggers in another repository (a
+    # fork's own runs): as before.
+    (Start(ANOTHER_REPO, None, (PACKAGE_JSON,)), "js"),
+    # A workflow of this repository that called this one would be a caller
+    # like any other, as long as it named a language. An empty `language:`
+    # cannot be told from no caller at all, and gets Python.
+    (Start(THIS_REPO, "auto", (PACKAGE_JSON,)), "js"),
+    (Start(THIS_REPO, "js", (PYPROJECT,)), "js"),
+    (Start(THIS_REPO, "", (PACKAGE_JSON,)), "python"),
+]
+# Wider than the table: every set of manifests a checkout can hold. On this
+# repository's own run each one must leave the Python job testing and the
+# other two off.
+EVERY_CHECKOUT = tuple(
+    found
+    for size in range(len(MANIFESTS) + 1)
+    for found in itertools.combinations(MANIFESTS, size)
+)
+OWN_RUN_JOBS = ("tests", "off", "off")
+# Every string the `detect` step's env may name. Another repository here
+# would put that repository's runs under this one's rule, and another
+# language would hand this repository's runs to a job its ruleset does not
+# require.
+DETECT_STRINGS = {THIS_REPO, "python", "auto", ".", ""}
+# The step that chooses the language, its script aside, and what the job
+# passes on to the test jobs. With an `if:`, a `shell:` or a
+# `continue-on-error` there, or an output that is not what the script wrote,
+# running the script here would say nothing about what the test jobs read.
+DETECT_STEP_KEYS = {"id", "env", "run"}
+DETECT_OUTPUTS = {
+    "language": "${{ steps.d.outputs.language }}",
+    "runner": "${{ steps.d.outputs.runner }}",
+}
+
 
 @functools.cache
 def _load():
@@ -285,6 +379,17 @@ CONTEXT = {
     "needs.detect.result": lambda run: run.detect,
     "needs.detect.outputs.language": lambda run: run.language,
     "inputs.pinned_gate_files": lambda run: run.pinned,
+}
+# The `detect` step's `env:` is read with these contexts instead, over a
+# Start, not a Run. Each table of contexts is closed: a condition that named
+# `github.repository`, or an env that named `needs.detect.result`, would be
+# one this reader cannot read.
+DETECT_CONTEXT = {
+    "github.repository": lambda start: start.repository,
+    "inputs.language": lambda start: start.language,
+    # A caller that sets neither sends the defaults. No Start here sets them.
+    "inputs.working_directory": lambda start: None if start.language is None else ".",
+    "inputs.pinned_gate_files": lambda start: None if start.language is None else "",
 }
 _TOKEN = re.compile(
     r"\s*(?:(?P<op>\|\||&&|==|!=|!|\(|\)|,)"
@@ -317,8 +422,9 @@ def _tokens(text):
 class _Parser:
     """GitHub's precedence: `!`, then `==` `!=`, then `&&`, then `||`."""
 
-    def __init__(self, tokens):
-        self.tokens, self.i = tokens, 0
+    def __init__(self, tokens, names=frozenset(CONTEXT)):
+        # `names`: the contexts this expression may read.
+        self.tokens, self.i, self.names = tokens, 0, names
 
     def _peek(self):
         return self.tokens[self.i] if self.i < len(self.tokens) else (None, None)
@@ -374,7 +480,7 @@ class _Parser:
         if kind != "name":
             raise Unreadable(f"unexpected {value!r}")
         if self._peek() != ("op", "("):
-            if value not in CONTEXT:
+            if value not in self.names:
                 raise Unreadable(f"unknown context {value!r}")
             return ("ctx", value)
         self.i += 1
@@ -390,37 +496,37 @@ class _Parser:
 
 
 @functools.cache
-def _parse(text):
-    return _Parser(_tokens(text)).parse()
+def _parse(text, names=frozenset(CONTEXT)):
+    return _Parser(_tokens(text), names).parse()
 
 
 def _truthy(value):
     return value not in (False, None, "")
 
 
-def _value(node, run):
+def _value(node, run, context=CONTEXT):
     kind = node[0]
     if kind == "str":
         return node[1]
     if kind == "ctx":
-        return CONTEXT[node[1]](run)
+        return context[node[1]](run)
     if kind == "not":
-        return not _truthy(_value(node[1], run))
+        return not _truthy(_value(node[1], run, context))
     if kind == "and":
-        left = _value(node[1], run)
-        return _value(node[2], run) if _truthy(left) else left
+        left = _value(node[1], run, context)
+        return _value(node[2], run, context) if _truthy(left) else left
     if kind == "or":
-        left = _value(node[1], run)
-        return left if _truthy(left) else _value(node[2], run)
+        left = _value(node[1], run, context)
+        return left if _truthy(left) else _value(node[2], run, context)
     if kind in ("eq", "ne"):
-        left, right = _value(node[1], run), _value(node[2], run)
+        left, right = _value(node[1], run, context), _value(node[2], run, context)
         if not (isinstance(left, str) and isinstance(right, str)):
             # GitHub turns mismatched types into numbers. Nothing here may
             # depend on that.
             raise Unreadable(f"comparison of {left!r} with {right!r}")
         # GitHub ignores case when it compares strings.
         return (left.lower() == right.lower()) == (kind == "eq")
-    name, args = node[1], [_value(arg, run) for arg in node[2]]
+    name, args = node[1], [_value(arg, run, context) for arg in node[2]]
     if name == "always":
         return True
     if name == "cancelled":
@@ -478,12 +584,12 @@ def starts(condition, run):
     return result
 
 
-def _rendered(value, run):
-    """An `env:` value as the step receives it."""
+def _rendered(value, run, context=CONTEXT):
+    """An `env:` value as the step receives it, read with `context`."""
     inner = _expression(value)
     if inner is None:
         return str(value)
-    result = _value(_parse(inner), run)
+    result = _value(_parse(inner, frozenset(context)), run, context)
     if result is None:
         return ""
     if isinstance(result, bool):
@@ -838,6 +944,90 @@ def _test_step_problems(wf):
     return out
 
 
+_DETECT_RUNS = {}
+
+
+def _detect(wf, start):
+    """What the shipped `detect` step reports in `start`: the language its
+    script writes to the step's output, or "fails". The step's `env:` is
+    rendered as GitHub renders it there, and the script runs in a checkout
+    that holds `start.manifests` and nothing else."""
+    step = wf["jobs"]["detect"]["steps"][-1]
+    env = {
+        key: _rendered(value, start, DETECT_CONTEXT)
+        for key, value in step.get("env", {}).items()
+    }
+    key = (step["run"], tuple(sorted(env.items())), start.manifests)
+    if key not in _DETECT_RUNS:
+        with tempfile.TemporaryDirectory() as tmp:
+            written = pathlib.Path(tmp) / "github_output"
+            written.write_text("")
+            rc, _ = _run_script(
+                step["run"],
+                env | {"GITHUB_OUTPUT": str(written)},
+                dict.fromkeys(start.manifests, ""),
+            )
+            # A later line for the same output replaces an earlier one.
+            languages = re.findall(r"^language=(.*)$", written.read_text(), re.M)
+        _DETECT_RUNS[key] = "fails" if rc != 0 else (languages or [""])[-1]
+    return _DETECT_RUNS[key]
+
+
+def _describe_start(start):
+    where = "this repository" if start.repository == THIS_REPO else "another repository"
+    if start.language is None:
+        who = f"on {where}'s own run"
+    else:
+        who = f"for a caller in {where} with language={start.language!r}"
+    found = " and ".join(start.manifests) or "no manifest"
+    return f"{who}, with {found} in the checkout"
+
+
+def _detect_problems(wf):
+    """What the `detect` step is told and what it then reports, start by
+    start."""
+    job = wf["jobs"]["detect"]
+    step = job["steps"][-1]
+    if set(step) != DETECT_STEP_KEYS or step["id"] != "d":
+        return [
+            "detect: its last step must be the step `d`, with id, env and run "
+            f"only, not {sorted(step)}"
+        ]
+    out = []
+    if job.get("outputs") != DETECT_OUTPUTS:
+        out.append(
+            f"detect: its outputs must be {DETECT_OUTPUTS!r}, not {job.get('outputs')!r}"
+        )
+    for value in step["env"].values():
+        inner = _expression(value)
+        if inner is not None:
+            strings = {token[1] for token in _tokens(inner) if token[0] == "str"}
+            for extra in sorted(strings - DETECT_STRINGS):
+                out.append(f"detect: its env names {extra!r}")
+    for start, want in DETECT_TABLE:
+        got = _detect(wf, start)
+        if got != want:
+            out.append(
+                f"detect reports {got!r}, wanted {want!r}, {_describe_start(start)}"
+            )
+    # The point of it all: on this repository's own run the Python job, the
+    # one its ruleset requires, tests, whatever the checkout holds.
+    for found in EVERY_CHECKOUT:
+        start = Start(THIS_REPO, None, found)
+        language = _detect(wf, start)
+        if language == "fails":
+            run = Run("failure", "", False, None)
+        else:
+            run = Run("success", language, False, None)
+        for name, want in zip(TEST_JOBS, OWN_RUN_JOBS, strict=True):
+            got = outcome(wf, name, run)
+            if got != want:
+                out.append(
+                    f"{name} is {got!r}, wanted {want!r}, {_describe_start(start)}"
+                )
+    return out
+
+
 def problems(wf) -> list:
     if set(wf["jobs"]) != set(JOB_NAMES):
         return [f"jobs are {sorted(wf['jobs'])}: a new job needs its own rows here"]
@@ -847,6 +1037,13 @@ def problems(wf) -> list:
     except Unreadable as exc:
         out.append(
             f"cannot read a condition ({exc}): change it, or teach this reader the syntax"
+        )
+    try:
+        out += _detect_problems(wf)
+    except Unreadable as exc:
+        out.append(
+            f"cannot read the `detect` step's env ({exc}): change it, or teach "
+            "this reader the syntax"
         )
     return out
 
@@ -986,6 +1183,31 @@ def _test_step_script(job, old, new):
 def _job_key(job, key, value):
     def mutate(wf):
         wf["jobs"][job][key] = value
+
+    return mutate
+
+
+def _detect_language(expression):
+    """Hands the `detect` step another expression for its language."""
+
+    def mutate(wf):
+        wf["jobs"]["detect"]["steps"][-1]["env"]["INPUT_LANGUAGE"] = expression
+
+    return mutate
+
+
+def _detect_step(**changes):
+    def mutate(wf):
+        wf["jobs"]["detect"]["steps"][-1].update(changes)
+
+    return mutate
+
+
+def _detect_script(old, new):
+    def mutate(wf):
+        step = wf["jobs"]["detect"]["steps"][-1]
+        assert old in step["run"], f"the step no longer contains {old!r}"
+        step["run"] = step["run"].replace(old, new)
 
     return mutate
 
@@ -1359,6 +1581,106 @@ MUTANTS = {
     "time limit input dropped": (
         lambda wf: _workflow_call_inputs(wf).pop("timeout_minutes"),
         "input timeout_minutes must be",
+    ),
+    "detect's language as it was before the fix: the checkout's, on this "
+    "repository's own run": (
+        _detect_language("${{ inputs.language || 'auto' }}"),
+        "run-python is 'off', wanted 'tests', on this repository's own run, "
+        "with package.json in the checkout",
+    ),
+    "the own-run rule under a repository name that is not this one": (
+        _detect_language(
+            "${{ inputs.language "
+            "|| (github.repository == 'topcoder1/ci-workflow' && 'python') "
+            "|| 'auto' }}"
+        ),
+        "run-python is 'off', wanted 'tests', on this repository's own run, "
+        "with package.json in the checkout",
+    ),
+    "the own-run rule for a second repository as well": (
+        _detect_language(
+            "${{ inputs.language "
+            "|| ((github.repository == 'topcoder1/ci-workflows' "
+            "|| github.repository == 'someone/else') && 'python') "
+            "|| 'auto' }}"
+        ),
+        "detect: its env names 'someone/else'",
+    ),
+    "the own-run rule names JS": (
+        _detect_language(
+            "${{ inputs.language "
+            "|| (github.repository == 'topcoder1/ci-workflows' && 'js') "
+            "|| 'auto' }}"
+        ),
+        "run-python is 'off', wanted 'tests', on this repository's own run, "
+        "with pyproject.toml in the checkout",
+    ),
+    "Python for every repository: a caller's empty language no longer means auto": (
+        _detect_language("${{ inputs.language || 'python' }}"),
+        "detect reports 'python', wanted 'js', for a caller in another "
+        "repository with language=''",
+    ),
+    "the own-run rule for every repository's own run": (
+        _detect_language(
+            "${{ inputs.language "
+            "|| (github.repository != 'topcoder1/ci-workflows' && 'python') "
+            "|| 'auto' }}"
+        ),
+        "detect reports 'python', wanted 'js', on another repository's own run",
+    ),
+    "`||` where the own-run rule has `&&`": (
+        _detect_language(
+            "${{ inputs.language "
+            "|| (github.repository == 'topcoder1/ci-workflows' || 'python') "
+            "|| 'auto' }}"
+        ),
+        "detect reports 'true', wanted 'python', on this repository's own run",
+    ),
+    "the own-run rule ahead of the language a caller names": (
+        _detect_language(
+            "${{ (github.repository == 'topcoder1/ci-workflows' && 'python') "
+            "|| inputs.language || 'auto' }}"
+        ),
+        "detect reports 'python', wanted 'js', for a caller in this repository "
+        "with language='js'",
+    ),
+    "a context this reader does not model, in detect's env": (
+        _detect_language(
+            "${{ inputs.language "
+            "|| (github.repository_owner == 'topcoder1' && 'python') "
+            "|| 'auto' }}"
+        ),
+        "cannot read the `detect` step's env (unknown context "
+        "'github.repository_owner')",
+    ),
+    "detect's language with text around it: a string, not the expression": (
+        _detect_language(
+            "${{ inputs.language "
+            "|| (github.repository == 'topcoder1/ci-workflows' && 'python') "
+            "|| 'auto' }}\n"
+        ),
+        "cannot read the `detect` step's env (text around `${{ }}` makes the "
+        "value a string",
+    ),
+    "the manifests read although the language was given": (
+        _detect_script(
+            'elif [[ "$INPUT_LANGUAGE" == "auto" ]]; then',
+            'elif [[ "$INPUT_LANGUAGE" == "auto" || -f package.json ]]; then',
+        ),
+        "run-python is 'off', wanted 'tests', on this repository's own run, "
+        "with package.json in the checkout",
+    ),
+    "detect's step given an `if:`": (
+        _detect_step(**{"if": "${{ github.event_name == 'push' }}"}),
+        "detect: its last step must be the step `d`, with id, env and run only",
+    ),
+    "detect's step allowed to fail": (
+        _detect_step(**{"continue-on-error": True}),
+        "detect: its last step must be the step `d`, with id, env and run only",
+    ),
+    "detect's output no longer what its step wrote": (
+        lambda wf: wf["jobs"]["detect"]["outputs"].__setitem__("language", "js"),
+        "detect: its outputs must be",
     ),
 }
 
