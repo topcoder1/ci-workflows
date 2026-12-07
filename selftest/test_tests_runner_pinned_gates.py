@@ -54,11 +54,18 @@ EXPECTED_INPUT_DEFAULTS = {
     "pinned_gate_imports": "",
     "pinned_gate_extra_packages": "pyyaml==6.0.3",
 }
-# run-python must run whenever pinned gates are configured, even if `detect`
-# failed: a skipped required check passes (Codex P1 on this change).
+# run-python must never be skipped when `detect` failed: a skipped required
+# check passes (a Codex P1 when the pinned gates were added). It used to run
+# the gates and the tests then; now it starts and its first step fails it,
+# pinned gates or not (test_tests_runner_detect_fail_closed.py). The
+# pinned_gate_files clause stays for a `detect` that succeeded.
 RUN_PYTHON_IF = (
-    "${{ !cancelled() && (needs.detect.outputs.language == 'python' "
-    "|| format('{0}', inputs.pinned_gate_files) != '') }}"
+    "${{ always() && (needs.detect.result != 'success' "
+    "|| (needs.detect.outputs.language != 'python' "
+    "&& needs.detect.outputs.language != 'go' "
+    "&& needs.detect.outputs.language != 'js') "
+    "|| (!cancelled() && (needs.detect.outputs.language == 'python' "
+    "|| format('{0}', inputs.pinned_gate_files) != ''))) }}"
 )
 # Steps the gate must precede: the first place PR code runs or a credential
 # is written.
@@ -102,8 +109,9 @@ def problems(wf) -> list:
     run_python_if = wf["jobs"]["run-python"].get("if")
     if run_python_if != RUN_PYTHON_IF:
         out.append(
-            "run-python must run whenever pinned gates are configured, even if "
-            f"detect failed: if={run_python_if!r}"
+            "run-python must start whenever pinned gates are configured and "
+            "the run is not cancelled, and must not be skipped when detect "
+            f"failed: if={run_python_if!r}"
         )
     detect_env = wf["jobs"]["detect"]["steps"][-1].get("env", {})
     if (

@@ -1,0 +1,848 @@
+"""Guard: tests-runner.yml's test jobs fail when no language was detected.
+
+The three test jobs (`Tests (Python)`, `Tests (Go)`, `Tests (JS)`) need the
+`detect` job. A job-level `if:` that names no status function gets an implicit
+`success()`, so when `detect` failed each of them was skipped, and GitHub
+reports a skipped job's check as passed. A ruleset that requires `Tests
+(Python)` would then let a pull request merge with no test run. The skip
+happened on seven runs in four repos between May and September 2026: GitHub
+never started `detect`, and all three test jobs were skipped. No pull request
+was found to have merged that way. An explicit `language:` that no job tests
+had the same effect: `detect` passed it on and succeeded.
+
+The rule now, which this module pins:
+
+- `detect` did not succeed (it failed, timed out, was cancelled or never
+  started): every test job starts and its first step fails it.
+- That includes a run cancelled before detection finished. GitHub normally
+  reports the test jobs of such a run as cancelled, which satisfies no
+  ruleset, but it reported them skipped once (August 2026, `detect` left
+  queued; it did not reproduce). A condition that is true leaves GitHub no
+  such choice wherever it evaluates the condition, at the cost of three short
+  jobs and three red checks on a run cancelled that early.
+- `detect` succeeded but named no language that a job here tests: the same.
+- `detect` succeeded and named this job's language: the job runs the tests,
+  and the other two are skipped, as before. That skip is wanted.
+- `detect` succeeded and the run was then cancelled: no new test job starts,
+  and GitHub can still cancel one that is running. In every such run observed
+  (December 2026) GitHub reported the chosen test job as cancelled, running or
+  not yet started, and a cancelled check does not satisfy a ruleset.
+- Nothing around the first step can switch that step off: no `shell:`
+  default, no matrix, no `continue-on-error`.
+- Every job has a time limit.
+
+The `if:` conditions are not compared as text. A small reader for the few
+operators they use evaluates each one over a table of run states, and the
+shipped first step is executed with what it would receive in each state. Every
+expected result is a literal written here, never read from the workflow. The
+negative controls feed the same checks a set of plausible wrong edits,
+starting with the conditions as they were before the fix, and each must be
+reported for its own reason.
+"""
+
+import copy
+import functools
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+from typing import NamedTuple
+
+import pytest
+import yaml
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "tests-runner.yml"
+
+# Job id -> the language it tests. A literal: a fourth job has to be added
+# here, and to the table below, on purpose.
+TEST_JOBS = {"run-python": "python", "run-go": "go", "run-js": "js"}
+# Rulesets in the calling repos require these names.
+JOB_NAMES = {
+    "detect": "Detect language and runner",
+    "run-python": "Tests (Python)",
+    "run-go": "Tests (Go)",
+    "run-js": "Tests (JS)",
+}
+GUARD_NAME = "Fail unless language detection chose this job"
+DETECT_TIMEOUT = 10
+TEST_TIMEOUT = "${{ inputs.timeout_minutes || 180 }}"
+TIMEOUT_INPUT = {"required": False, "type": "number", "default": 180}
+GATES = "tests/regression/test_example_gate.py"
+# Every string a test job's `if:` may name. Another language here would
+# excuse that language from the rule.
+IF_STRINGS = {"success", "python", "go", "js", "{0}", ""}
+
+
+def _guard_env(language):
+    return {
+        "DETECT_RESULT": "${{ needs.detect.result }}",
+        "DETECT_LANGUAGE": "${{ needs.detect.outputs.language }}",
+        "CHOSE_THIS_JOB": "${{ needs.detect.outputs.language == '%s' }}" % language,
+    }
+
+
+class Run(NamedTuple):
+    """The state a test job's `if:` is evaluated in."""
+
+    detect: str  # needs.detect.result
+    language: str  # needs.detect.outputs.language
+    cancelled: bool  # the workflow run was cancelled
+    # inputs.pinned_gate_files. None on this repo's own pull_request and push
+    # runs, where every input is null.
+    pinned: str | None = ""
+
+
+ALL_FAIL = ("fails", "fails", "fails")
+NONE_STARTS = ("off", "off", "off")
+
+# (detect result, detected language, run cancelled, pinned gates)
+#     -> what run-python, run-go and run-js must do, in that order:
+#        "tests"  starts and goes on to the checkout and the tests
+#        "fails"  starts, and its first step fails it before the checkout
+#        "off"    never starts (GitHub shows it skipped or cancelled)
+TABLE = [
+    # Detection succeeded: one job tests and the other two stay off. That skip
+    # is wanted: a JS repo has no Python or Go tests to run.
+    (Run("success", "python", False), ("tests", "off", "off")),
+    (Run("success", "go", False), ("off", "tests", "off")),
+    (Run("success", "js", False), ("off", "off", "tests")),
+    (Run("success", "python", False, GATES), ("tests", "off", "off")),
+    (Run("success", "python", False, None), ("tests", "off", "off")),
+    # GitHub ignores case when it compares strings, so `language: Python` has
+    # always started the Python job. It must keep doing so.
+    (Run("success", "Python", False), ("tests", "off", "off")),
+    (Run("success", "GO", False), ("off", "tests", "off")),
+    # Pinned gates with a language other than Python: `detect` cannot report
+    # that today, because it chooses Python or fails when gates are pinned.
+    # If it ever did, the Python job, where the gates run, must not stay off.
+    (Run("success", "go", False, GATES), ("fails", "tests", "off")),
+    (Run("success", "js", False, GATES), ("fails", "off", "tests")),
+    # Detection failed: nothing was chosen, so every job fails.
+    (Run("failure", "", False), ALL_FAIL),
+    (Run("failure", "", False, GATES), ALL_FAIL),
+    (Run("failure", "", False, None), ALL_FAIL),
+    # `detect` ended `cancelled`: it hit its own time limit, or the run was
+    # cancelled while it was queued or running. Whether or not GitHub counts
+    # the run as cancelled then, the jobs start and fail.
+    (Run("cancelled", "", False), ALL_FAIL),
+    (Run("cancelled", "", True), ALL_FAIL),
+    (Run("cancelled", "", True, GATES), ALL_FAIL),
+    # A job stopped after its step wrote the output still has the output. It
+    # must not count.
+    (Run("cancelled", "js", True), ALL_FAIL),
+    (Run("failure", "python", False, GATES), ALL_FAIL),
+    # Detection succeeded but named nothing a job tests: an explicit
+    # `language: rust`, or a `detect` that lost its output.
+    (Run("success", "rust", False), ALL_FAIL),
+    (Run("success", "", False), ALL_FAIL),
+    (Run("success", "", False, GATES), ALL_FAIL),
+    (Run("success", "", False, None), ALL_FAIL),
+    (Run("success", "", True), ALL_FAIL),
+    # The run was cancelled after detection succeeded: no new job starts.
+    (Run("success", "python", True), NONE_STARTS),
+    (Run("success", "go", True), NONE_STARTS),
+    (Run("success", "js", True), NONE_STARTS),
+    (Run("success", "python", True, GATES), NONE_STARTS),
+]
+
+# Wider than the table: whatever else is true, a `detect` result other than
+# `success` fails every job. GitHub sends the first three. The last two are
+# values it does not send today, and the first step must not pass on a result
+# it does not know.
+NOT_SUCCESS = ("failure", "cancelled", "skipped", "", "neutral")
+# The language should not matter then. These are enough to show it does not.
+A_FEW_LANGUAGES = ("python", "go", "js", "", "rust")
+# And so does a successful `detect` that named none of the three languages.
+NO_JOB_TESTS = ("", "rust", "ruby", "typescript", "pyhton", "python3", "jsx", "auto")
+ANY_LANGUAGE = ("python", "go", "js", *NO_JOB_TESTS)
+ANY_PINNED = (None, "", GATES)
+
+
+@functools.cache
+def _load():
+    """The shipped workflow, parsed once: PyYAML takes about a second on it.
+    Nothing here changes what this returns; the negative controls edit a deep
+    copy."""
+    return yaml.safe_load(WORKFLOW.read_text())
+
+
+def _workflow_call_inputs(wf):
+    # PyYAML reads the bare `on:` key as the boolean True.
+    on = wf.get("on", wf.get(True))
+    return on["workflow_call"]["inputs"]
+
+
+# --- A reader for the `if:` conditions ---------------------------------------
+# It covers what these conditions use: || && ! == != ( ), 'strings', the three
+# contexts below, format('{0}', x) and always(), cancelled(), failure().
+# Anything else raises, wherever it stands in the condition, so one this
+# cannot read turns the test red instead of passing unread. That includes an
+# explicit success(): only the implicit one is modelled.
+STATUS_FUNCTIONS = ("always", "cancelled", "success", "failure")
+FUNCTION_ARGS = {"always": 0, "cancelled": 0, "failure": 0, "format": 2}
+CONTEXT = {
+    "needs.detect.result": lambda run: run.detect,
+    "needs.detect.outputs.language": lambda run: run.language,
+    "inputs.pinned_gate_files": lambda run: run.pinned,
+}
+_TOKEN = re.compile(
+    r"\s*(?:(?P<op>\|\||&&|==|!=|!|\(|\)|,)"
+    r"|'(?P<str>(?:[^']|'')*)'"
+    r"|(?P<name>[A-Za-z_][A-Za-z0-9_.-]*))"
+)
+
+
+class Unreadable(Exception):
+    """The reader met syntax, a context or a function it does not model."""
+
+
+def _tokens(text):
+    text = text.strip()
+    out, pos = [], 0
+    while pos < len(text):
+        m = _TOKEN.match(text, pos)
+        if m is None:
+            raise Unreadable(f"cannot read {text[pos:]!r}")
+        pos = m.end()
+        if m.group("op"):
+            out.append(("op", m.group("op")))
+        elif m.group("str") is not None:
+            out.append(("str", m.group("str").replace("''", "'")))
+        else:
+            out.append(("name", m.group("name")))
+    return out
+
+
+class _Parser:
+    """GitHub's precedence: `!`, then `==` `!=`, then `&&`, then `||`."""
+
+    def __init__(self, tokens):
+        self.tokens, self.i = tokens, 0
+
+    def _peek(self):
+        return self.tokens[self.i] if self.i < len(self.tokens) else (None, None)
+
+    def _expect(self, op):
+        if self._peek() != ("op", op):
+            raise Unreadable(f"expected {op!r}, found {self._peek()[1]!r}")
+        self.i += 1
+
+    def parse(self):
+        node = self._or()
+        if self.i != len(self.tokens):
+            raise Unreadable(f"unexpected {self._peek()[1]!r}")
+        return node
+
+    def _or(self):
+        node = self._and()
+        while self._peek() == ("op", "||"):
+            self.i += 1
+            node = ("or", node, self._and())
+        return node
+
+    def _and(self):
+        node = self._equality()
+        while self._peek() == ("op", "&&"):
+            self.i += 1
+            node = ("and", node, self._equality())
+        return node
+
+    def _equality(self):
+        node = self._unary()
+        while self._peek() in (("op", "=="), ("op", "!=")):
+            kind = "eq" if self._peek()[1] == "==" else "ne"
+            self.i += 1
+            node = (kind, node, self._unary())
+        return node
+
+    def _unary(self):
+        if self._peek() == ("op", "!"):
+            self.i += 1
+            return ("not", self._unary())
+        return self._primary()
+
+    def _primary(self):
+        kind, value = self._peek()
+        self.i += 1
+        if (kind, value) == ("op", "("):
+            node = self._or()
+            self._expect(")")
+            return node
+        if kind == "str":
+            return ("str", value)
+        if kind != "name":
+            raise Unreadable(f"unexpected {value!r}")
+        if self._peek() != ("op", "("):
+            if value not in CONTEXT:
+                raise Unreadable(f"unknown context {value!r}")
+            return ("ctx", value)
+        self.i += 1
+        args = []
+        while self._peek() != ("op", ")"):
+            if args:
+                self._expect(",")
+            args.append(self._or())
+        self.i += 1
+        if FUNCTION_ARGS.get(value) != len(args):
+            raise Unreadable(f"unknown function {value}()")
+        return ("call", value, args)
+
+
+@functools.cache
+def _parse(text):
+    return _Parser(_tokens(text)).parse()
+
+
+def _truthy(value):
+    return value not in (False, None, "")
+
+
+def _value(node, run):
+    kind = node[0]
+    if kind == "str":
+        return node[1]
+    if kind == "ctx":
+        return CONTEXT[node[1]](run)
+    if kind == "not":
+        return not _truthy(_value(node[1], run))
+    if kind == "and":
+        left = _value(node[1], run)
+        return _value(node[2], run) if _truthy(left) else left
+    if kind == "or":
+        left = _value(node[1], run)
+        return left if _truthy(left) else _value(node[2], run)
+    if kind in ("eq", "ne"):
+        left, right = _value(node[1], run), _value(node[2], run)
+        if not (isinstance(left, str) and isinstance(right, str)):
+            # GitHub turns mismatched types into numbers. Nothing here may
+            # depend on that.
+            raise Unreadable(f"comparison of {left!r} with {right!r}")
+        # GitHub ignores case when it compares strings.
+        return (left.lower() == right.lower()) == (kind == "eq")
+    name, args = node[1], [_value(arg, run) for arg in node[2]]
+    if name == "always":
+        return True
+    if name == "cancelled":
+        return run.cancelled
+    if name == "failure":
+        return run.detect == "failure"
+    if args[0] != "{0}":
+        raise Unreadable(f"format({args[0]!r}, ...)")
+    return "" if args[1] is None else str(args[1])
+
+
+def _expression(text):
+    """The inside of a value that is exactly `${{ ... }}`, or None for a value
+    with no `${{` in it. Nothing is stripped first: GitHub joins any text
+    around a `${{ }}` with its result into one string. In an `if:` that string
+    is never empty, so the condition is always true, and the trailing newline
+    of an `if: >` is enough to do it. Such a value is refused, not read."""
+    text = str(text)
+    if "${{" not in text:
+        return None
+    if not (text.startswith("${{") and text.endswith("}}")):
+        raise Unreadable(f"text around `${{{{ }}}}` makes the value a string: {text!r}")
+    return text[3:-2]
+
+
+@functools.cache
+def _read_condition(condition):
+    """A job's `if:` as (its tree, whether it names a status function, the
+    strings it names). Read once per text: the checks below evaluate each
+    condition in about two thousand run states."""
+    inner = _expression(condition)
+    tokens = _tokens(condition if inner is None else inner)
+    names_a_status_function = any(
+        token[0] == "name"
+        and token[1] in STATUS_FUNCTIONS
+        and tokens[i + 1 : i + 2] == [("op", "(")]
+        for i, token in enumerate(tokens)
+    )
+    strings = frozenset(token[1] for token in tokens if token[0] == "str")
+    return _Parser(tokens).parse(), names_a_status_function, strings
+
+
+def starts(condition, run):
+    """Whether a job with this `if:` starts in `run`. With no status function
+    in the condition, GitHub evaluates `success() && (condition)`; with no
+    condition at all, `success()`. That implicit success() is false when the
+    needed job did not succeed and when the run is cancelled."""
+    implicit_success = run.detect == "success" and not run.cancelled
+    if condition is None:
+        return implicit_success
+    tree, names_a_status_function, _ = _read_condition(str(condition))
+    result = _truthy(_value(tree, run))
+    if not names_a_status_function:
+        result = result and implicit_success
+    return result
+
+
+def _rendered(value, run):
+    """An `env:` value as the step receives it."""
+    inner = _expression(value)
+    if inner is None:
+        return str(value)
+    result = _value(_parse(inner), run)
+    if result is None:
+        return ""
+    if isinstance(result, bool):
+        return "true" if result else "false"
+    return str(result)
+
+
+def _run_script(script, env):
+    """Run a `run:` step's script as GitHub runs a step that sets no `shell:`
+    on a Linux runner, `bash -e {0}`. (returncode, output)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "step.sh"
+        path.write_text(script)
+        proc = subprocess.run(
+            ["bash", "-e", str(path)],
+            cwd=tmp,
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+_SCRIPT_RUNS = {}
+
+
+def _first_step_run(step, run):
+    env = {key: _rendered(value, run) for key, value in step.get("env", {}).items()}
+    key = (step["run"], tuple(sorted(env.items())))
+    if key not in _SCRIPT_RUNS:
+        _SCRIPT_RUNS[key] = _run_script(step["run"], env)
+    return _SCRIPT_RUNS[key]
+
+
+def _is_the_guard(step):
+    # Any key beyond these three could switch the step off or let the job
+    # carry on past it: `if`, `continue-on-error`, `shell`, `working-directory`.
+    return step.get("name") == GUARD_NAME and set(step) == {"name", "env", "run"}
+
+
+def outcome(wf, job, run):
+    """What `job` does in `run`: "off", "fails" or "tests" (see TABLE)."""
+    spec = wf["jobs"][job]
+    if not starts(spec.get("if"), run):
+        return "off"
+    first = spec["steps"][0]
+    if _is_the_guard(first) and _first_step_run(first, run)[0] != 0:
+        return "fails"
+    return "tests"
+
+
+def _describe(run):
+    pinned = "set" if run.pinned else "unset"
+    return (
+        f"detect={run.detect!r} language={run.language!r} "
+        f"run cancelled={run.cancelled} pinned gates {pinned}"
+    )
+
+
+def _shape_problems(wf):
+    """What surrounds the conditions and the first step."""
+    out = []
+    # A `shell:` default such as `true {0}` would run no script at all.
+    if "defaults" in wf:
+        out.append("the workflow must not set defaults")
+    jobs = wf["jobs"]
+    for job, name in JOB_NAMES.items():
+        spec = jobs[job]
+        if spec.get("name") != name:
+            out.append(f"{job} is named {spec.get('name')!r}, not {name!r}")
+        for key in ("defaults", "strategy", "continue-on-error"):
+            if key in spec:
+                out.append(f"{job} must not set {key}")
+
+    if jobs["detect"].get("timeout-minutes") != DETECT_TIMEOUT:
+        out.append(
+            f"detect: timeout-minutes is {jobs['detect'].get('timeout-minutes')!r}, "
+            f"not {DETECT_TIMEOUT!r}"
+        )
+    spec = _workflow_call_inputs(wf).get("timeout_minutes") or {}
+    if {key: spec.get(key) for key in TIMEOUT_INPUT} != TIMEOUT_INPUT:
+        out.append(f"input timeout_minutes must be {TIMEOUT_INPUT}, not {spec!r}")
+
+    for job, language in TEST_JOBS.items():
+        spec = jobs[job]
+        if spec.get("timeout-minutes") != TEST_TIMEOUT:
+            out.append(
+                f"{job}: timeout-minutes is {spec.get('timeout-minutes')!r}, "
+                f"not {TEST_TIMEOUT!r}"
+            )
+        # The reader models one needed job. A second one would change what
+        # the implicit success() means.
+        if spec.get("needs") not in ("detect", ["detect"]):
+            out.append(f"{job} must need `detect` and nothing else")
+        first = spec["steps"][0]
+        if first.get("name") != GUARD_NAME:
+            out.append(f"{job}: the first step must be {GUARD_NAME!r}")
+        elif not _is_the_guard(first):
+            out.append(
+                f"{job}: the first step may only have name, env and run, "
+                f"not {sorted(first)}"
+            )
+        elif first["env"] != _guard_env(language):
+            out.append(f"{job}: the first step's env is {first['env']!r}")
+    return out
+
+
+def _behaviour_problems(wf):
+    """The conditions and the first step, state by state."""
+    out = []
+
+    def check(run, wanted):
+        for job, want in zip(TEST_JOBS, wanted, strict=True):
+            got = outcome(wf, job, run)
+            if got != want:
+                out.append(f"{job} is {got!r}, wanted {want!r}, with {_describe(run)}")
+
+    for job in TEST_JOBS:
+        condition = wf["jobs"][job].get("if")
+        if condition is not None:
+            strings = _read_condition(str(condition))[2]
+            for extra in sorted(strings - IF_STRINGS):
+                out.append(f"{job}: `if:` names {extra!r}")
+    for run, wanted in TABLE:
+        check(run, wanted)
+    for cancelled in (False, True):
+        for pinned in ANY_PINNED:
+            for detect in NOT_SUCCESS:
+                for language in A_FEW_LANGUAGES:
+                    check(Run(detect, language, cancelled, pinned), ALL_FAIL)
+            for language in NO_JOB_TESTS:
+                check(Run("success", language, cancelled, pinned), ALL_FAIL)
+    # The point of it all: in a run that was not cancelled, the three jobs are
+    # never all off.
+    conditions = [wf["jobs"][job].get("if") for job in TEST_JOBS]
+    for detect in ("success", *NOT_SUCCESS):
+        for language in ANY_LANGUAGE:
+            for pinned in ANY_PINNED:
+                run = Run(detect, language, False, pinned)
+                if not any(starts(condition, run) for condition in conditions):
+                    out.append(f"no job starts with {_describe(run)}")
+    return out
+
+
+def problems(wf) -> list:
+    if set(wf["jobs"]) != set(JOB_NAMES):
+        return [f"jobs are {sorted(wf['jobs'])}: a new job needs its own rows here"]
+    out = _shape_problems(wf)
+    try:
+        out += _behaviour_problems(wf)
+    except Unreadable as exc:
+        out.append(
+            f"cannot read a condition ({exc}): change it, or teach this reader the syntax"
+        )
+    return out
+
+
+def test_shipped_workflow_fails_every_test_job_unless_a_language_was_detected():
+    assert problems(_load()) == []
+
+
+@pytest.mark.parametrize("result", NOT_SUCCESS)
+def test_the_first_step_says_that_detection_did_not_succeed(result):
+    for job, language in TEST_JOBS.items():
+        step = _load()["jobs"][job]["steps"][0]
+        # With this job's language already written, so only the result can
+        # be what fails the step.
+        rc, out = _first_step_run(step, Run(result, language, False))
+        errors = [line for line in out.splitlines() if line.startswith("::error::")]
+        assert rc != 0 and len(errors) == 1, f"{job}: rc={rc}\n{out}"
+        assert f"'{result or 'unknown'}'" in errors[0], errors[0]
+        assert "Detect language and runner" in errors[0], errors[0]
+
+
+@pytest.mark.parametrize("language", NO_JOB_TESTS)
+def test_the_first_step_says_that_no_job_tests_the_language(language):
+    for job in TEST_JOBS:
+        step = _load()["jobs"][job]["steps"][0]
+        rc, out = _first_step_run(step, Run("success", language, False))
+        errors = [line for line in out.splitlines() if line.startswith("::error::")]
+        assert rc != 0 and len(errors) == 1, f"{job}: rc={rc}\n{out}"
+        assert f"'{language}'" in errors[0], errors[0]
+        assert "language: auto, python, go or js" in errors[0], errors[0]
+
+
+def test_the_first_step_passes_for_its_own_language():
+    """The positive control for the step itself: it does not fail every run."""
+    for job, language in TEST_JOBS.items():
+        step = _load()["jobs"][job]["steps"][0]
+        for spelling in (language, language.upper()):
+            rc, out = _first_step_run(step, Run("success", spelling, False))
+            assert (rc, out) == (0, ""), f"{job} {spelling}: rc={rc}\n{out}"
+
+
+# --- Negative controls --------------------------------------------------------
+# The conditions as they shipped before the fix, with no first step to fail
+# the job.
+BEFORE_THE_FIX = {
+    "run-python": (
+        "${{ !cancelled() && (needs.detect.outputs.language == 'python' "
+        "|| format('{0}', inputs.pinned_gate_files) != '') }}"
+    ),
+    "run-go": "needs.detect.outputs.language == 'go'",
+    "run-js": "needs.detect.outputs.language == 'js'",
+}
+
+
+def _as_before_the_fix(job):
+    def mutate(wf):
+        wf["jobs"][job]["if"] = BEFORE_THE_FIX[job]
+        wf["jobs"][job]["steps"].pop(0)
+
+    return mutate
+
+
+def _set_if(job, condition):
+    def mutate(wf):
+        wf["jobs"][job]["if"] = condition
+
+    return mutate
+
+
+def _text_around_if(job, before="", after=""):
+    def mutate(wf):
+        wf["jobs"][job]["if"] = before + wf["jobs"][job]["if"] + after
+
+    return mutate
+
+
+def _first_step(job, **changes):
+    def mutate(wf):
+        wf["jobs"][job]["steps"][0].update(changes)
+
+    return mutate
+
+
+def _first_step_env(job, **changes):
+    def mutate(wf):
+        wf["jobs"][job]["steps"][0]["env"].update(changes)
+
+    return mutate
+
+
+def _first_step_script(job, old, new):
+    def mutate(wf):
+        step = wf["jobs"][job]["steps"][0]
+        assert old in step["run"], f"the step no longer contains {old!r}"
+        step["run"] = step["run"].replace(old, new)
+
+    return mutate
+
+
+def _moved_after_checkout(wf):
+    steps = wf["jobs"]["run-js"]["steps"]
+    steps.insert(1, steps.pop(0))
+
+
+def _job_key(job, key, value):
+    def mutate(wf):
+        wf["jobs"][job][key] = value
+
+    return mutate
+
+
+NO_SCRIPT_SHELL = {"run": {"shell": "true {0}"}}
+
+# name -> (the edit, a piece of the problem it must be reported as)
+MUTANTS = {
+    "run-python as it was before the fix": (
+        _as_before_the_fix("run-python"),
+        "run-python is 'off', wanted 'fails', with detect='failure'",
+    ),
+    "run-go as it was before the fix": (
+        _as_before_the_fix("run-go"),
+        "run-go is 'off', wanted 'fails', with detect='failure'",
+    ),
+    "run-js as it was before the fix": (
+        _as_before_the_fix("run-js"),
+        "run-js is 'off', wanted 'fails', with detect='failure'",
+    ),
+    "the new condition, but no first step": (
+        lambda wf: wf["jobs"]["run-go"]["steps"].pop(0),
+        "run-go is 'tests', wanted 'fails', with detect='failure'",
+    ),
+    "first step moved after the checkout": (
+        _moved_after_checkout,
+        "run-js: the first step must be",
+    ),
+    "first step given an `if:`": (
+        _first_step("run-python", **{"if": "${{ needs.detect.result == 'failure' }}"}),
+        "run-python: the first step may only have name, env and run",
+    ),
+    "first step given a shell that runs no script": (
+        _first_step("run-js", shell="true {0}"),
+        "run-js: the first step may only have name, env and run",
+    ),
+    "first step allowed to fail": (
+        _first_step("run-go", **{"continue-on-error": True}),
+        "run-go is 'tests', wanted 'fails', with detect='failure'",
+    ),
+    "first step fails only on a `failure` result": (
+        _first_step_script("run-js", '!= "success"', '== "failure"'),
+        "run-js is 'tests', wanted 'fails', with detect='cancelled' language='js'",
+    ),
+    "first step accepts any language": (
+        _first_step_script("run-go", '!= "true"', '== "no"'),
+        "run-go is 'tests', wanted 'fails', with detect='success' language=''",
+    ),
+    "first step compares the language with another job's": (
+        _first_step_env(
+            "run-go", CHOSE_THIS_JOB="${{ needs.detect.outputs.language == 'js' }}"
+        ),
+        "run-go: the first step's env is",
+    ),
+    "first step handed a fixed `success`": (
+        _first_step_env("run-js", DETECT_RESULT="success"),
+        "run-js is 'tests', wanted 'fails', with detect='failure' language='js'",
+    ),
+    "job allowed to fail": (
+        _job_key("run-python", "continue-on-error", True),
+        "run-python must not set continue-on-error",
+    ),
+    "job given a matrix": (
+        _job_key("run-go", "strategy", {"matrix": {"n": [1]}}),
+        "run-go must not set strategy",
+    ),
+    "job given a shell that runs no script": (
+        _job_key("run-go", "defaults", NO_SCRIPT_SHELL),
+        "run-go must not set defaults",
+    ),
+    "workflow given a shell that runs no script": (
+        lambda wf: wf.__setitem__("defaults", NO_SCRIPT_SHELL),
+        "the workflow must not set defaults",
+    ),
+    "job renamed: the required check would never report": (
+        _job_key("run-go", "name", "Tests (Golang)"),
+        "run-go is named 'Tests (Golang)'",
+    ),
+    "`!cancelled()` in front: a cancelled run skips again": (
+        _set_if(
+            "run-go",
+            "${{ !cancelled() && (needs.detect.result != 'success' "
+            "|| needs.detect.outputs.language == 'go') }}",
+        ),
+        "run-go is 'off', wanted 'fails', with detect='cancelled' language='' "
+        "run cancelled=True",
+    ),
+    "only a `failure` result counted": (
+        _set_if(
+            "run-js",
+            "${{ always() && (needs.detect.result == 'failure' "
+            "|| (!cancelled() && needs.detect.outputs.language == 'js')) }}",
+        ),
+        "run-js is 'off', wanted 'fails', with detect='cancelled'",
+    ),
+    "`failure()` in place of the result": (
+        _set_if("run-go", "${{ failure() || needs.detect.outputs.language == 'go' }}"),
+        "run-go is 'off', wanted 'fails', with detect='cancelled'",
+    ),
+    "a language no job tests starts no job": (
+        _set_if(
+            "run-go",
+            "${{ always() && (needs.detect.result != 'success' "
+            "|| (!cancelled() && needs.detect.outputs.language == 'go')) }}",
+        ),
+        "run-go is 'off', wanted 'fails', with detect='success' language=''",
+    ),
+    "one more language excused from the rule": (
+        _set_if(
+            "run-go",
+            "${{ always() && (needs.detect.result != 'success' "
+            "|| (needs.detect.outputs.language != 'python' "
+            "&& needs.detect.outputs.language != 'go' "
+            "&& needs.detect.outputs.language != 'js' "
+            "&& needs.detect.outputs.language != 'kotlin') "
+            "|| (!cancelled() && needs.detect.outputs.language == 'go')) }}",
+        ),
+        "run-go: `if:` names 'kotlin'",
+    ),
+    "every job always starts: the wanted skip is lost": (
+        _set_if("run-go", "${{ always() }}"),
+        "run-go is 'fails', wanted 'off', with detect='success' language='python'",
+    ),
+    "a cancelled run still starts the tests": (
+        _set_if(
+            "run-go",
+            "${{ always() && (needs.detect.result != 'success' "
+            "|| needs.detect.outputs.language == 'go') }}",
+        ),
+        "run-go is 'tests', wanted 'off', with detect='success' language='go' "
+        "run cancelled=True",
+    ),
+    "pinned gates clause dropped from run-python": (
+        _set_if(
+            "run-python",
+            "${{ always() && (needs.detect.result != 'success' "
+            "|| (needs.detect.outputs.language != 'python' "
+            "&& needs.detect.outputs.language != 'go' "
+            "&& needs.detect.outputs.language != 'js') "
+            "|| (!cancelled() && needs.detect.outputs.language == 'python')) }}",
+        ),
+        "run-python is 'off', wanted 'fails', with detect='success' language='go' "
+        "run cancelled=False pinned gates set",
+    ),
+    "`if:` reflowed with `>`: its trailing newline makes it always true": (
+        _text_around_if("run-go", after="\n"),
+        "cannot read a condition (text around `${{ }}` makes the value a string",
+    ),
+    "`if:` quoted with a space in front: always true as well": (
+        _text_around_if("run-js", before=" "),
+        "cannot read a condition (text around `${{ }}` makes the value a string",
+    ),
+    "a function the reader does not model": (
+        _set_if("run-js", "${{ always() && contains(needs.detect.result, 'fail') }}"),
+        "cannot read a condition (unknown function contains())",
+    ),
+    "an explicit success(), which may ignore a cancelled run": (
+        _set_if(
+            "run-js",
+            "${{ always() && (needs.detect.result != 'success' "
+            "|| (success() && needs.detect.outputs.language == 'js')) }}",
+        ),
+        "cannot read a condition (unknown function success())",
+    ),
+    "an unread function in a branch no state reaches": (
+        _set_if("run-js", "${{ always() || contains('a', 'b') }}"),
+        "cannot read a condition (unknown function contains())",
+    ),
+    "a second needed job": (
+        _job_key("run-go", "needs", ["detect", "run-js"]),
+        "run-go must need `detect` and nothing else",
+    ),
+    "a fourth job": (
+        lambda wf: wf["jobs"].__setitem__("run-rust", {"runs-on": "ubuntu-latest"}),
+        "a new job needs its own rows here",
+    ),
+    "time limit dropped from detect": (
+        lambda wf: wf["jobs"]["detect"].pop("timeout-minutes"),
+        "detect: timeout-minutes is None",
+    ),
+    "time limit dropped from a test job": (
+        lambda wf: wf["jobs"]["run-js"].pop("timeout-minutes"),
+        "run-js: timeout-minutes is None",
+    ),
+    "time limit input dropped": (
+        lambda wf: _workflow_call_inputs(wf).pop("timeout_minutes"),
+        "input timeout_minutes must be",
+    ),
+}
+
+
+@pytest.mark.parametrize("mutate,reported_as", MUTANTS.values(), ids=MUTANTS.keys())
+def test_checker_rejects_every_known_bad_shape(mutate, reported_as):
+    """The checker must not go vacuous: each wrong edit is caught, and for the
+    reason given, not for some other one."""
+    wf = copy.deepcopy(_load())
+    mutate(wf)
+    found = problems(wf)
+    assert any(reported_as in problem for problem in found), found
