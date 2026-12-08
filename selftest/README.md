@@ -883,6 +883,30 @@ arbitrary helper scripts; that's a different kind of repo.
     prefix title match, pull requests counted, closed issues listed, one
     page only, a parser that reads only the first page's array, the label
     created without `--force`, and `create || create`.
+- `test_coverage_floor_script_inputs.py` — `coverage-floor.yml` pastes no
+  input or job output into a script. Background: the 2026-12-08 review
+  found `${{ inputs.pre_measured_coverage_artifact }}` inside the bash of
+  "Read coverage from pre-measured artifact", in the job holding
+  `contents: write` and `pull-requests: write`. GitHub writes a `${{ }}`
+  value into the script's text before bash reads it, and
+  whois-api-llc/wxa_vpn passes a name its pull-request job sets after
+  running the pull request's code, so an artifact named `x$(cmd)` ran cmd.
+  The artifact was also unpacked into the checkout, where a `.git/config`
+  it carried would run on the next git command. Pins:
+  - no `run:` script in a job with a write scope (a `write` grant,
+    `write-all`, or no block, which holds the caller's grant) holds
+    `${{ inputs.` or `${{ needs.`; and, over every job in the file, a script
+    holds no expression but `${{ github.token }}`: values arrive through
+    `env:`;
+  - the artifact is unpacked under `RUNNER_TEMP`, and the step reads
+    `coverage-percent.txt` from there, not from the checkout;
+  - hardcoded expectations: the jobs holding a write scope and the scripts
+    the scan must see, so a scan that finds nothing fails;
+  - negative controls: the old step as a fixture fails both rules; every
+    kind of write scope counts; a read-only job answers to the stricter
+    rule only; the old step, rendered as GitHub rendered it, runs a hostile
+    artifact name and reads the checkout's `coverage-percent.txt`, where the
+    shipped step prints the name as text and reads the artifact's file.
 - `test_claude_review_live_draft_gate.py` — `claude-review.yml` skips the
   review only while the PR is still a draft. GitHub judges a required check
   by the newest-created run of the caller on the head commit, and a

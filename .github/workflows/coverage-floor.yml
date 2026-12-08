@@ -165,8 +165,10 @@ on:
         description: |
           Opt-in. When non-empty, skip the install + test step and download an
           artifact of this name from the same workflow_run. The artifact must
-          contain `coverage-percent.txt` — a single-line file with the coverage
-          percentage as a number (e.g. "87.4"). Coverage Floor reads the number,
+          contain `coverage-percent.txt` at its top level — a single-line file
+          with the coverage percentage as a number (e.g. "87.4"). It is
+          unpacked outside the checkout and nothing else in it is read or run.
+          Coverage Floor reads the number,
           skips the language-specific install + test invocation, and runs only
           the floor comparison + seed + sticky-comment logic.
 
@@ -406,12 +408,20 @@ jobs:
       # Download pre-measured coverage when the caller's CI already ran tests
       # with --cov and uploaded a coverage-percent.txt artifact. Skips all the
       # install + test steps below.
+      #
+      # Into RUNNER_TEMP, never the checkout (2026-12-08). The caller's own job
+      # uploads the artifact, and on a pull_request run that job may have run
+      # the pull request's code, so the artifact can hold any file: a
+      # .git/config with core.fsmonitor set, say. Unpacked into the checkout,
+      # the next git command, the checkout's post step at the latest, would
+      # run it. Only coverage-percent.txt is read from it, as data. Pinned by
+      # selftest/test_coverage_floor_script_inputs.py.
       - name: Download pre-measured coverage artifact
         if: inputs.pre_measured_coverage_artifact != ''
         uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.pre_measured_coverage_artifact }}
-          path: ${{ inputs.working_directory || '.' }}
+          path: ${{ runner.temp }}/coverage-floor-pre-measured
 
       # Language + tooling setup. Skipped when consuming a pre-measured artifact
       # (no tests to run → no toolchain needed).
@@ -545,14 +555,22 @@ jobs:
       - name: Read coverage from pre-measured artifact
         id: measure_cached
         if: inputs.pre_measured_coverage_artifact != ''
-        working-directory: ${{ inputs.working_directory || '.' }}
+        env:
+          # Through env, never pasted into the script (2026-12-08): GitHub
+          # writes a `${{ }}` value into the script's text before bash reads
+          # it, so the value runs as shell code. wxa_vpn passes a name its
+          # pull-request job sets after running the pull request's code, and
+          # an artifact may be named `x$(cmd)`. Pinned by
+          # selftest/test_coverage_floor_script_inputs.py.
+          PRE_MEASURED: ${{ inputs.pre_measured_coverage_artifact }}
         run: |
           set -euo pipefail
-          if [[ ! -f coverage-percent.txt ]]; then
-            echo "::error::pre_measured_coverage_artifact '${{ inputs.pre_measured_coverage_artifact }}' is missing coverage-percent.txt at working_directory. Caller's test job must emit this file and include it in the uploaded artifact."
+          COVERAGE_FILE="$RUNNER_TEMP/coverage-floor-pre-measured/coverage-percent.txt"
+          if [[ ! -f "$COVERAGE_FILE" ]]; then
+            echo "::error::pre_measured_coverage_artifact '$PRE_MEASURED' holds no coverage-percent.txt at its top level. Caller's test job must emit this file and include it in the uploaded artifact."
             exit 1
           fi
-          RAW=$(tr -d '[:space:]' < coverage-percent.txt)
+          RAW=$(tr -d '[:space:]' < "$COVERAGE_FILE")
           if ! [[ "$RAW" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
             echo "::error::coverage-percent.txt contains non-numeric content: '$RAW'. Expected a single number like '87.4'."
             exit 1
