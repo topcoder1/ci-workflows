@@ -26,6 +26,10 @@ Rules:
 2. The artifact is unpacked under RUNNER_TEMP, and only coverage-percent.txt
    is read from it.
 
+Since the split (test_coverage_floor_split.py) the jobs that write are
+enforce, seed and alert, and the measuring jobs, which run the pull request's
+code, can only read; the stricter rule covers those too.
+
 Expectations are hardcoded, never read from the workflow under test: which
 jobs hold a write scope, and which scripts the scan must see, so a scan that
 finds nothing cannot pass. Negative controls: the old step, as a fixture and
@@ -51,13 +55,22 @@ PASTED = re.compile(r"\$\{\{\s*(inputs|needs)\.")
 
 # Hardcoded: the jobs that hold a write scope. `alert` has no block, so it
 # holds the caller's grant (issues: write once a caller opts in).
-WRITE_SCOPED = {"measure", "alert"}
-# Hardcoded: (job, step) pairs whose scripts the scan must see.
+WRITE_SCOPED = {"enforce", "seed", "alert"}
+# Hardcoded: (job, step) pairs whose scripts the scan must see: in the jobs
+# that write, every script that reads an input or another job's output, and
+# the measuring jobs' scripts, for the stricter rule.
 MUST_SCAN = {
     ("measure", "Read .coverage-floor"),
     ("measure", "Read coverage from pre-measured artifact"),
     ("measure", "Measure coverage"),
-    ("measure", "Seed-not-yet on main — open follow-up seed PR"),
+    (
+        "measure-git-deps",
+        "Configure scoped git credential for cross-org clones (Python only)",
+    ),
+    ("enforce", "Take the measurement from the job that ran the tests"),
+    ("enforce", "Enforce mode — compare measured vs floor"),
+    ("enforce", "Fail when the tests failed"),
+    ("seed", "Seed-not-yet on main — open follow-up seed PR"),
     ("alert", "Open, refresh or close the below-floor issue"),
 }
 
@@ -197,7 +210,9 @@ def test_every_kind_of_write_scope_counts(permissions):
 def test_a_read_only_job_answers_to_the_stricter_rule_only():
     workflow = _fixture({"contents": "read"}, 'echo "${{ inputs.x }}"')
     assert pasted_into_writing_jobs(workflow) == []
-    assert expressions_in_scripts(workflow) == [f"measure / {READ_STEP}: ${{{{ inputs.x }}}}"]
+    assert expressions_in_scripts(workflow) == [
+        f"measure / {READ_STEP}: ${{{{ inputs.x }}}}"
+    ]
     assert expressions_in_scripts(
         _fixture({"contents": "read"}, 'echo "${{ steps.a.outputs.b }}"')
     ) == [f"measure / {READ_STEP}: ${{{{ steps.a.outputs.b }}}}"]
@@ -225,7 +240,9 @@ def _step(name):
 def _render(script, value):
     """The script as GitHub hands it to bash: each `${{ inputs.<name> }}`
     replaced by the value's text."""
-    return re.sub(r"\$\{\{\s*inputs\.pre_measured_coverage_artifact\s*\}\}", value, script)
+    return re.sub(
+        r"\$\{\{\s*inputs\.pre_measured_coverage_artifact\s*\}\}", value, script
+    )
 
 
 def _run(tmp_path, script, env):
@@ -266,7 +283,9 @@ def test_the_artifact_is_unpacked_outside_the_checkout():
     }, download["with"]
     read = _step(READ_STEP)
     assert "working-directory" not in read, read
-    assert read["env"] == {"PRE_MEASURED": "${{ inputs.pre_measured_coverage_artifact }}"}
+    assert read["env"] == {
+        "PRE_MEASURED": "${{ inputs.pre_measured_coverage_artifact }}"
+    }
 
 
 def test_the_step_reads_the_number_from_the_artifact_not_the_checkout(tmp_path):
@@ -285,7 +304,9 @@ def test_the_old_step_read_whatever_the_checkout_held(tmp_path):
     as its working-directory made it, takes the checkout's file."""
     temp = _layout(tmp_path, in_checkout="99.9\n", in_artifact="87.4\n")
     rc, log, output = _run(
-        tmp_path, _render(OLD_READ_SCRIPT, "coverage-percent"), {"RUNNER_TEMP": str(temp)}
+        tmp_path,
+        _render(OLD_READ_SCRIPT, "coverage-percent"),
+        {"RUNNER_TEMP": str(temp)},
     )
     assert rc == 0, log
     assert output.splitlines() == ["measured=99.9"], output
@@ -302,9 +323,14 @@ def test_a_hostile_artifact_name_stays_data(tmp_path):
     name = _hostile_name(tmp_path)
     script = _step(READ_STEP)["run"]
     assert "${{" not in script
-    rc, log, output = _run(tmp_path, script, {"RUNNER_TEMP": str(temp), "PRE_MEASURED": name})
+    rc, log, output = _run(
+        tmp_path, script, {"RUNNER_TEMP": str(temp), "PRE_MEASURED": name}
+    )
     assert rc == 1, log
-    assert f"::error::pre_measured_coverage_artifact '{name}' holds no coverage-percent.txt" in log
+    assert (
+        f"::error::pre_measured_coverage_artifact '{name}' holds no coverage-percent.txt"
+        in log
+    )
     assert not (tmp_path / "pwned").exists(), "the artifact name ran as a command"
     assert output == ""
 
@@ -314,7 +340,9 @@ def test_the_old_step_ran_a_hostile_artifact_name(tmp_path):
     command inside the name."""
     temp = _layout(tmp_path)
     rc, log, _ = _run(
-        tmp_path, _render(OLD_READ_SCRIPT, _hostile_name(tmp_path)), {"RUNNER_TEMP": str(temp)}
+        tmp_path,
+        _render(OLD_READ_SCRIPT, _hostile_name(tmp_path)),
+        {"RUNNER_TEMP": str(temp)},
     )
     assert rc == 1, log
     assert (tmp_path / "pwned").exists(), "the harness no longer shows the injection"

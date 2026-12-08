@@ -96,6 +96,28 @@ Auto-merges Dependabot PRs for patch (and optionally minor) version bumps once r
 
 **Secret:** `automerge_pat` — optional, but without it the arm runs on `GITHUB_TOKEN`, GitHub attributes the merge to github-actions[bot], and no push workflow (CI, deploys) runs for it; the arm step then emits a `::warning::`. Map it explicitly in the caller (`secrets: inherit` passes nothing across accounts), and trigger the caller on `pull_request_target`, so a Dependabot run reads the Actions secrets (this reusable never checks out or runs PR code). Never copy the PAT into the **Dependabot** secret store: every Dependabot-triggered job that references it would hold it while running the bumped code.
 
+### `coverage-floor.yml`
+
+Measures test coverage on pull requests and pushes, and fails a pull request whose coverage falls below the floor recorded in the caller's `.coverage-floor` file. On a push to `main` while no floor exists, it opens a PR that seeds one. The required check is `<caller job> / Measure coverage and enforce floor`.
+
+**Jobs.** A pull request's code runs only in a job whose token can only read and that names no secret. The jobs that write check out and run none of it. Every step can read the runner's memory, which holds each secret its job names plus the job's token, so this split is what keeps a pull request away from the write token and the PATs.
+
+- `measure` (**Run tests and measure coverage**) checks out the pull request, installs its dependencies and runs its tests, with `contents: read` and no secrets. It hands its numbers to `enforce` as job outputs.
+- `measure-git-deps` (**Run tests and measure coverage with the git-deps credential**) runs the same steps, plus one that writes a scoped git credential for cross-org clones. It takes `measure`'s place on a push to the default branch and on every run with `use_pat_for_git_deps: true`, for Python (and `auto`) repos that do not pass `pre_measured_coverage_artifact`. Exactly one of the two runs; the other shows as skipped.
+- `enforce` (**Measure coverage and enforce floor**, the required check) checks out nothing. It admits each handed-over value only when it has the shape it should (a number, a commit SHA, `seed` or `enforce`), compares the measurement with the floor, fails when the tests failed, and posts the sticky PR comment, with `contents: read` and `pull-requests: write`. It runs on every run (`if: always()`) and fails unless exactly one measuring job succeeded, so a failed, cancelled or skipped measurement can never pass as a skipped required check.
+- `seed` (**Open the seed PR**) runs on a push to `main` while no floor exists. It checks out the commit of `main` that was measured, writes the floor file and opens the seed PR with `AUTOMERGE_PAT`, running only git, jq and gh.
+- `alert` (**Alert when main is below the floor**) opens an issue when `main` measures below its floor, only with `alert_on_main_below_floor: true`.
+
+**Caller (unchanged by the split):** grant `contents: write` and `pull-requests: write` on the calling job, plus `issues: write` with `alert_on_main_below_floor`. The caller's grant is only the ceiling; each job above asks for less. Map secrets explicitly, because `secrets: inherit` passes nothing to a reusable owned by another account: `AUTOMERGE_PAT`, so the seed PR's own checks start (a PR opened with `GITHUB_TOKEN` triggers no workflows), and `GIT_DEPS_PAT` only with the opt-in below. Each pull request shows both measuring checks, one of them skipped.
+
+**`use_pat_for_git_deps` is a narrow opt-in.** Set it only when `uv sync` must clone a private or cross-org git dependency that the `extras` input cannot leave out. It moves every run, pull requests included, into `measure-git-deps`, whose runner holds the forwarded `GIT_DEPS_PAT` and `AUTOMERGE_PAT` while the pull request's build hooks, lockfile and tests run, so that code can read both. If you opt in, forward a read-only `GIT_DEPS_PAT` scoped to the dependency; the credential step uses `AUTOMERGE_PAT` only when `GIT_DEPS_PAT` is missing. Once the floor is seeded, nothing else uses `AUTOMERGE_PAT`, so an opted-in caller that forwards `GIT_DEPS_PAT` can stop forwarding it.
+
+**`pre_measured_coverage_artifact`** names an artifact that an earlier job of the caller uploaded. `measure` downloads it into `$RUNNER_TEMP`, outside the checkout, and reads only `coverage-percent.txt` from it, as data.
+
+Pinned by `selftest/test_coverage_floor_split.py` (the split, the routing between the two measuring jobs, the checks on handed-over values, and a verdict that cannot skip), `selftest/test_coverage_floor_script_inputs.py` (no `${{ inputs.* }}` or `${{ needs.* }}` pasted into a writing job's script, and the artifact unpacked outside the checkout), `selftest/test_coverage_floor_main_alert.py`, and the coverage-floor tests in `selftest/test_workflow_guards.py`.
+
+**Caller template:** `~/.claude/templates/ci-workflows/callers/coverage-floor.yml`
+
 ## Per-project caller stubs
 
 See [`callers/pr-review.yml`](https://github.com/topcoder1/ci-workflows/blob/main/callers/pr-review.yml) and [`callers/dependabot-auto-merge.yml`](https://github.com/topcoder1/ci-workflows/blob/main/callers/dependabot-auto-merge.yml) in the templates dir at `~/.claude/templates/ci-workflows/`.
