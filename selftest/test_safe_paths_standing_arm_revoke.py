@@ -422,6 +422,19 @@ class Stub:
                 rows.append({"filename": entry, "status": "modified"})
         (d / "files.json").write_text(json.dumps(rows))
         (d / "labels.json").write_text(json.dumps([{"name": n} for n in pr.labels]))
+        # A person applied each label: the bypass label releases tier 2 only
+        # then (the bot cases: selftest/test_safe_paths_risk_tier_hold.sh).
+        timeline = json.loads((d / "timeline.json").read_text())
+        timeline += [
+            {
+                "event": "labeled",
+                "label": {"name": n},
+                "created_at": "2026-09-30T09:00:00Z",
+                "actor": {"login": "octo-human", "type": "User"},
+            }
+            for n in pr.labels
+        ]
+        (d / "timeline.json").write_text(json.dumps(timeline))
         (d / "head_sha").write_text(pr.head_sha + "\n")
         if pr.armed is not None:
             was_armed = self.arm() == "ON"

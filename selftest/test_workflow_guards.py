@@ -33,6 +33,7 @@ _SHELL_SELFTESTS = [
     "selftest/test_automerge_blocked_notice.sh",
     "selftest/test_automerge_body_gate.sh",
     "selftest/test_automerge_body_rebind.sh",
+    "selftest/test_automerge_bypass_label_actor.sh",
     "selftest/test_automerge_decision_label.sh",
     "selftest/test_automerge_detect_authorship.sh",
     "selftest/test_automerge_error_revoke_retry.sh",

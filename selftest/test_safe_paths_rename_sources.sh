@@ -151,13 +151,22 @@ mutant_ok() {
 # Stub `gh`. Serves the files API from $STUB_FILES_JSON: one page (per_page,
 # default 30) without --paginate, every entry up to the API's 3000-file cap
 # with it, filtered by the caller's own --jq. The PR read (the bypass-label
-# check) is answered from $STUB_PR_JSON the same way. The first
-# $STUB_RENAME_FAILS rename-source calls (told apart by their --jq text) fail
-# like an API outage.
+# check) is answered from $STUB_PR_JSON the same way, and the timeline read
+# that follows it (who applied the label; no --jq) answers that a person
+# applied every label in $STUB_PR_JSON. The first $STUB_RENAME_FAILS
+# rename-source calls (told apart by their --jq text) fail like an API
+# outage.
 mkdir -p "$T/state" "$T/bin"
 cat > "$T/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+case "${1:-}:${2:-}" in
+  "api:repos/${REPO}/issues/${PR}/timeline"*)
+    jq '[.labels[] | {event: "labeled", label: {name: .name}, created_at: "2026-12-01T09:00:00Z",
+         actor: {login: "octo-human", type: "User"}}]' "$STUB_PR_JSON"
+    exit 0
+    ;;
+esac
 jq_filter() { while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && { printf '%s' "$2"; return 0; }; shift; done; return 1; }
 filter=$(jq_filter "$@") || { echo "gh-stub: call without --jq: $*" >&2; exit 64; }
 url="${2:-}"

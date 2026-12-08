@@ -31,12 +31,16 @@ and on the bypass paths it only delays the arm.
 2. Only this workflow's own bypasses keep the arm, with no disarm attempted:
    the bypass label (Option A), a SUCCESS from the configured Codex check
    (Option B), and `risk_main_go: false` for a main.go change. Controls: a
-   failed or absent Codex check, and the default risk_main_go, revoke. A
-   re-run of an event from before the bypass label landed replays that
-   event's label snapshot; the live label still keeps the arm (and the
-   comment is not refreshed over it), a near-match label releases nothing,
-   a bypass label input with a stray newline releases nothing, and an
-   unreadable live label set still revokes.
+   failed or absent Codex check, and the default risk_main_go, revoke. The
+   bypass label counts only when a person applied it (CI security review,
+   2026-12-08; the cases: selftest/test_automerge_bypass_label_actor.sh):
+   Option A reads the live labels, so a re-run of an event from before the
+   label landed still keeps the arm, while a GitHub App's label releases
+   nothing. A person's label that lands after Option A read the labels is
+   seen by the revoke's own re-read (no disarm, no comment refreshed over
+   the arm); a bot's is not. A near-match label releases nothing, a bypass
+   label input with a stray newline releases nothing, and an unreadable
+   live label set still revokes.
 3. The hold step: the disarm is recorded as github-actions[bot], which the
    manual-hold Signal 2 ignores, so when a human then applies the bypass label
    the PR re-arms instead of sitting on a phantom human hold. A hold label
@@ -64,12 +68,15 @@ and on the bypass paths it only delays the arm.
 6. Negative controls: each property above fails on a workflow mutated to break
    it: the step removed (the workflow before this fix), the Codex clause
    dropped, the PAT disarming, either guard trusting any answer, a
-   verification that only rejects ON, the live bypass-label check disabled,
-   failing open, or matching by substring or by `grep -xF`, the head check
-   placed before the label read, the comment posting without a verified
-   revoke, the error revoke ignoring a failed Option B probe, and the arm
-   step disarming under GH_TOKEN (the PAT), with a single bot attempt, or
-   with no PAT fallback.
+   verification that only rejects ON, the live bypass-label check disabled
+   or failing open, Option A or the revoke counting a bot's bypass label,
+   the head check placed before the label read, the comment posting without
+   a verified revoke, the error revoke ignoring a failed Option B probe, and
+   the arm step disarming under GH_TOKEN (the PAT), with a single bot
+   attempt, or with no PAT fallback. The live check's own matching rule
+   (exact, not by substring or `grep -xF`) has no mutant here any more: the
+   timeline check that follows it names the label exactly, so a looser match
+   changes nothing that check lets through.
 7. The arm binds to the head the risk-tier step LISTED: a head that went
    A → B before that listing and back to A before the arm (where
    --match-head-commit sees the event's head A again) is not armed on a
@@ -355,6 +362,20 @@ argv = sys.argv[1:]
 token = os.environ.get("GH_TOKEN", "")
 step = os.environ.get("STUB_STEP", "")
 state["calls"].append({"step": step, "token": token, "argv": argv})
+lands = state["knobs"].get("label_lands")
+if lands and step == lands["step"]:
+    # A label applied while this step runs, after the steps before it read
+    # the labels: added once, with its timeline event.
+    state["knobs"]["label_lands"] = None
+    if lands["name"] not in state["labels"]:
+        state["labels"].append(lands["name"])
+    state["clock"] += 1
+    state["timeline"].append({
+        "event": "labeled",
+        "label": {"name": lands["name"]},
+        "created_at": "2026-09-30T10:%02d:%02dZ" % (state["clock"] // 60, state["clock"] % 60),
+        "actor": lands["actor"],
+    })
 
 
 def fail(message, code=1):
@@ -640,6 +661,10 @@ class Revision:
     branch: str = "claude/rotate-keys"
     action: str = "synchronize"
     labels: tuple = ()  # applied by a human before this event
+    labels_by_bot: bool = False  # ...or by a GitHub App (account type Bot)
+    # The step during which a person (or, with labels_by_bot, a bot) applies
+    # the bypass label: after Option A read the labels, before the revoke.
+    bypass_label_lands_during: str = ""
     # True: armed through the PAT earlier; "bot": armed by github-actions[bot]
     # earlier (a GITHUB_TOKEN arm from before the attribution gate); False:
     # unarmed; None: as left.
@@ -730,9 +755,23 @@ class Stub:
         s["base_ref"] = rev.live_base
         s["body"] = rev.body
         s["files"] = [{"filename": f, "status": "modified"} for f in rev.files]
+        applier = (
+            {"login": "claude-builder[bot]", "type": "Bot"}
+            if rev.labels_by_bot
+            else {"login": "octo-human", "type": "User"}
+        )
         for name in rev.labels:
             if name not in s["labels"]:
                 s["labels"].append(name)
+                s["clock"] += 1
+                s["timeline"].append(
+                    {
+                        "event": "labeled",
+                        "label": {"name": name},
+                        "created_at": _stamp(s["clock"]),
+                        "actor": applier,
+                    }
+                )
         if rev.armed and s["arm"] is None:
             # Armed on an earlier revision, through the caller's PAT, or by
             # github-actions[bot].
@@ -766,6 +805,13 @@ class Stub:
             "checks_read_fails": rev.checks_read_fails,
             "labels_fail_for": rev.labels_fail_for,
             "head_moves_on_labels_read": rev.head_moves_on_labels_read,
+            "label_lands": {
+                "step": rev.bypass_label_lands_during,
+                "name": BYPASS_LABEL,
+                "actor": applier,
+            }
+            if rev.bypass_label_lands_during
+            else None,
             "head_on_arm": (rev.event_head_sha or rev.head_sha)
             if rev.head_returns_on_arm
             else "",
@@ -1012,24 +1058,69 @@ def test_the_bypass_label_keeps_the_arm(tmp_path):
 
 
 def test_a_re_run_of_an_older_event_keeps_the_bypass_labels_arm(tmp_path):
-    """A re-run replays its original event, label snapshot included, so a
-    re-run of the push from before a human applied the bypass label reads no
-    bypass. The label is on the PR now and its own run armed it: the revoke
-    leaves that arm alone and the run publishes no risk-tier label."""
+    """A re-run replays its original event, label snapshot included. Option A
+    reads the live labels, so a re-run of the push from before a human applied
+    the bypass label still finds it: the arm that label's own run placed
+    stays, and the run publishes no risk-tier label."""
     stub = armed_by_a_clean_revision(tmp_path)
     run_job(stub, risky_push())
     approved = run_job(stub, risky_push(action="labeled", labels=(BYPASS_LABEL,)))
     assert approved.arm == "ON", str(approved)
     rerun = run_job(stub, risky_push(event_labels=()))
-    assert rerun.out("bypass_label") == {"bypass": "0"}, str(rerun)
+    assert rerun.out("bypass_label") == {"bypass": "1"}, str(rerun)
     assert rerun.arm == "ON" and rerun.disables == 0, (
         f"a re-run of an older event revoked the bypass label's arm:\n{rerun}"
     )
-    assert rerun.outcome(REVOKE) == "success" and rerun.out(REVOKE) == {}, str(rerun)
+    assert rerun.outcome(REVOKE) == "skipped", str(rerun)
     assert RISK_LABEL not in rerun.labels, str(rerun)
     assert rerun.outcome(RISK_COMMENT) == "skipped", (
-        f"the risk-tier comment was refreshed over an arm the revoke kept:\n{rerun}"
+        f"the risk-tier comment was refreshed over the bypass label's arm:\n{rerun}"
     )
+
+
+def test_a_bots_bypass_label_does_not_keep_the_arm(tmp_path):
+    """Only a person's bypass label counts (CI security review, 2026-12-08):
+    the builder's GitHub App, or any workflow token, can apply the label as
+    well. Applied by one, it releases nothing, even in the event payload: the
+    risk scan runs and the revoke disarms the standing arm."""
+    stub = armed_by_a_clean_revision(tmp_path)
+    job = run_job(stub, risky_push(labels=(BYPASS_LABEL,), labels_by_bot=True))
+    assert job.out("bypass_label") == {"bypass": "0"}, str(job)
+    assert job.arm == "OFF" and job.disarmed_by == [(REVOKE, GITHUB_TOKEN)], (
+        f"a bot's bypass label kept the arm:\n{job}"
+    )
+    assert RISK_LABEL in job.labels, str(job)
+
+
+def test_a_bypass_label_that_lands_during_the_run_keeps_the_arm(tmp_path):
+    """Option A reads the labels once, before the risk scan. A person's
+    bypass label that lands after that read is seen by the revoke's own
+    re-read, which leaves the arm to that label's run: no disarm, no
+    risk-tier label, no comment refreshed over it."""
+    stub = armed_by_a_clean_revision(tmp_path)
+    job = run_job(stub, risky_push(bypass_label_lands_during="risk"))
+    assert job.out("bypass_label") == {"bypass": "0"}, str(job)
+    assert job.arm == "ON" and job.disables == 0, (
+        f"the revoke disarmed past a person's bypass label:\n{job}"
+    )
+    assert job.outcome(REVOKE) == "success" and job.out(REVOKE) == {}, str(job)
+    assert RISK_LABEL not in job.labels, str(job)
+    assert job.outcome(RISK_COMMENT) == "skipped", (
+        f"the risk-tier comment was refreshed over an arm the revoke kept:\n{job}"
+    )
+
+
+def test_a_bots_bypass_label_that_lands_during_the_run_does_not_stop_the_revoke(
+    tmp_path,
+):
+    stub = armed_by_a_clean_revision(tmp_path)
+    job = run_job(
+        stub, risky_push(bypass_label_lands_during="risk", labels_by_bot=True)
+    )
+    assert job.arm == "OFF" and job.disarmed_by == [(REVOKE, GITHUB_TOKEN)], (
+        f"a bot's bypass label stopped the revoke:\n{job}"
+    )
+    assert RISK_LABEL in job.labels, str(job)
 
 
 def test_a_near_match_label_is_not_the_bypass_label(tmp_path):
@@ -1403,11 +1494,9 @@ def _scenario_relabel_after_revoke(tmp_path, steps):
     return run_job(stub, risky_push(action="labeled", labels=(BYPASS_LABEL,)), steps)
 
 
-def _scenario_stale_rerun_after_approval(tmp_path, steps):
+def _scenario_bypass_label_lands_during_the_run(tmp_path, steps):
     stub = armed_by_a_clean_revision(tmp_path, steps)
-    run_job(stub, risky_push(), steps)
-    run_job(stub, risky_push(action="labeled", labels=(BYPASS_LABEL,)), steps)
-    return run_job(stub, risky_push(event_labels=()), steps)
+    return run_job(stub, risky_push(bypass_label_lands_during="risk"), steps)
 
 
 def _scenario_unreadable_live_labels(tmp_path, steps):
@@ -1415,35 +1504,20 @@ def _scenario_unreadable_live_labels(tmp_path, steps):
     return run_job(stub, risky_push(labels_fail_for=REVOKE), steps)
 
 
-def _scenario_near_match_label(tmp_path, steps):
+def _scenario_bots_bypass_label(tmp_path, steps):
     stub = armed_by_a_clean_revision(tmp_path, steps)
-    return run_job(stub, risky_push(labels=(f"not-{BYPASS_LABEL}",)), steps)
+    return run_job(stub, risky_push(labels=(BYPASS_LABEL,), labels_by_bot=True), steps)
+
+
+def _scenario_bots_bypass_label_lands_during_the_run(tmp_path, steps):
+    stub = armed_by_a_clean_revision(tmp_path, steps)
+    rev = risky_push(bypass_label_lands_during="risk", labels_by_bot=True)
+    return run_job(stub, rev, steps)
 
 
 def _scenario_push_during_label_read(tmp_path, steps):
     stub = armed_by_a_clean_revision(tmp_path, steps)
     return run_job(stub, risky_push(head_moves_on_labels_read=REVOKE), steps)
-
-
-def _scenario_bypass_input_with_a_newline(tmp_path, steps):
-    inputs = {"risk_bypass_label": BYPASS_LABEL + "\n"}
-    stub = armed_by_a_clean_revision(tmp_path, steps, **inputs)
-    return run_job(stub, risky_push(inputs=inputs), steps)
-
-
-def _label_match_by_grep(steps):
-    """The `grep -qxF` match this replaced, which splits its pattern on
-    newlines."""
-    steps = _edit(
-        REVOKE,
-        "run",
-        "while IFS= read -r live; do",
-        'if grep -qxF -- "$BYPASS_LABEL" <<<"$live_labels"; then',
-    )(steps)
-    steps = _edit(
-        REVOKE, "run", 'if [ "$live" = "$BYPASS_LABEL" ]; then', "if true; then"
-    )(steps)
-    return _edit(REVOKE, "run", 'done <<<"$live_labels"', "fi")(steps)
 
 
 def _guard_before_the_label_read(steps):
@@ -1539,7 +1613,7 @@ def _scenario_stand_down_the_bot_cannot_disarm(tmp_path, steps):
         ),
         pytest.param(
             _edit(REVOKE, "run", 'if [ -n "$BYPASS_LABEL" ]; then', "if false; then"),
-            _scenario_stale_rerun_after_approval,
+            _scenario_bypass_label_lands_during_the_run,
             lambda job: job.disarmed_by == [(REVOKE, GITHUB_TOKEN)],
             id="revoke-ignores-a-live-bypass-label",
         ),
@@ -1555,21 +1629,16 @@ def _scenario_stand_down_the_bot_cannot_disarm(tmp_path, steps):
             id="live-label-check-fails-open",
         ),
         pytest.param(
-            _edit(
-                REVOKE,
-                "run",
-                'if [ "$live" = "$BYPASS_LABEL" ]; then',
-                'if [[ "$live" == *"$BYPASS_LABEL"* ]]; then',
-            ),
-            _scenario_near_match_label,
+            _edit("bypass_label", "run", '[ "$added_by" != "person" ]', "false"),
+            _scenario_bots_bypass_label,
             lambda job: job.arm == "ON" and job.disables == 0,
-            id="label-match-by-substring",
+            id="option-a-trusts-a-bots-bypass-label",
         ),
         pytest.param(
-            _label_match_by_grep,
-            _scenario_bypass_input_with_a_newline,
+            _edit(REVOKE, "run", '[ "$added_by" = "person" ]', "true"),
+            _scenario_bots_bypass_label_lands_during_the_run,
             lambda job: job.arm == "ON" and job.disables == 0,
-            id="label-match-by-grep-xF",
+            id="revoke-trusts-a-bots-bypass-label",
         ),
         pytest.param(
             _guard_before_the_label_read,
@@ -1581,7 +1650,7 @@ def _scenario_stand_down_the_bot_cannot_disarm(tmp_path, steps):
             _edit(
                 RISK_COMMENT, "if", " &&\nsteps.risk_revoke.outputs.arm_off == '1'", ""
             ),
-            _scenario_stale_rerun_after_approval,
+            _scenario_bypass_label_lands_during_the_run,
             lambda job: job.outcome(RISK_COMMENT) == "success",
             id="comment-without-a-verified-revoke",
         ),

@@ -31,6 +31,15 @@
 #      the carve-out this workflow exists to provide must not regress.
 #   6. The tier-2 pattern list has not drifted from claude-author-
 #      automerge.yml's `patterns=` block.
+#   7. Only a PERSON's bypass label releases (CI security review,
+#      2026-12-08): the newest timeline event that added or removed the
+#      label must be an add by an account of type User. Applied by a GitHub
+#      App or github-actions[bot] (type Bot), with no actor, re-added by a
+#      bot after a person's add, with the deciding event on page 2 of the
+#      timeline, or with a timeline that cannot be read, it releases
+#      nothing, and a standing arm is revoked. Any account with issues
+#      write can apply a label, so a release the PR's own author can apply
+#      releases nothing.
 #
 # The classify block is EXTRACTED from the workflow YAML and executed, so
 # this exercises the shipped bash rather than a mirrored copy that can drift.
@@ -58,17 +67,22 @@ if ! grep -q 'risk_tier_overrides=' "$T/classify.sh"; then
   exit 1
 fi
 
-# Stub `gh`: the shipped block makes FOUR distinct calls — the changed-file
+# Stub `gh`: the shipped block makes FIVE distinct calls — the changed-file
 # listing (.filename), the rename sources (.previous_filename), the live
-# label read (.labels[].name) and, for the STANDING-ARM CHECK, the live
-# arm-state read (.auto_merge). Discriminate on the --jq expression so each
-# returns its own fixture; a stub returning one list for all of them would
-# make the bypass-label, rename and standing-arm cases pass vacuously.
+# label read (.labels[].name), the timeline read that says who applied the
+# bypass label (its URL; no --jq) and, for the STANDING-ARM CHECK, the live
+# arm-state read (.auto_merge). Discriminate on the --jq expression or URL
+# so each returns its own fixture; a stub returning one list for all of
+# them would make the bypass-label, rename and standing-arm cases pass
+# vacuously.
 mkdir -p "$T/bin"
 cat > "$T/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 for a in "$@"; do
   case "$a" in
+    */timeline*)
+      [ "$(cat "$FAKE_TIMELINE")" = "unreadable" ] && { echo "gh: HTTP 502" >&2; exit 1; }
+      cat "$FAKE_TIMELINE"; exit 0 ;;
     *previous_filename*) cat "$FAKE_RENAMES"; exit 0 ;;
     *labels*)            cat "$FAKE_LABELS";  exit 0 ;;
     *auto_merge*)
@@ -85,11 +99,14 @@ export GH_TOKEN=stub REPO=owner/repo PR=1 EXTRA_GLOBS="" BYPASS_LABEL="auto-merg
 
 # Reset after every run_case so they never leak between cases. ARMED is what
 # the arm-state read answers (none | armed | unreadable); AUTHOR feeds
-# PR_AUTHOR.
+# PR_AUTHOR. TIMELINE is what the timeline read answers (raw `gh api
+# --paginate` output, or `unreadable`); left empty, it answers that a
+# person (type User) applied every label in LABELS.
 RENAMED_FROM=""
 LABELS=""
 ARMED="none"
 AUTHOR="octo-human"
+TIMELINE=""
 
 # run_case <name> <expected all_safe> <expected reason|none|-> <file>...
 #
@@ -109,6 +126,14 @@ run_case() {
   export FAKE_RENAMES="$T/renames.txt"
   printf '%s' "$LABELS" > "$T/labels.txt"
   export FAKE_LABELS="$T/labels.txt"
+  if [ -n "$TIMELINE" ]; then
+    printf '%s\n' "$TIMELINE" > "$T/timeline.json"
+  else
+    printf '%s\n' "$LABELS" | jq -Rn '[inputs | select(length > 0)
+      | {event: "labeled", label: {name: .}, created_at: "2026-12-01T09:00:00Z",
+         actor: {login: "octo-human", type: "User"}}]' > "$T/timeline.json"
+  fi
+  export FAKE_TIMELINE="$T/timeline.json"
   printf '%s' "$ARMED" > "$T/arm.txt"
   export FAKE_ARM="$T/arm.txt"
   export PR_AUTHOR="$AUTHOR"
@@ -116,6 +141,7 @@ run_case() {
   LABELS=""
   ARMED="none"
   AUTHOR="octo-human"
+  TIMELINE=""
   : > "$T/gh_output"
   export GITHUB_OUTPUT="$T/gh_output"
 
@@ -275,6 +301,53 @@ run_case "bypass-releases-gitattributes" 1 none "docs/.gitattributes"
 # .gitmodules is tier-2 as well, for the same reason. This pins its TIER.
 LABELS="auto-merge-approved"
 run_case "bypass-releases-gitmodules" 1 none "docs/.gitmodules"
+
+# 2b. Only a PERSON's label releases. The cases above answer that a person
+#     applied every label; these serve their own timeline. A GitHub App
+#     (the unattended builder) or a workflow token can apply the label too,
+#     so neither may release the hold on the PR it wrote.
+SPEC="web/tests/e2e/auth/signup.spec.ts"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}}]'
+run_case "bypass-by-person-releases" 1 none "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]'
+run_case "bypass-by-github-app-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"github-actions[bot]","type":"Bot"}}]'
+run_case "bypass-by-github-actions-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":null}]'
+run_case "bypass-with-no-actor-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="unreadable"
+run_case "bypass-timeline-api-error-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='<html>upstream gateway error</html>'
+run_case "bypass-timeline-garbage-holds" 0 risk-tier-hold "$SPEC"
+# Removed and re-added: the newest add decides, not the first.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]'
+run_case "bypass-re-added-by-bot-holds" 0 risk-tier-hold "$SPEC"
+# The deciding event on page 2 of the per-page arrays `gh api --paginate`
+# prints, both ways round.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+[{"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]'
+run_case "bypass-bot-re-add-on-page-2-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+[{"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}}]'
+run_case "bypass-person-re-add-on-page-2-releases" 1 none "$SPEC"
+# A bot's label does not keep a standing arm either: the STANDING-ARM CHECK
+# still revokes it.
+ARMED="armed"; LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]'
+run_case "armed-auth-source-bot-label-standing-arm" 0 standing-arm-risk-tier "src/auth/login.ts"
 
 # 3. Tier 1 is absolute — the label does not release customer-facing legal
 #    wording. A label click is not evidence anyone read the clause.

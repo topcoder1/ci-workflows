@@ -47,7 +47,11 @@ on:
           caller's claude-author-automerge `risk_bypass_label` — that
           workflow's blocked-PR comment advertises this exact label as the
           one-click bypass, so a mismatch would leave the advertised
-          escape hatch dead here.
+          escape hatch dead here. It releases only when a person applied
+          it: the newest event on the PR's timeline that added or removed
+          it must be an add by an account of type User. Added by a bot or
+          app (github-actions[bot] included), or when the timeline cannot
+          be read, it releases nothing.
         required: false
         type: string
         default: "auto-merge-approved"
@@ -422,9 +426,42 @@ jobs:
           # payload captured at `opened`/`synchronize` never shows it. Fail
           # CLOSED — an unreadable label list reads as no label, which matches
           # this workflow's stance everywhere else.
+          #
+          # And only a PERSON's label releases (CI security review,
+          # 2026-12-08). The label is a person's "I read it", but any account
+          # with issues or pull-requests write can apply it: the unattended
+          # builder's GitHub App (account type Bot) and any workflow token
+          # among them, so the PR's own author could release tier 2 on its
+          # own PR. The label releases only when the newest timeline event
+          # that added or removed it is an add by an account of type User.
+          # A bot or app (github-actions[bot] included), a missing actor, a
+          # label a bot re-added after a person's add, and an unreadable or
+          # unparsable timeline all release nothing. Pinned by
+          # selftest/test_automerge_bypass_label_actor.sh.
+          #
+          # Who last touched a label, from `gh api --paginate` timeline
+          # output (one JSON array per page, read across all pages at once):
+          # "person" when the newest event that added or removed the label
+          # named exactly $label is an $ev event by an account of type User,
+          # "none" when no event touched it, "not-person" otherwise; several
+          # events in the newest (whole) second must all qualify. The same
+          # text is in claude-author-automerge.yml's hold and bypass-label
+          # steps; the selftests compare the copies.
+          # shellcheck disable=SC2016  # $label, $ev and $t are jq variables, not shell
+          newest_label_touch='
+            (add // [])
+            | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+                  and .label.name == $label) ] as $touches
+            | if ($touches | length) == 0 then "none"
+              elif any($touches[]; (.created_at | type) != "string") then "not-person"
+              else ($touches | map(.created_at) | max) as $t
+                | if all($touches[] | select(.created_at == $t);
+                      .event == $ev and .actor.type == "User")
+                  then "person" else "not-person" end
+              end'
           bypass_label="${BYPASS_LABEL:-auto-merge-approved}"
           risk_tier_scan() {
-            local risk_pat_file candidates pr_labels f p
+            local risk_pat_file candidates pr_labels timeline added_by f p
             risk_pat_file=$(mktemp)
             printf '%s\n' "$risk_tier_overrides" \
               | sed -e 's/^[[:space:]]*//' -e '/^$/d' > "$risk_pat_file"
@@ -458,7 +495,15 @@ jobs:
             # and under pipefail printf's EPIPE on its next write read the
             # label as absent (the race of topcoder1/dotclaude#458).
             if grep -Fxq "$bypass_label" <<<"$pr_labels"; then
-              risk_released=1
+              timeline=$(gh api "repos/${REPO}/issues/${PR}/timeline?per_page=100" \
+                --paginate 2>/dev/null) || timeline=""
+              added_by=$(printf '%s' "$timeline" | jq -rs --arg label "$bypass_label" \
+                --arg ev labeled "$newest_label_touch" 2>/dev/null) || added_by=""
+              if [ "$added_by" = "person" ]; then
+                risk_released=1
+              else
+                echo "::warning::'$bypass_label' is on the PR, but the newest change to it was not a person adding it (a bot or app did, GitHub did not say who, or the timeline could not be read) — it releases nothing here. A person can remove the label and add it again."
+              fi
             fi
           }
 

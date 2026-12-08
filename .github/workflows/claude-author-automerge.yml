@@ -224,9 +224,10 @@ name: Claude-author Auto-merge (reusable)
 # one `automerge:*` label onto the PR naming the standing decision
 # (`automerge:blocked-classifier`, `automerge:blocked-risk-tier`,
 # `automerge:withheld-findings`, `automerge:withheld-quiet-cap`,
-# `automerge:refused-base`, `automerge:refused-no-pat`), and clears them
-# when the PR arms or the operator's own hold label takes over. Operator
-# contract: CLEAN + all-green +
+# `automerge:refused-base`, `automerge:refused-no-pat`, and
+# `automerge:hold-removed-by-bot` for a hold whose label a bot removed),
+# and clears them when the PR arms or the operator's own hold label takes
+# over. Operator contract: CLEAN + all-green +
 # autoMergeRequest=null + an `automerge:*` label = deliberate abstention —
 # read the label description for the lever; the same signature with NO
 # `automerge:*` label is the wedge shape — re-fire with a human label
@@ -246,12 +247,12 @@ on:
         type: string
         default: "auto-merge"
       risk_bypass_label:
-        description: "Label that bypasses the risk-tier path check on Claude-authored PRs (Option A). Apply from the PR list with one click instead of click-merging through the PR detail page."
+        description: "Label that bypasses the risk-tier path check on Claude-authored PRs (Option A). Apply from the PR list with one click instead of click-merging through the PR detail page. Counts only when a person applied it: the newest event on the PR's timeline that added or removed it must be an add by an account of type User. Added by a bot or app (github-actions[bot] included), or when the timeline cannot be read, it releases nothing."
         required: false
         type: string
         default: "auto-merge-approved"
       hold_label:
-        description: "Label that durably refuses auto-merge on a Claude-authored PR and revokes it if already armed. Outranks the override/bypass labels and the Codex bypass. To lift the hold: remove the label, then re-enable manually if desired (label removal does not re-trigger this workflow). Set empty to disable."
+        description: "Label that durably refuses auto-merge on a Claude-authored PR and revokes it if already armed. Outranks the override/bypass labels and the Codex bypass. To lift the hold: remove the label, then re-enable manually if desired (label removal does not re-trigger this workflow). Only a person's removal lifts it: when the newest event on the PR's timeline that added or removed it is not a removal by an account of type User (a bot or app removed it), the PR stays held until a person adds the label and removes it again. Set empty to disable."
         required: false
         type: string
         default: "manual-merge"
@@ -709,6 +710,24 @@ jobs:
       #     from the PR list page; also revokes an already-armed auto-merge
       #     (next step). Outranks Option A/B bypasses and the override
       #     label: contradictory signals resolve to manual.
+      #
+      #     Only a PERSON's removal lifts it (CI security review,
+      #     2026-12-08). Any account with issues or pull-requests write can
+      #     remove a label: the unattended builder's GitHub App (account type
+      #     Bot) and any workflow token among them. A hold the PR's own
+      #     author can lift holds nothing: remove the label, push, and the
+      #     next run arms. So when the label is absent, the timeline decides,
+      #     read across every page. If the newest event that added or
+      #     removed it is anything but a removal by an account of type User,
+      #     the PR stays held, with reason `label-removed-by-bot:<label>`,
+      #     and the hold-label revoke disarms it as it would for a present
+      #     label. That covers a bot or app (github-actions[bot] included),
+      #     an actor GitHub did not report, and an add that the label list
+      #     no longer shows (a removal missing from the timeline). A PR the
+      #     label never touched is not held. A person lifts this hold by
+      #     adding the label and removing it again. The decision-label step
+      #     publishes `automerge:hold-removed-by-bot` so the PR shows why
+      #     it waits: the hold label itself is gone.
       #  2. Timeline — a HUMAN turned auto-merge OFF after it was last on:
       #     do not re-arm. Two subtleties this logic must get right, both
       #     found by adversarial review of the first cut of this step:
@@ -780,6 +799,30 @@ jobs:
         run: |
           set -euo pipefail
           retry() { local i out; for i in 1 2 3; do if out=$("$@"); then printf '%s' "$out"; return 0; fi; [ "$i" -lt 3 ] && sleep $((i * 5)); done; return 1; }
+          # Who last touched a label, from `gh api --paginate` timeline
+          # output (one JSON array per page, read across all pages at
+          # once). Of the events that added or removed the label named
+          # exactly $label, the newest decides: "person" when it is an $ev
+          # event (labeled or unlabeled) by an account of type User,
+          # "none" when no event touched the label, "not-person" for
+          # anything else: a bot or app, a missing actor, the other kind of
+          # event, an event with no timestamp. Timestamps are whole
+          # seconds, so when several events share the newest one, all of
+          # them must qualify. The same text is in the bypass-label steps
+          # here and in safe-paths-automerge.yml; the selftests compare
+          # the copies.
+          # shellcheck disable=SC2016  # $label, $ev and $t are jq variables, not shell
+          newest_label_touch='
+            (add // [])
+            | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+                  and .label.name == $label) ] as $touches
+            | if ($touches | length) == 0 then "none"
+              elif any($touches[]; (.created_at | type) != "string") then "not-person"
+              else ($touches | map(.created_at) | max) as $t
+                | if all($touches[] | select(.created_at == $t);
+                      .event == $ev and .actor.type == "User")
+                  then "person" else "not-person" end
+              end'
           hold=0
           reason=""
 
@@ -822,7 +865,7 @@ jobs:
           if [ "$hold" -eq 0 ]; then
             timeline=$(retry gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/timeline?per_page=100" \
               --paginate) || {
-              echo "::error::could not read the PR timeline after 3 attempts — cannot rule out a human auto-merge disable; refusing to arm auto-merge (fail closed). Re-run when the API recovers, or merge manually."
+              echo "::error::could not read the PR timeline after 3 attempts — cannot rule out a human auto-merge disable, or a '$HOLD_LABEL' hold that a bot removed; refusing to arm auto-merge (fail closed). Re-run when the API recovers, or merge manually."
               exit 1
             }
             human_disable=$(printf '%s' "$timeline" | jq -rs '
@@ -844,25 +887,51 @@ jobs:
               hold=1
               reason="timeline:human-disable-newest"
             fi
+
+            # Signal 1, second half: the hold label is absent, so did a
+            # PERSON remove it? See item 1 of the header comment. It reads
+            # the same timeline as Signal 2 and comes after it so that its
+            # reason wins: this hold needs the hold-label revoke below
+            # (auto-merge may still be armed), a timeline hold does not.
+            # A body jq cannot read fails closed, as in Signal 2.
+            if [ -n "$HOLD_LABEL" ]; then
+              hold_label_removal=$(printf '%s' "$timeline" | jq -rs \
+                --arg label "$HOLD_LABEL" --arg ev unlabeled "$newest_label_touch") || {
+                echo "::error::PR timeline response did not parse — refusing to arm auto-merge (fail closed)."
+                exit 1
+              }
+              if [ "$hold_label_removal" = "not-person" ]; then
+                hold=1
+                reason="label-removed-by-bot:$HOLD_LABEL"
+              fi
+            fi
           fi
 
           echo "hold=$hold" >> "$GITHUB_OUTPUT"
           echo "reason=$reason" >> "$GITHUB_OUTPUT"
           if [ "$hold" -eq 1 ]; then
-            echo "::notice::Manual hold respected ($reason) — auto-merge will not be (re-)enabled. Re-enable manually to lift a timeline hold; remove the '$HOLD_LABEL' label to lift a label hold."
+            case "$reason" in
+              label-removed-by-bot:*)
+                echo "::notice::Manual hold kept ($reason) — the '$HOLD_LABEL' label is gone, but the newest change to it was not a person removing it (a bot or app did, or GitHub did not say who). Auto-merge will not be (re-)enabled. To lift the hold, a person adds the label and removes it again; or merge manually." ;;
+              *)
+                echo "::notice::Manual hold respected ($reason) — auto-merge will not be (re-)enabled. Re-enable manually to lift a timeline hold; remove the '$HOLD_LABEL' label to lift a label hold." ;;
+            esac
           else
             echo "No manual hold detected."
           fi
 
       # A label hold also revokes an auto-merge that was armed before the
       # label landed (same idempotent pattern as the classifier revoke).
+      # So does a hold label that a bot removed: the PR is still held, and
+      # whatever armed it after the removal must not outlast the hold.
       # Timeline holds need no revoke — by definition auto-merge is already
       # off when the newest event is a disable.
       - name: Revoke auto-merge on hold label
         if: |
           steps.detect.outputs.claude_authored == '1' &&
           steps.classifier_verdict.outputs.blocked != '1' &&
-          startsWith(steps.hold.outputs.reason, 'label:')
+          (startsWith(steps.hold.outputs.reason, 'label:') ||
+           startsWith(steps.hold.outputs.reason, 'label-removed-by-bot:'))
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -1287,27 +1356,91 @@ jobs:
       # label from the PR list page (one click, no PR detail navigation)
       # to bypass the risk gate. Confirms "yes I read it, auto-merge it"
       # without requiring the actual click-merge round-trip.
+      #
+      # Only a PERSON's label counts (CI security review, 2026-12-08). The
+      # label is a person's "I read it", but any account with issues or
+      # pull-requests write can apply it: the unattended builder's GitHub
+      # App (account type Bot) and any workflow token among them, so the
+      # PR's own author could release the risk tier on its own PR. The
+      # label set is read live, not from the event payload (which also
+      # misses a label applied after the event fired), and the bypass
+      # counts only when the newest timeline event that added or removed
+      # the label is an add by an account of type User. A bot or app
+      # (github-actions[bot] included), a missing actor, or a label a bot
+      # re-added after a person's add does not count. Every read that fails
+      # reads as "no bypass", so the risk scan runs and decides; this step
+      # never fails the job. A person whose label a bot re-applied removes
+      # it and adds it again. Pinned by
+      # selftest/test_automerge_bypass_label_actor.sh.
       - name: Check risk bypass label (Option A)
         id: bypass_label
         if: |
           steps.detect.outputs.claude_authored == '1' &&
           steps.classifier_verdict.outputs.blocked != '1'
         env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
           BYPASS_LABEL: ${{ inputs.risk_bypass_label }}
-          LABELS_JSON: ${{ toJson(github.event.pull_request.labels) }}
         run: |
           set -euo pipefail
-          if [ -z "$BYPASS_LABEL" ]; then
+          retry() { local i out; for i in 1 2 3; do if out=$("$@"); then printf '%s' "$out"; return 0; fi; [ "$i" -lt 3 ] && sleep $((i * 5)); done; return 1; }
+          # Who last touched a label, from `gh api --paginate` timeline
+          # output (one JSON array per page, read across all pages at
+          # once). Of the events that added or removed the label named
+          # exactly $label, the newest decides: "person" when it is an $ev
+          # event (labeled or unlabeled) by an account of type User,
+          # "none" when no event touched the label, "not-person" for
+          # anything else: a bot or app, a missing actor, the other kind of
+          # event, an event with no timestamp. Timestamps are whole
+          # seconds, so when several events share the newest one, all of
+          # them must qualify. The same text is in the bypass-label steps
+          # here and in safe-paths-automerge.yml; the selftests compare
+          # the copies.
+          # shellcheck disable=SC2016  # $label, $ev and $t are jq variables, not shell
+          newest_label_touch='
+            (add // [])
+            | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+                  and .label.name == $label) ] as $touches
+            | if ($touches | length) == 0 then "none"
+              elif any($touches[]; (.created_at | type) != "string") then "not-person"
+              else ($touches | map(.created_at) | max) as $t
+                | if all($touches[] | select(.created_at == $t);
+                      .event == $ev and .actor.type == "User")
+                  then "person" else "not-person" end
+              end'
+          no_bypass() {
             echo "bypass=0" >> "$GITHUB_OUTPUT"
-            echo "Bypass label disabled (input empty)."
+            if [ -n "${1:-}" ]; then echo "$1"; fi
             exit 0
+          }
+          if [ -z "$BYPASS_LABEL" ]; then
+            no_bypass "Bypass label disabled (input empty)."
           fi
-          if echo "$LABELS_JSON" | jq -e --arg L "$BYPASS_LABEL" '.[] | select(.name == $L)' >/dev/null 2>&1; then
-            echo "bypass=1" >> "$GITHUB_OUTPUT"
-            echo "Bypass label '$BYPASS_LABEL' present — risk-tier gate overridden (path-scan will be skipped)."
-          else
-            echo "bypass=0" >> "$GITHUB_OUTPUT"
+          labels=$(retry gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/labels?per_page=100" \
+            --paginate --jq '.[].name') \
+            || no_bypass "::warning::could not read the PR's labels after 3 attempts — the '$BYPASS_LABEL' bypass does not count (fail closed)."
+          # Exact string equality, one label per line, as in the risk-tier
+          # revoke below (not grep -xF, which splits a pattern on newlines).
+          present=0
+          while IFS= read -r live; do
+            if [ "$live" = "$BYPASS_LABEL" ]; then
+              present=1
+            fi
+          done <<<"$labels"
+          if [ "$present" -eq 0 ]; then
+            no_bypass
           fi
+          timeline=$(retry gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/timeline?per_page=100" \
+            --paginate) \
+            || no_bypass "::warning::could not read the PR timeline after 3 attempts — cannot tell who applied '$BYPASS_LABEL', so the bypass does not count (fail closed)."
+          added_by=$(printf '%s' "$timeline" | jq -rs \
+            --arg label "$BYPASS_LABEL" --arg ev labeled "$newest_label_touch") \
+            || no_bypass "::warning::PR timeline response did not parse — cannot tell who applied '$BYPASS_LABEL', so the bypass does not count (fail closed)."
+          if [ "$added_by" != "person" ]; then
+            no_bypass "::warning::'$BYPASS_LABEL' is on the PR, but the newest change to it was not a person adding it (a bot or app did, or GitHub did not say who) — the bypass does not count. A person can remove the label and add it again."
+          fi
+          echo "bypass=1" >> "$GITHUB_OUTPUT"
+          echo "Bypass label '$BYPASS_LABEL' applied by a person — risk-tier gate overridden (path-scan will be skipped)."
 
       - name: Check risk-tier paths
         id: risk
@@ -1654,12 +1787,15 @@ jobs:
       # SUCCESS from codex_check_name (Option B) releases the verdict, and
       # risk_main_go: false drops main.go from the scan. A hold skips this
       # step: a hold label has revoked above, and a timeline hold means the
-      # arm is already off. Option A is read from the event's label
-      # snapshot, and a re-run replays its original event: re-running a
-      # push from before a human applied the bypass label would revoke the
-      # arm that label's own run placed. So the live labels are re-read
-      # first, and a bypass label present now skips the revoke (only a
-      # positive read skips; an unreadable label set revokes anyway).
+      # arm is already off. Option A reads the live labels, so a re-run of
+      # an event from before a person applied the bypass label sees it
+      # there. A label that lands after Option A read them, while this run
+      # is still going, does not stop the revoke unless this step sees it
+      # too: the live labels are re-read first, and the bypass label skips
+      # the revoke only when, as in Option A, the newest timeline event
+      # that added or removed it is a person's add. A bot's label, an
+      # unreadable label set and an unreadable timeline all revoke (only a
+      # positive read skips).
       #
       # github.token, like every revoke in this workflow: the manual-hold
       # step's Signal 2 ignores only github-actions[bot] disables, so a
@@ -1694,6 +1830,30 @@ jobs:
           BYPASS_LABEL: ${{ inputs.risk_bypass_label }}
         run: |
           set -euo pipefail
+          # Who last touched a label, from `gh api --paginate` timeline
+          # output (one JSON array per page, read across all pages at
+          # once). Of the events that added or removed the label named
+          # exactly $label, the newest decides: "person" when it is an $ev
+          # event (labeled or unlabeled) by an account of type User,
+          # "none" when no event touched the label, "not-person" for
+          # anything else: a bot or app, a missing actor, the other kind of
+          # event, an event with no timestamp. Timestamps are whole
+          # seconds, so when several events share the newest one, all of
+          # them must qualify. The same text is in the bypass-label steps
+          # here and in safe-paths-automerge.yml; the selftests compare
+          # the copies.
+          # shellcheck disable=SC2016  # $label, $ev and $t are jq variables, not shell
+          newest_label_touch='
+            (add // [])
+            | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+                  and .label.name == $label) ] as $touches
+            | if ($touches | length) == 0 then "none"
+              elif any($touches[]; (.created_at | type) != "string") then "not-person"
+              else ($touches | map(.created_at) | max) as $t
+                | if all($touches[] | select(.created_at == $t);
+                      .event == $ev and .actor.type == "User")
+                  then "person" else "not-person" end
+              end'
           # Exact string equality, one label per line: a failed read is
           # dropped, and neither a one-line JSON error body nor a partial name
           # can equal the label. Not `grep -xF`, which splits its pattern on
@@ -1705,8 +1865,16 @@ jobs:
               --paginate --jq '.[].name' 2>/dev/null) || live_labels=""
             while IFS= read -r live; do
               if [ "$live" = "$BYPASS_LABEL" ]; then
-                echo "::notice::'$BYPASS_LABEL' is on the PR now but not in this event's label snapshot (a re-run of an older event?) — that label's own run owns the arm; skipping stale revoke."
-                exit 0
+                timeline=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/${PR}/timeline?per_page=100" \
+                  --paginate 2>/dev/null) || timeline=""
+                added_by=$(printf '%s' "$timeline" | jq -rs --arg label "$BYPASS_LABEL" \
+                  --arg ev labeled "$newest_label_touch" 2>/dev/null) || added_by=""
+                if [ "$added_by" = "person" ]; then
+                  echo "::notice::a person applied '$BYPASS_LABEL', which the bypass-label step did not count (it landed during this run, or a read failed there) — that label's own run owns the arm; skipping stale revoke."
+                  exit 0
+                fi
+                echo "::warning::'$BYPASS_LABEL' is on the PR, but the newest change to it was not a person adding it (or the timeline could not be read) — it does not stop this revoke."
+                break
               fi
             done <<<"$live_labels"
           fi
@@ -2783,6 +2951,7 @@ jobs:
             if [ -n "$BYPASS_LABEL" ]; then
               echo "- Apply the \`$BYPASS_LABEL\` label to this PR. The workflow will re-run on"
               echo "  the label event and enable auto-merge. One click from the PR list page."
+              echo "  It counts only when a person applies it: a bot's or app's label releases nothing."
             fi
             if [ -n "$CODEX_CHECK" ] && [ "$codex_usable" = 0 ]; then
               echo "- Codex-trusted bypass: off. This caller's \`codex_check_name\`"
@@ -2844,7 +3013,10 @@ jobs:
       #     one attempt, non-fatal).
       #   * ARMED / hold runs reconcile to NO label: those states are
       #     already visible (autoMergeRequest; the hold label is the
-      #     operator's own click, present by definition). Classifier-
+      #     operator's own click, present by definition). The exception is
+      #     a hold whose label a bot removed: the PR is still held with the
+      #     label gone, so it publishes `automerge:hold-removed-by-bot`
+      #     (nothing else on the PR shows that hold). Classifier-
       #     blocked PUBLISHES `automerge:blocked-classifier` — the verdict
       #     can come from the direct risk-paths.yml read with no risk:*
       #     label on the PR at all, and the operator contract below only
@@ -2882,6 +3054,7 @@ jobs:
           ARM_STOOD_DOWN: ${{ steps.arm.outputs.stood_down }}
           BLOCKED: ${{ steps.classifier_verdict.outputs.blocked }}
           HOLD: ${{ steps.hold.outputs.hold }}
+          HOLD_REASON: ${{ steps.hold.outputs.reason }}
           BASE_REFUSE: ${{ steps.base_gate.outputs.refuse }}
           BODY_REFUSE: ${{ steps.body_gate.outputs.refuse }}
           RISKY: ${{ steps.risk.outputs.risky }}
@@ -2896,8 +3069,13 @@ jobs:
           # state, natively visible — clear stale arbiter labels).
           decision=""
           publish=1
-          if [ "${ARMED:-}" = "1" ] || [ "${HOLD:-}" = "1" ]; then
+          if [ "${ARMED:-}" = "1" ]; then
             decision=""
+          elif [ "${HOLD:-}" = "1" ]; then
+            case "${HOLD_REASON:-}" in
+              label-removed-by-bot:*) decision="automerge:hold-removed-by-bot" ;;
+              *) decision="" ;;
+            esac
           elif [ "${BLOCKED:-}" = "1" ]; then
             # Publishes rather than defers to the risk:* label: the verdict
             # can come from the DIRECT risk-paths.yml read with no label on
@@ -3012,6 +3190,7 @@ jobs:
             automerge:refused-body)       color="c5def5"; desc="Automerge arbiter: qualified 'closes #N' — edit to 'part of #N', then push/re-label, or click-merge" ;;
             automerge:body-changed)       color="bfd4f2"; desc="Automerge arbiter: PR body changed after gating — push a commit or re-apply a label, or click-merge" ;;
             automerge:refused-no-pat)     color="e99695"; desc="Automerge arbiter: no user PAT — forward a user automerge_pat, then push/re-label, or click-merge" ;;
+            automerge:hold-removed-by-bot) color="d876e3"; desc="Automerge arbiter: a bot removed the hold label — a person re-adds and removes it, or click-merge" ;;
           esac
           # create-else-EDIT (not a create-retry): create's failure is the
           # EXPECTED already-exists conflict, and the edit refreshes a
@@ -3054,6 +3233,9 @@ jobs:
       # read fails (gh copies a non-JSON 5xx body to stdout and jq cannot
       # parse it), implicit success() skips `risk_revoke` after it. A check
       # that could not be read released nothing, so the arm must still go.
+      # So does Option A (`bypass_label`): it reads the labels and the
+      # timeline and is written never to fail, but if it did, implicit
+      # success() would skip the risk scan and `risk_revoke` the same way.
       #
       # PREREQUISITE failures count too (codex round-5 P1): if checkout,
       # detect, or setup-node errors, the gate steps end 'skipped' — not
@@ -3099,6 +3281,7 @@ jobs:
            steps.body_gate.outcome == 'failure' ||
            steps.body_revoke.outcome == 'failure' ||
            steps.risk_revoke.outcome == 'failure' ||
+           steps.bypass_label.outcome == 'failure' ||
            steps.bypass_codex.outcome == 'failure' ||
            steps.arm.outcome == 'failure' ||
            steps.risk.outcome == 'failure' ||

@@ -49,6 +49,11 @@
 #   8.  POST fails ⇒ exit 0 with ::warning (non-fatal, single attempt —
 #       no gh-retry double-fire).
 #   9.  hold=1 ⇒ arbiter labels cleared (the hold label is the signal).
+#   9c. hold=1 because a BOT removed the hold label (reason
+#       label-removed-by-bot:<label>, CI security review 2026-12-08) ⇒
+#       `automerge:hold-removed-by-bot`: the PR is held with its hold label
+#       gone, so without it the PR shows the unlabeled wedge signature. A
+#       hold whose label is present again clears it.
 #  10.  quiet-cap ⇒ `automerge:withheld-quiet-cap` (previously the
 #       least visible state: log-only, no comment).
 #  11.  base refusal outranks a simultaneous risky match ⇒
@@ -625,7 +630,23 @@ export STUB_LABELS="automerge:blocked-risk-tier"
 run_case hold
 expect "9a: hold clears the stale arbiter label" "DELETE" "$T/gh.log"
 expect_absent "9b: hold adds nothing" "POST" "$T/gh.log"
-export HOLD=""
+
+# ---------------------------------------------------------------------------
+# 9c. hold because a bot removed the hold label ⇒ hold-removed-by-bot.
+# ---------------------------------------------------------------------------
+export HOLD_REASON="label-removed-by-bot:manual-merge"
+export STUB_LABELS="automerge:blocked-risk-tier"
+run_case hold_removed_by_bot
+expect "9c: a hold whose label a bot removed swaps the stale arbiter label out" \
+  "api -X DELETE /repos/stub/repo/issues/42/labels/automerge%3Ablocked-risk-tier" "$T/gh.log"
+expect "9d: … and publishes automerge:hold-removed-by-bot" \
+  "api -X POST /repos/stub/repo/issues/42/labels -f labels[]=automerge:hold-removed-by-bot" "$T/gh.log"
+export HOLD_REASON="label:manual-merge" STUB_LABELS="automerge:hold-removed-by-bot"
+run_case hold_label_back
+expect "9e: the hold label back on the PR clears automerge:hold-removed-by-bot" \
+  "api -X DELETE /repos/stub/repo/issues/42/labels/automerge%3Ahold-removed-by-bot" "$T/gh.log"
+expect_absent "9f: … and adds nothing" "POST" "$T/gh.log"
+export HOLD="" HOLD_REASON=""
 
 # ---------------------------------------------------------------------------
 # 10. quiet-cap ⇒ withheld-quiet-cap.

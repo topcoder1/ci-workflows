@@ -59,14 +59,42 @@
 #       timeline still consulted.
 #  15.  empty timeline ⇒ no hold (the $t == null branch).
 #
+# Only a PERSON's removal lifts a label hold (CI security review,
+# 2026-12-08). Any account with issues write can remove a label, the
+# unattended builder's GitHub App included, so a hold the PR's own author
+# can lift holds nothing. With the label absent, the newest timeline event
+# that added or removed it decides:
+#
+#  16.  removed by an account of type Bot (a GitHub App, or
+#       github-actions[bot]) or by an actor GitHub did not report ⇒
+#       hold=1, reason=label-removed-by-bot:<label>.
+#  17.  removed by a person (type User) ⇒ no hold, also when a bot had
+#       added it.
+#  18.  a person's removal, then a bot's add and removal ⇒ hold (the
+#       newest removal decides, not any removal).
+#  19.  never touched (only other labels' and near-miss names' events) ⇒
+#       no hold.
+#  20.  MULTI-PAGE: the deciding bot removal on page 2 ⇒ hold; a person's
+#       removal on page 2 after a page-1 bot removal ⇒ no hold.
+#  21.  fail-safe readings ⇒ hold: a person's add and a bot's removal in
+#       the same (whole) second; a newest touch that is an ADD although the
+#       label list no longer shows the label; a removal with no timestamp.
+#  22.  a bot's removal plus a newest human auto-merge disable ⇒ reason
+#       label-removed-by-bot:<label> (the reason that needs the revoke).
+#  23.  hold_label input empty ⇒ a bot's removal holds nothing.
+#  24.  FAIL CLOSED: a body Signal 2 reads but the label check cannot (a
+#       label field that is not an object) ⇒ nonzero exit.
+#
 # Structural pins: the extracted run block contains no `${{ }}`
 # interpolation (extraction-safe AND injection-safe); both reads paginate;
 # the always() error-revoke step counts steps.hold.outcome == 'failure' as
 # a gate error (a failed hold read must also DISARM a stale arm from an
 # earlier run — "refusing to arm" alone is not fail-closed for a PR that
-# is already armed); and the step's header comment no longer promises the
-# graceful degradation ("can never crash the run") that made the hold
-# defeatable.
+# is already armed); the hold-label revoke also runs for reason
+# label-removed-by-bot: (whatever armed the PR after a bot removed its
+# hold must not outlast the hold); and the step's header comment no
+# longer promises the graceful degradation ("can never crash the run")
+# that made the hold defeatable.
 #
 # Run from the repo root:
 #   bash selftest/test_automerge_hold_gate.sh
@@ -91,6 +119,13 @@ if grep -q 'degrade gracefully' "$WF"; then
   failed=1
 else
   echo "✓ hold-step header no longer promises fail-open graceful degradation"
+fi
+if awk '/^      - name: Revoke auto-merge on hold label$/ { f = 1 } f && /^        run: \|/ { exit } f' "$WF" \
+    | grep -qF "startsWith(steps.hold.outputs.reason, 'label-removed-by-bot:')"; then
+  echo "✓ the hold-label revoke also runs for a hold label a bot removed"
+else
+  echo "✗ the hold-label revoke does not run for reason label-removed-by-bot: — an arm placed after a bot lifted the hold survives it"
+  failed=1
 fi
 
 # ---------------------------------------------------------------------------
@@ -425,6 +460,159 @@ expect_calls "  … and the labels endpoint is never called" "/labels" 0
 reset_case
 run_hold
 expect_hold "no labels + empty timeline ⇒ no hold" 0 ""
+
+# 16. HOLD LABEL REMOVED BY A BOT ⇒ still held. The label is gone, but the
+#     newest event that added or removed it is not a person's removal: the
+#     builder's GitHub App lifting the hold on its own PR (then a push
+#     re-arms it), a workflow token, or an actor GitHub did not report.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+JSON
+run_hold
+expect_hold "hold label removed by a GitHub App (type Bot) ⇒ still held" 1 "label-removed-by-bot:manual-merge"
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"github-actions[bot]","type":"Bot"}}]
+JSON
+run_hold
+expect_hold "hold label removed by github-actions[bot] ⇒ still held" 1 "label-removed-by-bot:manual-merge"
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":null}]
+JSON
+run_hold
+expect_hold "hold label removal with no actor ⇒ still held" 1 "label-removed-by-bot:manual-merge"
+
+# 17. Removed by a PERSON ⇒ released, whoever added it.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "hold label removed by a person (type User) ⇒ released" 0 ""
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "a bot's hold label removed by a person ⇒ released" 0 ""
+
+# 18. A person's removal, then a bot's add and removal ⇒ held: the newest
+#     removal decides, not any removal.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T12:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+JSON
+run_hold
+expect_hold "a person's removal, then a bot's add and removal ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+# 19. Never touched ⇒ not held. Bots add and remove OTHER labels, and
+#     near-miss names, freely: only the configured name, exactly, counts.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"risk:standard"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"github-actions[bot]","type":"Bot"}},
+ {"event":"unlabeled","label":{"name":"risk:standard"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"github-actions[bot]","type":"Bot"}},
+ {"event":"unlabeled","label":{"name":"Manual-Merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}},
+ {"event":"unlabeled","label":{"name":"manual-merge-now"},"created_at":"2026-12-01T12:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+JSON
+run_hold
+expect_hold "hold label never touched (only other or near-miss names) ⇒ not held" 0 ""
+
+# 20. MULTI-PAGE: the deciding event sits on page 2 of the concatenated
+#     per-page arrays `gh api --paginate` prints. A per-page reading prints
+#     one verdict per page and misses the first case, as in case 7.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T12:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+JSON
+run_hold
+expect_hold "multi-page timeline: bot removal newest on page 2 ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T12:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "multi-page timeline: a person's removal on page 2 outranks a page-1 bot removal ⇒ released" 0 ""
+
+# 21. Fail-safe readings ⇒ held. Timestamps are whole seconds, so a
+#     person's add and a bot's removal in the same second have no known
+#     order. A newest touch that is an ADD while the label list no longer
+#     shows the label means a removal the timeline does not show. A removal
+#     with no timestamp cannot be placed.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+JSON
+run_hold
+expect_hold "a person's add and a bot's removal in the same second ⇒ held (fail-safe tie)" 1 "label-removed-by-bot:manual-merge"
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "newest touch an add, label not on the PR (removal missing from the timeline) ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "a removal with no timestamp ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+# 22. A bot removed the hold label AND the newest auto-merge event is a
+#     human disable: the label reason wins, being the one that needs the
+#     hold-label revoke (auto-merge may be armed again since).
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}},
+ {"event":"auto_merge_disabled","created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "a bot's removal plus a newest human disable ⇒ the label reason wins" 1 "label-removed-by-bot:manual-merge"
+
+# 23. hold_label input empty ⇒ the label signal is off, removals included.
+reset_case
+CASE_HOLD_LABEL=""
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+JSON
+run_hold
+expect_hold "hold_label input empty ⇒ a bot's removal of manual-merge holds nothing" 0 ""
+
+# 24. FAIL CLOSED: a body Signal 2 reads but the label check cannot (a
+#     label field that is not an object) is an unknown hold state.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"unlabeled","label":"manual-merge","created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+JSON
+run_hold
+expect_fail_closed "a label event the check cannot read fails closed" "did not parse"
 
 echo ""
 if [ "$failed" -gt 0 ]; then
