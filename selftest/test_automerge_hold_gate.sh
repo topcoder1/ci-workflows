@@ -99,6 +99,18 @@
 #  28.  the timeline read is bounded: past 30 pages of 100 it fails closed;
 #       a 30th, short page is still read.
 #
+# Codex round 3 (2026-12-08): the run's own trigger. When a labeled or
+# unlabeled event for the hold label started the run, the newest touch the
+# timeline shows must be that event, by that type of account; a timeline
+# that does not show it yet is stale, and holds:
+#
+#  29.  started by a bot's add of the hold label, which the bot removed
+#       again, while the timeline shows only a person's earlier add and
+#       removal ⇒ hold=1, reason=label-removed-by-bot:<label>; started by a
+#       person's removal the timeline shows ⇒ no hold.
+#  30.  started by a person's removal the timeline does not show at all ⇒
+#       held (fail closed: the next run reads it).
+#
 # Structural pins: the extracted run block contains no `${{ }}`
 # interpolation (extraction-safe AND injection-safe); the label read
 # paginates and the timeline read is the bounded read_timeline (100 a page,
@@ -278,10 +290,13 @@ filler_pages() {
 # ---------------------------------------------------------------------------
 STUB_LABELS=""; STUB_LABELS_FILE=""; STUB_LABELS_FAIL_TIMES=0; STUB_TIMELINE_FAIL_TIMES=0
 STUB_TIMELINE_FILE="$T/timeline.json"; CASE_HOLD_LABEL="manual-merge"
+# The event that started the run: by default a push, not a label event.
+CASE_TRIGGER_ACTION=synchronize; CASE_TRIGGER_LABEL=""; CASE_TRIGGER_TYPE=Bot
 
 reset_case() {
   STUB_LABELS=""; STUB_LABELS_FILE=""; STUB_LABELS_FAIL_TIMES=0; STUB_TIMELINE_FAIL_TIMES=0
   STUB_TIMELINE_FILE="$T/timeline.json"; CASE_HOLD_LABEL="manual-merge"
+  CASE_TRIGGER_ACTION=synchronize; CASE_TRIGGER_LABEL=""; CASE_TRIGGER_TYPE=Bot
   echo '[]' > "$T/timeline.json"
 }
 
@@ -295,6 +310,8 @@ run_hold() {
   HOLD_LOG=$(cd "$T" && \
     PATH="$T/bin:$PATH" \
     GITHUB_REPOSITORY="acme/fixture" PR=123 HOLD_LABEL="$CASE_HOLD_LABEL" \
+    TRIGGER_ACTION="$CASE_TRIGGER_ACTION" TRIGGER_LABEL="$CASE_TRIGGER_LABEL" \
+    TRIGGER_SENDER_TYPE="$CASE_TRIGGER_TYPE" \
     GITHUB_OUTPUT="$OUT_FILE" GH_TOKEN=stub \
     STUB_DIR="$T" CALLS_LOG="$CALLS_LOG" \
     STUB_LABELS="$STUB_LABELS" STUB_LABELS_FILE="$STUB_LABELS_FILE" \
@@ -798,6 +815,40 @@ reset_case
 } > "$T/timeline.json"
 run_hold
 expect_hold "a bot's removal on page 30 of 30 ⇒ held (page 30 is read)" 1 "label-removed-by-bot:manual-merge"
+
+echo ""
+echo "— Codex round 3 (2026-12-08) —"
+
+# 29. A bot adds the hold label, which starts this run (callers subscribe to
+#     `labeled`), and removes it again before the step reads; the timeline
+#     does not show either yet, only a person's earlier add and removal.
+#     Read alone, that history lifts the hold; checked against the run's own
+#     trigger, it is stale.
+reset_case
+CASE_TRIGGER_ACTION=labeled; CASE_TRIGGER_LABEL=manual-merge; CASE_TRIGGER_TYPE=Bot
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":2}]
+JSON
+run_hold
+expect_hold "started by a bot's add the timeline does not show yet ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+reset_case
+CASE_TRIGGER_ACTION=unlabeled; CASE_TRIGGER_LABEL=Manual-Merge; CASE_TRIGGER_TYPE=User
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":2}]
+JSON
+run_hold
+expect_hold "started by a person's removal the timeline shows (trigger in another case) ⇒ released" 0 ""
+
+# 30. Started by a person's removal the timeline does not show at all: "never
+#     touched" would lift the hold on no evidence; it holds until a run
+#     whose timeline shows the removal.
+reset_case
+CASE_TRIGGER_ACTION=unlabeled; CASE_TRIGGER_LABEL=manual-merge; CASE_TRIGGER_TYPE=User
+run_hold
+expect_hold "started by a person's removal the timeline does not show at all ⇒ held (fail closed)" 1 "label-removed-by-bot:manual-merge"
 
 echo ""
 if [ "$failed" -gt 0 ]; then

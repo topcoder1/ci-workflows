@@ -81,6 +81,15 @@ and on the bypass paths it only delays the arm.
    A → B before that listing and back to A before the arm (where
    --match-head-commit sees the event's head A again) is not armed on a
    verdict about B's files.
+8. Codex round 3: every step that disarms is retried by the always() error
+   revoke when its own attempt fails. The classifier, hold-label and
+   base-gate revokes try once; a transient failure there (a hold label, a
+   hold label a bot removed, a risk:blocked label, a refused base) now
+   reaches the error revoke, which disarms as github-actions[bot], instead of
+   leaving the arm standing. And the arm step reads the labels again after
+   every other read: an approval a person withdraws while it reads the base
+   arms nothing, and the error revoke disarms the arm an earlier run placed
+   (the hold label read there: selftest/test_automerge_bypass_label_actor.sh).
 """
 
 import copy
@@ -124,7 +133,7 @@ RISK_MARKER = "<!-- claude-author-automerge:risk-tier -->"
 REVOKE = "risk_revoke"
 ARM = "arm"
 RISK_COMMENT = "Comment + skip when risky"
-HOLD_REVOKE = "Revoke auto-merge on hold label"
+HOLD_REVOKE = "hold_revoke"
 ERROR_REVOKE = "Revoke auto-merge if gates errored"
 
 # ---------------------------------------------------------------------------
@@ -515,6 +524,18 @@ def api(args):
             step and step == state["knobs"].get("pr_read_fails_for")
         ):
             http_error(502, "Server Error")
+        if jq == ".base.ref" and step and step == state["knobs"].get("bypass_withdrawn_on_base_read"):
+            # A person removes the bypass label while this read is served.
+            state["knobs"]["bypass_withdrawn_on_base_read"] = ""
+            if "__BYPASS__" in state["labels"]:
+                state["labels"].remove("__BYPASS__")
+            state["clock"] += 1
+            state["timeline"].append({
+                "event": "unlabeled",
+                "label": {"name": "__BYPASS__"},
+                "created_at": "2026-09-30T10:%02d:%02dZ" % (state["clock"] // 60, state["clock"] % 60),
+                "actor": {"login": "octo-human", "type": "User"},
+            })
         arm = state["arm"]
         emit({
             "number": int("__PR__"),
@@ -529,6 +550,10 @@ def api(args):
         }, jq)
     if (method, route) == ("GET", PULL + "/files"):
         emit(state["files"], jq)
+    if (method, route) == ("GET", BASE + "/pulls"):
+        # The open-PR listing the base gate reads for a non-default base: no
+        # other open PR, so no base is another PR's head.
+        emit([], jq)
     if (method, route) == ("GET", ISSUE + "/labels"):
         if step and step == state["knobs"].get("labels_fail_for"):
             http_error(502, "Server Error")
@@ -697,6 +722,13 @@ class Revision:
     labels_fail_for: str = ""  # the step whose live-label reads answer HTTP 502
     head_moves_on_labels_read: str = ""  # the step whose label read sees a push land
     head_returns_on_arm: bool = False  # the event's head is back as the arm step starts
+    # A person added the hold label and a GitHub App removed it, before this
+    # event: the hold step reads that as a hold (label-removed-by-bot).
+    hold_removed_by_bot: bool = False
+    # The base the event's payload carries (the live one is live_base).
+    event_base: str = "main"
+    # The step whose base read sees a person withdraw the bypass label.
+    bypass_withdrawn_on_base_read: str = ""
 
 
 class Stub:
@@ -713,6 +745,7 @@ class Stub:
             .replace("__BOT__", GITHUB_TOKEN)
             .replace("__PAT__", PAT)
             .replace("__NEW_HEAD__", NEW_HEAD)
+            .replace("__BYPASS__", BYPASS_LABEL)
         )
         gh.chmod(0o755)
         curl = self.bin / "curl"
@@ -786,6 +819,22 @@ class Stub:
                         "actor": applier,
                     }
                 )
+        if rev.hold_removed_by_bot:
+            for event, who in (
+                ("labeled", {"login": "octo-human", "type": "User"}),
+                ("unlabeled", {"login": "claude-builder[bot]", "type": "Bot"}),
+            ):
+                s["clock"] += 1
+                s["timeline"].append(
+                    {
+                        "event": event,
+                        "label": {"name": HOLD_LABEL},
+                        "created_at": _stamp(s["clock"]),
+                        "actor": who,
+                    }
+                )
+            if HOLD_LABEL in s["labels"]:
+                s["labels"].remove(HOLD_LABEL)
         if rev.armed and s["arm"] is None:
             # Armed on an earlier revision, through the caller's PAT, or by
             # github-actions[bot].
@@ -819,6 +868,7 @@ class Stub:
             "checks_read_fails": rev.checks_read_fails,
             "labels_fail_for": rev.labels_fail_for,
             "head_moves_on_labels_read": rev.head_moves_on_labels_read,
+            "bypass_withdrawn_on_base_read": rev.bypass_withdrawn_on_base_read,
             "label_lands": {
                 "step": rev.bypass_label_lands_during,
                 "name": BYPASS_LABEL,
@@ -859,7 +909,7 @@ def context(rev, labels, inputs, results):
                         "ref": rev.branch,
                         "repo": {"full_name": REPO},
                     },
-                    "base": {"ref": "main", "sha": "0" * 40},
+                    "base": {"ref": rev.event_base, "sha": "0" * 40},
                 },
             },
         },
@@ -1593,6 +1643,12 @@ def _scenario_stand_down_the_bot_cannot_disarm(tmp_path, steps):
     return _scenario_stand_down(tmp_path, steps, bot_cannot_disarm=True)
 
 
+def _scenario_failed_hold_revoke(tmp_path, steps):
+    stub = armed_by_a_clean_revision(tmp_path, steps)
+    rev = Revision(CLEAN, head_sha="2" * 40, labels=(HOLD_LABEL,), disarm_fails_once=True)
+    return run_job(stub, rev, steps)
+
+
 @pytest.mark.parametrize(
     "mutate, scenario, broken",
     [
@@ -1677,6 +1733,12 @@ def _scenario_stand_down_the_bot_cannot_disarm(tmp_path, steps):
             _scenario_failed_codex_probe,
             lambda job: job.arm == "ON" and job.disables == 0,
             id="error-revoke-ignores-a-failed-codex-probe",
+        ),
+        pytest.param(
+            _edit(ERROR_REVOKE, "if", "steps.hold_revoke.outcome == 'failure' ||", ""),
+            _scenario_failed_hold_revoke,
+            lambda job: job.arm == "ON" and job.disarmed_by == [],
+            id="error-revoke-ignores-a-failed-hold-revoke",
         ),
         pytest.param(
             _trusting_guard(ERROR_REVOKE),
@@ -1775,3 +1837,94 @@ def test_a_risk_tier_verdict_with_no_head_is_disarmed_as_github_actions(tmp_path
     assert job.arm == "OFF" and job.disarmed_by == [(ERROR_REVOKE, GITHUB_TOKEN)], (
         f"the unbound verdict was not disarmed by the error revoke as github-actions[bot]:\n{job}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 8. Codex round 3: every disarm reaches the error revoke's retries, and the
+#    labels are the arm step's last read.
+# ---------------------------------------------------------------------------
+# Every step whose code runs `gh pr merge --disable-auto`, the always() error
+# revoke aside, by id. Hardcoded: a list read from the workflow would lose a
+# step that dropped its id and its disarm together, and still pass.
+DISARMING_STEPS = (
+    "classifier_revoke",
+    HOLD_REVOKE,
+    "base_revoke",
+    "body_revoke",
+    REVOKE,
+    "quiet_findings",
+    ARM,
+)
+
+
+def test_every_step_that_disarms_is_retried_by_the_error_revoke():
+    """A step that disarms once and fails on a transient error leaves the arm
+    standing unless the always() error revoke counts its failure: implicit
+    success() skips every later step, and nothing else disarms."""
+    error_revoke = next(s for s in STEPS if s["name"] == ERROR_REVOKE)
+    disarming = tuple(
+        s.get("id") or s["name"]
+        for s in STEPS
+        if s is not error_revoke
+        and any(
+            "gh pr merge --disable-auto" in line and not line.lstrip().startswith("#")
+            for line in s.get("run", "").splitlines()
+        )
+    )
+    assert disarming == DISARMING_STEPS, (
+        f"the steps that disarm are {disarming}, want {DISARMING_STEPS}: a step that"
+        " disarms needs an id the error revoke can count"
+    )
+    missing = [
+        key
+        for key in DISARMING_STEPS
+        if f"steps.{key}.outcome == 'failure'" not in error_revoke["if"]
+    ]
+    assert not missing, (
+        f"the error revoke does not count a failure of {missing}: a transient failure"
+        " of their one disarm leaves the arm standing"
+    )
+
+
+@pytest.mark.parametrize(
+    "revision, step",
+    [
+        pytest.param({"labels": (HOLD_LABEL,)}, HOLD_REVOKE, id="hold-label"),
+        pytest.param({"hold_removed_by_bot": True}, HOLD_REVOKE, id="hold-label-a-bot-removed"),
+        pytest.param({"labels": ("risk:blocked",)}, "classifier_revoke", id="classifier-blocked"),
+        pytest.param(
+            {"event_base": "release", "live_base": "release"}, "base_revoke", id="base-refused"
+        ),
+    ],
+)
+def test_a_single_try_revoke_that_fails_is_retried_by_the_error_revoke(
+    tmp_path, revision, step
+):
+    stub = armed_by_a_clean_revision(tmp_path)
+    job = run_job(stub, Revision(CLEAN, head_sha="2" * 40, disarm_fails_once=True, **revision))
+    assert job.outcome(step) == "failure", str(job)
+    assert job.disarm_attempts[:1] == [(step, GITHUB_TOKEN)], str(job)
+    assert job.arm == "OFF", f"a transient failure of {step}'s disarm left the arm:\n{job}"
+    assert job.disarmed_by == [(ERROR_REVOKE, GITHUB_TOKEN)], (
+        f"the error revoke did not retry the disarm as github-actions[bot]:\n{job}"
+    )
+    assert job.arms == 0, str(job)
+
+
+def test_a_bypass_withdrawn_while_the_arm_step_reads_the_base_does_not_arm(tmp_path):
+    """The arm step's reads after its hold re-read (the removal of a bot's arm,
+    the base, body, open-head and opt-in reads) can stall up to its timeout,
+    and a person's removal of the label starts no run (no caller subscribes
+    to `unlabeled`). The bypass label is read after all of them, so a
+    withdrawal while the base is read arms nothing, and the error revoke
+    disarms the arm an earlier revision was given."""
+    stub = armed_by_a_clean_revision(tmp_path)
+    job = run_job(
+        stub, risky_push(labels=(BYPASS_LABEL,), bypass_withdrawn_on_base_read=ARM)
+    )
+    assert job.out("bypass_label").get("bypass") == "1", str(job)
+    assert BYPASS_LABEL not in job.labels, str(job)
+    assert job.outcome(ARM) == "failure" and job.arms == 0, (
+        f"armed on an approval withdrawn while the arm step read the base:\n{job}"
+    )
+    assert job.arm == "OFF" and job.disarmed_by == [(ERROR_REVOKE, GITHUB_TOKEN)], str(job)

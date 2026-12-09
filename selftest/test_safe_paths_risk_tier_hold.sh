@@ -54,6 +54,12 @@
 #      (an empty one used to skip the check and release); a commit dated
 #      after the add, 2030 included, releases (a commit's date is its
 #      maker's, and used to make every approval stale).
+#  10. Codex round 3 (2026-12-08): the run's own trigger. When a labeled
+#      event for the bypass label started the run, the newest touch the
+#      timeline shows must be that event, by that type of account: started
+#      by a bot's add (in any case) while the timeline shows only a person's
+#      earlier add, it holds; started by a person's add it shows, or by a
+#      bot's add of another label, it releases.
 #
 # The classify block is EXTRACTED from the workflow YAML and executed, so
 # this exercises the shipped bash rather than a mirrored copy that can drift.
@@ -134,13 +140,15 @@ export GH_TOKEN=stub REPO=owner/repo PR=1 EXTRA_GLOBS="" BYPASS_LABEL="auto-merg
 # fills them; or `unreadable`); left empty, it answers that a person (type
 # User) applied every label in LABELS at 09:00. PUSHED is when the head
 # branch's activity log says the head was pushed (default 08:00), or
-# `unreadable`.
+# `unreadable`. TRIGGER is the event that started the run, as
+# "<action>|<label>|<sender type>" (default: a push, not a label event).
 RENAMED_FROM=""
 LABELS=""
 ARMED="none"
 AUTHOR="octo-human"
 TIMELINE=""
 PUSHED="2026-12-01T08:00:00Z"
+TRIGGER="synchronize||Bot"
 
 # run_case <name> <expected all_safe> <expected reason|none|-> <file>...
 #
@@ -186,12 +194,17 @@ run_case() {
   printf '%s' "$ARMED" > "$T/arm.txt"
   export FAKE_ARM="$T/arm.txt"
   export PR_AUTHOR="$AUTHOR"
+  TRIGGER_ACTION=${TRIGGER%%|*}
+  TRIGGER_LABEL=${TRIGGER#*|}; TRIGGER_LABEL=${TRIGGER_LABEL%|*}
+  TRIGGER_SENDER_TYPE=${TRIGGER##*|}
+  export TRIGGER_ACTION TRIGGER_LABEL TRIGGER_SENDER_TYPE
   RENAMED_FROM=""
   LABELS=""
   ARMED="none"
   AUTHOR="octo-human"
   TIMELINE=""
   PUSHED="2026-12-01T08:00:00Z"
+  TRIGGER="synchronize||Bot"
   : > "$T/gh_output"
   export GITHUB_OUTPUT="$T/gh_output"
 
@@ -436,6 +449,19 @@ LABELS="auto-merge-approved"
 TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
  {"event":"committed","sha":"2222222222222222222222222222222222222222","author":{"date":"2030-01-01T00:00:00Z"},"committer":{"date":"2030-01-01T00:00:00Z"}}]'
 run_case "bypass-future-dated-commit-releases" 1 none "$SPEC"
+# 2e. Codex round 3 (2026-12-08). A run a labeled event for the bypass label
+#     started (a caller may subscribe to `labeled`) checks the timeline
+#     against it: one that shows only a person's earlier add, not the bot's
+#     add that started the run, is stale. The default timeline is a person's
+#     add at 09:00.
+LABELS="auto-merge-approved"; TRIGGER="labeled|auto-merge-approved|Bot"
+run_case "bypass-trigger-a-bots-add-the-timeline-lacks-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; TRIGGER="labeled|Auto-Merge-Approved|Bot"
+run_case "bypass-trigger-in-another-case-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; TRIGGER="labeled|auto-merge-approved|User"
+run_case "bypass-trigger-the-persons-add-releases" 1 none "$SPEC"
+LABELS="auto-merge-approved"; TRIGGER="labeled|documentation|Bot"
+run_case "bypass-trigger-another-label-releases" 1 none "$SPEC"
 
 # A bot's label does not keep a standing arm either: the STANDING-ARM CHECK
 # still revokes it.

@@ -680,8 +680,11 @@ jobs:
       # risk label hand-applied later). Idempotent — `gh pr
       # merge --disable-auto` returns non-zero when auto-merge wasn't
       # on; we tolerate that with `|| true` and verify state via the
-      # follow-up gh pr view.
+      # follow-up gh pr view. One attempt: an arm still ON, or a state that
+      # cannot be read, fails the step, and the always() error revoke, which
+      # counts this step's id, retries the disarm (Codex round 3, 2026-12-08).
       - name: Revoke auto-merge if classifier blocked
+        id: classifier_revoke
         if: |
           steps.detect.outputs.claude_authored == '1' &&
           steps.classifier_verdict.outputs.blocked == '1'
@@ -805,6 +808,11 @@ jobs:
           steps.classifier_verdict.outputs.blocked != '1'
         timeout-minutes: 10
         env:
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HOLD_LABEL: ${{ inputs.hold_label }}
@@ -828,7 +836,14 @@ jobs:
           # push and than every force push, restore and deletion of the head
           # branch the timeline shows, all server times; "stale" otherwise, a
           # malformed time included. A commit's own date is set by whoever made
-          # it, so commits count for nothing here. The same
+          # it, so commits count for nothing here.
+          # When the label's own add or removal started this run
+          # (TRIGGER_ACTION, TRIGGER_LABEL and TRIGGER_SENDER_TYPE carry
+          # github.event.action, label.name and sender.type), the newest touch
+          # must be that kind of event by that type of account, or it is
+          # "not-person": a timeline that does not show the event that started
+          # the run yet is stale, and fails closed (Codex round 3, 2026-12-08).
+          # The same
           # definitions are in every step that reads these labels, here and in
           # safe-paths-automerge.yml; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -839,10 +854,14 @@ jobs:
             | . as $events
             | ($label | ascii_downcase) as $want
             | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
-            | if ($touches | length) == 0 then "none"
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
               elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
               then "not-person"
               else ($touches | map(.created_at) | max) as $t
@@ -852,6 +871,8 @@ jobs:
                    elif all($tie[]; .actor.type == "User") then $tie[-1]
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
                   then "not-person"
                   elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
@@ -991,8 +1012,11 @@ jobs:
       # So does a hold label that a bot removed: the PR is still held, and
       # whatever armed it after the removal must not outlast the hold.
       # Timeline holds need no revoke — by definition auto-merge is already
-      # off when the newest event is a disable.
+      # off when the newest event is a disable. A failed disarm fails the
+      # step, and the always() error revoke, which counts this step's id,
+      # retries it (Codex round 3, 2026-12-08).
       - name: Revoke auto-merge on hold label
+        id: hold_revoke
         if: |
           steps.detect.outputs.claude_authored == '1' &&
           steps.classifier_verdict.outputs.blocked != '1' &&
@@ -1131,8 +1155,10 @@ jobs:
 
       # Same idempotent revoke as the hold label: a base refusal must also
       # disarm an arm placed by an earlier run (or by hand) — "refusing to
-      # arm" alone is not fail-closed for a PR that is already armed.
+      # arm" alone is not fail-closed for a PR that is already armed. A failed
+      # disarm reaches the always() error revoke the same way.
       - name: Revoke auto-merge on base-gate refusal
+        id: base_revoke
         if: |
           steps.detect.outputs.claude_authored == '1' &&
           steps.base_gate.outputs.refuse == '1'
@@ -1458,6 +1484,11 @@ jobs:
           steps.classifier_verdict.outputs.blocked != '1'
         timeout-minutes: 10
         env:
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           BYPASS_LABEL: ${{ inputs.risk_bypass_label }}
@@ -1486,7 +1517,14 @@ jobs:
           # push and than every force push, restore and deletion of the head
           # branch the timeline shows, all server times; "stale" otherwise, a
           # malformed time included. A commit's own date is set by whoever made
-          # it, so commits count for nothing here. The same
+          # it, so commits count for nothing here.
+          # When the label's own add or removal started this run
+          # (TRIGGER_ACTION, TRIGGER_LABEL and TRIGGER_SENDER_TYPE carry
+          # github.event.action, label.name and sender.type), the newest touch
+          # must be that kind of event by that type of account, or it is
+          # "not-person": a timeline that does not show the event that started
+          # the run yet is stale, and fails closed (Codex round 3, 2026-12-08).
+          # The same
           # definitions are in every step that reads these labels, here and in
           # safe-paths-automerge.yml; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -1497,10 +1535,14 @@ jobs:
             | . as $events
             | ($label | ascii_downcase) as $want
             | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
-            | if ($touches | length) == 0 then "none"
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
               elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
               then "not-person"
               else ($touches | map(.created_at) | max) as $t
@@ -1510,6 +1552,8 @@ jobs:
                    elif all($tie[]; .actor.type == "User") then $tie[-1]
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
                   then "not-person"
                   elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
@@ -2005,6 +2049,11 @@ jobs:
           steps.bypass_label.outputs.bypass != '1' && steps.bypass_codex.outputs.bypass != '1'
         timeout-minutes: 10
         env:
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR: ${{ github.event.pull_request.number }}
@@ -2031,7 +2080,14 @@ jobs:
           # push and than every force push, restore and deletion of the head
           # branch the timeline shows, all server times; "stale" otherwise, a
           # malformed time included. A commit's own date is set by whoever made
-          # it, so commits count for nothing here. The same
+          # it, so commits count for nothing here.
+          # When the label's own add or removal started this run
+          # (TRIGGER_ACTION, TRIGGER_LABEL and TRIGGER_SENDER_TYPE carry
+          # github.event.action, label.name and sender.type), the newest touch
+          # must be that kind of event by that type of account, or it is
+          # "not-person": a timeline that does not show the event that started
+          # the run yet is stale, and fails closed (Codex round 3, 2026-12-08).
+          # The same
           # definitions are in every step that reads these labels, here and in
           # safe-paths-automerge.yml; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -2042,10 +2098,14 @@ jobs:
             | . as $events
             | ($label | ascii_downcase) as $want
             | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
-            | if ($touches | length) == 0 then "none"
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
               elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
               then "not-person"
               else ($touches | map(.created_at) | max) as $t
@@ -2055,6 +2115,8 @@ jobs:
                    elif all($tie[]; .actor.type == "User") then $tie[-1]
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
                   then "not-person"
                   elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
@@ -2631,6 +2693,11 @@ jobs:
           )
         timeout-minutes: 15
         env:
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
           # The caller's PAT, so the merge is user-attributed: GitHub then
           # deletes the head branch and push-on-main workflows run. The
           # github.token fallback only serves the pre-arm revalidation reads
@@ -2771,7 +2838,14 @@ jobs:
           # push and than every force push, restore and deletion of the head
           # branch the timeline shows, all server times; "stale" otherwise, a
           # malformed time included. A commit's own date is set by whoever made
-          # it, so commits count for nothing here. The same
+          # it, so commits count for nothing here.
+          # When the label's own add or removal started this run
+          # (TRIGGER_ACTION, TRIGGER_LABEL and TRIGGER_SENDER_TYPE carry
+          # github.event.action, label.name and sender.type), the newest touch
+          # must be that kind of event by that type of account, or it is
+          # "not-person": a timeline that does not show the event that started
+          # the run yet is stale, and fails closed (Codex round 3, 2026-12-08).
+          # The same
           # definitions are in every step that reads these labels, here and in
           # safe-paths-automerge.yml; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -2782,10 +2856,14 @@ jobs:
             | . as $events
             | ($label | ascii_downcase) as $want
             | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
-            | if ($touches | length) == 0 then "none"
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
               elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
               then "not-person"
               else ($touches | map(.created_at) | max) as $t
@@ -2795,6 +2873,8 @@ jobs:
                    elif all($tie[]; .actor.type == "User") then $tie[-1]
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
                   then "not-person"
                   elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
@@ -2885,24 +2965,25 @@ jobs:
               sleep 2
             done
           fi
-          # Re-decide the manual hold and the bypass label right before the
-          # arm (Codex round 1, 2026-12-08). The hold and Option A steps decided
-          # both before the quiet wait, which can last an hour, and a label
-          # added or removed since by a workflow token, or a person's
-          # `gh pr merge --disable-auto`, starts no run that would replace this
-          # one (no caller subscribes to those events). So the hold is read
-          # again whole: the label in any case, who last removed it, and a
-          # person's disable (the hold step's Signal 2, the same jq). So is the
-          # bypass label, when this arm rests on it: still on the PR, still a
-          # person's add, still newer than the push of the head. A change, or a
-          # read that fails, does not arm: it exits 1, and the always() error
-          # revoke disarms any arm an earlier run placed. Done before the
-          # removal of a bot's arm below: a removal that needs the
-          # automerge_pat is recorded as the PAT's user, and read after it,
-          # that disable would look like a person's and this run would never
-          # arm. And before the base and body re-reads, which stay closest to
-          # the arm; a label change in the seconds between is the residual.
-          # Pinned by selftest/test_automerge_bypass_label_actor.sh.
+          # Re-decide the manual hold right before the arm (Codex round 1,
+          # 2026-12-08). The hold and Option A steps decided before the quiet
+          # wait, which can last an hour, and a label added or removed since by
+          # a workflow token, or a person's `gh pr merge --disable-auto`, starts
+          # no run that would replace this one (no caller subscribes to those
+          # events). So the hold is read again whole: the label in any case, who
+          # last removed it, and a person's disable (the hold step's Signal 2,
+          # the same jq). A change, or a read that fails, does not arm: it exits
+          # 1, and the always() error revoke disarms any arm an earlier run
+          # placed. Done before the removal of a bot's arm below: a removal that
+          # needs the automerge_pat is recorded as the PAT's user, and read
+          # after it, that disable would look like a person's and this run would
+          # never arm. The labels are read again later, after every other read
+          # (Codex round 3, 2026-12-08): the hold label, and the bypass label
+          # when the arm rests on it. Residual: a person's disable that lands
+          # after this read and before the arm, which starts no run: seconds,
+          # or up to this step's timeout if a read below stalls. It cannot be
+          # read again later, for the reason above. Pinned by
+          # selftest/test_automerge_bypass_label_actor.sh.
           labels=$(retry gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/labels?per_page=100" \
             --paginate --jq '.[].name') \
             || fail_to_error_revoke "could not re-read the PR's labels before arming — cannot rule out a hold added during the quiet wait; not arming (fail closed)."
@@ -2937,22 +3018,6 @@ jobs:
               || fail_to_error_revoke "the PR timeline did not parse as a list of timeline events before arming — not arming (fail closed)."
             if [ "$hold_label_removal" = "not-person" ]; then
               fail_to_error_revoke "'$HOLD_LABEL' was removed, but not by a person (a bot or app did, or GitHub did not say who) — the PR stays held; not arming."
-            fi
-          fi
-          if [ "$BYPASS_LABEL" = "1" ]; then
-            present=0
-            while IFS= read -r live; do
-              if [ "$live" = "$RISK_BYPASS_LABEL" ]; then
-                present=1
-              fi
-            done <<<"$labels"
-            added_by=absent
-            if [ "$present" -eq 1 ]; then
-              added_by=$(bypass_verdict "$timeline" "$RISK_BYPASS_LABEL" "$HEAD_REPO" "$HEAD_REF" "$HEAD_SHA") \
-                || added_by=unreadable
-            fi
-            if [ "$added_by" != "person" ]; then
-              fail_to_error_revoke "this arm rests on the '$RISK_BYPASS_LABEL' approval, which no longer holds ($added_by: removed, last changed by a bot or app, older than the push of the head, or unreadable) — not arming; the error revoke disarms."
             fi
           fi
           # A BOT's arm already on a non-Dependabot PR (placed by
@@ -3059,6 +3124,59 @@ jobs:
                 echo "::notice::'$OPTIN_LABEL' is no longer present and the base is not the default branch — not arming."
                 disarm_then_exit 0
               fi
+            fi
+          fi
+          # The labels once more, after every other read in this step (Codex
+          # round 3, 2026-12-08). The removal of a bot's arm with its retries,
+          # and the base, body, open-head and opt-in re-reads, all run after
+          # the hold re-read at the top of this step, and a stall in any of
+          # them can last up to this step's timeout. A hold label a workflow
+          # token adds in that time, or an approval a person withdraws, starts
+          # no run (a workflow token's label event never starts one, and no
+          # caller subscribes to `unlabeled`), so both are read here, on the
+          # terms of the reads above: the hold label not on the PR, in any
+          # case, and the newest change to it still none or a person's removal
+          # (one a workflow token adds and an app removes in that time holds);
+          # and, when this arm rests on the bypass label, that label still on
+          # the PR under its exact name, the newest change to it a person's
+          # add, newer than the push of the head. No network call follows
+          # before the arm. A change, or a read that fails, does not arm: it
+          # exits 1, and the always() error revoke disarms any arm an earlier
+          # run placed. Residual: the time between this read's answer and the
+          # arm call.
+          if [ -n "$HOLD_LABEL" ] || [ "$BYPASS_LABEL" = "1" ]; then
+            labels=$(retry gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/labels?per_page=100" \
+              --paginate --jq '.[].name') \
+              || fail_to_error_revoke "could not read the PR's labels again right before arming — cannot rule out a hold or a withdrawn approval; not arming (fail closed)."
+            timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR") \
+              || fail_to_error_revoke "could not read the PR timeline again right before arming (or it is longer than 30 pages, or a page was not a list of events) — cannot rule out a hold or a withdrawn approval; not arming (fail closed)."
+          fi
+          if [ -n "$HOLD_LABEL" ]; then
+            if grep -qixF "$HOLD_LABEL" <<<"$labels"; then
+              fail_to_error_revoke "'$HOLD_LABEL' is on the PR now (it landed while this step read the PR) — not arming; the error revoke disarms."
+            fi
+            hold_label_removal=$(printf '%s' "$timeline" | jq -rs \
+              --arg label "$HOLD_LABEL" --arg ev unlabeled --argjson pushed_at null \
+              "$newest_label_touch") \
+              || fail_to_error_revoke "the PR timeline did not parse as a list of timeline events right before arming — not arming (fail closed)."
+            if [ "$hold_label_removal" = "not-person" ]; then
+              fail_to_error_revoke "the newest change to '$HOLD_LABEL' is no longer a person's removal (it changed while this step read the PR: a bot or app removed it, or GitHub did not say who) — the PR stays held; not arming."
+            fi
+          fi
+          if [ "$BYPASS_LABEL" = "1" ]; then
+            present=0
+            while IFS= read -r live; do
+              if [ "$live" = "$RISK_BYPASS_LABEL" ]; then
+                present=1
+              fi
+            done <<<"$labels"
+            added_by=absent
+            if [ "$present" -eq 1 ]; then
+              added_by=$(bypass_verdict "$timeline" "$RISK_BYPASS_LABEL" "$HEAD_REPO" "$HEAD_REF" "$HEAD_SHA") \
+                || added_by=unreadable
+            fi
+            if [ "$added_by" != "person" ]; then
+              fail_to_error_revoke "this arm rests on the '$RISK_BYPASS_LABEL' approval, which no longer holds ($added_by: removed, last changed by a bot or app, older than the push of the head, or unreadable) — not arming; the error revoke disarms."
             fi
           fi
           # Attribution gate (2026-09-18): never arm as github-actions[bot].
@@ -3698,7 +3816,14 @@ jobs:
       # belongs to still reads 'success', the job goes red — and GitHub
       # keeps the stale auto-merge request, which merges as soon as checks
       # pass. Listing their outcomes makes this step retry the disarm (codex
-      # round 4 P1).
+      # round 4 P1). The classifier, hold-label and base-gate revokes
+      # (`classifier_revoke`, `hold_revoke`, `base_revoke`) try once in the
+      # same way, and are listed for the same reason (Codex round 3,
+      # 2026-12-08): before, they had no id, so a transient failure of their one
+      # attempt left the PR armed though the classifier had blocked it, a hold
+      # stood (a bot's removal of the hold label included) or the base was
+      # refused. Every step that disarms is listed here; the selftests check
+      # that.
       #
       # A failed Option B probe counts too. `bypass_codex` runs only on a
       # risky verdict the bypass label did not release; when its check-runs
@@ -3748,8 +3873,11 @@ jobs:
            (steps.detect.outcome != 'success' &&
             startsWith(github.event.pull_request.head.ref, 'claude/'))) &&
           (steps.classifier_verdict.outcome == 'failure' ||
+           steps.classifier_revoke.outcome == 'failure' ||
            steps.hold.outcome == 'failure' ||
+           steps.hold_revoke.outcome == 'failure' ||
            steps.base_gate.outcome == 'failure' ||
+           steps.base_revoke.outcome == 'failure' ||
            steps.body_gate.outcome == 'failure' ||
            steps.body_revoke.outcome == 'failure' ||
            steps.risk_revoke.outcome == 'failure' ||

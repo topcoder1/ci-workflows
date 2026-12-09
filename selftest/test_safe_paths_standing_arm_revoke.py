@@ -65,6 +65,15 @@ condition or an env mapping that drifts changes the verdict.
    hangs does the same. And a classify step that fails or hangs once it has
    picked the docs/tests-only route revokes a standing arm, while one that
    fails before it picks a route still revokes nothing.
+11. Codex round 3: the enable step judges the label once more right before
+   its arm call, so an approval a person withdraws during its PAT probe, or a
+   bot re-adds then, arms nothing and disarms a standing arm, as
+   github-actions[bot]; a head that moves while it does keeps the arm placed
+   for the newer head, as the revoke step leaves it. And the error path's
+   would-arm marker is never set on a Dependabot PR, whose arm is
+   dependabot-auto-merge's: a crash or a hung read in classify on a
+   docs/tests-only Dependabot diff keeps that arm, while a positive tier-2
+   hold still revokes it.
 """
 
 import json
@@ -286,6 +295,15 @@ case "${1:-} ${2:-}" in
       # The enable step's first call: a push puts the event's head back.
       mv "$d/head_on_arm" "$d/head_sha"
     fi
+    if [ -e "$d/label_events_on_user_probe.json" ]; then
+      # The bypass label changes while the enable step probes the PAT, after
+      # the bypass re-read step read it.
+      jq -s '.[0] + .[1]' "$d/timeline.json" "$d/label_events_on_user_probe.json" > "$d/timeline.next" &&
+        mv "$d/timeline.next" "$d/timeline.json"
+      rm -f "$d/label_events_on_user_probe.json"
+    fi
+    [ -e "$d/labels_on_user_probe.json" ] && mv "$d/labels_on_user_probe.json" "$d/labels.json"
+    [ -e "$d/move_head_after_user_probe" ] && mv "$d/move_head_after_user_probe" "$d/move_head_on_labels_read"
     echo '{"login": "pat-user", "type": "User"}' | out
     exit ;;
 esac
@@ -302,6 +320,13 @@ case "$url" in
   "repos/__REPO__/pulls/__PR__")
     case "$filter" in
       *auto_merge*) [ -e "$d/arm_read_fails" ] && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; } ;;
+      .labels[].name)
+        if [ -e "$d/move_head_on_labels_read" ]; then
+          # The first label read after the enable step's PAT probe is its
+          # last look: a push lands, and a person arms the new head.
+          rm -f "$d/move_head_on_labels_read"
+          echo "__NEW_HEAD__" > "$d/head_sha"; echo ON > "$d/arm"; echo octo-human > "$d/enabler"
+        fi ;;
       .head.sha)
         # Real gh prints an HTTP error's JSON body to STDOUT, --jq or not
         # (gh 2.89), and exits 1. The first read is classify's; every later
@@ -394,6 +419,9 @@ class PR:
     labels_on_policy_read: object = None  # the live labels from then on; None keeps them
     timeline_on_policy_read: object = None  # "fails" or "hangs": each timeline read from then on
     timeline_read_hangs: bool = False  # every timeline read hangs, classify's included
+    label_events_on_user_probe: tuple = ()  # timeline events added at the enable step's PAT probe
+    labels_on_user_probe: object = None  # the live labels from then on; None keeps them
+    head_moves_on_last_look: bool = False  # NEW_HEAD lands, armed by a person, at the last look
     files_read_fails: bool = False  # the changed-files listing returns an HTTP error
 
 
@@ -498,6 +526,10 @@ class Stub:
             "files_on_policy_read.json",
             "label_events_on_policy_read.json",
             "labels_on_policy_read.json",
+            "label_events_on_user_probe.json",
+            "labels_on_user_probe.json",
+            "move_head_after_user_probe",
+            "move_head_on_labels_read",
             "timeline_on_policy_read",
             "timeline_hangs",
             "timeline_fails",
@@ -535,6 +567,16 @@ class Stub:
             )
         if pr.timeline_on_policy_read is not None:
             (d / "timeline_on_policy_read").write_text(pr.timeline_on_policy_read)
+        if pr.label_events_on_user_probe:
+            (d / "label_events_on_user_probe.json").write_text(
+                json.dumps(list(pr.label_events_on_user_probe))
+            )
+        if pr.labels_on_user_probe is not None:
+            (d / "labels_on_user_probe.json").write_text(
+                json.dumps([{"name": n} for n in pr.labels_on_user_probe])
+            )
+        if pr.head_moves_on_last_look:
+            (d / "move_head_after_user_probe").touch()
         if pr.timeline_read_hangs:
             (d / "timeline_hangs").touch()
         if pr.files_read_fails:
@@ -1466,8 +1508,9 @@ def test_an_unchanged_bypass_is_read_again_and_arms(tmp_path):
     }, str(job)
     assert job.verdict("bypass_recheck") == {"hold": "0"}, str(job)
     assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)
-    assert job.reads("/timeline") == 2 and job.reads("/activity") == 2, (
-        f"expected one timeline and one push-time read each in classify and the re-read:\n{job}"
+    assert job.reads("/timeline") == 3 and job.reads("/activity") == 3, (
+        "expected one timeline and one push-time read each in classify, the re-read"
+        f" and the enable step's last look:\n{job}"
     )
 
 
@@ -1522,3 +1565,115 @@ def test_a_classify_failure_before_it_picks_a_route_revokes_nothing(tmp_path):
     assert "would_arm_route" not in job.out("classify"), str(job)
     assert job.outcome(REVOKE) == "skipped", str(job)
     assert job.arm == "ON" and job.disables == 0, str(job)
+
+
+# ---------------------------------------------------------------------------
+# 11. Codex round 3 (2026-12-08).
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("armed", [False, True], ids=["unarmed", "armed-earlier"])
+@pytest.mark.parametrize(
+    "events, labels",
+    [
+        pytest.param(RE_ADDED_BY_A_BOT, None, id="a-bot-re-added-it"),
+        pytest.param(REMOVED_BY_A_PERSON, (), id="a-person-removed-it"),
+    ],
+)
+def test_a_bypass_that_changed_during_the_pat_probe_does_not_arm(
+    tmp_path, events, labels, armed
+):
+    """The bypass re-read step read the approval, then the enable step probes
+    the PAT (and may remove a bot's arm, and reads the head) before its arm
+    call, and any of those can stall. A withdrawal in that time starts no run,
+    so the enable step reads the label once more right before the arm."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(
+            TIER_2_DOCS,
+            labels=(BYPASS,),
+            armed=armed,
+            label_events_on_user_probe=events,
+            labels_on_user_probe=labels,
+        ),
+    )
+    assert job.verdict("bypass_recheck") == {"hold": "0"}, (
+        f"the bypass re-read step did not clear the approval it read:\n{job}"
+    )
+    assert job.arms == 0 and job.arm == "OFF", (
+        f"armed on an approval that changed during the enable step:\n{job}"
+    )
+    # One disarm, as github-actions[bot], armed or not: like the revoke step's,
+    # it is idempotent, and its first attempt verifies OFF.
+    assert job.disarmed_by == [GITHUB_TOKEN], (
+        f"the standing arm was not revoked as github-actions[bot]:\n{job}"
+    )
+    assert job.outcome("Enable auto-merge") == "success", str(job)
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [pytest.param(None, id="approval-kept"), pytest.param((), id="approval-withdrawn")],
+)
+def test_a_head_that_moves_during_the_last_look_keeps_the_newer_heads_arm(tmp_path, labels):
+    """A push that lands while the enable step reads the label once more
+    leaves this run's head without a push time (the head branch's newest
+    activity names the new head), so the last look does not clear the arm,
+    and it disarms. It reads the head before every disarm attempt, as the
+    revoke step does: a moved head stands down, and the arm a person placed
+    for the new head stays, for that head's own run to judge."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(
+            TIER_2_DOCS,
+            labels=(BYPASS,),
+            labels_on_user_probe=labels,
+            head_moves_on_last_look=True,
+        ),
+    )
+    assert job.verdict("bypass_recheck") == {"hold": "0"}, (
+        f"the bypass re-read step did not clear the approval it read:\n{job}"
+    )
+    assert job.arms == 0, f"armed although the head moved:\n{job}"
+    assert job.disarmed_by == [] and job.arm == "ON", (
+        f"the last look disarmed the arm placed for the newer head:\n{job}"
+    )
+    assert job.outcome("Enable auto-merge") == "success", str(job)
+
+
+DEPENDABOT = {"author": "dependabot[bot]", "branch": "dependabot/npm_and_yarn/docs-tool-2"}
+
+
+@pytest.mark.parametrize(
+    "files, fault",
+    [
+        pytest.param(["docs/guide.md"], {"classify_mktemp_fails": True}, id="a-crash"),
+        pytest.param(
+            TIER_2_DOCS,
+            {"labels": (BYPASS,), "timeline_read_hangs": True},
+            id="a-hung-tier-2-read",
+        ),
+    ],
+)
+def test_a_classify_failure_on_a_dependabot_docs_diff_keeps_its_arm(tmp_path, files, fault):
+    """The would-arm route carries a Dependabot PR too, and
+    dependabot-auto-merge arms it on the same event. A classify step that fails
+    on that route, before it has any verdict, must not revoke that arm: the
+    marker is the standing-arm route's ownership test, which spares Dependabot."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(files, armed=True, **DEPENDABOT, **fault))
+    assert job.outcome("classify") == "failure", str(job)
+    assert "would_arm_route" not in job.out("classify"), str(job)
+    assert job.outcome(REVOKE) == "skipped", str(job)
+    assert job.arm == "ON" and job.disables == 0, (
+        f"a classify failure revoked dependabot-auto-merge's arm:\n{job}"
+    )
+
+
+def test_a_tier_2_hold_on_a_dependabot_docs_diff_still_revokes(tmp_path):
+    """Control: only the error path is narrowed. A positive tier-2 verdict on a
+    docs/tests-only Dependabot diff still revokes, as before."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, armed=True, **DEPENDABOT))
+    assert job.out("classify").get("reason") == "risk-tier-hold", str(job)
+    assert job.arm == "OFF" and job.disarmed_by[:1] == [GITHUB_TOKEN], str(job)

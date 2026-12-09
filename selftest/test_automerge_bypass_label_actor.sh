@@ -80,6 +80,17 @@
 #       (read after, it would take this run's own disable for a person's)
 #       ⇒ arms.
 #
+#   Codex round 3 (2026-12-08):
+#   18. the run's own trigger (Option A and the arm step): started by a
+#       bot's add of the label (in any case) while the timeline shows only a
+#       person's earlier add ⇒ 0, not armed (a timeline that does not show
+#       the event that started the run is stale); started by a person's add
+#       it shows, or by a bot's add of another label ⇒ 1.
+#   19. the arm step reads the labels again after every other read: an
+#       approval a person withdraws, a hold label a workflow token adds (in
+#       any case), or one a workflow token adds and an app removes, while it
+#       reads the base ⇒ exits 1 without arming.
+#
 #   Drift guard: every copy of the shared definitions is the same text (the
 #   newest_label_touch jq program, read_timeline, head_pushed_at,
 #   bypass_verdict, in claude-author-automerge.yml's steps and in
@@ -88,7 +99,9 @@
 #
 # Structural pins: Option A no longer reads the event payload's labels; the
 # always() error revoke counts a failed Option A step and a failed arm
-# step; the steps that read the timeline have timeouts.
+# step; the steps that read the timeline have timeouts; every step that
+# holds newest_label_touch maps the three trigger variables, with a
+# negative control.
 #
 # The hold label's person-only removal is pinned by
 # selftest/test_automerge_hold_gate.sh, safe-paths' bypass check by
@@ -156,7 +169,8 @@ for s in bypass_label arm; do
 done
 for pair in "$WF|Check manual hold" "$WF|Check risk bypass label (Option A)" \
   "$WF|Revoke auto-merge if risk-tier blocked" "$WF|Enable auto-merge" \
-  "$SP|Check if every changed file is in a safe path" "$SP|Re-read the bypass label before the arm"; do
+  "$SP|Check if every changed file is in a safe path" "$SP|Re-read the bypass label before the arm" \
+  "$SP|Enable auto-merge"; do
   wf=${pair%%|*}; step=${pair#*|}
   if step_header "$wf" "$step" | grep -qE '^        timeout-minutes: [0-9]+$'; then
     echo "✓ '$step' has a timeout (a hung timeline read fails it, leaving the revoke its time)"
@@ -165,6 +179,40 @@ for pair in "$WF|Check manual hold" "$WF|Check risk bypass label (Option A)" \
     failed=1
   fi
 done
+# newest_label_touch checks the timeline against the event that started the
+# run (Codex round 3), read from three env mappings. A step that holds the
+# program without them judges every timeline as if no label event started
+# the run, so a stale one passes. Prints each such step, and the count of
+# steps that hold the program.
+trigger_env_gaps() { # <workflow>...
+  awk '
+    function check() {
+      if (holds) { n++; if (!(a && l && t)) print where ": " name }
+    }
+    FNR == 1 { check(); holds = 0 }
+    /^      - name: / { check(); where = FILENAME; name = substr($0, 15); holds = a = l = t = 0; next }
+    index($0, "newest_label_touch='"'"'") { holds = 1 }
+    $0 == "          TRIGGER_ACTION: ${{ github.event.action }}" { a = 1 }
+    $0 == "          TRIGGER_LABEL: ${{ github.event.label.name }}" { l = 1 }
+    $0 == "          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}" { t = 1 }
+    END { check(); print "holders=" n }
+  ' "$@"
+}
+gaps=$(trigger_env_gaps "$WF" "$SP")
+if [ "$gaps" = "holders=7" ]; then
+  echo "✓ all 7 steps that hold newest_label_touch map the run's trigger"
+else
+  echo "✗ trigger env mappings: want every one of 7 steps to map them, got:"
+  printf '%s\n' "$gaps" | sed 's/^/    /'
+  failed=1
+fi
+grep -vxF '          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}' "$SP" > "$T/sp-no-trigger.yml" || true
+if [ "$(trigger_env_gaps "$WF" "$T/sp-no-trigger.yml" | grep -c ': ' || true)" -eq 3 ]; then
+  echo "✓ negative control: safe-paths without its TRIGGER_SENDER_TYPE mappings fails the pin (3 steps)"
+else
+  echo "✗ negative control: the trigger env pin did not name safe-paths' 3 steps without TRIGGER_SENDER_TYPE"
+  failed=1
+fi
 
 # ---------------------------------------------------------------------------
 # 0c. Stubs. `gh` dispatches on argv and logs every call; `sleep` no-ops the
@@ -192,6 +240,19 @@ done
 #                                  on, the automerge_pat's removes it and
 #                                  adds that user's auto_merge_disabled
 #                                  event to the timeline's last page
+#       $STUB_DIR/withdraw_on_base — present: a person removes the bypass
+#                                  label while the base is read; label
+#                                  reads leave it out from then on, and
+#                                  the timeline's last page gains the
+#                                  removal
+#       $STUB_DIR/hold_on_base    — present: a workflow token adds the hold
+#                                  label, as Manual-Merge, while the base
+#                                  is read; label reads list it from then on
+#       $STUB_DIR/hold_cycled_on_base — present: a workflow token adds the
+#                                  hold label and an app removes it while
+#                                  the base is read; label reads never list
+#                                  it, and the timeline's last page gains
+#                                  both events
 # ---------------------------------------------------------------------------
 mkdir -p "$T/bin"
 cat > "$T/bin/gh" <<'STUB'
@@ -206,7 +267,12 @@ case "$args" in
       echo "gh: Internal Server Error (HTTP 500)" >&2
       exit 1
     fi
-    printf '%s\n' "${STUB_LABELS:-}"
+    if [ -e "$STUB_DIR/withdrawn" ]; then
+      printf '%s\n' "${STUB_LABELS:-}" | grep -vxF -- "$RISK_BYPASS_LABEL" || true
+    else
+      printf '%s\n' "${STUB_LABELS:-}"
+    fi
+    if [ -e "$STUB_DIR/held" ]; then echo Manual-Merge; fi
     ;;
   *issues/*/timeline*)
     n=$(bump "$STUB_DIR/timeline-attempts")
@@ -236,7 +302,31 @@ case "$args" in
          actor: {login: "claude-builder[bot]", type: "Bot"}}]'
     ;;
   "api user "*) echo topcoder1 ;;
-  "api repos/"*"/pulls/"*"--jq .base.ref"*) echo main ;;
+  "api repos/"*"/pulls/"*"--jq .base.ref"*)
+    if [ -e "$STUB_DIR/hold_on_base" ]; then
+      rm -f "$STUB_DIR/hold_on_base"
+      : > "$STUB_DIR/held"
+    fi
+    if [ -e "$STUB_DIR/hold_cycled_on_base" ]; then
+      rm -f "$STUB_DIR/hold_cycled_on_base"
+      jq -c -s '.[-1] += [{event: "labeled", label: {name: "Manual-Merge"}, created_at: "2026-12-01T09:46:00Z",
+                           actor: {login: "github-actions[bot]", type: "Bot"}},
+                          {event: "unlabeled", label: {name: "Manual-Merge"}, created_at: "2026-12-01T09:47:00Z",
+                           actor: {login: "claude-builder[bot]", type: "Bot"}}] | .[]' \
+        "$STUB_TIMELINE_FILE" > "$STUB_TIMELINE_FILE.next"
+      mv "$STUB_TIMELINE_FILE.next" "$STUB_TIMELINE_FILE"
+    fi
+    if [ -e "$STUB_DIR/withdraw_on_base" ]; then
+      rm -f "$STUB_DIR/withdraw_on_base"
+      : > "$STUB_DIR/withdrawn"
+      jq -c -s --arg l "$RISK_BYPASS_LABEL" \
+        '.[-1] += [{event: "unlabeled", label: {name: $l}, created_at: "2026-12-01T09:45:00Z",
+                    actor: {login: "topcoder1", type: "User"}}] | .[]' \
+        "$STUB_TIMELINE_FILE" > "$STUB_TIMELINE_FILE.next"
+      mv "$STUB_TIMELINE_FILE.next" "$STUB_TIMELINE_FILE"
+    fi
+    echo main
+    ;;
   "api repos/"*"/pulls/"*) printf '%s\n' "$STUB_HEAD" ;;
   "pr merge --disable-auto "*)
     echo disarm >> "$STUB_DIR/disarms"
@@ -327,7 +417,10 @@ reset_case() {
   STUB_LABELS=""; STUB_LABELS_FAIL_TIMES=0; STUB_TIMELINE_FAIL_TIMES=0
   STUB_ACTIVITY_TIME=2026-12-01T08:00:00Z; STUB_ACTIVITY_AFTER="$HEAD"; STUB_ACTIVITY_FAIL_TIMES=0
   CASE_BYPASS_LABEL="$L"; CASE_EVENT_LABELS_JSON='[]'
-  CASE_BYPASS=1; CASE_RISKY=""; CASE_RISK_HEAD=""; CASE_BOT_ARM=0
+  CASE_BYPASS=1; CASE_RISKY=""; CASE_RISK_HEAD=""; CASE_BOT_ARM=0; CASE_WITHDRAW_ON_BASE=0; CASE_HOLD_ON_BASE=0
+  CASE_HOLD_CYCLED_ON_BASE=0
+  # The event that started the run: by default a push, not a label event.
+  CASE_TRIGGER_ACTION=synchronize; CASE_TRIGGER_LABEL=""; CASE_TRIGGER_TYPE=Bot
   echo '[]' > "$T/timeline.json"
 }
 
@@ -336,8 +429,12 @@ run_step() { # <extracted script>
   CALLS_LOG="$T/calls.log"
   : > "$OUT_FILE"
   : > "$CALLS_LOG"
-  rm -f "$T/labels-attempts" "$T/timeline-attempts" "$T/activity-attempts" "$T/disarms" "$T/arms" "$T/bot_arm"
+  rm -f "$T/labels-attempts" "$T/timeline-attempts" "$T/activity-attempts" "$T/disarms" "$T/arms" "$T/bot_arm" \
+    "$T/withdraw_on_base" "$T/withdrawn" "$T/hold_on_base" "$T/held" "$T/hold_cycled_on_base"
   if [ "$CASE_BOT_ARM" = "1" ]; then : > "$T/bot_arm"; fi
+  if [ "$CASE_WITHDRAW_ON_BASE" = "1" ]; then : > "$T/withdraw_on_base"; fi
+  if [ "$CASE_HOLD_ON_BASE" = "1" ]; then : > "$T/hold_on_base"; fi
+  if [ "$CASE_HOLD_CYCLED_ON_BASE" = "1" ]; then : > "$T/hold_cycled_on_base"; fi
   # BYPASS_LABEL is the label's name in Option A and the revoke, and the
   # Option A verdict in the arm step, whose name for the label is
   # RISK_BYPASS_LABEL (as in the workflow's env blocks).
@@ -350,6 +447,8 @@ run_step() { # <extracted script>
     HEAD_SHA="$HEAD" STUB_HEAD="$HEAD" HEAD_REPO="acme/fixture" HEAD_REF="claude/fix" \
     BYPASS_LABEL="$bypass_env" RISK_BYPASS_LABEL="$CASE_BYPASS_LABEL" HOLD_LABEL="$H" \
     LABELS_JSON="$CASE_EVENT_LABELS_JSON" \
+    TRIGGER_ACTION="$CASE_TRIGGER_ACTION" TRIGGER_LABEL="$CASE_TRIGGER_LABEL" \
+    TRIGGER_SENDER_TYPE="$CASE_TRIGGER_TYPE" \
     METHOD=squash REASON="claude-authored" RISKY="$CASE_RISKY" RISK_HEAD="$CASE_RISK_HEAD" \
     CLASSIFIER_HEAD="" BYPASS_CODEX="" USING_PAT=1 PR_AUTHOR="$APP" \
     GATE_BASE_REF=main GATE_BODY_SHA="" DEFAULT_BRANCH=main OPTIN_LABEL=auto-merge-nonmain \
@@ -959,6 +1058,77 @@ else
 fi
 
 echo ""
+echo "— Codex round 3: the run's own trigger, and the labels read last —"
+
+# 18. The event that started the run is a labeled event for the bypass
+#     label: the newest touch the timeline shows must be that event, by that
+#     type of account. A timeline that shows only a person's earlier add is
+#     stale, and fails closed.
+reset_case
+STUB_LABELS="$L"; CASE_TRIGGER_ACTION=labeled; CASE_TRIGGER_LABEL="$L"; CASE_TRIGGER_TYPE=Bot
+approval > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "started by a bot's add of the approval the timeline does not show yet ⇒ 0" 0
+
+reset_case
+STUB_LABELS="$L"; CASE_TRIGGER_ACTION=labeled; CASE_TRIGGER_LABEL='Auto-Merge-Approved'; CASE_TRIGGER_TYPE=Bot
+approval > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "  … the trigger naming the label in another case ⇒ 0" 0
+
+reset_case
+STUB_LABELS="$L"; CASE_TRIGGER_ACTION=labeled; CASE_TRIGGER_LABEL="$L"; CASE_TRIGGER_TYPE=User
+approval > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "started by a person's add the timeline shows ⇒ 1" 1
+
+reset_case
+STUB_LABELS="$L"; CASE_TRIGGER_ACTION=labeled; CASE_TRIGGER_LABEL='risk:standard'; CASE_TRIGGER_TYPE=Bot
+approval > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "started by a bot's add of another label ⇒ the person's add counts (1)" 1
+
+reset_case
+STUB_LABELS="$L"; CASE_TRIGGER_ACTION=labeled; CASE_TRIGGER_LABEL="$L"; CASE_TRIGGER_TYPE=Bot
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the arm step, started by a bot's add of the approval the timeline does not show yet ⇒ not armed" refused "no longer holds"
+
+# 19. The arm step reads the labels again after its other reads, which can
+#     stall: a person who withdraws the approval, or a workflow token that
+#     adds the hold label, while it reads the base starts no run, and must
+#     not see the PR armed.
+reset_case
+STUB_LABELS="$L"; CASE_WITHDRAW_ON_BASE=1
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a person withdrew the approval while the arm step read the base ⇒ not armed" refused "no longer holds"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOLD_ON_BASE=1
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a workflow token added the hold label (Manual-Merge) while the arm step read the base ⇒ not armed" refused "landed while this step read"
+
+reset_case
+STUB_LABELS="$L"; CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"; CASE_HOLD_ON_BASE=1
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "  … also for an arm that does not rest on the bypass label" refused "landed while this step read"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOLD_CYCLED_ON_BASE=1
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a workflow token added the hold label and an app removed it while the arm step read the base ⇒ not armed" refused "no longer a person's removal"
+
+reset_case
+STUB_LABELS="$L"; CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"; CASE_HOLD_CYCLED_ON_BASE=1
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "  … also for an arm that does not rest on the bypass label" refused "no longer a person's removal"
+
+echo ""
 echo "— drift guard —"
 cat > "$T/drift.py" <<'PY'
 import re, sys
@@ -973,10 +1143,10 @@ def function(name):
 def human_disable(s):
     return re.findall(r"human_disable=\$\(printf '%s' \"\$timeline\" \| jq -rs '(.*?)'\)", s, re.S)
 checks = [
-    ("newest_label_touch", quoted("newest_label_touch"), {ca: 4, sp: 2}),
-    ("read_timeline", function("read_timeline"), {ca: 4, sp: 2}),
-    ("head_pushed_at", function("head_pushed_at"), {ca: 3, sp: 2}),
-    ("bypass_verdict", function("bypass_verdict"), {ca: 3, sp: 2}),
+    ("newest_label_touch", quoted("newest_label_touch"), {ca: 4, sp: 3}),
+    ("read_timeline", function("read_timeline"), {ca: 4, sp: 3}),
+    ("head_pushed_at", function("head_pushed_at"), {ca: 3, sp: 3}),
+    ("bypass_verdict", function("bypass_verdict"), {ca: 3, sp: 3}),
     ("the human-disable jq", human_disable, {ca: 2, sp: 0}),
 ]
 ok = True
@@ -997,7 +1167,7 @@ sys.exit(0 if ok else 1)
 PY
 python3 "$T/drift.py" "$WF" "$SP" || failed=1
 # Negative controls: one copy edited must fail the guard, or it guards
-# nothing — in each of safe-paths' two copies, in an arm-step copy, and in
+# nothing — in each of safe-paths' three copies, in an arm-step copy, and in
 # the arm step's human-disable jq. mutate edits one line only: the Nth that
 # holds the text, by plain string match (awk index, no regex).
 mutate() { # <file> <text> <replacement> <which occurrence> <description>
@@ -1026,6 +1196,8 @@ mutate "$SP" '$last.actor.type != "User"' '$last.actor.type == "Bot"' 1 "safe-pa
 mutate "$SP" '$last.actor.type != "User"' '$last.actor.type == "Bot"' 2 "safe-paths' bypass re-read jq program edited"
 mutate "$SP" 'for page in $(seq 1 30); do' 'for page in $(seq 1 300); do' 1 "safe-paths' classify page cap raised"
 mutate "$SP" 'for page in $(seq 1 30); do' 'for page in $(seq 1 300); do' 2 "safe-paths' bypass re-read page cap raised"
+mutate "$SP" '$last.actor.type != "User"' '$last.actor.type == "Bot"' 3 "safe-paths' enable step jq program edited"
+mutate "$SP" 'for page in $(seq 1 30); do' 'for page in $(seq 1 300); do' 3 "safe-paths' enable step page cap raised"
 mutate "$WF" 'and (.[0].timestamp | test(' 'and (.[0].timestamp | ascii_downcase | test(' 3 "the arm step's push-time check edited"
 # The arm step's copy is the second human-disable jq in the file.
 awk '/and \(\(\.actor\.login \/\/ ""\) != "github-actions\[bot\]"\)\)/ { n++; if (n == 2) sub(/!= "github-actions\[bot\]"/, "== \"x\"") } { print }' "$WF" > "$T/wf-mutant.yml"

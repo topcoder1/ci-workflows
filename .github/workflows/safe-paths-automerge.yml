@@ -120,6 +120,11 @@ jobs:
         # rest: a hung read fails the step, which never arms.
         timeout-minutes: 15
         env:
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
@@ -476,7 +481,14 @@ jobs:
           # push and than every force push, restore and deletion of the head
           # branch the timeline shows, all server times; "stale" otherwise, a
           # malformed time included. A commit's own date is set by whoever made
-          # it, so commits count for nothing here. The same
+          # it, so commits count for nothing here.
+          # When the label's own add or removal started this run
+          # (TRIGGER_ACTION, TRIGGER_LABEL and TRIGGER_SENDER_TYPE carry
+          # github.event.action, label.name and sender.type), the newest touch
+          # must be that kind of event by that type of account, or it is
+          # "not-person": a timeline that does not show the event that started
+          # the run yet is stale, and fails closed (Codex round 3, 2026-12-08).
+          # The same
           # definitions are in every step of claude-author-automerge.yml that
           # reads these labels; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -487,10 +499,14 @@ jobs:
             | . as $events
             | ($label | ascii_downcase) as $want
             | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
-            | if ($touches | length) == 0 then "none"
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
               elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
               then "not-person"
               else ($touches | map(.created_at) | max) as $t
@@ -500,6 +516,8 @@ jobs:
                    elif all($tie[]; .actor.type == "User") then $tie[-1]
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
                   then "not-person"
                   elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
@@ -724,7 +742,14 @@ jobs:
             # counts a failure of this step once this is set, as it does on
             # the standing-arm route: every changed file here is safe-by-glob,
             # so this workflow is the one that arms such a diff.
-            echo "would_arm_route=1" >> "$GITHUB_OUTPUT"
+            # Except on a Dependabot PR, which this route also carries: the
+            # standing-arm route's ownership test (Codex round 3, 2026-12-08).
+            # dependabot-auto-merge arms it on the same event, so a failure
+            # here (a crash at risk_tier_scan's mktemp, a hung read) must not
+            # revoke that arm; a positive tier-2 or tier-3 hold still does.
+            if [ "${PR_AUTHOR:-}" != "dependabot[bot]" ]; then
+              echo "would_arm_route=1" >> "$GITHUB_OUTPUT"
+            fi
             risk_tier_scan
             if [ -n "$risk_hits" ]; then
               if [ "$risk_released" = "1" ]; then
@@ -1034,10 +1059,10 @@ jobs:
       # hold=1: the revoke step disarms a standing arm, as it does for
       # `risk-tier-hold`, and the enable step needs hold == '0'. A failure of
       # the step itself (its timeout included) revokes through the revoke
-      # step's error path. Residual, as in claude-author-automerge.yml: the
-      # seconds between this read and the arm (the enable step's PAT probe,
-      # head read and arm call). Pinned by
-      # selftest/test_safe_paths_standing_arm_revoke.py.
+      # step's error path. The enable step judges the label once more, right
+      # before its arm call (Codex round 3, 2026-12-08): its PAT probe, the
+      # removal of a bot's arm and its head read run after this read, and can
+      # stall. Pinned by selftest/test_safe_paths_standing_arm_revoke.py.
       - name: Re-read the bypass label before the arm
         id: bypass_recheck
         if: >-
@@ -1047,6 +1072,11 @@ jobs:
           steps.classifier_hold.outputs.hold == '0'
         timeout-minutes: 10
         env:
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
@@ -1067,10 +1097,14 @@ jobs:
             | . as $events
             | ($label | ascii_downcase) as $want
             | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
-            | if ($touches | length) == 0 then "none"
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
               elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
               then "not-person"
               else ($touches | map(.created_at) | max) as $t
@@ -1080,6 +1114,8 @@ jobs:
                    elif all($tie[]; .actor.type == "User") then $tie[-1]
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
                   then "not-person"
                   elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
@@ -1250,12 +1286,14 @@ jobs:
       # from fighting a sibling: with all_safe == '1', or would_arm_route
       # == '1' before the step got that far, every changed file is
       # safe-by-glob, so this workflow is the one that arms, and the
-      # standing-arm route has the scope above. The exception is
-      # renames_safe == '0' (a rename's old path is not safe-by-glob): the
-      # arm is withheld there and a sibling may hold a legitimate one, yet a
-      # tier-3 error still revokes, failing closed as on main, where such a
-      # diff read all_safe=1 and armed here. A hard failure of the
-      # `classify` step before it picks a route is deliberately NOT
+      # standing-arm route has the scope above, which would_arm_route
+      # shares: the classify step never sets it on a Dependabot PR, whose
+      # arm is dependabot-auto-merge's (Codex round 3, 2026-12-08). The
+      # exception is renames_safe == '0' (a rename's old path is not
+      # safe-by-glob): the arm is withheld there and a sibling may hold a
+      # legitimate one, yet a tier-3 error still revokes, failing closed as on
+      # main, where such a diff read all_safe=1 and armed here. A hard failure
+      # of the `classify` step before it picks a route is deliberately NOT
       # covered — all_safe is then unknown, the diff may carry source files,
       # and revoking would disarm a sibling's legitimate arm on a PR this
       # workflow never had a view on. Every new disjunct demands an explicit
@@ -1379,13 +1417,17 @@ jobs:
       # And the bypass label on the same terms (Codex round 2): an arm that
       # rests on it (risk_released == '1') needs the bypass re-read's
       # hold == '0', read right before this step; risk_released == '0' says
-      # the arm does not rest on it, and a missing value arms nothing.
+      # the arm does not rest on it, and a missing value arms nothing. On
+      # risk_released == '1' this step reads the label once more, right
+      # before the arm call (Codex round 3, 2026-12-08; see the script), so it
+      # has a timeout like every step that reads the timeline.
       - name: Enable auto-merge
         if: >-
           steps.classify.outputs.all_safe == '1' &&
           steps.classify.outputs.renames_safe == '1' &&
           steps.classifier_hold.outputs.hold == '0' &&
           (steps.classify.outputs.risk_released == '0' || steps.bypass_recheck.outputs.hold == '0')
+        timeout-minutes: 15
         env:
           # The caller's PAT, so the merge is user-attributed: GitHub then
           # deletes the head branch and push-on-main workflows run. The
@@ -1409,6 +1451,17 @@ jobs:
           # The PR's author login — the one field no PR contents can set, so
           # only Dependabot's own PRs can take the exception below.
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          # For the bypass label's last look before the arm: whether the arm
+          # rests on the label, its name, and where the head's pushes are logged.
+          RISK_RELEASED: ${{ steps.classify.outputs.risk_released }}
+          BYPASS_LABEL: ${{ inputs.risk_bypass_label }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
         run: |
           set -euo pipefail
           # Attribution gate (2026-09-18) — the same gate, for the same
@@ -1440,8 +1493,21 @@ jobs:
           # disable by any other actor as a human's durable hold, and when
           # this step stands down after the removal (a moved head, a refused
           # or failed arm), the removal is the PR's newest auto-merge event.
-          disarm_as() { # token → 0 once auto-merge reads OFF, up to 3 attempts
+          # Given a head, it reads the PR's head before every attempt, as the
+          # revoke step's ownership guard does, and on a POSITIVE read of
+          # another head stops the step without arming or disarming: the newer
+          # head's own run owns that arm (Codex round 3, 2026-12-08). The
+          # removal of a bot's arm gives none.
+          disarm_as() { # token [head] → 0 once auto-merge reads OFF, up to 3 attempts
+            local now
             for _ in 1 2 3; do
+              if [ -n "${2:-}" ]; then
+                now=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha 2>/dev/null) || now=""
+                if [[ "$now" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && [ "$now" != "$2" ]; then
+                  echo "::notice::head moved ($2 → ${now}) — the newer head's own run owns its arm; not arming, and leaving the arm alone."
+                  exit 0
+                fi
+              fi
               GH_TOKEN="$1" gh pr merge --disable-auto "$PR_URL" 2>&1 || true
               after=$(gh pr view "$PR_URL" --json autoMergeRequest \
                 --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
@@ -1567,6 +1633,155 @@ jobs:
           if [ "$now" != "$HEAD_SHA" ]; then
             echo "::notice::head is '${now}' but this run classified '${HEAD_SHA}' — not arming; the current head's own run owns that decision."
             exit 0
+          fi
+          # The classify step's definitions, copied verbatim (the selftests
+          # compare the copies); that step says what each one decides.
+          # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
+          newest_label_touch='
+            if length == 0 or any(.[]; type != "array") or any(.[][]; type != "object")
+            then error("the timeline reply is not a list of pages of event objects")
+            else add end
+            | . as $events
+            | ($label | ascii_downcase) as $want
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
+            | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+                  and ((.label.name | type) == "string")
+                  and (.label.name | ascii_downcase) == $want) ] as $touches
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
+              elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+              then "not-person"
+              else ($touches | map(.created_at) | max) as $t
+                | [ $touches[] | select(.created_at == $t) ] as $tie
+                | (if ($tie | length) == 1 then $tie[0]
+                   elif all($tie[]; (.id | type) == "number") then ($tie | max_by(.id))
+                   elif all($tie[]; .actor.type == "User") then $tie[-1]
+                   else null end) as $last
+                | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
+                  then "not-person"
+                  elif $pushed_at == null then "person"
+                  else ([ $pushed_at ]
+                        + [ $events[] | select(.event == "head_ref_force_pushed"
+                              or .event == "head_ref_restored" or .event == "head_ref_deleted")
+                            | .created_at ]) as $heads
+                    | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
+                      elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
+                      then "person" else "stale" end
+                  end
+              end'
+          # The PR's timeline, one JSON array per page: 100 events a page, read
+          # until a short page. Past 30 full pages it reads as unreadable (fail
+          # closed), so one read costs at most 30 requests. A page that is not a
+          # JSON array of event objects, an empty body included, fails the read.
+          read_timeline() { # <repo> <pr>
+            local page body n
+            for page in $(seq 1 30); do
+              body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
+              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
+                then length else error("not a page of timeline events") end') || return 1
+              printf '%s\n' "$body"
+              if [ "$n" -lt 100 ]; then
+                return 0
+              fi
+            done
+            echo "::warning::the PR timeline is longer than 30 pages of 100 events — read as unreadable (fail closed)." >&2
+            return 1
+          }
+          # When the PR's head became its current commit, in server time: the
+          # newest entry in the head branch's activity log, which must name that
+          # commit. A commit's own dates are set by whoever made it, and the
+          # timeline places commits by them, so only the activity log says when
+          # a push happened. Three attempts, since the log can trail a push by
+          # seconds; no entry for the head, a push time that is missing, empty
+          # or not a UTC time (YYYY-MM-DDTHH:MM:SSZ, as GitHub writes them), or
+          # no answer, fails.
+          head_pushed_at() { # <head repo> <head branch> <head sha>
+            local ref body i
+            [ -n "$3" ] || return 1
+            ref=$(jq -rn --arg r "refs/heads/$2" '$r | @uri') || return 1
+            for i in 1 2 3; do
+              if body=$(gh api "repos/$1/activity?ref=${ref}&per_page=1") \
+                && printf '%s' "$body" | jq -er --arg h "$3" '
+                  if type == "array" and length == 1 and (.[0] | type) == "object"
+                    and .[0].after == $h and (.[0].timestamp | type) == "string"
+                    and (.[0].timestamp | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                  then .[0].timestamp else error("no activity entry names the head with a UTC push time") end'; then
+                return 0
+              fi
+              [ "$i" -lt 3 ] && sleep $((i * 5))
+            done
+            return 1
+          }
+          # The bypass label's verdict: "person" only when a person's add is the
+          # newest touch and is newer than the push that made the PR's head its
+          # current commit; "stale" when it is not, "push-unknown" when that push
+          # time cannot be read, else newest_label_touch's answer. Fails when the
+          # timeline does not parse.
+          bypass_verdict() { # <timeline> <label> <head repo> <head branch> <head sha>
+            local who at
+            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --argjson pushed_at null \
+              "$newest_label_touch") || return 1
+            if [ "$who" = "person" ]; then
+              if ! at=$(head_pushed_at "$3" "$4" "$5"); then
+                echo push-unknown
+                return 0
+              fi
+              who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --arg pushed_at "$at" \
+                "$newest_label_touch") || return 1
+            fi
+            printf '%s\n' "$who"
+          }
+          # The bypass label's last look (Codex round 3, 2026-12-08). The
+          # re-read step read it right before this step, but the PAT probe, the
+          # removal of a bot's arm with its retries, and the head read above all
+          # run between that read and the arm, and a stall in any of them can
+          # last up to this step's timeout. A person who withdraws the approval
+          # in that time starts no run (callers subscribe to no label event), so
+          # when this arm rests on the label it is judged once more, here, as
+          # the classify step judges it: still on the PR under its exact name,
+          # the newest change to it a person's add, newer than the push of the
+          # head. Read under github.token, as those steps read it. No network
+          # call follows before the arm. Anything else, a failed read included,
+          # does not arm, and disarms any arm an earlier run placed, as the
+          # re-read step's hold does through the revoke step:
+          # github-actions[bot]'s three attempts first, then the PAT user's,
+          # only a verified OFF counting, each after a read of the head: a head
+          # that moved stands down, as in the revoke step, since its own run
+          # owns its arm (a push here also leaves this head without a push
+          # time). Residual: the time between this read's answer and the arm
+          # call.
+          if [ "${RISK_RELEASED:-}" = "1" ]; then
+            bypass_label="${BYPASS_LABEL:-auto-merge-approved}"
+            added_by=unreadable
+            if pr_labels=$(GH_TOKEN="$BOT_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.labels[].name' 2>/dev/null); then
+              added_by=absent
+              # A here-string, never a pipe, as in the classify step.
+              if grep -Fxq "$bypass_label" <<<"$pr_labels"; then
+                added_by=unreadable
+                if timeline=$(GH_TOKEN="$BOT_TOKEN" read_timeline "$GITHUB_REPOSITORY" "$PR"); then
+                  added_by=$(GH_TOKEN="$BOT_TOKEN" bypass_verdict "$timeline" "$bypass_label" "$HEAD_REPO" "$HEAD_REF" "$HEAD_SHA") \
+                    || added_by=unreadable
+                fi
+              fi
+            fi
+            if [ "$added_by" != "person" ]; then
+              echo "::warning::'$bypass_label' no longer releases the risk-tier hold right before the arm (${added_by}: removed, last changed by a bot or app, older than the push of the head, or unreadable). Not arming, and revoking any standing arm. A person can remove the label and add it again."
+              after="UNKNOWN"
+              if ! disarm_as "$BOT_TOKEN" "$HEAD_SHA" && [ "$USING_PAT" = "1" ]; then
+                echo "::warning::auto-merge is still '$after' after 3 attempts as github-actions[bot] — retrying as the automerge_pat user (fail closed)."
+                disarm_as "$GH_TOKEN" "$HEAD_SHA" || true
+              fi
+              if [ "$after" != "OFF" ]; then
+                echo "::error::could not verify auto-merge is off (state '$after') after every attempt — an arm that rests on a withdrawn approval may merge. Disable auto-merge on this PR by hand."
+                exit 1
+              fi
+              exit 0
+            fi
           fi
           if [ "$PR_AUTHOR" != "dependabot[bot]" ]; then
             echo "Arming as $arm_as (user credential)."

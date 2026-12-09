@@ -267,7 +267,7 @@ arbitrary helper scripts; that's a different kind of repo.
   for the head that person saw: any account with issues write can apply a
   label, the unattended builder's GitHub App (account type Bot) included,
   so a label the PR's own author can apply approves nothing (CI security
-  review and Codex rounds 1 and 2, 2026-12-08). Runs claude-author's extracted
+  review and Codex rounds 1 to 3, 2026-12-08). Runs claude-author's extracted
   Option A step, risk-tier revoke and arm step against a stubbed `gh`: the
   newest timeline event that added or removed the label, read 100 events a
   page and at most 30 pages, must be an add by an account of type User,
@@ -281,24 +281,39 @@ arbitrary helper scripts; that's a different kind of repo.
   or not in GitHub's `YYYY-MM-DDTHH:MM:SSZ` form (the push time's, a label
   event's, a head change's), and an unreadable or wrong-shaped label set,
   timeline or push time all count as no bypass (Option A still exits 0)
-  and do not stop the revoke; ids order a same-second tie. The arm step reads the hold and the
-  bypass again after its quiet wait and exits 1 without arming when either
-  changed or a read fails. A CONTROL loosens the name match; structural
-  pins keep the steps' timeouts and the error revoke's count of a failed
-  arm; a drift guard keeps every copy of the shared definitions
+  and do not stop the revoke; ids order a same-second tie. When the
+  label's own add started the run, the newest change the timeline shows
+  must be that add, by that type of account: a timeline that does not show
+  it yet counts as no bypass. The arm step reads the hold again after its
+  quiet wait, and the hold label and the bypass after every other read
+  before the arm call (an approval a person withdraws, a hold label a
+  workflow token adds, or one it adds and an app removes, while it reads the
+  base arms nothing), and exits 1 without arming when either changed or a
+  read fails. A CONTROL
+  loosens the name match; structural pins keep the steps' timeouts, the
+  error revoke's count of a failed arm, and the trigger env of every step
+  that holds `newest_label_touch` (with a negative control); a drift guard
+  keeps every copy of the shared definitions
   (`newest_label_touch`, `read_timeline`, `head_pushed_at`,
   `bypass_verdict`, and the hold step's human-disable jq beside the arm
   step's) identical, with negative controls. Its siblings:
   `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
   held, in any case, and so does one a person removed at a time that cannot
-  be read; a wrong-shaped reply, a timeline past 30 pages, or an auto-merge
-  event whose time cannot be read fails closed) and
-  `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2
-  release, bound to the head the same way); `test_safe_paths_standing_arm_revoke.py`
-  runs safe-paths' whole job, whose bypass re-read step reads the label
-  again right before the arm, and whose revoke disarms a standing arm when
-  the classify step fails or times out once it has picked the
-  docs/tests-only route.
+  be read, or one whose run a hold-label event started that the timeline
+  does not show yet; a wrong-shaped reply, a timeline past 30 pages, or an
+  auto-merge event whose time cannot be read fails closed) and
+  `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2 release, bound
+  to the head and the run's own trigger the same way);
+  `test_safe_paths_standing_arm_revoke.py` runs safe-paths' whole job, whose
+  bypass re-read step reads the label again before the enable step, which
+  reads it once more right before its arm call (a head that moves during
+  that read keeps the arm placed for it, as the revoke step leaves it), and
+  whose revoke disarms a standing arm when the classify step fails or times
+  out once it has picked the docs/tests-only route, except on a Dependabot
+  PR, whose arm is dependabot-auto-merge's;
+  `test_automerge_standing_arm_revoke.py` runs
+  claude-author's, in which every step that disarms is retried by the
+  always() error revoke when its own attempt fails.
 - `test_readme_rollout_audit.sh` — the README's rollout audit (the loop
   that lists open PRs armed on an approval a bot added), its fenced bash
   block extracted from the README and run against a stub `gh` that applies
