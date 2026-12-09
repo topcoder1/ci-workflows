@@ -199,10 +199,11 @@ case "${1:-} ${2:-}" in
     printf 'HTTP/2.0 200 OK\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n{"resources":{}}\n'
     exit ;;
 esac
-# The arm step's label re-check: no labels, an empty timeline.
+# The arm step's label re-check: no labels, an empty timeline (one page,
+# with GitHub's headers: a list of one page has no Link header).
 case "${1:-} ${2:-}" in
   "api /repos/stub/repo/issues/42/labels"*) exit 0 ;;
-  "api repos/stub/repo/issues/42/timeline"*) echo '[]'; exit 0 ;;
+  "api repos/stub/repo/issues/42/timeline"*) printf 'HTTP/2.0 200 OK\r\n\r\n[]\n'; exit 0 ;;
 esac
 if [ "${1:-}" = "api" ]; then
   case "$filter" in

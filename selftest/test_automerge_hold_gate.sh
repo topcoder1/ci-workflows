@@ -120,10 +120,23 @@
 #       event name after a person's removal, or a label event with no label
 #       name ⇒ nonzero exit, never "no hold".
 #
+# Codex round 7 (2026-12-09): the read stopped at the first page of fewer
+# than 100 entries, but a short page can have a page after it. It now ends
+# only on a page whose Link header names no next page.
+#
+#  32.  a short page 1 (a person's removal) with a next page (a bot's add
+#       and removal) ⇒ hold=1, reason=label-removed-by-bot:<label>, after
+#       two page reads. FAIL CLOSED: a short page 30 that still has a next
+#       page, a full page 2 of 3 with no Link header, a Link header that
+#       does not parse. Exactly 100 events with no Link header ⇒ one page
+#       read, no hold (control).
+#  33.  FAIL CLOSED: a label event with an empty label name after a
+#       person's removal.
+#
 # Structural pins: the extracted run block contains no `${{ }}`
 # interpolation (extraction-safe AND injection-safe); the label read
 # paginates and the timeline read is the bounded read_timeline (100 a page,
-# at most 30 pages); the step has a timeout;
+# by the Link header's next page, at most 30 pages); the step has a timeout;
 # the always() error-revoke step counts steps.hold.outcome == 'failure' as
 # a gate error (a failed hold read must also DISARM a stale arm from an
 # earlier run — "refusing to arm" alone is not fail-closed for a PR that
@@ -200,7 +213,8 @@ fi
 
 # shellcheck disable=SC2016  # the step's own text, matched literally
 if grep -qF 'timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR")' "$T/hold.sh" \
-    && grep -qF 'timeline?per_page=100&page=${page}' "$T/hold.sh" \
+    && grep -qF 'reply=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=$3" --include)' "$T/hold.sh" \
+    && grep -qF 'reply=$(timeline_page "$1" "$2" "$page") || return 1' "$T/hold.sh" \
     && grep -qF 'for page in $(seq 1 30); do' "$T/hold.sh"; then
   echo "✓ timeline read goes a page of 100 at a time, at most 30 pages (read_timeline)"
 else
@@ -259,12 +273,33 @@ case "$args" in
     p=$(printf '%s\n' "$args" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
     if [ -z "$p" ]; then
       cat "$STUB_TIMELINE_FILE"
-    elif pages=$(jq -c . "$STUB_TIMELINE_FILE" 2>/dev/null); then
-      body=$(printf '%s\n' "$pages" | sed -n "${p}p")
-      if [ -n "$body" ]; then printf '%s\n' "$body"; elif [ "$p" -gt 1 ]; then echo '[]'; fi
-    elif [ "$p" -eq 1 ]; then
-      cat "$STUB_TIMELINE_FILE"
+      exit 0
     fi
+    # The file holds one JSON array per page; page p is the pth.
+    if pages=$(jq -c . "$STUB_TIMELINE_FILE" 2>/dev/null); then
+      last=$(printf '%s\n' "$pages" | grep -c .)
+      body=$(printf '%s\n' "$pages" | sed -n "${p}p")
+      if [ -z "$body" ] && [ "$p" -gt 1 ]; then body='[]'; fi
+    else
+      last=1 body=""
+      if [ "$p" -eq 1 ]; then body=$(cat "$STUB_TIMELINE_FILE"); fi
+    fi
+    if [[ " $args " != *" --include "* ]]; then
+      [ -z "$body" ] || printf '%s\n' "$body"
+      exit 0
+    fi
+    # GitHub's reply with its headers: a Link header on every page of a list
+    # that spans pages, naming the next page while there is one, and none on
+    # a list of one page. $STUB_DIR/link-<page> replaces it (empty: none).
+    i=$(printf '%s\n' "$args" | sed -n 's|.*issues/\([0-9][0-9]*\)/timeline.*|\1|p')
+    u="https://api.github.com/repositories/1/issues/$i/timeline?per_page=100&page"
+    link=""
+    if [ "$p" -lt "$last" ]; then link="<$u=$((p + 1))>; rel=\"next\", <$u=$last>; rel=\"last\""; fi
+    if [ "$p" -gt 1 ]; then link="${link:+$link, }<$u=$((p - 1))>; rel=\"prev\", <$u=1>; rel=\"first\""; fi
+    if [ -f "$STUB_DIR/link-$p" ]; then link=$(cat "$STUB_DIR/link-$p"); fi
+    printf 'HTTP/2.0 200 OK\nContent-Type: application/json; charset=utf-8\r\n'
+    if [ -n "$link" ]; then printf 'Link: %s\r\n' "$link"; fi
+    printf '\r\n%s' "$body"
     ;;
   *)
     echo "gh-stub: unexpected call: $args" >&2
@@ -277,8 +312,8 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/sleep"
 chmod +x "$T/bin/sleep"
 
 # pad_pages <file>: fill every page but the last to 100 events with older
-# comment events, as GitHub fills them; the bounded reader stops at the
-# first short page, so only a full page 1 lets it reach page 2.
+# comment events, as GitHub fills them for a token that sees every entry
+# (the reader follows the Link header past a short page too).
 pad_pages() {
   jq -c -s '(length - 1) as $last | to_entries[]
     | if .key < $last
@@ -306,7 +341,9 @@ reset_case() {
   STUB_LABELS=""; STUB_LABELS_FILE=""; STUB_LABELS_FAIL_TIMES=0; STUB_TIMELINE_FAIL_TIMES=0
   STUB_TIMELINE_FILE="$T/timeline.json"; CASE_HOLD_LABEL="manual-merge"
   CASE_TRIGGER_ACTION=synchronize; CASE_TRIGGER_LABEL=""; CASE_TRIGGER_TYPE=Bot
-  echo '[]' > "$T/timeline.json"
+  echo '[]' > "$T/timeline.json"  # A Link header for one page of the timeline, replacing GitHub's (see the
+  # stub): link-<page>, its value, empty for none.
+  rm -f "$T"/link-*
 }
 
 run_hold() {
@@ -892,6 +929,62 @@ cat > "$T/timeline.json" <<'JSON'
 JSON
 run_hold
 expect_fail_closed "a person's removal, then a label event with no label name ⇒ the read fails closed" "could not read the PR timeline"
+
+echo ""
+echo "— Codex round 7 (2026-12-09) —"
+
+# 32. A read ends only where GitHub says the list ends. The read stopped at
+#     the first page of fewer than 100 entries, but a short page can have a
+#     page after it (GitHub can drop, after paging, entries the token cannot
+#     see), so a bot's newer removal there went unread and a person's older
+#     removal lifted the hold. The read now follows the Link header's next
+#     page, at most 30 pages, and fails closed when page 30 still has a next
+#     page, when a page after the first has no Link header, when the header
+#     does not parse, or when its next page is not the page after. A page
+#     with no next page ends the read, full or not.
+PERSON_REMOVES='[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":2}]'
+BOT_CYCLES='[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":3},{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T12:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":4}]'
+reset_case
+printf '%s\n%s\n' "$PERSON_REMOVES" "$BOT_CYCLES" > "$T/timeline.json"
+run_hold
+expect_hold "a short page 1 (a person's removal) with a next page (a bot's add and removal) ⇒ held" 1 "label-removed-by-bot:manual-merge"
+expect_calls "  … after reading both pages" "/timeline" 2
+
+reset_case
+{ filler_pages 29; echo "$PERSON_REMOVES"; echo "$BOT_CYCLES"; } > "$T/timeline.json"
+run_hold
+expect_fail_closed "page 30 is short and still has a next page (a bot's removal on page 31) ⇒ fails closed" "longer than 30 pages"
+
+reset_case
+{ filler_pages 2; echo "$PERSON_REMOVES"; } > "$T/timeline.json"
+: > "$T/link-2"
+run_hold
+expect_fail_closed "page 2 of 3 is full and has no Link header ⇒ fails closed" "could not read the PR timeline"
+
+reset_case
+{ filler_pages 1; echo "$PERSON_REMOVES"; } > "$T/timeline.json"
+echo 'garbage' > "$T/link-1"
+run_hold
+expect_fail_closed "page 1 is full and its Link header does not parse ⇒ fails closed" "could not read the PR timeline"
+
+reset_case
+jq -cn --argjson e "$PERSON_REMOVES" \
+  '[range(98) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}] + $e' \
+  > "$T/timeline.json"
+run_hold
+expect_hold "exactly 100 events on one page with no Link header, a person's removal last ⇒ released" 0 ""
+expect_calls "  … after one page read (the read ends where GitHub says, not on an empty page 2)" "/timeline" 1
+
+# 33. An empty label name is no name: the read fails. The judge skipped the
+#     event, as a change of some other label, so the person's older removal
+#     lifted the hold.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":2},
+ {"event":"labeled","label":{"name":""},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":3}]
+JSON
+run_hold
+expect_fail_closed "a person's removal, then a label event with an empty label name ⇒ the read fails closed" "could not read the PR timeline"
 
 echo ""
 if [ "$failed" -gt 0 ]; then

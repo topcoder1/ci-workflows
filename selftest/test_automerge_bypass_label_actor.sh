@@ -141,8 +141,23 @@
 #       landing before the last read ⇒ exits 1 without arming; a label event
 #       with no actor reads, and counts as not a person's.
 #
+#   Codex round 7 (2026-12-09): the readers stopped at the first page of
+#   fewer than 100 entries, but a short page can have a page after it. A
+#   read now ends only on a page whose Link header names no next page.
+#   28. a short page 1 with a next page that holds an app's removal and
+#       re-add ⇒ no bypass, and not armed; with a comment there ⇒ arms
+#       (control). A short page 30 that still has a next page ⇒ no bypass
+#       (the read fails at its cap). An app's removal and re-add on a new
+#       page after the full read's short page 1 ⇒ exits 1 without arming;
+#       three new pages, the last read's third with a next page ⇒ exits 1
+#       without arming (the read fails at its cap). A full page 2 with no
+#       Link header, a Link header that does not parse, or a next page that
+#       skips one ⇒ no bypass. Exactly 100 events with no Link header ⇒ one
+#       page read (control). A label event with an empty label name, or an
+#       entry with an empty event name ⇒ exits 1 without arming.
+#
 #   Drift guard: every copy of the shared definitions is the same text (the
-#   newest_label_touch jq program, read_timeline, head_pushed_at,
+#   newest_label_touch jq program, timeline_page, read_timeline, head_pushed_at,
 #   bypass_verdict, in claude-author-automerge.yml's steps and in
 #   safe-paths-automerge.yml, and newest_label_touch in README.md's rollout
 #   audit; the hold step's human-disable jq beside the arm step's;
@@ -441,6 +456,18 @@ fire() { # <point>: the actions listed for it land, once
               '!done && /"event":"committed"/ { print a; print b; done = 1 } { print }' \
           | repage ;;
       malformed) tl_add '{}' ;;
+      # New pages after the last, each short, as GitHub can serve them:
+      # an app's removal and re-add of the approval; or that and a comment,
+      # one to a page.
+      new_page)
+        { lev unlabeled "$RISK_BYPASS_LABEL" 'claude-builder[bot]' Bot 09:48:00 48
+          lev labeled "$RISK_BYPASS_LABEL" 'claude-builder[bot]' Bot 09:49:00 49; } \
+          | jq -cs . >> "$STUB_TIMELINE_FILE" ;;
+      three_pages)
+        lev unlabeled "$RISK_BYPASS_LABEL" 'claude-builder[bot]' Bot 09:48:00 48 | jq -cs . >> "$STUB_TIMELINE_FILE"
+        lev labeled "$RISK_BYPASS_LABEL" 'claude-builder[bot]' Bot 09:49:00 49 | jq -cs . >> "$STUB_TIMELINE_FILE"
+        jq -cn '[{event: "commented", created_at: "2026-12-01T09:50:00Z", id: 50,
+          actor: {login: "reviewer", type: "User"}}]' >> "$STUB_TIMELINE_FILE" ;;
       retarget) echo release/x > "$STUB_DIR/base" ;;
       edit_body) echo 'Fixes a typo. Closes #1 follow-up.' > "$STUB_DIR/body" ;;
       *) echo "stub: unknown hook action '$action'" >&2; exit 64 ;;
@@ -471,12 +498,33 @@ case "$args" in
     p=$(printf '%s\n' "$args" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
     if [ -z "$p" ]; then
       cat "$STUB_TIMELINE_FILE"
-    elif pages=$(jq -c . "$STUB_TIMELINE_FILE" 2>/dev/null); then
-      body=$(printf '%s\n' "$pages" | sed -n "${p}p")
-      if [ -n "$body" ]; then printf '%s\n' "$body"; elif [ "$p" -gt 1 ]; then echo '[]'; fi
-    elif [ "$p" -eq 1 ]; then
-      cat "$STUB_TIMELINE_FILE"
+      exit 0
     fi
+    # The file holds one JSON array per page; page p is the pth.
+    if pages=$(jq -c . "$STUB_TIMELINE_FILE" 2>/dev/null); then
+      last=$(printf '%s\n' "$pages" | grep -c .)
+      body=$(printf '%s\n' "$pages" | sed -n "${p}p")
+      if [ -z "$body" ] && [ "$p" -gt 1 ]; then body='[]'; fi
+    else
+      last=1 body=""
+      if [ "$p" -eq 1 ]; then body=$(cat "$STUB_TIMELINE_FILE"); fi
+    fi
+    if [[ " $args " != *" --include "* ]]; then
+      [ -z "$body" ] || printf '%s\n' "$body"
+      exit 0
+    fi
+    # GitHub's reply with its headers: a Link header on every page of a list
+    # that spans pages, naming the next page while there is one, and none on
+    # a list of one page. $STUB_DIR/link-<page> replaces it (empty: none).
+    i=$(printf '%s\n' "$args" | sed -n 's|.*issues/\([0-9][0-9]*\)/timeline.*|\1|p')
+    u="https://api.github.com/repositories/1/issues/$i/timeline?per_page=100&page"
+    link=""
+    if [ "$p" -lt "$last" ]; then link="<$u=$((p + 1))>; rel=\"next\", <$u=$last>; rel=\"last\""; fi
+    if [ "$p" -gt 1 ]; then link="${link:+$link, }<$u=$((p - 1))>; rel=\"prev\", <$u=1>; rel=\"first\""; fi
+    if [ -f "$STUB_DIR/link-$p" ]; then link=$(cat "$STUB_DIR/link-$p"); fi
+    printf 'HTTP/2.0 200 OK\nContent-Type: application/json; charset=utf-8\r\n'
+    if [ -n "$link" ]; then printf 'Link: %s\r\n' "$link"; fi
+    printf '\r\n%s' "$body"
     ;;
   *"/activity?"*)
     n=$(bump "$STUB_DIR/activity-attempts")
@@ -577,8 +625,8 @@ commit() {
 # page <event JSON>... — one page of the timeline, as one JSON array
 page() { printf '%s\n' "$@" | jq -cs .; }
 # pad_pages <file>: fill every page but the last to 100 events with older
-# comment events, as GitHub fills them; the bounded reader stops at the
-# first short page, so only a full page 1 lets it reach page 2.
+# comment events, as GitHub fills them for a token that sees every entry
+# (the reader follows the Link header past a short page too).
 pad_pages() {
   jq -c -s '(length - 1) as $last | to_entries[]
     | if .key < $last
@@ -614,7 +662,9 @@ reset_case() {
   CASE_TRIGGER_ACTION=synchronize; CASE_TRIGGER_LABEL=""; CASE_TRIGGER_TYPE=Bot
   # The API's clock when the arm step reads it, right before its full read.
   CASE_CLOCK="Tue, 01 Dec 2026 10:00:00 GMT"; CASE_CLOCK_FAIL=""
-  echo '[]' > "$T/timeline.json"
+  echo '[]' > "$T/timeline.json"  # A Link header for one page of the timeline, replacing GitHub's (see the
+  # stub): link-<page>, its value, empty for none.
+  rm -f "$T"/link-*
 }
 
 run_step() { # <extracted script>
@@ -1591,7 +1641,7 @@ STUB_LABELS="$L"
 approval > "$T/timeline.json"
 run_step arm.sh
 next_call=$(awk 'prev == "api --include rate_limit" { print; exit } { prev = $0 }' "$CALLS_LOG")
-if [[ "$next_call" == *"issues/123/timeline?per_page=100&page=1" ]] && [ -s "$T/arms" ]; then
+if [[ "$next_call" == *"issues/123/timeline?per_page=100&page=1 --include" ]] && [ -s "$T/arms" ]; then
   echo "✓ the arm step reads the API's clock right before its full read of the timeline"
 else
   echo "✗ the call after the arm step's clock read is '$next_call', not the timeline's page 1. Calls:"
@@ -1634,6 +1684,102 @@ run_step arm.sh
 expect_arm "an entry that is not a timeline event lands while the step reads the push time ⇒ not armed (the last read fails)" refused "could not read the PR timeline's newest events"
 
 echo ""
+echo "— Codex round 7 (2026-12-09) —"
+
+# 28. A read ends only where GitHub says the list ends (Codex round 7): the
+#     readers stopped at the first page of fewer than 100 entries, but a
+#     short page can have a page after it (GitHub can drop, after paging,
+#     entries the token cannot see), so a bot's newer change there went
+#     unread. They now follow the Link header's next page, at most 30 pages
+#     in a full read and 3 in the last read, and fail closed when the last
+#     page allowed still has a next page, when a page after the first has no
+#     Link header, when the header does not parse, or when its next page is
+#     not the page after. An empty label name is no name (the read fails).
+BOT_READD="$(ev unlabeled "$L" 'claude-builder[bot]' Bot 09:30:00 2) $(ev labeled "$L" 'claude-builder[bot]' Bot 09:31:00 3)"
+reset_case
+STUB_LABELS="$L"
+{ approval; page $BOT_READD; } > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "a short page 1 whose next page holds an app's removal and re-add ⇒ does not count" 0
+run_step arm.sh
+expect_arm "  … and the arm step's full read follows it too ⇒ not armed" refused "no longer holds"
+
+reset_case
+STUB_LABELS="$L"
+{ approval; page "$(other commented 09:30:00 reviewer)"; } > "$T/timeline.json"
+run_step arm.sh
+expect_arm "  … a short page 1 whose next page holds only a comment ⇒ arms (a short page is no end, and no failure)" armed
+
+reset_case
+STUB_LABELS="$L"
+{ filler_pages 29; approval; page $BOT_READD; } > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "page 30 is short and has a next page (an app's re-add on page 31) ⇒ does not count" 0
+if grep -qF "longer than 30 pages" <<<"$STEP_LOG"; then
+  echo "✓   … the read failed at its cap"
+else
+  echo "✗   … the read did not fail at its cap. Output:"
+  echo "$STEP_LOG" | sed 's/^/    /'
+  failed=1
+fi
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="new_page@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "an app's removal and re-add land on a new page after the full read's short page 1 ⇒ not armed" refused "while this step read it"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="three_pages@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "three new pages land after the full read, the last read's third with a next page ⇒ not armed (fails at its cap)" refused "could not read the PR timeline's newest events"
+
+reset_case
+STUB_LABELS="$L"
+{ filler_pages 2; approval; } > "$T/timeline.json"
+: > "$T/link-2"
+run_step optiona.sh
+expect_bypass "page 2 is full and has no Link header ⇒ does not count (the read fails closed)" 0
+
+reset_case
+STUB_LABELS="$L"
+{ filler_pages 1; approval; } > "$T/timeline.json"
+echo 'garbage' > "$T/link-1"
+run_step optiona.sh
+expect_bypass "page 1 is full and its Link header does not parse ⇒ does not count (the read fails closed)" 0
+
+reset_case
+STUB_LABELS="$L"
+{ filler_pages 1; approval; } > "$T/timeline.json"
+echo '<https://api.github.com/repositories/1/issues/123/timeline?per_page=100&page=3>; rel="next"' > "$T/link-1"
+run_step optiona.sh
+expect_bypass "page 1's next page is page 3 ⇒ does not count (the read fails closed)" 0
+
+reset_case
+STUB_LABELS="$L"
+jq -cn --argjson a "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" \
+  '[range(99) | {event: "commented", created_at: "2026-12-01T08:30:00Z", actor: {login: "reviewer", type: "User"}}] + [$a]' \
+  > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "exactly 100 events on one page with no Link header (a list of one page) ⇒ counts" 1
+expect_count "  … after one page read: the read ends where GitHub says, not on the next, empty page" "$T/timeline-attempts" 1
+
+reset_case
+STUB_LABELS="$L"
+approval '{"event":"unlabeled","label":{"name":""},"created_at":"2026-12-01T09:30:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}' > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a label event with an empty label name after the approval ⇒ not armed (the read fails)" refused "could not re-read the PR timeline"
+run_step optiona.sh
+expect_bypass "  … and Option A releases nothing on it" 0
+
+reset_case
+STUB_LABELS="$L"
+approval '{"event":"","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:30:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}' > "$T/timeline.json"
+run_step arm.sh
+expect_arm "an entry with an empty event name after the approval ⇒ not armed (the read fails)" refused "could not re-read the PR timeline"
+
+echo ""
 echo "— drift guard —"
 cat > "$T/drift.py" <<'PY'
 import re, sys
@@ -1649,6 +1795,7 @@ def human_disable(s):
     return re.findall(r"human_disable=\$\(printf '%s' \"\$timeline\" \| jq -rs '(.*?)'\)", s, re.S)
 checks = [
     ("newest_label_touch", quoted("newest_label_touch"), {ca: 4, sp: 3, readme: 1}),
+    ("timeline_page", function("timeline_page"), {ca: 4, sp: 3}),
     ("read_timeline", function("read_timeline"), {ca: 4, sp: 3}),
     ("head_pushed_at", function("head_pushed_at"), {ca: 3, sp: 3}),
     ("bypass_verdict", function("bypass_verdict"), {ca: 3, sp: 3}),
@@ -1712,7 +1859,11 @@ mutate "$SP" 'select($seen[key] | not)' 'select($seen[key] | not | not)' 1 "safe
 mutate "$WF" 'select($seen[key] | not)' 'select($seen[key] | not | not)' 1 "the arm step's timeline_changes edited"
 mutate "$SP" 'for page in $(seq "$first" "$((first + 2))"); do' 'for page in $(seq "$first" "$((first + 9))"); do' 1 "safe-paths' read_timeline_tail page cap raised"
 mutate "$WF" 'select(.value > 0)' 'select(.value >= 0)' 1 "the arm step's read_timeline_tail anchored on an empty page"
-mutate "$WF" 'and (.event | type) == "string" and .event != ""' 'and (.event | type) == "string"' 1 "the hold step's read_timeline page check loosened"
+mutate "$WF" 'and (.event | type) == "string" and .event != ""' 'and (.event | type) == "string"' 1 "the hold step's timeline_page entry check loosened"
+mutate "$WF" 'then (.label.name | type) == "string" and .label.name != ""' 'then (.label.name | type) == "string"' 2 "Option A's timeline_page takes an empty label name"
+mutate "$SP" 'if $page > 1 then error("a page after the first with no Link header") else [] end' '[]' 1 "safe-paths' classify timeline_page takes a later page with no Link header"
+mutate "$SP" 'or (.[0] | test("[?&]per_page=100(&|$)") | not)' 'or false' 3 "safe-paths' enable step timeline_page follows a next page of any size"
+mutate "$WF" '!= next ]; then' '!= next ] && false; then' 5 "the arm step's read_timeline_tail reads on past a last page"
 mutate "$SP" 'Jul: "07"' 'Jul: "08"' 1 "safe-paths' server_time edited"
 mutate "$WF" '. >= $read_at' '. > $read_at' 1 "the arm step's timeline_changes loosened to commits dated after the clock"
 mutate README.md '$last.actor.type != "User"' '$last.actor.type == "Bot"' 1 "the README audit's newest_label_touch edited"

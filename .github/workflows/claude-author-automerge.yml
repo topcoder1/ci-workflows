@@ -795,10 +795,11 @@ jobs:
       # 30-label default page must not read as absent), and the timeline
       # aggregation runs across ALL pages in one jq pass — see the Signal 2
       # comment for the per-page-max defect this replaces. The timeline is
-      # read a page at a time, at most 30 pages of 100 events
-      # (read_timeline): a longer one, or a page that is not a JSON array
-      # of events (an empty body included), fails the read, which fails
-      # closed like any other. The 10-minute step timeout fails a hung read
+      # read a page at a time, 100 events a page, from each page to the next
+      # one its Link header names, at most 30 pages (read_timeline): a longer
+      # one, a page that is not a JSON array of events (an empty body
+      # included), or a Link header it cannot follow fails the read, which
+      # fails closed like any other. The 10-minute step timeout fails a hung read
       # the same way and leaves the error revoke its time. Behavior pinned
       # by selftest/test_automerge_hold_gate.sh.
       - name: Check manual hold
@@ -884,33 +885,69 @@ jobs:
                       then "person" else "stale" end
                   end
               end'
-          # The PR's timeline, one JSON array per page: 100 events a page, read
-          # until a short page. Past 30 full pages it reads as unreadable (fail
-          # closed), so one read costs at most 30 requests. A page that is not a
-          # JSON array of timeline events fails the read, an empty body included:
-          # every entry must be an object that names its event, and a label's
-          # add or removal must name the label and carry a server time
-          # (YYYY-MM-DDTHH:MM:SSZ). The programs that judge the timeline skip an
-          # entry they cannot read, so a label's newest change that they skipped
-          # would leave an older one deciding (Codex round 6, 2026-12-08). A
-          # label event with no actor still reads; it counts as not a person's.
+          # One page of the PR's timeline, 100 events a page: the page as one
+          # JSON line, then "next" when GitHub's Link header names a next page
+          # and "last" when it names none. A read ends only where GitHub says
+          # the list ends (Codex round 7, 2026-12-09): a short page can have a
+          # page after it (GitHub can drop, after paging, entries the token
+          # cannot see), and a full page can be the last. A list that spans
+          # pages carries a Link header on every page, so a page after the
+          # first without one fails the read, and so do a Link header that does
+          # not parse, a next page other than this page's successor (the same
+          # timeline, 100 a page), a reply that is not a 200 with headers, and a
+          # page that is not a JSON array of timeline events, an empty body
+          # included: every entry must be an object that names its event, and a
+          # label's add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ); an empty name is no name. The programs that
+          # judge the timeline skip an entry they cannot read, so a label's
+          # newest change that they skipped would leave an older one deciding
+          # (Codex rounds 6 and 7). A label event with no actor still reads; it
+          # counts as not a person's.
+          timeline_page() { # <repo> <pr> <page>
+            local reply
+            reply=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=$3" --include) || return 1
+            printf '%s\n' "$reply" | jq -Rsr --argjson page "$3" --arg pr "$2" '
+              (split("\n") | map(sub("\r$"; ""))) as $lines
+              | ([ range($lines | length) | select($lines[.] == "") ] | first) as $end
+              | if $end == null or ($lines[0] | test("^HTTP/[0-9.]+ 200( |$)") | not)
+                then error("not a reply of 200 with headers") else . end
+              | [ $lines[1:$end][] | select(test("^link:"; "i")) | sub("^link: *"; ""; "i") ] as $link
+              | ($lines[$end + 1:] | join("\n") | fromjson) as $body
+              | if ($body | type) == "array" and all($body[]; type == "object"
+                    and (.event | type) == "string" and .event != ""
+                    and (if .event == "labeled" or .event == "unlabeled"
+                      then (.label.name | type) == "string" and .label.name != ""
+                        and (.created_at | type) == "string"
+                        and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                      else true end))
+                then . else error("not a page of timeline events") end
+              | if ($link | length) > 1 then error("more than one Link header")
+                elif ($link | length) == 0 then
+                  if $page > 1 then error("a page after the first with no Link header") else [] end
+                elif ($link[0] | test("^<[^<>]+>; *rel=\"[a-z]+\"( *, *<[^<>]+>; *rel=\"[a-z]+\")*$") | not)
+                then error("a Link header that does not parse")
+                else [ $link[0] | scan("<([^<>]+)>; *rel=\"([a-z]+)\"") | select(.[1] == "next") | .[0] ] end
+              | if length > 1 then error("more than one next page")
+                elif length == 1 and ((.[0] | test("/issues/\($pr)/timeline[?]") | not)
+                  or (.[0] | test("[?&]per_page=100(&|$)") | not)
+                  or (.[0] | test("[?&]page=\($page + 1)(&|$)") | not))
+                then error("a next page other than the page after this one")
+                else ($body | tojson), (if length == 1 then "next" else "last" end) end'
+          }
+          # The PR's timeline, one JSON array per page, page 1 on, until a page
+          # with no next page (see timeline_page). Past 30 pages, when page 30
+          # still has a next page, it reads as unreadable (fail closed), so one
+          # read costs at most 30 requests.
           read_timeline() { # <repo> <pr>
-            local page body n
+            local page reply
             for page in $(seq 1 30); do
-              body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
-                  and (.event | type) == "string" and .event != ""
-                  and (if .event == "labeled" or .event == "unlabeled"
-                    then (.label.name | type) == "string" and (.created_at | type) == "string"
-                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
-                    else true end))
-                then length else error("not a page of timeline events") end') || return 1
-              printf '%s\n' "$body"
-              if [ "$n" -lt 100 ]; then
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
                 return 0
               fi
             done
-            echo "::warning::the PR timeline is longer than 30 pages of 100 events — read as unreadable (fail closed)." >&2
+            echo "::warning::the PR timeline is longer than 30 pages — read as unreadable (fail closed)." >&2
             return 1
           }
           hold=0
@@ -959,7 +996,7 @@ jobs:
           # text, it would fall below every real time and hide a disable.
           if [ "$hold" -eq 0 ]; then
             timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR") || {
-              echo "::error::could not read the PR timeline after 3 attempts (or it is longer than 30 pages, or a page was not a list of events) — cannot rule out a human auto-merge disable, or a '$HOLD_LABEL' hold that a bot removed; refusing to arm auto-merge (fail closed). Re-run when the API recovers, or merge manually."
+              echo "::error::could not read the PR timeline after 3 attempts (or it is longer than 30 pages, or a page was not a list of events or had a Link header it could not follow) — cannot rule out a human auto-merge disable, or a '$HOLD_LABEL' hold that a bot removed; refusing to arm auto-merge (fail closed). Re-run when the API recovers, or merge manually."
               exit 1
             }
             human_disable=$(printf '%s' "$timeline" | jq -rs '
@@ -1576,33 +1613,69 @@ jobs:
                       then "person" else "stale" end
                   end
               end'
-          # The PR's timeline, one JSON array per page: 100 events a page, read
-          # until a short page. Past 30 full pages it reads as unreadable (fail
-          # closed), so one read costs at most 30 requests. A page that is not a
-          # JSON array of timeline events fails the read, an empty body included:
-          # every entry must be an object that names its event, and a label's
-          # add or removal must name the label and carry a server time
-          # (YYYY-MM-DDTHH:MM:SSZ). The programs that judge the timeline skip an
-          # entry they cannot read, so a label's newest change that they skipped
-          # would leave an older one deciding (Codex round 6, 2026-12-08). A
-          # label event with no actor still reads; it counts as not a person's.
+          # One page of the PR's timeline, 100 events a page: the page as one
+          # JSON line, then "next" when GitHub's Link header names a next page
+          # and "last" when it names none. A read ends only where GitHub says
+          # the list ends (Codex round 7, 2026-12-09): a short page can have a
+          # page after it (GitHub can drop, after paging, entries the token
+          # cannot see), and a full page can be the last. A list that spans
+          # pages carries a Link header on every page, so a page after the
+          # first without one fails the read, and so do a Link header that does
+          # not parse, a next page other than this page's successor (the same
+          # timeline, 100 a page), a reply that is not a 200 with headers, and a
+          # page that is not a JSON array of timeline events, an empty body
+          # included: every entry must be an object that names its event, and a
+          # label's add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ); an empty name is no name. The programs that
+          # judge the timeline skip an entry they cannot read, so a label's
+          # newest change that they skipped would leave an older one deciding
+          # (Codex rounds 6 and 7). A label event with no actor still reads; it
+          # counts as not a person's.
+          timeline_page() { # <repo> <pr> <page>
+            local reply
+            reply=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=$3" --include) || return 1
+            printf '%s\n' "$reply" | jq -Rsr --argjson page "$3" --arg pr "$2" '
+              (split("\n") | map(sub("\r$"; ""))) as $lines
+              | ([ range($lines | length) | select($lines[.] == "") ] | first) as $end
+              | if $end == null or ($lines[0] | test("^HTTP/[0-9.]+ 200( |$)") | not)
+                then error("not a reply of 200 with headers") else . end
+              | [ $lines[1:$end][] | select(test("^link:"; "i")) | sub("^link: *"; ""; "i") ] as $link
+              | ($lines[$end + 1:] | join("\n") | fromjson) as $body
+              | if ($body | type) == "array" and all($body[]; type == "object"
+                    and (.event | type) == "string" and .event != ""
+                    and (if .event == "labeled" or .event == "unlabeled"
+                      then (.label.name | type) == "string" and .label.name != ""
+                        and (.created_at | type) == "string"
+                        and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                      else true end))
+                then . else error("not a page of timeline events") end
+              | if ($link | length) > 1 then error("more than one Link header")
+                elif ($link | length) == 0 then
+                  if $page > 1 then error("a page after the first with no Link header") else [] end
+                elif ($link[0] | test("^<[^<>]+>; *rel=\"[a-z]+\"( *, *<[^<>]+>; *rel=\"[a-z]+\")*$") | not)
+                then error("a Link header that does not parse")
+                else [ $link[0] | scan("<([^<>]+)>; *rel=\"([a-z]+)\"") | select(.[1] == "next") | .[0] ] end
+              | if length > 1 then error("more than one next page")
+                elif length == 1 and ((.[0] | test("/issues/\($pr)/timeline[?]") | not)
+                  or (.[0] | test("[?&]per_page=100(&|$)") | not)
+                  or (.[0] | test("[?&]page=\($page + 1)(&|$)") | not))
+                then error("a next page other than the page after this one")
+                else ($body | tojson), (if length == 1 then "next" else "last" end) end'
+          }
+          # The PR's timeline, one JSON array per page, page 1 on, until a page
+          # with no next page (see timeline_page). Past 30 pages, when page 30
+          # still has a next page, it reads as unreadable (fail closed), so one
+          # read costs at most 30 requests.
           read_timeline() { # <repo> <pr>
-            local page body n
+            local page reply
             for page in $(seq 1 30); do
-              body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
-                  and (.event | type) == "string" and .event != ""
-                  and (if .event == "labeled" or .event == "unlabeled"
-                    then (.label.name | type) == "string" and (.created_at | type) == "string"
-                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
-                    else true end))
-                then length else error("not a page of timeline events") end') || return 1
-              printf '%s\n' "$body"
-              if [ "$n" -lt 100 ]; then
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
                 return 0
               fi
             done
-            echo "::warning::the PR timeline is longer than 30 pages of 100 events — read as unreadable (fail closed)." >&2
+            echo "::warning::the PR timeline is longer than 30 pages — read as unreadable (fail closed)." >&2
             return 1
           }
           # When the PR's head became its current commit, in server time: the
@@ -1672,7 +1745,7 @@ jobs:
             no_bypass
           fi
           timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR") \
-            || no_bypass "::warning::could not read the PR timeline after 3 attempts (or it is longer than 30 pages, or a page was not a list of events) — cannot tell who applied '$BYPASS_LABEL', so the bypass does not count (fail closed)."
+            || no_bypass "::warning::could not read the PR timeline after 3 attempts (or it is longer than 30 pages, or a page was not a list of events or had a Link header it could not follow) — cannot tell who applied '$BYPASS_LABEL', so the bypass does not count (fail closed)."
           added_by=$(bypass_verdict "$timeline" "$BYPASS_LABEL" "$HEAD_REPO" "$HEAD_REF" "$HEAD_SHA") \
             || no_bypass "::warning::PR timeline response did not parse as a list of timeline events — cannot tell who applied '$BYPASS_LABEL', so the bypass does not count (fail closed)."
           case "$added_by" in
@@ -2150,33 +2223,69 @@ jobs:
                       then "person" else "stale" end
                   end
               end'
-          # The PR's timeline, one JSON array per page: 100 events a page, read
-          # until a short page. Past 30 full pages it reads as unreadable (fail
-          # closed), so one read costs at most 30 requests. A page that is not a
-          # JSON array of timeline events fails the read, an empty body included:
-          # every entry must be an object that names its event, and a label's
-          # add or removal must name the label and carry a server time
-          # (YYYY-MM-DDTHH:MM:SSZ). The programs that judge the timeline skip an
-          # entry they cannot read, so a label's newest change that they skipped
-          # would leave an older one deciding (Codex round 6, 2026-12-08). A
-          # label event with no actor still reads; it counts as not a person's.
+          # One page of the PR's timeline, 100 events a page: the page as one
+          # JSON line, then "next" when GitHub's Link header names a next page
+          # and "last" when it names none. A read ends only where GitHub says
+          # the list ends (Codex round 7, 2026-12-09): a short page can have a
+          # page after it (GitHub can drop, after paging, entries the token
+          # cannot see), and a full page can be the last. A list that spans
+          # pages carries a Link header on every page, so a page after the
+          # first without one fails the read, and so do a Link header that does
+          # not parse, a next page other than this page's successor (the same
+          # timeline, 100 a page), a reply that is not a 200 with headers, and a
+          # page that is not a JSON array of timeline events, an empty body
+          # included: every entry must be an object that names its event, and a
+          # label's add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ); an empty name is no name. The programs that
+          # judge the timeline skip an entry they cannot read, so a label's
+          # newest change that they skipped would leave an older one deciding
+          # (Codex rounds 6 and 7). A label event with no actor still reads; it
+          # counts as not a person's.
+          timeline_page() { # <repo> <pr> <page>
+            local reply
+            reply=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=$3" --include) || return 1
+            printf '%s\n' "$reply" | jq -Rsr --argjson page "$3" --arg pr "$2" '
+              (split("\n") | map(sub("\r$"; ""))) as $lines
+              | ([ range($lines | length) | select($lines[.] == "") ] | first) as $end
+              | if $end == null or ($lines[0] | test("^HTTP/[0-9.]+ 200( |$)") | not)
+                then error("not a reply of 200 with headers") else . end
+              | [ $lines[1:$end][] | select(test("^link:"; "i")) | sub("^link: *"; ""; "i") ] as $link
+              | ($lines[$end + 1:] | join("\n") | fromjson) as $body
+              | if ($body | type) == "array" and all($body[]; type == "object"
+                    and (.event | type) == "string" and .event != ""
+                    and (if .event == "labeled" or .event == "unlabeled"
+                      then (.label.name | type) == "string" and .label.name != ""
+                        and (.created_at | type) == "string"
+                        and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                      else true end))
+                then . else error("not a page of timeline events") end
+              | if ($link | length) > 1 then error("more than one Link header")
+                elif ($link | length) == 0 then
+                  if $page > 1 then error("a page after the first with no Link header") else [] end
+                elif ($link[0] | test("^<[^<>]+>; *rel=\"[a-z]+\"( *, *<[^<>]+>; *rel=\"[a-z]+\")*$") | not)
+                then error("a Link header that does not parse")
+                else [ $link[0] | scan("<([^<>]+)>; *rel=\"([a-z]+)\"") | select(.[1] == "next") | .[0] ] end
+              | if length > 1 then error("more than one next page")
+                elif length == 1 and ((.[0] | test("/issues/\($pr)/timeline[?]") | not)
+                  or (.[0] | test("[?&]per_page=100(&|$)") | not)
+                  or (.[0] | test("[?&]page=\($page + 1)(&|$)") | not))
+                then error("a next page other than the page after this one")
+                else ($body | tojson), (if length == 1 then "next" else "last" end) end'
+          }
+          # The PR's timeline, one JSON array per page, page 1 on, until a page
+          # with no next page (see timeline_page). Past 30 pages, when page 30
+          # still has a next page, it reads as unreadable (fail closed), so one
+          # read costs at most 30 requests.
           read_timeline() { # <repo> <pr>
-            local page body n
+            local page reply
             for page in $(seq 1 30); do
-              body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
-                  and (.event | type) == "string" and .event != ""
-                  and (if .event == "labeled" or .event == "unlabeled"
-                    then (.label.name | type) == "string" and (.created_at | type) == "string"
-                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
-                    else true end))
-                then length else error("not a page of timeline events") end') || return 1
-              printf '%s\n' "$body"
-              if [ "$n" -lt 100 ]; then
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
                 return 0
               fi
             done
-            echo "::warning::the PR timeline is longer than 30 pages of 100 events — read as unreadable (fail closed)." >&2
+            echo "::warning::the PR timeline is longer than 30 pages — read as unreadable (fail closed)." >&2
             return 1
           }
           # When the PR's head became its current commit, in server time: the
@@ -2922,33 +3031,69 @@ jobs:
                       then "person" else "stale" end
                   end
               end'
-          # The PR's timeline, one JSON array per page: 100 events a page, read
-          # until a short page. Past 30 full pages it reads as unreadable (fail
-          # closed), so one read costs at most 30 requests. A page that is not a
-          # JSON array of timeline events fails the read, an empty body included:
-          # every entry must be an object that names its event, and a label's
-          # add or removal must name the label and carry a server time
-          # (YYYY-MM-DDTHH:MM:SSZ). The programs that judge the timeline skip an
-          # entry they cannot read, so a label's newest change that they skipped
-          # would leave an older one deciding (Codex round 6, 2026-12-08). A
-          # label event with no actor still reads; it counts as not a person's.
+          # One page of the PR's timeline, 100 events a page: the page as one
+          # JSON line, then "next" when GitHub's Link header names a next page
+          # and "last" when it names none. A read ends only where GitHub says
+          # the list ends (Codex round 7, 2026-12-09): a short page can have a
+          # page after it (GitHub can drop, after paging, entries the token
+          # cannot see), and a full page can be the last. A list that spans
+          # pages carries a Link header on every page, so a page after the
+          # first without one fails the read, and so do a Link header that does
+          # not parse, a next page other than this page's successor (the same
+          # timeline, 100 a page), a reply that is not a 200 with headers, and a
+          # page that is not a JSON array of timeline events, an empty body
+          # included: every entry must be an object that names its event, and a
+          # label's add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ); an empty name is no name. The programs that
+          # judge the timeline skip an entry they cannot read, so a label's
+          # newest change that they skipped would leave an older one deciding
+          # (Codex rounds 6 and 7). A label event with no actor still reads; it
+          # counts as not a person's.
+          timeline_page() { # <repo> <pr> <page>
+            local reply
+            reply=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=$3" --include) || return 1
+            printf '%s\n' "$reply" | jq -Rsr --argjson page "$3" --arg pr "$2" '
+              (split("\n") | map(sub("\r$"; ""))) as $lines
+              | ([ range($lines | length) | select($lines[.] == "") ] | first) as $end
+              | if $end == null or ($lines[0] | test("^HTTP/[0-9.]+ 200( |$)") | not)
+                then error("not a reply of 200 with headers") else . end
+              | [ $lines[1:$end][] | select(test("^link:"; "i")) | sub("^link: *"; ""; "i") ] as $link
+              | ($lines[$end + 1:] | join("\n") | fromjson) as $body
+              | if ($body | type) == "array" and all($body[]; type == "object"
+                    and (.event | type) == "string" and .event != ""
+                    and (if .event == "labeled" or .event == "unlabeled"
+                      then (.label.name | type) == "string" and .label.name != ""
+                        and (.created_at | type) == "string"
+                        and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                      else true end))
+                then . else error("not a page of timeline events") end
+              | if ($link | length) > 1 then error("more than one Link header")
+                elif ($link | length) == 0 then
+                  if $page > 1 then error("a page after the first with no Link header") else [] end
+                elif ($link[0] | test("^<[^<>]+>; *rel=\"[a-z]+\"( *, *<[^<>]+>; *rel=\"[a-z]+\")*$") | not)
+                then error("a Link header that does not parse")
+                else [ $link[0] | scan("<([^<>]+)>; *rel=\"([a-z]+)\"") | select(.[1] == "next") | .[0] ] end
+              | if length > 1 then error("more than one next page")
+                elif length == 1 and ((.[0] | test("/issues/\($pr)/timeline[?]") | not)
+                  or (.[0] | test("[?&]per_page=100(&|$)") | not)
+                  or (.[0] | test("[?&]page=\($page + 1)(&|$)") | not))
+                then error("a next page other than the page after this one")
+                else ($body | tojson), (if length == 1 then "next" else "last" end) end'
+          }
+          # The PR's timeline, one JSON array per page, page 1 on, until a page
+          # with no next page (see timeline_page). Past 30 pages, when page 30
+          # still has a next page, it reads as unreadable (fail closed), so one
+          # read costs at most 30 requests.
           read_timeline() { # <repo> <pr>
-            local page body n
+            local page reply
             for page in $(seq 1 30); do
-              body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
-                  and (.event | type) == "string" and .event != ""
-                  and (if .event == "labeled" or .event == "unlabeled"
-                    then (.label.name | type) == "string" and (.created_at | type) == "string"
-                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
-                    else true end))
-                then length else error("not a page of timeline events") end') || return 1
-              printf '%s\n' "$body"
-              if [ "$n" -lt 100 ]; then
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
                 return 0
               fi
             done
-            echo "::warning::the PR timeline is longer than 30 pages of 100 events — read as unreadable (fail closed)." >&2
+            echo "::warning::the PR timeline is longer than 30 pages — read as unreadable (fail closed)." >&2
             return 1
           }
           # When the PR's head became its current commit, in server time: the
@@ -2997,26 +3142,22 @@ jobs:
           }
           # The timeline's newest events, for the last read before the arm: the
           # last page of a full read that held an entry (the anchor, read again;
-          # Codex round 5, 2026-12-08: a full read of exactly 200 events ends on
-          # an empty page 3, which anchors nothing) and the pages after it,
-          # until a short page, at most 3 pages, each one request with no retry.
-          # A full read with no entry at all starts at page 1. A page that
-          # read_timeline would not accept fails it, and so do 3 full pages.
+          # Codex round 5, 2026-12-08: a full read of exactly 200 events could
+          # end on an empty page 3, which anchors nothing) and the pages after
+          # it, until a page with no next page (see timeline_page), at most 3
+          # pages, each one request with no retry. A full read with no entry at
+          # all starts at page 1. A page that timeline_page would not accept
+          # fails it, and so does a third page that still has a next page. The
+          # full read takes its pages in order from page 1, so its Nth page is
+          # page N however short its pages are.
           read_timeline_tail() { # <repo> <pr> <the full read's pages, as read_timeline printed them>
-            local first page body n
+            local first page reply
             first=$(printf '%s\n' "$3" | jq -s '[.[] | length] | [to_entries[] | select(.value > 0) | .key + 1] | last // 1') \
               || return 1
             for page in $(seq "$first" "$((first + 2))"); do
-              body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
-                  and (.event | type) == "string" and .event != ""
-                  and (if .event == "labeled" or .event == "unlabeled"
-                    then (.label.name | type) == "string" and (.created_at | type) == "string"
-                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
-                    else true end))
-                then length else error("not a page of timeline events") end') || return 1
-              printf '%s\n' "$body"
-              if [ "$n" -lt 100 ]; then
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
                 return 0
               fi
             done
@@ -3159,7 +3300,7 @@ jobs:
           read_at=$(retry server_time) \
             || fail_to_error_revoke "could not read the API's clock before re-reading the PR timeline — not arming (fail closed)."
           timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR") \
-            || fail_to_error_revoke "could not re-read the PR timeline before arming (or it is longer than 30 pages, or a page was not a list of events) — cannot rule out a hold or an approval change during the quiet wait; not arming (fail closed)."
+            || fail_to_error_revoke "could not re-read the PR timeline before arming (or it is longer than 30 pages, or a page was not a list of events or had a Link header it could not follow) — cannot rule out a hold or an approval change during the quiet wait; not arming (fail closed)."
           human_disable=$(printf '%s' "$timeline" | jq -rs '
               (add // [])
               | [ .[] | select(.event == "auto_merge_disabled"

@@ -404,7 +404,8 @@ if [ "$1" = "api" ]; then
     "api --include rate_limit")
       printf 'HTTP/2.0 200 OK\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n{"resources":{}}\n' ;;
     *"/labels?"*) printf '%s\n' "${STUB_LABELS:-}" ;;
-    *"/timeline?"*) printf '%s\n' "${STUB_TIMELINE:-[]}" ;;
+    # One page, with GitHub's headers: a list of one page has no Link header.
+    *"/timeline?"*) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' "${STUB_TIMELINE:-[]}" ;;
     *"/activity?"*) printf '%s\n' "${STUB_ACTIVITY:-[]}" ;;
     *"--jq .base.ref"*) printf '%s\n' "${STUB_BASE:-main}" ;;
     *"--jq .head.sha"*)

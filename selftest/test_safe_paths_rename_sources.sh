@@ -169,6 +169,8 @@ cat > "$T/bin/gh" <<'STUB'
 set -euo pipefail
 case "${1:-}:${2:-}" in
   "api:repos/${REPO}/issues/${PR}/timeline"*)
+    # One page, with GitHub's headers: a list of one page has no Link header.
+    printf 'HTTP/2.0 200 OK\r\n\r\n'
     jq '[.labels[] | {event: "labeled", label: {name: .name}, created_at: "2026-12-01T09:00:00Z",
          actor: {login: "octo-human", type: "User"}}]' "$STUB_PR_JSON"
     exit 0

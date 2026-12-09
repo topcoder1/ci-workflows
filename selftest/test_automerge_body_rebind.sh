@@ -215,11 +215,12 @@ case "${1:-} ${2:-}" in
   "api --include")
     printf 'HTTP/2.0 200 OK\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n{"resources":{}}\n'
     exit ;;
-  # The label re-check before the arm: no labels, an empty timeline.
+  # The label re-check before the arm: no labels, an empty timeline (one
+  # page, with GitHub's headers: a list of one page has no Link header).
   "api /repos/stub/repo/issues/42/labels"*)
     exit 0 ;;
   "api repos/stub/repo/issues/42/timeline"*)
-    echo '[]'
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]\n'
     exit ;;
   "api repos/stub/repo/pulls/42")
     case "$filter" in

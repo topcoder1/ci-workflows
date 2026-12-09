@@ -270,7 +270,8 @@ arbitrary helper scripts; that's a different kind of repo.
   review and Codex rounds 1 to 5, 2026-12-08). Runs claude-author's extracted
   Option A step, risk-tier revoke and arm step against a stubbed `gh`: the
   newest timeline event that added or removed the label, read 100 events a
-  page and at most 30 pages, must be an add by an account of type User,
+  page from page to page by GitHub's Link header and at most 30 pages,
+  must be an add by an account of type User,
   newer than the head's push (the head branch's activity log) and every
   force push, restore and deletion of the head branch the timeline shows.
   Only these server times count: a commit's own date is its maker's, so a
@@ -286,7 +287,8 @@ arbitrary helper scripts; that's a different kind of repo.
   or not in GitHub's `YYYY-MM-DDTHH:MM:SSZ` form (the push time's, a label
   event's, a head change's), and an unreadable or wrong-shaped label set,
   timeline or push time, and (Codex round 6) a timeline entry that names
-  no event or a label event that names no label, all count as no bypass
+  no event or a label event that names no label (since round 7, an empty
+  name too), all count as no bypass
   (Option A still exits 0) and do not stop the revoke, and the arm step's
   read of such an entry fails; ids order a same-second tie. When the
   label's own add started the run, the newest change the timeline shows
@@ -307,7 +309,13 @@ arbitrary helper scripts; that's a different kind of repo.
   on (Codex round 5): on exactly 200 events, whose third page is empty, two
   comments deleted and the approval removed and re-added by an app exit 1
   without arming, and a timeline that was empty and gains an entry does
-  too. A CONTROL
+  too. Every read ends only on a page whose Link header names no next page
+  (Codex round 7): an app's re-add past a short page counts in Option A
+  and in the arm step's full and last reads; a short 30th page, or a last
+  read's third page, that still has a next page, a page after the first
+  with no Link header, and a header that does not parse or skips a page
+  fail the read; exactly 100 events with no Link header are one page. A
+  CONTROL
   loosens the name match; structural pins keep the steps' timeouts, the
   error revoke's count of a failed arm, the trigger env of every step
   that holds `newest_label_touch` (with a negative control), and, in both
@@ -315,7 +323,7 @@ arbitrary helper scripts; that's a different kind of repo.
   timeline read between the last read and the arm call (with a positive
   and a negative control); a drift guard keeps every copy of the shared
   definitions (`newest_label_touch`, in the README's rollout audit too,
-  `read_timeline`, `head_pushed_at`, `bypass_verdict`, `read_timeline_tail`,
+  `timeline_page`, `read_timeline`, `head_pushed_at`, `bypass_verdict`, `read_timeline_tail`,
   the `timeline_changes` jq, and the hold step's human-disable jq beside the
   arm step's) identical, with negative controls. Its siblings:
   `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
@@ -324,9 +332,13 @@ arbitrary helper scripts; that's a different kind of repo.
   past 30 pages, an auto-merge event whose time cannot be read, and since
   Codex round 6 a person's removal at a time that cannot be read, an entry
   that names no event (`[{}]` read as no hold before) or a label event
-  that names no label, fails closed) and
+  that names no label, fails closed; since round 7 a bot's removal past a
+  short page holds, and an empty label name, a short 30th page with a next
+  page, or a Link header missing after page 1 or that does not parse fails
+  closed) and
   `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2 release, bound
-  to the head and the run's own trigger the same way);
+  to the head and the run's own trigger, and read by the Link header, the
+  same way);
   `test_safe_paths_standing_arm_revoke.py` runs safe-paths' whole job, whose
   bypass re-read step reads the label again before the enable step, which
   reads it once more right before its arm call, ending in one fast read
@@ -334,7 +346,12 @@ arbitrary helper scripts; that's a different kind of repo.
   bot, while it reads the push time arms nothing, on a 200-event timeline
   whose comments are deleted under it too; since Codex round 6 a commit
   dated at or after the API's clock, a clock that cannot be read, or a
-  timeline entry that cannot be read arms nothing either; a head that moves
+  timeline entry that cannot be read arms nothing either, and since round
+  7 neither does an app's re-add past a short page, a third fast-read page
+  that still has a next page, a Link header that is missing or cannot be
+  read, or an empty label name, while a short page before the last still
+  arms, its fast read starting at the last page that held an entry; a head
+  that moves
   during that read keeps the arm placed for it, as the revoke step leaves
   it), and
   whose revoke, now after the enable step, disarms a standing arm when the

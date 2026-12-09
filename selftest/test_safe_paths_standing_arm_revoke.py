@@ -406,12 +406,34 @@ case "$url" in
       kill -KILL 0
     fi
     [ -e "$d/timeline_fails" ] && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
-    # A page=N read gets the Nth 100 events, as GitHub pages them.
+    # A page=N read gets the Nth page as GitHub serves it: 100 events a page,
+    # or as many as page_sizes (a JSON array) gives the first pages; and,
+    # with --include, the reply's headers: a Link header on every page of a
+    # list that spans pages, naming the next page while there is one, which
+    # link_<N> replaces (empty: no Link header).
     page=$(printf '%s\n' "$url" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
-    if [ -n "$page" ]; then
-      jq -c --argjson p "$page" '.[($p - 1) * 100:$p * 100]' "$d/timeline.json" | out; exit
+    if [ -z "$page" ]; then
+      out < "$d/timeline.json"; exit
     fi
-    out < "$d/timeline.json"; exit ;;
+    paged=$(jq -c --argjson p "$page" --argjson sizes "$(cat "$d/page_sizes" 2>/dev/null || echo '[]')" '
+      length as $n
+      | [foreach ($sizes + [range(30 + $n / 100) | 100])[] as $x (0; . + $x)] as $ends
+      | {last: ([range($ends | length) | select($ends[.] >= $n)] | first + 1),
+         body: .[(if $p > 1 then $ends[$p - 2] else 0 end):$ends[$p - 1]]}' "$d/timeline.json")
+    body=$(printf '%s' "$paged" | jq -c .body)
+    if [[ " $* " != *" --include "* ]]; then
+      printf '%s\n' "$body" | out; exit
+    fi
+    last=$(printf '%s' "$paged" | jq .last)
+    at="https://api.github.com/repositories/1/issues/__PR__/timeline?per_page=100&page"
+    link=""
+    if [ "$page" -lt "$last" ]; then link="<$at=$((page + 1))>; rel=\"next\", <$at=$last>; rel=\"last\""; fi
+    if [ "$page" -gt 1 ]; then link="${link:+$link, }<$at=$((page - 1))>; rel=\"prev\", <$at=1>; rel=\"first\""; fi
+    if [ -e "$d/link_$page" ]; then link=$(cat "$d/link_$page"); fi
+    printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n'
+    if [ -n "$link" ]; then printf 'Link: %s\r\n' "$link"; fi
+    printf '\r\n%s' "$body"
+    exit ;;
   "repos/__REPO__/activity?"*)
     if [ -e "$d/comments_deleted_on_push_read" ]; then
       # The first N comments are deleted while the enable step's last look
@@ -516,6 +538,8 @@ class PR:
     events_before_commits: bool = False  # the last look's push-time label events land before the first commit
     api_clock: object = None  # the Date header of the API's clock read; None is 30 Sep 2026 12:00:00 GMT
     clock_read_fails: bool = False  # the API's clock read returns an HTTP error
+    timeline_page_sizes: tuple = ()  # how many events the first pages hold; 100 a page after them
+    timeline_links: tuple = ()  # (page, Link header) pairs that replace GitHub's; "" for none
 
 
 class Stub:
@@ -651,6 +675,7 @@ class Stub:
             "events_before_commits",
             "api_clock",
             "clock_fails",
+            "page_sizes",
             "timeline_on_policy_read",
             "timeline_hangs",
             "timeline_fails",
@@ -720,6 +745,12 @@ class Stub:
             (d / "api_clock").write_text(pr.api_clock + "\n")
         if pr.clock_read_fails:
             (d / "clock_fails").touch()
+        for link in d.glob("link_*"):
+            link.unlink()
+        if pr.timeline_page_sizes:
+            (d / "page_sizes").write_text(json.dumps(list(pr.timeline_page_sizes)))
+        for page, link in pr.timeline_links:
+            (d / f"link_{page}").write_text(link)
         if pr.timeline_read_hangs:
             (d / "timeline_hangs").touch()
         if pr.files_read_fails:
@@ -2004,7 +2035,7 @@ def test_a_200_event_timeline_that_moves_under_the_last_look_does_not_arm(tmp_pa
 
 
 def test_a_200_event_timeline_that_does_not_change_still_arms(tmp_path):
-    """Control: the same two full pages and empty third, nothing changed."""
+    """Control: the same 200 events, nothing changed."""
     stub = Stub(tmp_path)
     job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=199))
     assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)
@@ -2089,7 +2120,7 @@ def test_the_clock_rule_counts_commits_dated_at_or_after_it(tmp_path, date, arms
     # The clock is read once, right before the last look's full read.
     clock = [i for i, c in enumerate(job.calls) if c == "api --include rate_limit"]
     assert len(clock) == 1, str(job)
-    assert re.search(r"/timeline\?per_page=100&page=1$", job.calls[clock[0] + 1]), (
+    assert re.search(r"/timeline\?per_page=100&page=1 --include$", job.calls[clock[0] + 1]), (
         f"the clock read is not right before the last look's full read:\n{job}"
     )
 
@@ -2117,15 +2148,138 @@ def test_an_unreadable_clock_does_not_arm(tmp_path, knobs):
         {"label_events_on_last_look_push_read": ({},)},
         {"label_events_on_last_look_push_read": ({"event": "labeled", "created_at": "2026-09-30T09:30:00Z",
                                                   "actor": {"login": "claude-builder[bot]", "type": "Bot"}},)},
+        {"label_events_on_last_look_push_read": ({"event": "labeled", "label": {"name": ""},
+                                                  "created_at": "2026-09-30T09:30:00Z",
+                                                  "actor": {"login": "claude-builder[bot]", "type": "Bot"}},)},
     ],
-    ids=["empty-entry-in-the-slow-read", "empty-entry-in-the-fast-read", "nameless-label-in-the-fast-read"],
+    ids=[
+        "empty-entry-in-the-slow-read",
+        "empty-entry-in-the-fast-read",
+        "nameless-label-in-the-fast-read",
+        "empty-label-name-in-the-fast-read",
+    ],
 )
 def test_a_timeline_entry_that_cannot_be_read_does_not_arm(tmp_path, knobs):
     """Codex round 6's P2: an entry the judging programs skip (an empty
     object, or a label event that names no label) read as no change, so a
-    bot's newer change to the approval left the person's add deciding."""
+    bot's newer change to the approval left the person's add deciding. An
+    empty label name names no label either (Codex round 7)."""
     stub = Stub(tmp_path)
     job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), armed=True, **knobs))
     assert job.arms == 0 and job.arm == "OFF", str(job)
     assert job.disarmed_by == [GITHUB_TOKEN], str(job)
     assert "(unreadable:" in job.logs[ENABLE], str(job)
+
+
+# ---------------------------------------------------------------------------
+# 15. Codex round 7 (2026-12-09): a read ends only where GitHub says the list
+#     ends. The readers stopped at the first page of fewer than 100 entries,
+#     but a short page can have a page after it (GitHub can drop, after
+#     paging, entries the token cannot see). They now follow the Link
+#     header's next page, at most 30 pages in a slow read and 3 in the fast
+#     one, and fail closed when the last page allowed still has a next page,
+#     when a page after the first has no Link header, when the header does
+#     not parse, or when its next page is not the page after.
+# ---------------------------------------------------------------------------
+def comment(at):
+    return {
+        "event": "commented",
+        "created_at": f"2026-09-30T{at}Z",
+        "actor": {"login": "octo-human", "type": "User"},
+    }
+
+
+def test_a_bots_re_add_past_a_short_page_does_not_arm(tmp_path):
+    """Codex's case, in the last look's slow read: the person's add fills a
+    short page 1, and GitHub serves a page 2 after it, where an app removed
+    the approval and added it again while the enable step probed the PAT. The
+    slow read stopped at page 1, and the step armed on the bot's add."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(
+            TIER_2_DOCS,
+            labels=(BYPASS,),
+            timeline_page_sizes=(1,),
+            label_events_on_user_probe=APP_REMOVED_AND_RE_ADDED,
+        ),
+    )
+    assert job.verdict("bypass_recheck") == {"hold": "0"}, str(job)
+    assert job.arms == 0 and job.arm == "OFF", f"armed on a bot's add past a short page:\n{job}"
+    assert "(not-person:" in job.logs[ENABLE], str(job)
+
+
+def test_a_third_fast_read_page_that_has_a_next_page_does_not_arm(tmp_path):
+    """The fast read reads at most 3 pages. While the last look reads the push
+    time, 105 comments and an app's removal and re-add of the approval land
+    after the slow read's one full page: pages 2 and 3 hold 100 and 5, and
+    the app's events sit on page 4. The fast read stopped at the short page
+    3, and the step armed on the bot's add; page 3 has a next page, so the
+    read now fails at its cap."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(
+            TIER_2_DOCS,
+            labels=(BYPASS,),
+            comments_before=99,
+            timeline_page_sizes=(100, 100, 5),
+            label_events_on_last_look_push_read=(
+                tuple(comment("09:20:00") for _ in range(105)) + APP_REMOVED_AND_RE_ADDED
+            ),
+        ),
+    )
+    assert job.verdict("bypass_recheck") == {"hold": "0"}, str(job)
+    assert job.arms == 0 and job.arm == "OFF", (
+        f"armed on a fast read that stopped short of its next page:\n{job}"
+    )
+    assert "(unreadable:" in job.logs[ENABLE], str(job)
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        ((2, ""),),
+        ((1, "garbage"),),
+        ((1, f'<https://api.github.com/repositories/1/issues/{PR_NUMBER}/timeline?per_page=100&page=3>; rel="next"'),),
+    ],
+    ids=["page-2-without-a-link-header", "a-link-header-that-does-not-parse", "a-next-page-that-skips-one"],
+)
+def test_a_link_header_that_cannot_be_read_does_not_arm(tmp_path, links):
+    """Three full pages of comments and the person's add on page 3: a page
+    after the first without a Link header, a header that does not parse, or
+    a next page other than the page after fails the read, which arms
+    nothing. The readers read on by page number."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=250, timeline_links=links))
+    assert job.out("classify").get("risk_released") != "1", str(job)
+    assert job.arms == 0 and job.arm == "OFF", str(job)
+
+
+def test_one_full_page_with_no_link_header_is_the_whole_timeline(tmp_path):
+    """Control: exactly 100 events fit one page, which GitHub serves with no
+    Link header: each read is that one page, and the step arms. The readers
+    read an empty page 2 after every full page."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=99))
+    assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)
+    assert job.reads("/timeline") == 4, (
+        f"expected one page read each in classify, the re-read, the slow read and the fast read:\n{job}"
+    )
+
+
+def test_a_short_page_before_the_last_still_arms(tmp_path):
+    """Control: five comments and the person's add on pages of 3 and 3, the
+    first page short with a next page, and nothing changed. Every read
+    follows the next page to the add, and the fast read starts at page 2,
+    the last page that held an entry, which it finds unchanged. The readers
+    stopped at the short page 1, before the add, and armed nothing."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=5, timeline_page_sizes=(3,)))
+    assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)
+    assert job.reads("/timeline") == 7, (
+        "expected two page reads each in classify, the re-read and the slow read,"
+        f" and the fast read's one, of page 2:\n{job}"
+    )
+    timeline_reads = [c for c in job.calls if "/timeline?" in c]
+    assert timeline_reads[-1].endswith("page=2 --include"), str(job)

@@ -513,6 +513,23 @@ def api(args):
     if endpoint is None:
         unexpected()
     route = urllib.parse.urlsplit(endpoint.lstrip("/")).path
+    if include and (method, route, jq) == ("GET", ISSUE + "/timeline", None):
+        # One page of the timeline with its headers, as GitHub serves it: 100
+        # events a page, and a Link header on every page of a list that
+        # spans pages, naming the next page while there is one.
+        page = int(urllib.parse.parse_qs(urllib.parse.urlsplit(endpoint).query)["page"][0])
+        events = state["timeline"]
+        last = max(1, -(-len(events) // 100))
+        at = "https://api.github.com/repositories/1/issues/__PR__/timeline?per_page=100&page="
+        rels = []
+        if page < last:
+            rels += [f'<{at}{page + 1}>; rel="next"', f'<{at}{last}>; rel="last"']
+        if page > 1:
+            rels += [f'<{at}{page - 1}>; rel="prev"', f'<{at}1>; rel="first"']
+        link = f"Link: {', '.join(rels)}\r\n" if rels else ""
+        body = json.dumps(events[(page - 1) * 100:page * 100])
+        sys.stdout.write(f"HTTP/2.0 200 OK\r\n{link}\r\n{body}")
+        sys.exit(0)
     if include:
         # The API's clock, read right before the arm step's full timeline
         # read: the reply's Date header, after every event a case records.

@@ -60,6 +60,12 @@
 #      by a bot's add (in any case) while the timeline shows only a person's
 #      earlier add, it holds; started by a person's add it shows, or by a
 #      bot's add of another label, it releases.
+#  11. Codex round 7 (2026-12-09): the read ends only on a page whose Link
+#      header names no next page. A bot's re-add past a short page holds (a
+#      comment there releases); a short page 30 that still has a next page,
+#      a full page 2 with no Link header, a Link header that does not parse
+#      or a next page that skips one, and a label event with an empty label
+#      name hold; exactly 100 events with no Link header release.
 #
 # The classify block is EXTRACTED from the workflow YAML and executed, so
 # this exercises the shipped bash rather than a mirrored copy that can drift.
@@ -107,12 +113,34 @@ for a in "$@"; do
       p=$(printf '%s\n' "$a" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
       if [ -z "$p" ]; then
         cat "$FAKE_TIMELINE"
-      elif pages=$(jq -c . "$FAKE_TIMELINE" 2>/dev/null); then
-        body=$(printf '%s\n' "$pages" | sed -n "${p}p")
-        if [ -n "$body" ]; then printf '%s\n' "$body"; elif [ "$p" -gt 1 ]; then echo '[]'; fi
-      elif [ "$p" -eq 1 ]; then
-        cat "$FAKE_TIMELINE"
+        exit 0
       fi
+      # The file holds one JSON array per page; page p is the pth.
+      if pages=$(jq -c . "$FAKE_TIMELINE" 2>/dev/null); then
+        last=$(printf '%s\n' "$pages" | grep -c .)
+        body=$(printf '%s\n' "$pages" | sed -n "${p}p")
+        if [ -z "$body" ] && [ "$p" -gt 1 ]; then body='[]'; fi
+      else
+        last=1 body=""
+        if [ "$p" -eq 1 ]; then body=$(cat "$FAKE_TIMELINE"); fi
+      fi
+      if [[ " $* " != *" --include "* ]]; then
+        [ -z "$body" ] || printf '%s\n' "$body"
+        exit 0
+      fi
+      # GitHub's reply with its headers: a Link header on every page of a
+      # list that spans pages, naming the next page while there is one, and
+      # none on a list of one page. $FAKE_LINKS/<page> replaces it (empty:
+      # none).
+      i=$(printf '%s\n' "$a" | sed -n 's|.*issues/\([0-9][0-9]*\)/timeline.*|\1|p')
+      u="https://api.github.com/repositories/1/issues/$i/timeline?per_page=100&page"
+      link=""
+      if [ "$p" -lt "$last" ]; then link="<$u=$((p + 1))>; rel=\"next\", <$u=$last>; rel=\"last\""; fi
+      if [ "$p" -gt 1 ]; then link="${link:+$link, }<$u=$((p - 1))>; rel=\"prev\", <$u=1>; rel=\"first\""; fi
+      if [ -n "${FAKE_LINKS:-}" ] && [ -f "$FAKE_LINKS/$p" ]; then link=$(cat "$FAKE_LINKS/$p"); fi
+      printf 'HTTP/2.0 200 OK\nContent-Type: application/json; charset=utf-8\r\n'
+      if [ -n "$link" ]; then printf 'Link: %s\r\n' "$link"; fi
+      printf '\r\n%s' "$body"
       exit 0 ;;
     */activity\?*)
       [ "$(cat "$FAKE_ACTIVITY")" = "unreadable" ] && { echo "gh: HTTP 502" >&2; exit 1; }
@@ -142,6 +170,9 @@ export GH_TOKEN=stub REPO=owner/repo PR=1 EXTRA_GLOBS="" BYPASS_LABEL="auto-merg
 # branch's activity log says the head was pushed (default 08:00), or
 # `unreadable`. TRIGGER is the event that started the run, as
 # "<action>|<label>|<sender type>" (default: a push, not a label event).
+# PAD=0 leaves TIMELINE's pages as given, short ones too. LINKS replaces
+# the Link header GitHub sends with a page, one "<page>=<header>" a line
+# (an empty header: none).
 RENAMED_FROM=""
 LABELS=""
 ARMED="none"
@@ -149,6 +180,8 @@ AUTHOR="octo-human"
 TIMELINE=""
 PUSHED="2026-12-01T08:00:00Z"
 TRIGGER="synchronize||Bot"
+PAD=1
+LINKS=""
 
 # run_case <name> <expected all_safe> <expected reason|none|-> <file>...
 #
@@ -170,7 +203,7 @@ run_case() {
   export FAKE_LABELS="$T/labels.txt"
   if [ -n "$TIMELINE" ]; then
     printf '%s\n' "$TIMELINE" > "$T/timeline.json"
-    if jq -c -s '(length - 1) as $last | to_entries[]
+    if [ "$PAD" = 1 ] && jq -c -s '(length - 1) as $last | to_entries[]
         | if .key < $last
           then [range(100 - (.value | length))
                 | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]
@@ -184,6 +217,12 @@ run_case() {
          actor: {login: "octo-human", type: "User"}}]' > "$T/timeline.json"
   fi
   export FAKE_TIMELINE="$T/timeline.json"
+  mkdir -p "$T/links"
+  rm -f "$T"/links/*
+  if [ -n "$LINKS" ]; then
+    printf '%s\n' "$LINKS" | while IFS='=' read -r page header; do printf '%s' "$header" > "$T/links/$page"; done
+  fi
+  export FAKE_LINKS="$T/links"
   if [ "$PUSHED" = "unreadable" ]; then
     echo unreadable > "$T/activity.json"
   else
@@ -205,6 +244,8 @@ run_case() {
   TIMELINE=""
   PUSHED="2026-12-01T08:00:00Z"
   TRIGGER="synchronize||Bot"
+  PAD=1
+  LINKS=""
   : > "$T/gh_output"
   export GITHUB_OUTPUT="$T/gh_output"
 
@@ -462,6 +503,53 @@ LABELS="auto-merge-approved"; TRIGGER="labeled|auto-merge-approved|User"
 run_case "bypass-trigger-the-persons-add-releases" 1 none "$SPEC"
 LABELS="auto-merge-approved"; TRIGGER="labeled|documentation|Bot"
 run_case "bypass-trigger-another-label-releases" 1 none "$SPEC"
+
+# 2f. Codex round 7 (2026-12-09). A read ends only where GitHub says the
+#     list ends: the read stopped at the first page of fewer than 100
+#     entries, but a short page can have a page after it (GitHub can drop,
+#     after paging, entries the token cannot see), so a bot's newer change
+#     there went unread. It now follows the Link header's next page, at most
+#     30 pages, and fails closed when page 30 still has a next page, when a
+#     page after the first has no Link header, when the header does not
+#     parse, or when its next page is not the page after. A page with no next
+#     page ends the read, full or not. An empty label name is no name.
+PERSON_ADD='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1}]'
+BOT_READD='[{"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:30:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:31:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":3}]'
+FILLER="$(jq -cn '[range(100) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]')"
+LABELS="auto-merge-approved"; PAD=0
+TIMELINE="$PERSON_ADD
+$BOT_READD"
+run_case "bypass-bot-re-add-past-a-short-page-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; PAD=0
+TIMELINE="$PERSON_ADD
+[{\"event\":\"commented\",\"created_at\":\"2026-12-01T09:30:00Z\",\"actor\":{\"login\":\"reviewer\",\"type\":\"User\"}}]"
+run_case "bypass-short-page-then-a-comment-releases" 1 none "$SPEC"
+LABELS="auto-merge-approved"; PAD=0
+TIMELINE="$(jq -cn 'range(29) | [range(100) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]')
+$PERSON_ADD
+$BOT_READD"
+run_case "bypass-short-page-30-with-a-next-page-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="$FILLER
+$FILLER
+$PERSON_ADD"; LINKS="2="
+run_case "bypass-page-2-without-a-link-header-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="$FILLER
+$PERSON_ADD"; LINKS="1=garbage"
+run_case "bypass-link-header-that-does-not-parse-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="$FILLER
+$PERSON_ADD"; LINKS='1=<https://api.github.com/repositories/1/issues/1/timeline?per_page=100&page=3>; rel="next"'
+run_case "bypass-next-page-that-skips-one-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="$(jq -cn --argjson a "$PERSON_ADD" '[range(99) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}] + $a')"
+run_case "bypass-one-full-page-without-a-link-header-releases" 1 none "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"unlabeled","label":{"name":""},"created_at":"2026-12-01T09:30:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2}]'
+run_case "bypass-empty-label-name-holds" 0 risk-tier-hold "$SPEC"
 
 # A bot's label does not keep a standing arm either: the STANDING-ARM CHECK
 # still revokes it.
