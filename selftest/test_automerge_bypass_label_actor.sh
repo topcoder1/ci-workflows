@@ -116,10 +116,14 @@
 #
 #   Codex round 5 (2026-12-08): the last read starts at the last page the
 #   first read saw entries on, not at an empty last page.
-#   24. exactly 200 events (two full pages, an empty third): nothing
-#       changed ⇒ arms (control); two comments deleted from page 1 and the
-#       approval removed and re-added by an app, which keeps the total at
-#       200 and page 3 empty ⇒ exits 1 without arming.
+#   24. exactly 200 events whose page 2 names a page 3 that comes back
+#       empty: nothing changed ⇒ arms (control); two comments deleted from
+#       page 1 and the approval removed and re-added by an app, which keeps
+#       the total at 200 and page 3 empty ⇒ exits 1 without arming. Both
+#       read page 3. 24b. 60 entries on page 1, which names a page 2 that
+#       comes back empty (its entries invisible to the token): nothing
+#       changed ⇒ arms (control); an app's removal and re-add of the
+#       approval served on page 1 ⇒ exits 1 without arming.
 #   25. a timeline with no entry when the step first read it, which gains
 #       one ⇒ exits 1 without arming; one that stays empty ⇒ arms
 #       (control).
@@ -152,7 +156,9 @@
 #       three new pages, the last read's third with a next page ⇒ exits 1
 #       without arming (the read fails at its cap). A full page 2 with no
 #       Link header, a Link header that does not parse, or a next page that
-#       skips one ⇒ no bypass. Exactly 100 events with no Link header ⇒ one
+#       skips one, names another PR's timeline or has another page size ⇒
+#       no bypass (control: a next link to page 2 of this PR's timeline, 100
+#       a page ⇒ counts). Exactly 100 events with no Link header ⇒ one
 #       page read (control). A label event with an empty label name, or an
 #       entry with an empty event name ⇒ exits 1 without arming.
 #
@@ -160,7 +166,9 @@
 #   newest_label_touch jq program, timeline_page, read_timeline, head_pushed_at,
 #   bypass_verdict, in claude-author-automerge.yml's steps and in
 #   safe-paths-automerge.yml, and newest_label_touch in README.md's rollout
-#   audit; the hold step's human-disable jq beside the arm step's;
+#   audit; timeline_page's entry check beside the audit's timeline_entries
+#   (Codex round 8, 2026-12-09); the hold step's human-disable jq beside the
+#   arm step's;
 #   read_timeline_tail, the timeline_changes jq program and server_time in
 #   both arm steps), with negative controls that edit one copy.
 #
@@ -1532,28 +1540,71 @@ expect_arm "an entry on page 1 deleted (entries move across the page start) ⇒ 
 echo ""
 echo "— Codex round 5: the last read starts at a page the first read saw entries on —"
 
-# 24. Exactly 200 events: the first read's pages are two full ones and an
-#     empty third. Before round 5 the last read started at that empty page,
-#     which anchors nothing: two comments deleted from page 1 and an app's
-#     removal and re-add of the approval keep the total at 200, page 3 stays
-#     empty, and the step armed on a bot's add (Codex's case). It now starts
-#     at page 2, the last page that held an entry.
+# 24. Exactly 200 events, and page 2 names a page 3 that comes back empty:
+#     GitHub's Link header counts entries this token cannot see, and entries
+#     deleted after page 2 was read leave page 3 empty too. (A read ends where
+#     the Link header says, since round 7, so a full read reaches an empty
+#     page only when the page before names it.) Before round 5 the last read
+#     started at that empty page, which anchors nothing: two comments deleted
+#     from page 1 and an app's removal and re-add of the approval keep the
+#     total at 200, page 3 stays empty, and the step armed on a bot's add
+#     (Codex's case). It now starts at page 2, the last page that held an
+#     entry.
 two_full_pages() {
   jq -cn --argjson a "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" \
     '[$a] + [range(99) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]'
   filler_pages 1
 }
+TL="https://api.github.com/repositories/1/issues/123/timeline?per_page=100&page"
+expect_read_page() { # <description> <page>: a timeline read of that page was made
+  if grep -qF "timeline?per_page=100&page=$2 " "$T/calls.log"; then
+    echo "✓ $1"
+  else
+    echo "✗ $1 — no read of page $2. Calls:"
+    sed 's/^/    /' "$T/calls.log"
+    failed=1
+  fi
+}
 reset_case
 STUB_LABELS="$L"
 two_full_pages > "$T/timeline.json"
+echo "<$TL=3>; rel=\"next\", <$TL=3>; rel=\"last\", <$TL=1>; rel=\"prev\", <$TL=1>; rel=\"first\"" > "$T/link-2"
 run_step arm.sh
-expect_arm "exactly 200 events, nothing changed ⇒ arms (control)" armed
+expect_arm "exactly 200 events, page 2 naming an empty page 3, nothing changed ⇒ arms (control)" armed
+expect_read_page "  … after reading the empty page 3" 3
 
 reset_case
 STUB_LABELS="$L"; CASE_HOOKS="delete_comments@activity readd@activity"
 two_full_pages > "$T/timeline.json"
+echo "<$TL=3>; rel=\"next\", <$TL=3>; rel=\"last\", <$TL=1>; rel=\"prev\", <$TL=1>; rel=\"first\"" > "$T/link-2"
 run_step arm.sh
-expect_arm "exactly 200 events, two comments deleted and the approval removed and re-added by an app ⇒ not armed" refused "this step had read was deleted or moved"
+expect_arm "exactly 200 events, page 2 naming an empty page 3: two comments deleted and the approval removed and re-added by an app ⇒ not armed" refused "this step had read was deleted or moved"
+expect_read_page "  … after reading the empty page 3" 3
+
+# 24b. The last page is empty because its entries are invisible to this
+#      token: page 1 comes back with 60 entries and names a page 2 that
+#      comes back empty. The last read starts at page 1, the last page that
+#      held an entry, so an app's removal and re-add of the approval, served
+#      on page 1 after the entries the token sees, are read there; a last
+#      read that started at the empty page 2 would read neither.
+sixty_and_an_empty_page() {
+  jq -cn --argjson a "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" \
+    '[$a] + [range(59) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]'
+}
+reset_case
+STUB_LABELS="$L"
+sixty_and_an_empty_page > "$T/timeline.json"
+echo "<$TL=2>; rel=\"next\", <$TL=2>; rel=\"last\"" > "$T/link-1"
+run_step arm.sh
+expect_arm "60 entries on page 1, which names a page 2 that comes back empty (its entries invisible to the token), nothing changed ⇒ arms (control)" armed
+expect_read_page "  … after reading the empty page 2" 2
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="readd@activity"
+sixty_and_an_empty_page > "$T/timeline.json"
+echo "<$TL=2>; rel=\"next\", <$TL=2>; rel=\"last\"" > "$T/link-1"
+run_step arm.sh
+expect_arm "60 entries on page 1, which names an empty page 2: the approval removed and re-added by an app on page 1 ⇒ not armed" refused "auto-merge-approved labeled by claude-builder[bot]"
 
 # 25. A first read with no entry at all has no anchor: any entry the last
 #     read finds counts as a change.
@@ -1756,6 +1807,30 @@ echo '<https://api.github.com/repositories/1/issues/123/timeline?per_page=100&pa
 run_step optiona.sh
 expect_bypass "page 1's next page is page 3 ⇒ does not count (the read fails closed)" 0
 
+# The next page must be this PR's timeline, 100 entries a page: the readers
+# read on by page number, so a next link to another PR's timeline, or to
+# pages of another size, does not name the page they read.
+reset_case
+STUB_LABELS="$L"
+{ filler_pages 1; approval; } > "$T/timeline.json"
+echo '<https://api.github.com/repositories/1/issues/123/timeline?per_page=100&page=2>; rel="next"' > "$T/link-1"
+run_step optiona.sh
+expect_bypass "page 1's next page is page 2 of this PR's timeline, 100 a page ⇒ counts (control)" 1
+
+reset_case
+STUB_LABELS="$L"
+{ filler_pages 1; approval; } > "$T/timeline.json"
+echo '<https://api.github.com/repositories/1/issues/999/timeline?per_page=100&page=2>; rel="next"' > "$T/link-1"
+run_step optiona.sh
+expect_bypass "page 1's next page is another PR's timeline (issues/999) ⇒ does not count (the read fails closed)" 0
+
+reset_case
+STUB_LABELS="$L"
+{ filler_pages 1; approval; } > "$T/timeline.json"
+echo '<https://api.github.com/repositories/1/issues/123/timeline?per_page=50&page=2>; rel="next"' > "$T/link-1"
+run_step optiona.sh
+expect_bypass "page 1's next page has 50 entries a page (per_page=50) ⇒ does not count (the read fails closed)" 0
+
 reset_case
 STUB_LABELS="$L"
 jq -cn --argjson a "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" \
@@ -1793,9 +1868,15 @@ def function(name):
     return lambda s: [m[1] for m in re.findall(r"^( *)" + name + r"\(\) \{(.*?)\n\1\}$", s, re.S | re.M)]
 def human_disable(s):
     return re.findall(r"human_disable=\$\(printf '%s' \"\$timeline\" \| jq -rs '(.*?)'\)", s, re.S)
+# The entry check inside timeline_page, and its copy in the README audit's
+# timeline_entries: from its first line to its error.
+def entry_check(s):
+    return re.findall(r'^ *(\| if \(\$body \| type\) == "array" and all\(\$body\[\]; type == "object"\n.*?'
+                      r'\n *then \. else error\("not a page of timeline events"\) end)', s, re.S | re.M)
 checks = [
     ("newest_label_touch", quoted("newest_label_touch"), {ca: 4, sp: 3, readme: 1}),
     ("timeline_page", function("timeline_page"), {ca: 4, sp: 3}),
+    ("the timeline entry check", entry_check, {ca: 4, sp: 3, readme: 1}),
     ("read_timeline", function("read_timeline"), {ca: 4, sp: 3}),
     ("head_pushed_at", function("head_pushed_at"), {ca: 3, sp: 3}),
     ("bypass_verdict", function("bypass_verdict"), {ca: 3, sp: 3}),
@@ -1867,6 +1948,7 @@ mutate "$WF" '!= next ]; then' '!= next ] && false; then' 5 "the arm step's read
 mutate "$SP" 'Jul: "07"' 'Jul: "08"' 1 "safe-paths' server_time edited"
 mutate "$WF" '. >= $read_at' '. > $read_at' 1 "the arm step's timeline_changes loosened to commits dated after the clock"
 mutate README.md '$last.actor.type != "User"' '$last.actor.type == "Bot"' 1 "the README audit's newest_label_touch edited"
+mutate README.md 'then (.label.name | type) == "string" and .label.name != ""' 'then (.label.name | type) == "string"' 1 "the README audit's entry check takes an empty label name"
 # The arm step's copy is the second human-disable jq in the file.
 awk '/and \(\(\.actor\.login \/\/ ""\) != "github-actions\[bot\]"\)\)/ { n++; if (n == 2) sub(/!= "github-actions\[bot\]"/, "== \"x\"") } { print }' "$WF" > "$T/wf-mutant.yml"
 if [ "$(diff "$WF" "$T/wf-mutant.yml" | grep -c '^[<>]' || true)" -ne 2 ]; then

@@ -306,15 +306,19 @@ arbitrary helper scripts; that's a different kind of repo.
   timeline entry the step had read that moved or was deleted (as commits
   dated in the future or a deleted comment move them) exits 1 without
   arming. The last read starts at the last page the first read saw entries
-  on (Codex round 5): on exactly 200 events, whose third page is empty, two
-  comments deleted and the approval removed and re-added by an app exit 1
-  without arming, and a timeline that was empty and gains an entry does
-  too. Every read ends only on a page whose Link header names no next page
-  (Codex round 7): an app's re-add past a short page counts in Option A
-  and in the arm step's full and last reads; a short 30th page, or a last
+  on (Codex round 5): on exactly 200 events whose page 2 names a third
+  page that comes back empty, two comments deleted and the approval removed
+  and re-added by an app exit 1 without arming, and so does an app's
+  removal and re-add on a page 1 of 60 entries that names a page 2 its
+  entries, invisible to the token, leave empty (each with a control that
+  reads the empty page and arms); a timeline that was empty and gains an
+  entry does too. Every read ends only on a page whose Link header names
+  no next page (Codex round 7): an app's re-add past a short page counts in
+  Option A and in the arm step's full and last reads; a short 30th page, or a last
   read's third page, that still has a next page, a page after the first
-  with no Link header, and a header that does not parse or skips a page
-  fail the read; exactly 100 events with no Link header are one page. A
+  with no Link header, and a header that does not parse, skips a page,
+  names another PR's timeline or has another page size fail the read;
+  exactly 100 events with no Link header are one page. A
   CONTROL
   loosens the name match; structural pins keep the steps' timeouts, the
   error revoke's count of a failed arm, the trigger env of every step
@@ -323,7 +327,8 @@ arbitrary helper scripts; that's a different kind of repo.
   timeline read between the last read and the arm call (with a positive
   and a negative control); a drift guard keeps every copy of the shared
   definitions (`newest_label_touch`, in the README's rollout audit too,
-  `timeline_page`, `read_timeline`, `head_pushed_at`, `bypass_verdict`, `read_timeline_tail`,
+  `timeline_page`, whose entry check the audit's `timeline_entries` copies,
+  `read_timeline`, `head_pushed_at`, `bypass_verdict`, `read_timeline_tail`,
   the `timeline_changes` jq, and the hold step's human-disable jq beside the
   arm step's) identical, with negative controls. Its siblings:
   `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
@@ -344,7 +349,9 @@ arbitrary helper scripts; that's a different kind of repo.
   reads it once more right before its arm call, ending in one fast read
   after its slow ones (an approval withdrawn, or removed and re-added by a
   bot, while it reads the push time arms nothing, on a 200-event timeline
-  whose comments are deleted under it too; since Codex round 6 a commit
+  whose comments are deleted under it too, its page 2 naming an empty page
+  3, and before a last page left empty because its entries are invisible
+  to the token; since Codex round 6 a commit
   dated at or after the API's clock, a clock that cannot be read, or a
   timeline entry that cannot be read arms nothing either, and since round
   7 neither does an app's re-add past a short page, a third fast-read page
@@ -380,7 +387,14 @@ arbitrary helper scripts; that's a different kind of repo.
   labeled ones still gets its line, where `gh pr list -L 1000` stopped
   silently); every armed PR is checked whatever its labels, so one whose
   bot-added label was removed later is flagged; and the loop reads the PR
-  list line by line, since zsh does not split an unquoted list.
+  list line by line, since zsh does not split an unquoted list. Before
+  judging, it applies the workflows' own entry check (`timeline_entries`,
+  its lines compared with `timeline_page`'s by the drift guard; Codex round
+  8, 2026-12-09): a person's add followed by an entry with no event name
+  (`{}`), or by a bot's removal that names no label, read as accepted, and
+  now gives that PR no verdict, an `UNREAD` line, and exit 1, as does an
+  add whose time is not a UTC time; a person's add alone is accepted and a
+  person's add then a bot's named removal is flagged (controls).
 - `test_dependabot_pat_warning.sh` — `dependabot-auto-merge.yml` still arms
   without the PAT, since Dependabot deletes its own branch and refusing would
   stall every unprovisioned caller, but never silently. A GITHUB_TOKEN arm
@@ -931,6 +945,21 @@ arbitrary helper scripts; that's a different kind of repo.
   before their first step on `docker pull postgres:16` -> `toomanyrequests`:
   Docker Hub rate-limits anonymous pulls per IP, and GitHub-hosted runners
   share egress IPs.
+- `test_workflow_run_length.py` — no run step in `.github/workflows/` longer
+  than 21,000 characters holds a `${{ }}` expression. GitHub caps an
+  expression at 21,000 characters and evaluates a run that holds any
+  expression as one, so such a run makes GitHub refuse the whole workflow
+  file, and every caller's run fails before any step starts (measured
+  2026-12-09, Codex round 8: one `${{ github.sha }}` in a run of 19,977
+  characters ran, in one of 22,109 the file was refused; plain runs of
+  55,044 and 110,066 characters ran). Several steps here are far past the
+  cap with no expression (claude-author's arm step, safe-paths' classify
+  and arm steps). The length is the parsed value's, without the block
+  scalar's indentation. Negative controls: one expression added to the
+  longest real run step's YAML text is the one offender; synthetic steps
+  pin the boundary (21,000 characters with an expression pass, 21,001
+  fail), a plain run of 110,066 passes, and a run whose YAML text is over
+  the cap but whose parsed value is not passes.
 - `test_concurrency_draft_split.py` — a draft-gated workflow's concurrency
   group must split by the payload's draft flag. Behind a `draft == false`
   gate a draft-payload run is a no-op, but in a group it shares with live

@@ -4,7 +4,9 @@
 # same-second tie by event id and must give no verdict on a partial read
 # (Codex round 2, 2026-12-08), must read every open PR (Codex round 4,
 # 2026-12-08), and must check every armed PR whatever its labels, judging
-# each history exactly as the workflows do (Codex round 5, 2026-12-08).
+# each history exactly as the workflows do (Codex round 5, 2026-12-08), and
+# must give no verdict on a timeline the workflows refuse to read (Codex
+# round 8, 2026-12-09).
 #
 # The loop is how an operator finds arms placed on a bot's approval before
 # the person rule shipped, and each line it prints is read as the verdict for
@@ -54,6 +56,15 @@
 #      refuse it (Codex round 5), rather than read as the person's.
 #   9. The loop reads the PR list line by line: zsh does not split an
 #      unquoted "$prs", so `for pr in $prs` audits only the first PR there.
+#  10. Before judging, the loop applies the workflows' own entry check
+#      (timeline_entries, its lines compared with their page reads' by the
+#      drift guard): an entry with no event name ({}), a bot's label removal
+#      with no label name, after a person's add, or a person's add whose time
+#      is not a UTC time gives that PR no verdict, an UNREAD note instead, and
+#      the loop exits 1, as the workflows refuse to read such a timeline
+#      (Codex round 8); before, the first two read as accepted. Controls: a
+#      person's add alone is accepted; a person's add, then a bot's removal
+#      that names the label, is flagged.
 #
 # Run from the repo root:
 #   bash selftest/test_readme_rollout_audit.sh
@@ -183,9 +194,23 @@ page "$(add "$APP" Bot 08:00:00 100)" "$(touch_label unlabeled "$APP" Bot 09:00:
 page "$(add "$APP" Bot 09:00:00)" "$(add "$PERSON" User 09:00:00)" > "$T/pages-19.json"
 # PR 20 (pin 7, control): armed; its timeline never carried the label.
 page '{"event":"commented","created_at":"2026-12-01T09:00:00Z","id":8}' > "$T/pages-20.json"
-# The open PRs: 11 to 15 and 19 armed and labeled; 17 and 20 armed without the
-# label; 18 labeled but not armed (pin 7); 1000 more labeled, not armed; then
-# 16.
+# PR 21 (pin 10, Codex's case): a person's add, then an entry with no event.
+page "$(add "$PERSON" User 09:00:00 500)" '{}' > "$T/pages-21.json"
+# PR 22 (pin 10, Codex's case): a person's add, then a bot's removal that
+# names no label.
+page "$(add "$PERSON" User 09:00:00 500)" \
+  '{"event":"unlabeled","created_at":"2026-12-01T10:00:00Z","id":600,"actor":{"login":"claude-builder[bot]","type":"Bot"}}' \
+  > "$T/pages-22.json"
+# PR 23 (pin 10, control): a person's add alone.
+page "$(add "$PERSON" User 09:00:00 500)" > "$T/pages-23.json"
+# PR 24 (pin 10, control): a person's add, then a bot's removal that names
+# the label.
+page "$(add "$PERSON" User 09:00:00 500)" "$(touch_label unlabeled "$APP" Bot 10:00:00 600)" > "$T/pages-24.json"
+# PR 25 (pin 10): a person's add whose time is not a UTC time.
+add "$PERSON" User 09:00:00 500 | jq -c '.created_at = "2026-12-01 09:00:00" | [.]' > "$T/pages-25.json"
+# The open PRs: 11 to 15, 19 and 21 to 25 armed and labeled; 17 and 20 armed
+# without the label; 18 labeled but not armed (pin 7); 1000 more labeled, not
+# armed; then 16.
 # pr <number> <armed: 0 or 1> <labeled: 0 or 1>
 pr() {
   jq -cn --argjson n "$1" --argjson a "$2" --argjson l "$3" \
@@ -193,7 +218,7 @@ pr() {
       labels: [if $l == 1 then {name: "auto-merge-approved"} else {name: "docs"} end]}'
 }
 {
-  for n in 11 12 13 14 15 19; do pr "$n" 1 1; done
+  for n in 11 12 13 14 15 19 21 22 23 24 25; do pr "$n" 1 1; done
   pr 17 1 0
   pr 18 0 1
   pr 20 1 0
@@ -206,6 +231,19 @@ run_loop() {
   (cd "$T" && PATH="$T/bin:$PATH" STUB_DIR="$T" bash "$T/loop.sh" > "$T/out" 2> "$T/err")
   rc=$?
   set -e
+}
+expect_unread() { # <description> <PR number>
+  if grep -q "^#$2 " "$T/out"; then
+    echo "✗ $1 — want no verdict for #$2, got:"
+    grep "^#$2 " "$T/out" | sed 's/^/    /'
+    failed=1
+  elif grep -qxF "#$2 UNREAD: its timeline holds an entry the workflows refuse to read, so no verdict; judge that PR by hand" "$T/err"; then
+    echo "✓ $1"
+  else
+    echo "✗ $1 — want an UNREAD note for #$2. stderr:"
+    sed 's/^/    /' "$T/err"
+    failed=1
+  fi
 }
 expect_line() { # <description> <line>
   if grep -qxF -- "$2" "$T/out"; then
@@ -234,6 +272,13 @@ expect_line "an armed PR whose bot-added label was removed later is flagged, tho
   "#17 FLAGGED: the label's newest touch is not a person's labeled event"
 expect_line "a same-second tie with no event ids cannot be ordered, so it is flagged, not read as the person's" \
   "#19 FLAGGED: the label's newest touch is not a person's labeled event"
+expect_unread "a person's add, then an entry with no event: no verdict, as the workflows refuse it (Codex's case)" 21
+expect_unread "a person's add, then a bot's removal that names no label: no verdict (Codex's case)" 22
+expect_line "a person's add alone is accepted (control)" \
+  "#23 accepted: the label's newest touch is a person's labeled event, at 2026-12-01T09:00:00Z"
+expect_line "a person's add, then a bot's removal that names the label, is flagged (control)" \
+  "#24 FLAGGED: the label's newest touch is not a person's labeled event"
+expect_unread "a person's add whose time is not a UTC time: no verdict" 25
 if grep -qE '^#(18|20) ' "$T/out" "$T/err"; then
   echo "✗ a PR that is not armed, or whose timeline never carried the label, got a line:"
   grep -hE '^#(18|20) ' "$T/out" "$T/err" | sed 's/^/    /'
@@ -256,6 +301,18 @@ if [ "$rc" -ne 0 ]; then
   echo "✓ … and the loop exits nonzero (rc=$rc) after the other PRs' verdicts"
 else
   echo "✗ the loop exited 0 although a timeline read failed"
+  failed=1
+fi
+
+# Pin 10's exit status on its own: with #13's page served, the entries the
+# workflows refuse still make the loop exit 1.
+rm -f "$T/fail-13"
+run_loop
+if [ "$rc" -ne 0 ] && grep -q '^#13 FLAGGED' "$T/out" && ! grep -q '^#13 UNREAD' "$T/err"; then
+  echo "✓ with every page read, the entries the workflows refuse still make the loop exit nonzero (rc=$rc)"
+else
+  echo "✗ with every page read: rc=$rc (want nonzero, from #21, #22 and #25), stdout:"
+  sed 's/^/    /' "$T/out"
   failed=1
 fi
 

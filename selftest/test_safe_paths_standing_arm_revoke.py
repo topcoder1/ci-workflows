@@ -88,10 +88,12 @@ condition or an env mapping that drifts changes the verdict.
    standing arm (not on a Dependabot PR, which never reaches that read; an
    unarmed PR still costs one read and no classifier run). And the last
    look's fast read starts at the last page its slow read saw entries on: on
-   a timeline of exactly 200 events (two full pages and an empty third), two
-   comments deleted from page 1 and the approval removed and added again by
-   an app, which keep the total at 200, arm nothing; the same timeline
-   unchanged arms.
+   a timeline of exactly 200 events whose page 2 names a page 3 that comes
+   back empty, two comments deleted from page 1 and the approval removed and
+   added again by an app, which keep the total at 200, arm nothing; the same
+   timeline unchanged arms. So does a page 1 of 60 entries that names a page
+   2 its entries, invisible to the token, leave empty: the app's removal and
+   re-add served on page 1 arm nothing, and unchanged it arms.
 14. Codex round 6: the last look reads the API's clock right before its slow
    read, and a slow read holding a commit dated at or after that clock, or
    with a date that is not a UTC time, arms nothing: two comments deleted and
@@ -2007,15 +2009,25 @@ APP_REMOVED_AND_RE_ADDED = (
     bypass_event("unlabeled", "claude-builder[bot]", "Bot", "09:30:00"),
     bypass_event("labeled", "claude-builder[bot]", "Bot", "09:31:00"),
 )
+TIMELINE_PAGE = f"https://api.github.com/repositories/1/issues/{PR_NUMBER}/timeline?per_page=100&page"
+# Page 2 names a page 3, which comes back empty: GitHub's Link header counts
+# entries the token cannot see, and entries deleted after page 2 was read
+# leave page 3 empty too. A read ends where the Link header says, so a slow
+# read reaches an empty page only when the page before names it.
+PAGE_2_NAMES_PAGE_3 = (
+    (2, f'<{TIMELINE_PAGE}=3>; rel="next", <{TIMELINE_PAGE}=3>; rel="last", '
+        f'<{TIMELINE_PAGE}=1>; rel="prev", <{TIMELINE_PAGE}=1>; rel="first"'),
+)
 
 
 def test_a_200_event_timeline_that_moves_under_the_last_look_does_not_arm(tmp_path):
-    """Codex round 5's case. With exactly 200 events the slow read's pages are
-    two full ones and an empty third, and the fast read started at that empty
-    page, which anchors nothing: two comments deleted from page 1 and the
-    app's removal and re-add of the approval keep the total at 200, page 3
-    stays empty, and the step armed on a bot's add. It now starts at page 2,
-    the last page that held an entry."""
+    """Codex round 5's case. With exactly 200 events, page 2 naming a page 3
+    that comes back empty, the slow read's pages are two full ones and an
+    empty third, and the fast read started at that empty page, which anchors
+    nothing: two comments deleted from page 1 and the app's removal and
+    re-add of the approval keep the total at 200, page 3 stays empty, and the
+    step armed on a bot's add. It now starts at page 2, the last page that
+    held an entry."""
     stub = Stub(tmp_path)
     job = run_job(
         stub,
@@ -2025,6 +2037,7 @@ def test_a_200_event_timeline_that_moves_under_the_last_look_does_not_arm(tmp_pa
             comments_before=199,
             comments_deleted_on_last_look_push_read=2,
             label_events_on_last_look_push_read=APP_REMOVED_AND_RE_ADDED,
+            timeline_links=PAGE_2_NAMES_PAGE_3,
         ),
     )
     assert job.verdict("bypass_recheck") == {"hold": "0"}, str(job)
@@ -2032,13 +2045,61 @@ def test_a_200_event_timeline_that_moves_under_the_last_look_does_not_arm(tmp_pa
         f"armed on a bot's re-add that an empty last page hid:\n{job}"
     )
     assert "deleted or moved" in job.logs[ENABLE], str(job)
+    assert job.reads("timeline?per_page=100&page=3 ") > 0, f"no read reached the empty page 3:\n{job}"
 
 
 def test_a_200_event_timeline_that_does_not_change_still_arms(tmp_path):
-    """Control: the same 200 events, nothing changed."""
+    """Control: the same 200 events, page 2 naming an empty page 3, nothing
+    changed."""
     stub = Stub(tmp_path)
-    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=199))
+    job = run_job(
+        stub,
+        PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=199, timeline_links=PAGE_2_NAMES_PAGE_3),
+    )
     assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)
+    assert job.reads("timeline?per_page=100&page=3 ") > 0, f"no read reached the empty page 3:\n{job}"
+
+
+# Page 1, with 60 entries, names a page 2 that comes back empty: the entries
+# on both that the token cannot see are dropped after paging.
+PAGE_1_NAMES_PAGE_2 = ((1, f'<{TIMELINE_PAGE}=2>; rel="next", <{TIMELINE_PAGE}=2>; rel="last"'),)
+
+
+def test_an_app_re_add_before_a_last_page_left_empty_does_not_arm(tmp_path):
+    """The last page is empty because its entries are invisible to the token.
+    While the last look reads the push time, an app removes the approval and
+    adds it again, and the stub serves both on page 1, after the entries the
+    token sees. The fast read starts at page 1, the last page that held an
+    entry, and reads them; one that started at the empty page 2 would read
+    neither, and arm on the bot's add."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(
+            TIER_2_DOCS,
+            labels=(BYPASS,),
+            comments_before=59,
+            label_events_on_last_look_push_read=APP_REMOVED_AND_RE_ADDED,
+            timeline_links=PAGE_1_NAMES_PAGE_2,
+        ),
+    )
+    assert job.verdict("bypass_recheck") == {"hold": "0"}, str(job)
+    assert job.arms == 0 and job.arm == "OFF", (
+        f"armed on a bot's re-add before a last page left empty:\n{job}"
+    )
+    assert "labeled by claude-builder[bot]" in job.logs[ENABLE], str(job)
+    assert job.reads("timeline?per_page=100&page=2 ") > 0, f"no read reached the empty page 2:\n{job}"
+
+
+def test_a_page_before_a_last_page_left_empty_that_does_not_change_still_arms(tmp_path):
+    """Control: the same 60 entries and empty page 2, nothing changed."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=59, timeline_links=PAGE_1_NAMES_PAGE_2),
+    )
+    assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)
+    assert job.reads("timeline?per_page=100&page=2 ") > 0, f"no read reached the empty page 2:\n{job}"
 
 
 # ---------------------------------------------------------------------------
