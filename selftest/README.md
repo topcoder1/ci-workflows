@@ -263,21 +263,32 @@ arbitrary helper scripts; that's a different kind of repo.
   the PAT only after three bot attempts: claude-author's manual hold reads
   a disable by any other actor as a human's durable hold.
 - `test_automerge_bypass_label_actor.sh` — the risk bypass label
-  (`auto-merge-approved`) counts only when a person applied it: any account
-  with issues write can apply a label, the unattended builder's GitHub App
-  (account type Bot) included, so a label the PR's own author can apply
-  approves nothing (CI security review, 2026-12-08). Runs claude-author's
-  extracted Option A step and risk-tier revoke against a stubbed `gh`: the
-  newest timeline event that added or removed the label, across every page,
-  must be an add by an account of type User. A bot or app, a missing
-  actor, a bot's re-add after a person's, a same-second tie, a deciding
-  event on page 2, and an unreadable label set or timeline all count as no
-  bypass (Option A still exits 0) and do not stop the revoke; a CONTROL
-  loosens the name match. A drift guard keeps the four copies of the
-  `newest_label_touch` jq program identical, with a negative control. Its
-  siblings: `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot
-  removed stays held) and `test_safe_paths_risk_tier_hold.sh` (safe-paths'
-  tier-2 release).
+  (`auto-merge-approved`) counts only when a person applied it, and only
+  for the head that person saw: any account with issues write can apply a
+  label, the unattended builder's GitHub App (account type Bot) included,
+  so a label the PR's own author can apply approves nothing (CI security
+  review and Codex round 1, 2026-12-08). Runs claude-author's extracted
+  Option A step, risk-tier revoke and arm step against a stubbed `gh`: the
+  newest timeline event that added or removed the label, read 100 events a
+  page and at most 30 pages, must be an add by an account of type User,
+  newer than the head's push (the head branch's activity log) and every
+  head change the timeline shows. A bot or app, a missing actor, a bot's
+  re-add after a person's (in any case), a same-second tie that ids cannot
+  order, a deciding event on page 2, a push after the add, a timeline past
+  30 pages, and an unreadable or wrong-shaped label set, timeline or push
+  time all count as no bypass (Option A still exits 0) and do not stop the
+  revoke; ids order a same-second tie. The arm step reads the hold and the
+  bypass again after its quiet wait and exits 1 without arming when either
+  changed or a read fails. A CONTROL loosens the name match; structural
+  pins keep the steps' timeouts and the error revoke's count of a failed
+  arm; a drift guard keeps every copy of the shared definitions
+  (`newest_label_touch`, `read_timeline`, `head_pushed_at`,
+  `bypass_verdict`, and the hold step's human-disable jq beside the arm
+  step's) identical, with negative controls. Its siblings:
+  `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
+  held, in any case; a wrong-shaped reply or a timeline past 30 pages fails
+  closed) and `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2
+  release, bound to the head the same way).
 - `test_dependabot_pat_warning.sh` — `dependabot-auto-merge.yml` still arms
   without the PAT, since Dependabot deletes its own branch and refusing would
   stall every unprovisioned caller, but never silently. A GITHUB_TOKEN arm

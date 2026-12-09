@@ -21,7 +21,8 @@
 #   * The label read was UNPAGINATED (default 30 labels/page) — a hold
 #     label past position 30 read as absent. The classifier-verdict read
 #     already paginates; the hold read now matches it.
-#   * The timeline read piped `gh api --paginate` into an AGGREGATING jq
+#   * The timeline read piped `gh api --paginate` (now read_timeline,
+#     which prints pages the same way) into an AGGREGATING jq
 #     (max of created_at). `--paginate` emits each page as its own
 #     top-level JSON array (see `gh api --help`), and jq runs the filter
 #     once PER INPUT — so any timeline crossing one page produced one
@@ -36,8 +37,9 @@
 #
 #   1.  hold label present (among others) ⇒ hold=1, reason=label:<name>;
 #       the timeline is NOT queried (label short-circuits).
-#   2.  near-miss label names (prefix / suffix / case variants) do NOT
-#       hold — grep -qxF exact-match semantics.
+#   2.  near-miss label names (prefix / suffix) do NOT hold — whole-name
+#       semantics; 2a. a case variant does (GitHub label names are
+#       case-insensitive).
 #   3.  newest timeline event a HUMAN auto_merge_disabled ⇒ hold=1.
 #   4.  newest event a github-actions[bot] disable (our own classifier /
 #       hold revoke) ⇒ no hold — a bot revoke must not strand a PR.
@@ -85,8 +87,22 @@
 #  24.  FAIL CLOSED: a body Signal 2 reads but the label check cannot (a
 #       label field that is not an object) ⇒ nonzero exit.
 #
+# Codex round 1 (2026-12-08):
+#
+#  25.  FAIL CLOSED: a successful reply of the wrong shape (null, {}, an
+#       empty body) ⇒ nonzero exit, never "no hold".
+#  26.  same-second ties go by event id, and among persons only by
+#       position: a person's add and removal in one second lift the hold;
+#       ids outrank position.
+#  27.  a history recorded in another case (Manual-Merge) is the hold
+#       label's: a bot's removal of it holds.
+#  28.  the timeline read is bounded: past 30 pages of 100 it fails closed;
+#       a 30th, short page is still read.
+#
 # Structural pins: the extracted run block contains no `${{ }}`
-# interpolation (extraction-safe AND injection-safe); both reads paginate;
+# interpolation (extraction-safe AND injection-safe); the label read
+# paginates and the timeline read is the bounded read_timeline (100 a page,
+# at most 30 pages); the step has a timeout;
 # the always() error-revoke step counts steps.hold.outcome == 'failure' as
 # a gate error (a failed hold read must also DISARM a stale arm from an
 # earlier run — "refusing to arm" alone is not fail-closed for a PR that
@@ -161,10 +177,20 @@ else
   failed=1
 fi
 
-if grep -q 'timeline?per_page=100' "$T/hold.sh" && grep -A1 'timeline?per_page=100' "$T/hold.sh" | grep -q -- '--paginate'; then
-  echo "✓ timeline read paginates"
+# shellcheck disable=SC2016  # the step's own text, matched literally
+if grep -qF 'timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR")' "$T/hold.sh" \
+    && grep -qF 'timeline?per_page=100&page=${page}' "$T/hold.sh" \
+    && grep -qF 'for page in $(seq 1 30); do' "$T/hold.sh"; then
+  echo "✓ timeline read goes a page of 100 at a time, at most 30 pages (read_timeline)"
 else
-  echo "✗ timeline read does not paginate with an explicit page size"
+  echo "✗ timeline read is not the bounded read_timeline (100 events a page, at most 30 pages)"
+  failed=1
+fi
+if awk '/^      - name: Check manual hold$/ { f = 1; next } f && /^        run: \|/ { exit } f' "$WF" \
+    | grep -qE '^        timeout-minutes: [0-9]+$'; then
+  echo "✓ the hold step has a timeout (a hung read fails it, and the error revoke runs)"
+else
+  echo "✗ the hold step has no timeout-minutes — a hung timeline read holds the job to the 6-hour default, past any revoke"
   failed=1
 fi
 
@@ -176,10 +202,16 @@ fi
 #                                  (a large list exceeds Linux's 128 KiB
 #                                  per-env-string limit)
 #       STUB_LABELS_FAIL_TIMES   — first N labels calls fail (HTTP-500 shape)
-#       STUB_TIMELINE_FILE       — raw bytes served for the timeline call
-#                                  (may be MULTIPLE concatenated JSON arrays,
-#                                  exactly like `gh api --paginate` output,
-#                                  or garbage)
+#       STUB_TIMELINE_FILE       — the timeline's pages, one JSON array
+#                                  each (MULTIPLE concatenated arrays, as
+#                                  `gh api --paginate` prints them), or
+#                                  garbage. A `page=N` call gets the Nth
+#                                  value (`[]` past the last; page 1 of a
+#                                  file jq cannot read gets its raw bytes,
+#                                  of an empty file nothing); a call with
+#                                  no page gets the whole file, as the
+#                                  `--paginate` read before the bounded
+#                                  reader did.
 #       STUB_TIMELINE_FAIL_TIMES — first N timeline calls fail
 # ---------------------------------------------------------------------------
 mkdir -p "$T/bin"
@@ -203,7 +235,15 @@ case "$args" in
       echo "gh: Internal Server Error (HTTP 500)" >&2
       exit 1
     fi
-    cat "$STUB_TIMELINE_FILE"
+    p=$(printf '%s\n' "$args" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
+    if [ -z "$p" ]; then
+      cat "$STUB_TIMELINE_FILE"
+    elif pages=$(jq -c . "$STUB_TIMELINE_FILE" 2>/dev/null); then
+      body=$(printf '%s\n' "$pages" | sed -n "${p}p")
+      if [ -n "$body" ]; then printf '%s\n' "$body"; elif [ "$p" -gt 1 ]; then echo '[]'; fi
+    elif [ "$p" -eq 1 ]; then
+      cat "$STUB_TIMELINE_FILE"
+    fi
     ;;
   *)
     echo "gh-stub: unexpected call: $args" >&2
@@ -214,6 +254,24 @@ STUB
 chmod +x "$T/bin/gh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/sleep"
 chmod +x "$T/bin/sleep"
+
+# pad_pages <file>: fill every page but the last to 100 events with older
+# comment events, as GitHub fills them; the bounded reader stops at the
+# first short page, so only a full page 1 lets it reach page 2.
+pad_pages() {
+  jq -c -s '(length - 1) as $last | to_entries[]
+    | if .key < $last
+      then [range(100 - (.value | length))
+            | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]
+           + .value
+      else .value end' "$1" > "$1.padded"
+  mv "$1.padded" "$1"
+}
+# filler_pages <count>: that many full pages of comment events.
+filler_pages() {
+  jq -cn --argjson n "$1" 'range($n)
+    | [range(100) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]'
+}
 
 # ---------------------------------------------------------------------------
 # Runner + assertions.
@@ -305,11 +363,19 @@ run_hold
 expect_hold "hold label present (among others) ⇒ hold via label" 1 "label:manual-merge"
 expect_calls "  … and the timeline is not queried (label short-circuits)" "/timeline" 0
 
-# 2. near-miss label names must NOT hold (exact-match semantics).
+# 2. near-miss label names must NOT hold (whole-name semantics).
 reset_case
-STUB_LABELS=$(printf '%s\n' 'manual-merge-now' 'not-manual-merge' 'Manual-Merge')
+STUB_LABELS=$(printf '%s\n' 'manual-merge-now' 'not-manual-merge')
 run_hold
-expect_hold "near-miss label names (prefix/suffix/case) do not hold" 0 ""
+expect_hold "near-miss label names (prefix/suffix) do not hold" 0 ""
+
+# 2a. A case variant IS the hold label: GitHub label names are
+#     case-insensitive (Codex round 1, 2026-12-08), and for a hold the
+#     wider match is the safe one.
+reset_case
+STUB_LABELS=$(printf '%s\n' 'risk:standard' 'Manual-Merge')
+run_hold
+expect_hold "the hold label in another case (Manual-Merge) ⇒ hold via label" 1 "label:manual-merge"
 
 # 2b. The hold label FIRST in a ~285 KB label list ⇒ still hold. The check
 #     was `echo "$labels" | grep -qxF` under pipefail. bash writes a label
@@ -325,8 +391,8 @@ STUB_LABELS_FILE="$T/many-labels.txt"
 run_hold
 expect_hold "hold label first in a ~285 KB label list ⇒ still hold" 1 "label:manual-merge"
 # shellcheck disable=SC2016  # the step's own text, matched literally
-if SHIPPED='if grep -qxF "$HOLD_LABEL" <<<"$labels"; then' \
-   PIPED='if echo "$labels" | grep -qxF "$HOLD_LABEL"; then' awk '
+if SHIPPED='if grep -qixF "$HOLD_LABEL" <<<"$labels"; then' \
+   PIPED='if echo "$labels" | grep -qixF "$HOLD_LABEL"; then' awk '
      (i = index($0, ENVIRON["SHIPPED"])) > 0 {
        $0 = substr($0, 1, i - 1) ENVIRON["PIPED"] substr($0, i + length(ENVIRON["SHIPPED"]))
        n++
@@ -337,7 +403,7 @@ if SHIPPED='if grep -qxF "$HOLD_LABEL" <<<"$labels"; then' \
   reset_case
   STUB_LABELS_FILE="$T/many-labels.txt"
   HOLD_SH=hold_pipe.sh run_hold
-  expect_hold "CONTROL: the old echo | grep -qxF form misses that hold" 0 ""
+  expect_hold "CONTROL: the old echo | grep form misses that hold" 0 ""
 else
   echo "✗ CONTROL could not be built: the step no longer has exactly one here-string hold-label test"
   failed=1
@@ -390,6 +456,7 @@ cat > "$T/timeline.json" <<'JSON'
 [{"event":"labeled","created_at":"2026-07-10T11:00:00Z","actor":{"login":"github-actions[bot]"}},
  {"event":"auto_merge_disabled","created_at":"2026-07-10T12:00:00Z","actor":{"login":"topcoder1"}}]
 JSON
+pad_pages "$T/timeline.json"
 run_hold
 expect_hold "multi-page timeline: human disable newest on page 2 ⇒ hold" 1 "timeline:human-disable-newest"
 
@@ -400,6 +467,7 @@ cat > "$T/timeline.json" <<'JSON'
 [{"event":"auto_merge_disabled","created_at":"2026-07-10T10:00:00Z","actor":{"login":"topcoder1"}}]
 [{"event":"auto_merge_enabled","created_at":"2026-07-10T12:00:00Z","actor":{"login":"topcoder1"}}]
 JSON
+pad_pages "$T/timeline.json"
 run_hold
 expect_hold "multi-page timeline: newer enable on page 2 outranks page-1 disable ⇒ no hold" 0 ""
 
@@ -444,7 +512,7 @@ expect_fail_closed "unreadable timeline (HTTP 500 ×3) fails closed" "could not 
 reset_case
 printf 'upstream gateway error (text/html)\n' > "$T/timeline.json"
 run_hold
-expect_fail_closed "garbled (non-JSON) timeline body fails closed" "did not parse"
+expect_fail_closed "garbled (non-JSON) timeline body fails closed" "PR timeline"
 
 # 14. hold_label input empty ⇒ label signal disabled; timeline still gates.
 reset_case
@@ -519,12 +587,13 @@ run_hold
 expect_hold "a person's removal, then a bot's add and removal ⇒ held" 1 "label-removed-by-bot:manual-merge"
 
 # 19. Never touched ⇒ not held. Bots add and remove OTHER labels, and
-#     near-miss names, freely: only the configured name, exactly, counts.
+#     near-miss names, freely: only the configured name counts (in any
+#     case; case 27 below).
 reset_case
 cat > "$T/timeline.json" <<'JSON'
 [{"event":"labeled","label":{"name":"risk:standard"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"github-actions[bot]","type":"Bot"}},
  {"event":"unlabeled","label":{"name":"risk:standard"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"github-actions[bot]","type":"Bot"}},
- {"event":"unlabeled","label":{"name":"Manual-Merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}},
+ {"event":"unlabeled","label":{"name":"not-manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}},
  {"event":"unlabeled","label":{"name":"manual-merge-now"},"created_at":"2026-12-01T12:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
 JSON
 run_hold
@@ -540,6 +609,7 @@ cat > "$T/timeline.json" <<'JSON'
 [{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}},
  {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T12:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
 JSON
+pad_pages "$T/timeline.json"
 run_hold
 expect_hold "multi-page timeline: bot removal newest on page 2 ⇒ held" 1 "label-removed-by-bot:manual-merge"
 
@@ -550,6 +620,7 @@ cat > "$T/timeline.json" <<'JSON'
 [{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}},
  {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T12:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
 JSON
+pad_pages "$T/timeline.json"
 run_hold
 expect_hold "multi-page timeline: a person's removal on page 2 outranks a page-1 bot removal ⇒ released" 0 ""
 
@@ -613,6 +684,89 @@ cat > "$T/timeline.json" <<'JSON'
 JSON
 run_hold
 expect_fail_closed "a label event the check cannot read fails closed" "did not parse"
+
+echo ""
+echo "— Codex round 1 (2026-12-08) —"
+
+# 25. FAIL CLOSED: a SUCCESSFUL reply of the wrong shape. `(add // [])`
+#     read null, {} and an empty body as an empty timeline, so the step
+#     printed "No manual hold detected" for each: a mangled answer lifted
+#     a hold a bot had removed. Every page must be a JSON array of events.
+for shape in null '{}' ''; do
+  reset_case
+  printf '%s' "$shape" > "$T/timeline.json"
+  run_hold
+  expect_fail_closed "timeline reply '${shape:-<empty body>}' (HTTP 200) fails closed, never 'no hold'" "PR timeline"
+done
+
+# 26. Same-second ties. Timestamps are whole seconds and the label events
+#     in one second are common (946 of 5097 adjacent label events on 340
+#     kubernetes PRs, measured 2026-12-08); their event ids rise with time
+#     (no inversion in those 5097). So a tie goes by id, and a tie among
+#     persons only goes by position when ids are missing: a person who
+#     adds and removes the label in one second has lifted the hold. A tie
+#     with a non-person that ids cannot order still holds (case 21).
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":7},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":8}]
+JSON
+run_hold
+expect_hold "a person's add and removal in one second, ordered by id ⇒ released" 0 ""
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "a person's add and removal in one second, no ids ⇒ released (persons only: by position)" 0 ""
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":7},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":8}]
+JSON
+run_hold
+expect_hold "a bot's add and a person's removal in one second, the removal's id last ⇒ released" 0 ""
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":9},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":8}]
+JSON
+run_hold
+expect_hold "ids outrank position: a bot's removal with the higher id, listed first ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+# 27. Label names are case-insensitive on GitHub: a history recorded as
+#     Manual-Merge is the hold label's. Matched exactly, a bot's removal of
+#     it read as "never touched" and lifted the hold.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"Manual-Merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"unlabeled","label":{"name":"Manual-Merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2}]
+JSON
+run_hold
+expect_hold "a bot removed the hold label recorded as Manual-Merge ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+# 28. The timeline read is bounded: 30 pages of 100 at most, past which it
+#     fails closed. Unbounded, a 31-page timeline was read whole, its
+#     person's removal on page 31 lifting the hold. A 30th, short page is
+#     still read (the cap is not off by one).
+reset_case
+{ filler_pages 30
+  echo '[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":2}]'
+} > "$T/timeline.json"
+run_hold
+expect_fail_closed "a timeline longer than 30 pages of 100 fails closed" "longer than 30 pages"
+expect_calls "  … after 30 page reads per attempt, 3 attempts" "/timeline" 90
+
+reset_case
+{ filler_pages 29
+  echo '[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2}]'
+} > "$T/timeline.json"
+run_hold
+expect_hold "a bot's removal on page 30 of 30 ⇒ held (page 30 is read)" 1 "label-removed-by-bot:manual-merge"
 
 echo ""
 if [ "$failed" -gt 0 ]; then

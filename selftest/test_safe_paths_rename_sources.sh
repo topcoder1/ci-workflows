@@ -151,9 +151,11 @@ mutant_ok() {
 # Stub `gh`. Serves the files API from $STUB_FILES_JSON: one page (per_page,
 # default 30) without --paginate, every entry up to the API's 3000-file cap
 # with it, filtered by the caller's own --jq. The PR read (the bypass-label
-# check) is answered from $STUB_PR_JSON the same way, and the timeline read
-# that follows it (who applied the label; no --jq) answers that a person
-# applied every label in $STUB_PR_JSON. The first $STUB_RENAME_FAILS
+# check, and the head read) is answered from $STUB_PR_JSON the same way, the
+# timeline read that follows it (who applied the label; no --jq) answers
+# that a person applied every label in $STUB_PR_JSON at 09:00, and the head
+# branch's activity log (when the head was pushed; no --jq) that the head
+# was pushed at 08:00, before that. The first $STUB_RENAME_FAILS
 # rename-source calls (told apart by their --jq text) fail like an API
 # outage.
 mkdir -p "$T/state" "$T/bin"
@@ -164,6 +166,10 @@ case "${1:-}:${2:-}" in
   "api:repos/${REPO}/issues/${PR}/timeline"*)
     jq '[.labels[] | {event: "labeled", label: {name: .name}, created_at: "2026-12-01T09:00:00Z",
          actor: {login: "octo-human", type: "User"}}]' "$STUB_PR_JSON"
+    exit 0
+    ;;
+  "api:repos/${REPO}/activity?"*)
+    jq '[{after: .head.sha, timestamp: "2026-12-01T08:00:00Z", activity_type: "push"}]' "$STUB_PR_JSON"
     exit 0
     ;;
 esac
@@ -216,9 +222,9 @@ LABELS='[]'
 run_step() {
   : > "$T/ghout"
   echo 0 > "$T/state/rename_calls"
-  printf '{"labels":%s}\n' "$LABELS" > "$T/pr.json"
+  printf '{"labels":%s,"head":{"sha":"0123456789abcdef0123456789abcdef01234567"}}\n' "$LABELS" > "$T/pr.json"
   set +e
-  LOG=$(PATH="$T/bin:$PATH" GH_TOKEN=stub REPO=acme/fixture PR=7 \
+  LOG=$(PATH="$T/bin:$PATH" GH_TOKEN=stub REPO=acme/fixture PR=7 HEAD_REPO=acme/fixture HEAD_REF=claude/x \
     EXTRA_GLOBS="$EXTRA" BYPASS_LABEL=auto-merge-approved GITHUB_OUTPUT="$T/ghout" \
     STUB_FILES_JSON="$T/files.json" STUB_PR_JSON="$T/pr.json" STUB_STATE="$T/state" \
     STUB_RENAME_FAILS="$RENAME_FAILS" bash "$1" 2>&1 < /dev/null)

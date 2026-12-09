@@ -555,6 +555,15 @@ def api(args):
         emit(labels(), jq)
     if (method, route) == ("GET", ISSUE + "/timeline"):
         emit(state["timeline"], jq)
+    if (method, route) == ("GET", BASE + "/activity"):
+        # The head branch's activity log, newest entry first: the push that
+        # made the live head current, when stage() saw that head arrive.
+        sha = state["head_sha"]
+        emit([{
+            "after": sha,
+            "timestamp": state["pushes"].get(sha, "2026-09-30T09:00:00Z"),
+            "activity_type": "push",
+        }], jq)
     if (method, route) == ("GET", ISSUE + "/comments"):
         emit(state["comments"], jq)
     if method == "PATCH" and route.startswith(BASE + "/issues/comments/"):
@@ -730,6 +739,7 @@ class Stub:
                 "repo_labels": [],
                 "arm": None,
                 "timeline": [],
+                "pushes": {},
                 "comments": [],
                 "check_runs": [],
                 "clock": 0,
@@ -751,6 +761,10 @@ class Stub:
     def stage(self, rev):
         """Apply one revision; returns the labels its event payload carries."""
         s = self.read()
+        if s["head_sha"] != rev.head_sha:
+            # A push: the bypass label counts only when a person added it
+            # after this (claude-author's Option A, risk-tier revoke and arm).
+            s["pushes"][rev.head_sha] = _stamp(s["clock"])
         s["head_sha"] = rev.head_sha
         s["base_ref"] = rev.live_base
         s["body"] = rev.body
@@ -843,6 +857,7 @@ def context(rev, labels, inputs, results):
                     "head": {
                         "sha": rev.event_head_sha or rev.head_sha,
                         "ref": rev.branch,
+                        "repo": {"full_name": REPO},
                     },
                     "base": {"ref": "main", "sha": "0" * 40},
                 },
@@ -1628,14 +1643,17 @@ def _scenario_stand_down_the_bot_cannot_disarm(tmp_path, steps):
             lambda job: job.arm == "ON" and job.disables == 0,
             id="live-label-check-fails-open",
         ),
+        # Not `job.arm == "ON"`: the arm step reads the bypass label again
+        # before it arms (Codex round 1), refuses the bot's, and the error
+        # revoke disarms. What this case pins is Option A's own verdict.
         pytest.param(
-            _edit("bypass_label", "run", '[ "$added_by" != "person" ]', "false"),
+            _edit("bypass_label", "run", 'case "$added_by" in', "case person in"),
             _scenario_bots_bypass_label,
-            lambda job: job.arm == "ON" and job.disables == 0,
+            lambda job: job.out("bypass_label").get("bypass") == "1",
             id="option-a-trusts-a-bots-bypass-label",
         ),
         pytest.param(
-            _edit(REVOKE, "run", '[ "$added_by" = "person" ]', "true"),
+            _edit(REVOKE, "run", 'case "$added_by" in', "case person in"),
             _scenario_bots_bypass_label_lands_during_the_run,
             lambda job: job.arm == "ON" and job.disables == 0,
             id="revoke-trusts-a-bots-bypass-label",

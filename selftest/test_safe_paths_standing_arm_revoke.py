@@ -312,6 +312,12 @@ case "$url" in
     out < "$d/labels.json"; exit ;;
   "repos/__REPO__/issues/__PR__/timeline"*)
     out < "$d/timeline.json"; exit ;;
+  "repos/__REPO__/activity?"*)
+    # The head branch's activity log: the live head, pushed before every
+    # label event here (they are all at 09:00), so a person's label counts.
+    jq -n --arg sha "$(cat "$d/head_sha")" \
+      '[{after: $sha, timestamp: "2026-09-30T08:00:00Z", activity_type: "push"}]' | out
+    exit ;;
   "repos/__REPO__/contents/.github/risk-paths.yml")
     if [ -e "$d/files_on_policy_read.json" ]; then
       # A push lands as tier 3 reads the policy, before its own listing.
@@ -509,7 +515,11 @@ def context(pr, steps):
                     "draft": False,
                     "html_url": f"https://github.com/{REPO}/pull/{PR_NUMBER}",
                     "user": {"login": pr.author},
-                    "head": {"sha": pr.event_head_sha or pr.head_sha, "ref": pr.branch},
+                    "head": {
+                        "sha": pr.event_head_sha or pr.head_sha,
+                        "ref": pr.branch,
+                        "repo": {"full_name": REPO},
+                    },
                     "base": {"ref": "main"},
                 },
             },

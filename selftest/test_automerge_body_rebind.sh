@@ -208,6 +208,12 @@ case "${1:-} ${2:-}" in
   "api user")
     echo '{"login":"pat-user","type":"User"}' | jq -r "$filter"
     exit ;;
+  # The label re-check before the arm: no labels, an empty timeline.
+  "api /repos/stub/repo/issues/42/labels"*)
+    exit 0 ;;
+  "api repos/stub/repo/issues/42/timeline"*)
+    echo '[]'
+    exit ;;
   "api repos/stub/repo/pulls/42")
     case "$filter" in
       *.body*)
@@ -275,7 +281,8 @@ run_arm() {
       HEAD_SHA="$EVENT_HEAD" METHOD=squash REASON="branch=claude/x" RISKY=0 \
       BYPASS_LABEL=0 BYPASS_CODEX=0 USING_PAT=1 PR_AUTHOR=topcoder1 \
       GATE_BASE_REF=main GATE_BODY_SHA="$sha" DEFAULT_BRANCH=main OPTIN_LABEL=auto-merge-nonmain \
-      CLASSIFIER_HEAD="$EVENT_HEAD" RISK_HEAD="$EVENT_HEAD"
+      CLASSIFIER_HEAD="$EVENT_HEAD" RISK_HEAD="$EVENT_HEAD" \
+      HOLD_LABEL=manual-merge RISK_BYPASS_LABEL=auto-merge-approved HEAD_REPO=stub/repo HEAD_REF=claude/x
     bash "$1"
   ) > "$T/out" 2>&1 < /dev/null || rc=$?
   echo "rc=$rc" >> "$T/out"

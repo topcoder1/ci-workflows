@@ -40,6 +40,15 @@
 #      nothing, and a standing arm is revoked. Any account with issues
 #      write can apply a label, so a release the PR's own author can apply
 #      releases nothing.
+#   8. Codex round 1 (2026-12-08), through safe-paths' copy of the shared
+#      definitions: only for the head the person saw (an add older than the
+#      head's push, before a force push the timeline shows, or with the
+#      push time unreadable releases nothing); label names in any case (a
+#      bot's re-add under another case holds); same-second ties by event id
+#      (a person's re-add whose id is last releases); the timeline read
+#      bounded to 30 pages of 100 (a longer one holds); a reply of the
+#      wrong shape holds. Unless a case says otherwise, the head was pushed
+#      at 08:00, before every label event.
 #
 # The classify block is EXTRACTED from the workflow YAML and executed, so
 # this exercises the shipped bash rather than a mirrored copy that can drift.
@@ -67,10 +76,12 @@ if ! grep -q 'risk_tier_overrides=' "$T/classify.sh"; then
   exit 1
 fi
 
-# Stub `gh`: the shipped block makes FIVE distinct calls — the changed-file
-# listing (.filename), the rename sources (.previous_filename), the live
-# label read (.labels[].name), the timeline read that says who applied the
-# bypass label (its URL; no --jq) and, for the STANDING-ARM CHECK, the live
+# Stub `gh`: the shipped block makes SEVEN distinct calls — the head read
+# (.head.sha), the changed-file listing (.filename), the rename sources
+# (.previous_filename), the live label read (.labels[].name), the timeline
+# read that says who applied the bypass label (its URL; no --jq; a `page=N`
+# call gets the Nth page), the head branch's activity log that says when
+# the head was pushed (its URL) and, for the STANDING-ARM CHECK, the live
 # arm-state read (.auto_merge). Discriminate on the --jq expression or URL
 # so each returns its own fixture; a stub returning one list for all of
 # them would make the bypass-label, rename and standing-arm cases pass
@@ -82,7 +93,20 @@ for a in "$@"; do
   case "$a" in
     */timeline*)
       [ "$(cat "$FAKE_TIMELINE")" = "unreadable" ] && { echo "gh: HTTP 502" >&2; exit 1; }
-      cat "$FAKE_TIMELINE"; exit 0 ;;
+      p=$(printf '%s\n' "$a" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
+      if [ -z "$p" ]; then
+        cat "$FAKE_TIMELINE"
+      elif pages=$(jq -c . "$FAKE_TIMELINE" 2>/dev/null); then
+        body=$(printf '%s\n' "$pages" | sed -n "${p}p")
+        if [ -n "$body" ]; then printf '%s\n' "$body"; elif [ "$p" -gt 1 ]; then echo '[]'; fi
+      elif [ "$p" -eq 1 ]; then
+        cat "$FAKE_TIMELINE"
+      fi
+      exit 0 ;;
+    */activity\?*)
+      [ "$(cat "$FAKE_ACTIVITY")" = "unreadable" ] && { echo "gh: HTTP 502" >&2; exit 1; }
+      cat "$FAKE_ACTIVITY"; exit 0 ;;
+    .head.sha) echo "$FAKE_HEAD"; exit 0 ;;
     *previous_filename*) cat "$FAKE_RENAMES"; exit 0 ;;
     *labels*)            cat "$FAKE_LABELS";  exit 0 ;;
     *auto_merge*)
@@ -95,18 +119,23 @@ STUB
 chmod +x "$T/bin/gh"
 export PATH="$T/bin:$PATH"
 
-export GH_TOKEN=stub REPO=owner/repo PR=1 EXTRA_GLOBS="" BYPASS_LABEL="auto-merge-approved"
+export GH_TOKEN=stub REPO=owner/repo PR=1 EXTRA_GLOBS="" BYPASS_LABEL="auto-merge-approved" \
+  HEAD_REPO=owner/repo HEAD_REF=claude/x FAKE_HEAD=0123456789abcdef0123456789abcdef01234567
 
 # Reset after every run_case so they never leak between cases. ARMED is what
 # the arm-state read answers (none | armed | unreadable); AUTHOR feeds
-# PR_AUTHOR. TIMELINE is what the timeline read answers (raw `gh api
-# --paginate` output, or `unreadable`); left empty, it answers that a
-# person (type User) applied every label in LABELS.
+# PR_AUTHOR. TIMELINE is what the timeline read answers (its pages, one
+# JSON array each, every page but the last filled to 100 events as GitHub
+# fills them; or `unreadable`); left empty, it answers that a person (type
+# User) applied every label in LABELS at 09:00. PUSHED is when the head
+# branch's activity log says the head was pushed (default 08:00), or
+# `unreadable`.
 RENAMED_FROM=""
 LABELS=""
 ARMED="none"
 AUTHOR="octo-human"
 TIMELINE=""
+PUSHED="2026-12-01T08:00:00Z"
 
 # run_case <name> <expected all_safe> <expected reason|none|-> <file>...
 #
@@ -128,12 +157,27 @@ run_case() {
   export FAKE_LABELS="$T/labels.txt"
   if [ -n "$TIMELINE" ]; then
     printf '%s\n' "$TIMELINE" > "$T/timeline.json"
+    if jq -c -s '(length - 1) as $last | to_entries[]
+        | if .key < $last
+          then [range(100 - (.value | length))
+                | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]
+               + .value
+          else .value end' "$T/timeline.json" > "$T/timeline.padded" 2>/dev/null; then
+      mv "$T/timeline.padded" "$T/timeline.json"
+    fi
   else
     printf '%s\n' "$LABELS" | jq -Rn '[inputs | select(length > 0)
       | {event: "labeled", label: {name: .}, created_at: "2026-12-01T09:00:00Z",
          actor: {login: "octo-human", type: "User"}}]' > "$T/timeline.json"
   fi
   export FAKE_TIMELINE="$T/timeline.json"
+  if [ "$PUSHED" = "unreadable" ]; then
+    echo unreadable > "$T/activity.json"
+  else
+    jq -cn --arg a "$FAKE_HEAD" --arg t "$PUSHED" \
+      '[{after: $a, timestamp: $t, activity_type: "push", ref: "refs/heads/claude/x"}]' > "$T/activity.json"
+  fi
+  export FAKE_ACTIVITY="$T/activity.json"
   printf '%s' "$ARMED" > "$T/arm.txt"
   export FAKE_ARM="$T/arm.txt"
   export PR_AUTHOR="$AUTHOR"
@@ -142,6 +186,7 @@ run_case() {
   ARMED="none"
   AUTHOR="octo-human"
   TIMELINE=""
+  PUSHED="2026-12-01T08:00:00Z"
   : > "$T/gh_output"
   export GITHUB_OUTPUT="$T/gh_output"
 
@@ -343,6 +388,38 @@ TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at
 [{"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}},
  {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}}]'
 run_case "bypass-person-re-add-on-page-2-releases" 1 none "$SPEC"
+# 2c. Codex round 1 (2026-12-08), through safe-paths' copy of the shared
+#     definitions. Bound to the head the person saw: a push after the add
+#     needs a fresh add, and the push time comes from the head branch's
+#     activity log (a commit's own date is set by whoever made it).
+LABELS="auto-merge-approved"; PUSHED="2026-12-01T09:30:00Z"
+run_case "bypass-older-than-the-head-push-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; PUSHED="unreadable"
+run_case "bypass-push-time-unreadable-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"head_ref_force_pushed","created_at":"2026-12-01T09:10:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2}]'
+run_case "bypass-before-a-force-push-holds" 0 risk-tier-hold "$SPEC"
+# Label names are case-insensitive: a bot's re-add under another case.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"labeled","label":{"name":"Auto-Merge-Approved"},"created_at":"2026-12-01T09:20:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2}]'
+run_case "bypass-bot-re-add-in-another-case-holds" 0 risk-tier-hold "$SPEC"
+# A same-second tie ordered by event ids: the person's re-add is last.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":3}]'
+run_case "bypass-same-second-re-add-ordered-by-id-releases" 1 none "$SPEC"
+# The timeline read is bounded: past 30 pages of 100 it reads as unreadable.
+LABELS="auto-merge-approved"
+TIMELINE="$(jq -cn 'range(30) | [range(100) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]')
+[{\"event\":\"labeled\",\"label\":{\"name\":\"auto-merge-approved\"},\"created_at\":\"2026-12-01T09:00:00Z\",\"actor\":{\"login\":\"topcoder1\",\"type\":\"User\"},\"id\":1}]"
+run_case "bypass-on-page-31-holds" 0 risk-tier-hold "$SPEC"
+# A successful reply of the wrong shape is no answer.
+LABELS="auto-merge-approved"; TIMELINE="null"
+run_case "bypass-timeline-null-holds" 0 risk-tier-hold "$SPEC"
+
 # A bot's label does not keep a standing arm either: the STANDING-ARM CHECK
 # still revokes it.
 ARMED="armed"; LABELS="auto-merge-approved"
