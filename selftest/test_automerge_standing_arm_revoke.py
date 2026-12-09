@@ -493,7 +493,7 @@ def pr(args):
 
 
 def api(args):
-    method, jq, fields, endpoint = "GET", None, [], None
+    method, jq, fields, endpoint, include = "GET", None, [], None, False
     it = iter(args)
     for a in it:
         if a in ("-X", "--method"):
@@ -504,6 +504,8 @@ def api(args):
             fields.append(next(it))
         elif a == "--paginate":
             pass
+        elif a == "--include":
+            include = True
         elif a.startswith("-") or endpoint is not None:
             unexpected()
         else:
@@ -511,6 +513,13 @@ def api(args):
     if endpoint is None:
         unexpected()
     route = urllib.parse.urlsplit(endpoint.lstrip("/")).path
+    if include:
+        # The API's clock, read right before the arm step's full timeline
+        # read: the reply's Date header, after every event a case records.
+        if (method, route, jq) != ("GET", "rate_limit", None):
+            unexpected()
+        sys.stdout.write('HTTP/2.0 200 OK\r\nDate: Wed, 30 Sep 2026 12:00:00 GMT\r\n\r\n{"resources":{}}\n')
+        sys.exit(0)
     if (method, route) == ("GET", "user"):
         if state["knobs"].get("head_on_arm"):
             # The arm step's first call: a push puts the event's head back.

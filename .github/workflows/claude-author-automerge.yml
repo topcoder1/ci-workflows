@@ -887,12 +887,23 @@ jobs:
           # The PR's timeline, one JSON array per page: 100 events a page, read
           # until a short page. Past 30 full pages it reads as unreadable (fail
           # closed), so one read costs at most 30 requests. A page that is not a
-          # JSON array of event objects, an empty body included, fails the read.
+          # JSON array of timeline events fails the read, an empty body included:
+          # every entry must be an object that names its event, and a label's
+          # add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ). The programs that judge the timeline skip an
+          # entry they cannot read, so a label's newest change that they skipped
+          # would leave an older one deciding (Codex round 6, 2026-12-08). A
+          # label event with no actor still reads; it counts as not a person's.
           read_timeline() { # <repo> <pr>
             local page body n
             for page in $(seq 1 30); do
               body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
+              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
+                  and (.event | type) == "string" and .event != ""
+                  and (if .event == "labeled" or .event == "unlabeled"
+                    then (.label.name | type) == "string" and (.created_at | type) == "string"
+                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                    else true end))
                 then length else error("not a page of timeline events") end') || return 1
               printf '%s\n' "$body"
               if [ "$n" -lt 100 ]; then
@@ -1568,12 +1579,23 @@ jobs:
           # The PR's timeline, one JSON array per page: 100 events a page, read
           # until a short page. Past 30 full pages it reads as unreadable (fail
           # closed), so one read costs at most 30 requests. A page that is not a
-          # JSON array of event objects, an empty body included, fails the read.
+          # JSON array of timeline events fails the read, an empty body included:
+          # every entry must be an object that names its event, and a label's
+          # add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ). The programs that judge the timeline skip an
+          # entry they cannot read, so a label's newest change that they skipped
+          # would leave an older one deciding (Codex round 6, 2026-12-08). A
+          # label event with no actor still reads; it counts as not a person's.
           read_timeline() { # <repo> <pr>
             local page body n
             for page in $(seq 1 30); do
               body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
+              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
+                  and (.event | type) == "string" and .event != ""
+                  and (if .event == "labeled" or .event == "unlabeled"
+                    then (.label.name | type) == "string" and (.created_at | type) == "string"
+                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                    else true end))
                 then length else error("not a page of timeline events") end') || return 1
               printf '%s\n' "$body"
               if [ "$n" -lt 100 ]; then
@@ -2131,12 +2153,23 @@ jobs:
           # The PR's timeline, one JSON array per page: 100 events a page, read
           # until a short page. Past 30 full pages it reads as unreadable (fail
           # closed), so one read costs at most 30 requests. A page that is not a
-          # JSON array of event objects, an empty body included, fails the read.
+          # JSON array of timeline events fails the read, an empty body included:
+          # every entry must be an object that names its event, and a label's
+          # add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ). The programs that judge the timeline skip an
+          # entry they cannot read, so a label's newest change that they skipped
+          # would leave an older one deciding (Codex round 6, 2026-12-08). A
+          # label event with no actor still reads; it counts as not a person's.
           read_timeline() { # <repo> <pr>
             local page body n
             for page in $(seq 1 30); do
               body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
+              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
+                  and (.event | type) == "string" and .event != ""
+                  and (if .event == "labeled" or .event == "unlabeled"
+                    then (.label.name | type) == "string" and (.created_at | type) == "string"
+                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                    else true end))
                 then length else error("not a page of timeline events") end') || return 1
               printf '%s\n' "$body"
               if [ "$n" -lt 100 ]; then
@@ -2892,12 +2925,23 @@ jobs:
           # The PR's timeline, one JSON array per page: 100 events a page, read
           # until a short page. Past 30 full pages it reads as unreadable (fail
           # closed), so one read costs at most 30 requests. A page that is not a
-          # JSON array of event objects, an empty body included, fails the read.
+          # JSON array of timeline events fails the read, an empty body included:
+          # every entry must be an object that names its event, and a label's
+          # add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ). The programs that judge the timeline skip an
+          # entry they cannot read, so a label's newest change that they skipped
+          # would leave an older one deciding (Codex round 6, 2026-12-08). A
+          # label event with no actor still reads; it counts as not a person's.
           read_timeline() { # <repo> <pr>
             local page body n
             for page in $(seq 1 30); do
               body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
+              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
+                  and (.event | type) == "string" and .event != ""
+                  and (if .event == "labeled" or .event == "unlabeled"
+                    then (.label.name | type) == "string" and (.created_at | type) == "string"
+                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                    else true end))
                 then length else error("not a page of timeline events") end') || return 1
               printf '%s\n' "$body"
               if [ "$n" -lt 100 ]; then
@@ -2956,15 +3000,20 @@ jobs:
           # Codex round 5, 2026-12-08: a full read of exactly 200 events ends on
           # an empty page 3, which anchors nothing) and the pages after it,
           # until a short page, at most 3 pages, each one request with no retry.
-          # A full read with no entry at all starts at page 1. A page that is
-          # not a JSON array of event objects fails it, and so do 3 full pages.
+          # A full read with no entry at all starts at page 1. A page that
+          # read_timeline would not accept fails it, and so do 3 full pages.
           read_timeline_tail() { # <repo> <pr> <the full read's pages, as read_timeline printed them>
             local first page body n
             first=$(printf '%s\n' "$3" | jq -s '[.[] | length] | [to_entries[] | select(.value > 0) | .key + 1] | last // 1') \
               || return 1
             for page in $(seq "$first" "$((first + 2))"); do
               body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
-              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
+              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object"
+                  and (.event | type) == "string" and .event != ""
+                  and (if .event == "labeled" or .event == "unlabeled"
+                    then (.label.name | type) == "string" and (.created_at | type) == "string"
+                      and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                    else true end))
                 then length else error("not a page of timeline events") end') || return 1
               printf '%s\n' "$body"
               if [ "$n" -lt 100 ]; then
@@ -2973,10 +3022,28 @@ jobs:
             done
             return 1
           }
+          # The API's clock now, as YYYY-MM-DDTHH:MM:SSZ: the Date header of a
+          # read of the rate limit, which costs no quota. Read right before a
+          # full read of the timeline, it is no later than that read's first
+          # page, so every event the read did not see carries a server time no
+          # earlier than it (see timeline_changes). Fails when the read fails,
+          # or when its reply holds no single Date header in HTTP's GMT form.
+          # shellcheck disable=SC2016  # $mm is a jq variable, not shell
+          server_time() {
+            local reply
+            reply=$(gh api --include rate_limit) || return 1
+            printf '%s\n' "$reply" | jq -Rnr '
+              [ inputs | capture("^[Dd]ate: [A-Z][a-z]{2}, (?<d>[0-9]{2}) (?<m>[A-Z][a-z]{2}) (?<y>[0-9]{4}) (?<t>[0-9]{2}:[0-9]{2}:[0-9]{2}) GMT\r?$") ]
+              | if length != 1 then error("the reply holds no single Date header") else .[0] end
+              | ({Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06",
+                  Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12"}[.m]) as $mm
+              | if $mm == null then error("the Date header names no month") else "\(.y)-\($mm)-\(.d)T\(.t)Z" end'
+          }
           # What changed between a full read of the timeline and a later read of
           # its newest events, given as two lists of pages (the full read's, as
           # read_timeline printed them, then read_timeline_tail's, from the
-          # anchor on): the events of the second that the first does not
+          # anchor on), with $read_at, server_time's answer right before the
+          # full read: the events of the second that the first does not
           # hold, matched on their type, id, node id, commit, time, actor and
           # label, that matter to an approval or a hold. Those are an add or
           # removal of $hold or $bypass, named in any case (an empty name checks
@@ -2984,29 +3051,47 @@ jobs:
           # force push, restore or deletion of the head branch, which can make
           # an approval older than the head; and, unless $quiet is null, an
           # auto_merge_disabled by an account not in $quiet (logins), a person's
-          # durable hold. And an entry added or deleted before the full read's
-          # last page that held an entry (the anchor read_timeline_tail starts
-          # at): the timeline places a commit by the date its author set, so a
-          # commit dated in the future sorts after every new event, and enough
-          # of them push a new event onto a page the later read does not read
-          # again; a deletion before that page moves entries the same way.
-          # Either shows as the later read holding, of the entries the full read
-          # saw, other than exactly those of the anchor (a deletion from it shows
-          # too, and fails closed with no need). A full read with no entry has no
-          # anchor, so any entry the later read finds counts. Prints them joined
-          # by "; ", or nothing.
+          # durable hold. The later read starts at the full read's last page
+          # that held an entry (the anchor read_timeline_tail starts at), so
+          # this also reports what could have put such an event on a page
+          # before it. Every event added since the full read began carries a
+          # server time no earlier than $read_at, so it sorts after every entry
+          # that read saw, onto the anchor or a page after it, unless that read
+          # holds a commit dated at or after $read_at: the timeline places a
+          # commit by the date its maker set, so a new event sorts before such
+          # a commit, and deletions before it make room on an earlier page
+          # while the anchor stays as it was (Codex round 6, 2026-12-08). Such a
+          # commit counts, and so does a commit date that is not a UTC time. A
+          # deletion before the anchor shows as the later read holding, of the
+          # entries the full read saw, other than exactly those of the anchor (a
+          # deletion from the anchor shows too, and fails closed with no need).
+          # A full read with no entry has no anchor, so any entry the later read
+          # finds counts. Known gap: the full read can itself miss an entry. A
+          # deletion on a page it has already read moves the next page's first
+          # entry onto that page, so no page it reads afterwards holds it, and
+          # the later read, from the anchor on, does not either; a label's
+          # newest change missed that way leaves the change before it deciding.
+          # Reading the pages from last to first, then page 1 again, would close
+          # it; a candidate for later. Prints them joined by "; ", or nothing.
           # shellcheck disable=SC2016  # $hold, $bypass, $quiet and the rest are jq variables, not shell
           timeline_changes='
             def key: [.event, .id, .node_id, .sha, .created_at, .actor.login, .label.name] | tojson;
             if length != 2 or any(.[]; type != "array" or any(.[]; type != "array"))
             then error("expected the pages of the timeline and of its newest events") else . end
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | if ($read_at | test($utc)) then . else error("expected $read_at as YYYY-MM-DDTHH:MM:SSZ") end
             | (.[0] | add // []) as $old
             | (.[0] | map(select(length > 0)) | last // [] | map(key) | sort) as $last
             | (.[1] | add // []) as $newest
             | (reduce $old[] as $e ({}; .[$e | key] = true)) as $seen
             | ($hold | ascii_downcase) as $h
             | ($bypass | ascii_downcase) as $b
-            | [ if ([ $newest[] | key | select($seen[.]) ] | sort) != $last
+            | ([ $old[] | select(.event == "committed") | .author.date, .committer.date
+                 | select(type != "string" or (test($utc) | not) or . >= $read_at) ] | unique) as $late
+            | [ if ($late | length) > 0
+                then "a commit dated \($late[-1] | tostring), not before \($read_at), when this step began reading the timeline: an event added since can sort before it, onto a page the last read does not read again"
+                else empty end,
+                if ([ $newest[] | key | select($seen[.]) ] | sort) != $last
                 then "an entry of the timeline this step had read was deleted or moved"
                 else empty end,
                 if ($old | length) == 0 and ($newest | length) > 0
@@ -3069,6 +3154,10 @@ jobs:
           if [ -n "$HOLD_LABEL" ] && grep -qixF "$HOLD_LABEL" <<<"$labels"; then
             fail_to_error_revoke "'$HOLD_LABEL' is on the PR now (it landed during the quiet wait) — not arming; the error revoke disarms."
           fi
+          # The API's clock right before this full read, which the last read
+          # before the arm needs (see timeline_changes).
+          read_at=$(retry server_time) \
+            || fail_to_error_revoke "could not read the API's clock before re-reading the PR timeline — not arming (fail closed)."
           timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR") \
             || fail_to_error_revoke "could not re-read the PR timeline before arming (or it is longer than 30 pages, or a page was not a list of events) — cannot rule out a hold or an approval change during the quiet wait; not arming (fail closed)."
           human_disable=$(printf '%s' "$timeline" | jq -rs '
@@ -3352,6 +3441,10 @@ jobs:
           #     needed the automerge_pat, GitHub records it as the PAT's user,
           #     whose disables then do not count here: a person disabling under
           #     that account in those seconds cannot be told from it.
+          #   - The read at the top of this step must hold no commit dated at
+          #     or after the moment that read began (Codex round 6,
+          #     2026-12-08): an event added since sorts before such a commit,
+          #     and can land on a page this read does not read again.
           # A changed label or timeline, or a read that fails, does not arm: it
           # exits 1, and the always() error revoke disarms any arm an earlier
           # run placed. Residual: a change while these reads are in flight, or
@@ -3419,10 +3512,11 @@ jobs:
             quiet=$(jq -cn --arg pat "$arm_as" '["github-actions[bot]", $pat]')
           fi
           changes=$({ printf '%s\n' "$timeline" | jq -cs .; printf '%s\n' "$newest" | jq -cs .; } \
-            | jq -rs --arg hold "$HOLD_LABEL" --arg bypass "$bypass_name" --argjson quiet "$quiet" "$timeline_changes") \
+            | jq -rs --arg hold "$HOLD_LABEL" --arg bypass "$bypass_name" --argjson quiet "$quiet" \
+              --arg read_at "$read_at" "$timeline_changes") \
             || fail_to_error_revoke "the PR timeline's newest events did not parse right before arming — not arming (fail closed); the error revoke disarms."
           if [ -n "$changes" ]; then
-            fail_to_error_revoke "the PR changed while this step read it ($changes) — not arming; the error revoke disarms."
+            fail_to_error_revoke "the PR changed while this step read it, or may have ($changes) — not arming; the error revoke disarms."
           fi
           if [ "$PR_AUTHOR" != "dependabot[bot]" ]; then
             echo "Arming as $arm_as (user credential)."

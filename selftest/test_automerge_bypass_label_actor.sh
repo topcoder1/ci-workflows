@@ -124,13 +124,30 @@
 #       one ⇒ exits 1 without arming; one that stays empty ⇒ arms
 #       (control).
 #
+#   Codex round 6 (2026-12-08): the last read cannot see an event that sorts
+#   before a commit dated in the future, and an entry the jq programs cannot
+#   read was skipped.
+#   26. 200 events with 197 commits dated in 2030: two comments deleted and
+#       an app's removal and re-add of the approval placed before the
+#       commits, which leaves the page the last read starts at unchanged ⇒
+#       exits 1 without arming; so does the same timeline with nothing
+#       changed, a commit dated in 2030 for an arm that does not rest on the
+#       bypass, a commit dated the second the step read the API's clock, and
+#       a clock that cannot be read. Controls: commits dated before the
+#       clock, one second before it ⇒ arms. The clock is read right before
+#       the full read, with no call between them.
+#   27. an entry that is not a timeline event ({}), a label event with no
+#       label name or with a time that is not a UTC time, in the full read or
+#       landing before the last read ⇒ exits 1 without arming; a label event
+#       with no actor reads, and counts as not a person's.
+#
 #   Drift guard: every copy of the shared definitions is the same text (the
 #   newest_label_touch jq program, read_timeline, head_pushed_at,
 #   bypass_verdict, in claude-author-automerge.yml's steps and in
 #   safe-paths-automerge.yml, and newest_label_touch in README.md's rollout
 #   audit; the hold step's human-disable jq beside the arm step's;
-#   read_timeline_tail and the timeline_changes jq program in both arm
-#   steps), with negative controls that edit one copy.
+#   read_timeline_tail, the timeline_changes jq program and server_time in
+#   both arm steps), with negative controls that edit one copy.
 #
 # Structural pins: Option A no longer reads the event payload's labels; the
 # always() error revoke counts a failed Option A step and a failed arm
@@ -322,6 +339,11 @@ fi
 #       STUB_ACTIVITY_FAIL_TIMES — first N activity reads fail
 #       STUB_HEAD                — the live head the revoke's ownership
 #                                  check reads (this run's head: proceed)
+#       STUB_CLOCK               — the Date header of the rate-limit read
+#                                  the arm step takes the API's clock from
+#                                  (default Tue, 01 Dec 2026 10:00:00 GMT,
+#                                  after every fixture event)
+#       STUB_CLOCK_FAIL          — non-empty: that read fails
 #     and files in $STUB_DIR:
 #       bot_arm          — present: a bot armed the PR earlier;
 #                          github-actions[bot]'s disable leaves it on, the
@@ -342,7 +364,12 @@ fi
 #                          the future put a new event before them).
 #                          delete_early: the timeline's first entry is
 #                          deleted. delete_comments: its first two comments
-#                          are deleted. retarget: the base becomes release/x.
+#                          are deleted. readd_early: an app removes the
+#                          bypass label and adds it again, both events
+#                          placed before the first commit (as commits dated
+#                          in the future put new events before them).
+#                          malformed: an entry that is not a timeline event
+#                          ({}) lands. retarget: the base becomes release/x.
 #                          edit_body: the description changes. The timeline
 #                          is re-paged 100 to a page after every change, as
 #                          GitHub pages it.
@@ -407,6 +434,13 @@ fire() { # <point>: the actions listed for it land, once
         jq -c '.[]' "$STUB_TIMELINE_FILE" | tail -n +2 | repage ;;
       delete_comments)
         jq -c '.[]' "$STUB_TIMELINE_FILE" | awk '!/"event":"commented"/ || ++n > 2' | repage ;;
+      readd_early)
+        jq -c '.[]' "$STUB_TIMELINE_FILE" \
+          | awk -v a="$(lev unlabeled "$RISK_BYPASS_LABEL" 'claude-builder[bot]' Bot 09:48:00 48)" \
+              -v b="$(lev labeled "$RISK_BYPASS_LABEL" 'claude-builder[bot]' Bot 09:49:00 49)" \
+              '!done && /"event":"committed"/ { print a; print b; done = 1 } { print }' \
+          | repage ;;
+      malformed) tl_add '{}' ;;
       retarget) echo release/x > "$STUB_DIR/base" ;;
       edit_body) echo 'Fixes a typo. Closes #1 follow-up.' > "$STUB_DIR/body" ;;
       *) echo "stub: unknown hook action '$action'" >&2; exit 64 ;;
@@ -455,6 +489,14 @@ case "$args" in
          ref: "refs/heads/claude/fix", timestamp: $t, activity_type: "push",
          actor: {login: "claude-builder[bot]", type: "Bot"}}]'
     fire activity
+    ;;
+  # The API's clock (server_time): the Date header of a rate-limit read.
+  "api --include rate_limit")
+    if [ -n "${STUB_CLOCK_FAIL:-}" ]; then
+      echo "gh: Internal Server Error (HTTP 500)" >&2
+      exit 1
+    fi
+    printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nDate: %s\r\n\r\n{"resources":{}}\n' "$STUB_CLOCK"
     ;;
   "api user "*) echo topcoder1 ;;
   "api repos/"*"/pulls/"*"--jq .base.ref"*)
@@ -570,6 +612,8 @@ reset_case() {
   CASE_GATE_BODY_SHA=""
   # The event that started the run: by default a push, not a label event.
   CASE_TRIGGER_ACTION=synchronize; CASE_TRIGGER_LABEL=""; CASE_TRIGGER_TYPE=Bot
+  # The API's clock when the arm step reads it, right before its full read.
+  CASE_CLOCK="Tue, 01 Dec 2026 10:00:00 GMT"; CASE_CLOCK_FAIL=""
   echo '[]' > "$T/timeline.json"
 }
 
@@ -609,6 +653,7 @@ run_step() { # <extracted script>
     STUB_TIMELINE_FILE="$T/timeline.json" STUB_TIMELINE_FAIL_TIMES="$STUB_TIMELINE_FAIL_TIMES" \
     STUB_ACTIVITY_TIME="$STUB_ACTIVITY_TIME" STUB_ACTIVITY_AFTER="$STUB_ACTIVITY_AFTER" \
     STUB_ACTIVITY_FAIL_TIMES="$STUB_ACTIVITY_FAIL_TIMES" \
+    STUB_CLOCK="$CASE_CLOCK" STUB_CLOCK_FAIL="$CASE_CLOCK_FAIL" \
     bash "$1" 2>&1)
   STEP_RC=$?
   set -e
@@ -1207,7 +1252,7 @@ reset_case
 STUB_LABELS="$L"
 approval "$(commit 2030-01-01T00:00:00)" > "$T/timeline.json"
 run_step arm.sh
-expect_arm "a commit dated in 2030 does not make the approval stale before the arm ⇒ arms" armed
+expect_arm "a commit dated in 2030 beside the approval ⇒ not armed: it does not make the approval stale (Option A, case 9), but a new event would sort before it, where the last read may not look (Codex round 6)" refused "a commit dated 2030-01-01T00:00:00Z, not before 2026-12-01T10:00:00Z"
 
 # 17. A bot's earlier arm, which github-actions[bot] cannot remove and the
 #     automerge_pat then does: GitHub records that disable as the PAT's user,
@@ -1473,6 +1518,122 @@ run_step arm.sh
 expect_arm "an empty timeline that stays empty ⇒ arms (control)" armed
 
 echo ""
+echo "— Codex round 6: commits dated in the future, and entries that are not timeline events —"
+
+# 26. The timeline places a commit by the date its maker set, so an event
+#     added after the step's full read sorts before a commit dated later than
+#     it. Codex's case: two bot comments, the person's approval and 197
+#     commits dated in 2030 make 200 events. While the step reads the push
+#     time, the comments are deleted and an app removes the approval and adds
+#     it again, both events before the commits: page 1 takes them, page 2
+#     (the anchor) stays the same, and before round 6 the step armed on the
+#     person's superseded add. A full read that holds a commit dated at or
+#     after the API's clock, read right before it, now arms nothing.
+future_200() { # <commit date, as commit takes it>
+  jq -cn --argjson a "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" --argjson c "$(commit "$1")" '
+    [{event: "commented", created_at: "2026-12-01T08:30:00Z", id: 901, actor: {login: "claude-builder[bot]", type: "Bot"}},
+     {event: "commented", created_at: "2026-12-01T08:31:00Z", id: 902, actor: {login: "claude-builder[bot]", type: "Bot"}},
+     $a] + [range(197) | $c]
+    | range(0; length; 100) as $i | .[$i:$i + 100]'
+}
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="delete_comments@activity readd_early@activity"
+future_200 2030-01-01T00:00:00 > "$T/timeline.json"
+run_step arm.sh
+expect_arm "200 events, 197 commits dated in 2030: two comments deleted and the approval removed and re-added by an app before the commits ⇒ not armed" refused "a commit dated 2030-01-01T00:00:00Z, not before 2026-12-01T10:00:00Z"
+
+reset_case
+STUB_LABELS="$L"
+future_200 2030-01-01T00:00:00 > "$T/timeline.json"
+run_step arm.sh
+expect_arm "  … and with nothing changed, which the last read cannot tell ⇒ not armed" refused "not before 2026-12-01T10:00:00Z"
+
+reset_case
+STUB_LABELS="$L"
+future_200 08:45:00 > "$T/timeline.json"
+run_step arm.sh
+expect_arm "200 events, 197 commits dated before the API's clock, nothing changed ⇒ arms (control)" armed
+
+reset_case
+STUB_LABELS="$L"; CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"
+approval "$(commit 2030-01-01T00:00:00)" > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a commit dated in 2030, for an arm that does not rest on the bypass label (a person's disable sorts before it too) ⇒ not armed" refused "not before 2026-12-01T10:00:00Z"
+
+reset_case
+STUB_LABELS="$L"
+approval "$(commit 10:00:00)" > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a commit dated the second the step read the API's clock ⇒ not armed (at or after counts)" refused "a commit dated 2026-12-01T10:00:00Z, not before"
+
+reset_case
+STUB_LABELS="$L"
+approval "$(commit 09:59:59)" > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a commit dated one second before it ⇒ arms (control)" armed
+
+reset_case
+STUB_LABELS="$L"; CASE_CLOCK_FAIL=1
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the API's clock unreadable ⇒ not armed" refused "could not read the API's clock"
+
+reset_case
+STUB_LABELS="$L"; CASE_CLOCK="Tue, 01 Foo 2026 10:00:00 GMT"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a Date header that names no month ⇒ not armed" refused "could not read the API's clock"
+
+# The clock must be read right before the full read: a call between them
+# could take long enough for a commit dated after the clock to land unseen.
+reset_case
+STUB_LABELS="$L"
+approval > "$T/timeline.json"
+run_step arm.sh
+next_call=$(awk 'prev == "api --include rate_limit" { print; exit } { prev = $0 }' "$CALLS_LOG")
+if [[ "$next_call" == *"issues/123/timeline?per_page=100&page=1" ]] && [ -s "$T/arms" ]; then
+  echo "✓ the arm step reads the API's clock right before its full read of the timeline"
+else
+  echo "✗ the call after the arm step's clock read is '$next_call', not the timeline's page 1. Calls:"
+  sed 's/^/    /' "$CALLS_LOG"
+  failed=1
+fi
+
+# 27. An entry that is not a timeline event fails the read (Codex round 6):
+#     the jq programs skipped an entry they could not read, so a malformed
+#     newest change left the change before it deciding. A label event with
+#     no actor still reads, and counts as not a person's.
+reset_case
+STUB_LABELS="$L"
+approval '{}' > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the full read holds an entry that is not a timeline event ({}) after the approval ⇒ not armed" refused "could not re-read the PR timeline"
+
+reset_case
+STUB_LABELS="$L"
+approval '{"event":"unlabeled","created_at":"2026-12-01T09:30:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}' > "$T/timeline.json"
+run_step arm.sh
+expect_arm "  … a label event with no label name ⇒ not armed" refused "could not re-read the PR timeline"
+
+reset_case
+STUB_LABELS="$L"
+approval '{"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01 09:30:00","actor":{"login":"claude-builder[bot]","type":"Bot"}}' > "$T/timeline.json"
+run_step arm.sh
+expect_arm "  … a label event whose time is not a UTC time ⇒ not armed" refused "could not re-read the PR timeline"
+
+reset_case
+STUB_LABELS="$L"
+approval "$(ev labeled "$L" - - 09:30:00 2)" > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a label event with no actor reads, and counts as not a person's ⇒ not armed on that approval" refused "no longer holds"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="malformed@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "an entry that is not a timeline event lands while the step reads the push time ⇒ not armed (the last read fails)" refused "could not read the PR timeline's newest events"
+
+echo ""
 echo "— drift guard —"
 cat > "$T/drift.py" <<'PY'
 import re, sys
@@ -1494,6 +1655,7 @@ checks = [
     ("the human-disable jq", human_disable, {ca: 2, sp: 0}),
     ("read_timeline_tail", function("read_timeline_tail"), {ca: 1, sp: 1}),
     ("timeline_changes", quoted("timeline_changes"), {ca: 1, sp: 1}),
+    ("server_time", function("server_time"), {ca: 1, sp: 1}),
 ]
 ok = True
 for name, find, want in checks:
@@ -1550,6 +1712,9 @@ mutate "$SP" 'select($seen[key] | not)' 'select($seen[key] | not | not)' 1 "safe
 mutate "$WF" 'select($seen[key] | not)' 'select($seen[key] | not | not)' 1 "the arm step's timeline_changes edited"
 mutate "$SP" 'for page in $(seq "$first" "$((first + 2))"); do' 'for page in $(seq "$first" "$((first + 9))"); do' 1 "safe-paths' read_timeline_tail page cap raised"
 mutate "$WF" 'select(.value > 0)' 'select(.value >= 0)' 1 "the arm step's read_timeline_tail anchored on an empty page"
+mutate "$WF" 'and (.event | type) == "string" and .event != ""' 'and (.event | type) == "string"' 1 "the hold step's read_timeline page check loosened"
+mutate "$SP" 'Jul: "07"' 'Jul: "08"' 1 "safe-paths' server_time edited"
+mutate "$WF" '. >= $read_at' '. > $read_at' 1 "the arm step's timeline_changes loosened to commits dated after the clock"
 mutate README.md '$last.actor.type != "User"' '$last.actor.type == "Bot"' 1 "the README audit's newest_label_touch edited"
 # The arm step's copy is the second human-disable jq in the file.
 awk '/and \(\(\.actor\.login \/\/ ""\) != "github-actions\[bot\]"\)\)/ { n++; if (n == 2) sub(/!= "github-actions\[bot\]"/, "== \"x\"") } { print }' "$WF" > "$T/wf-mutant.yml"

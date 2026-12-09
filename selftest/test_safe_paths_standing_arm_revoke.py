@@ -92,6 +92,15 @@ condition or an env mapping that drifts changes the verdict.
    comments deleted from page 1 and the approval removed and added again by
    an app, which keep the total at 200, arm nothing; the same timeline
    unchanged arms.
+14. Codex round 6: the last look reads the API's clock right before its slow
+   read, and a slow read holding a commit dated at or after that clock, or
+   with a date that is not a UTC time, arms nothing: two comments deleted and
+   an app's removal and re-add of the approval, placed before 197 commits
+   dated in the future, leave the fast read's anchor page identical. A clock
+   that cannot be read arms nothing either, and neither does a timeline entry
+   the judging programs cannot read (an empty object, a label event with no
+   label name), in the slow read or the fast one. Commits dated before the
+   clock still arm.
 """
 
 import json
@@ -279,6 +288,15 @@ record() { # an auto-merge event on the PR's timeline, as this token's actor
     "$d/timeline.json" > "$d/timeline.next" && mv "$d/timeline.next" "$d/timeline.json"
 }
 case "${1:-} ${2:-}" in
+  "api --include")
+    # The API's clock, read right before the last look's full timeline read:
+    # the reply's Date header (api_clock, else after every event a case
+    # records), or an HTTP error (clock_fails).
+    [ "$*" = "api --include rate_limit" ] || { echo "gh-stub: unexpected call: $*" >&2; exit 64; }
+    [ -e "$d/clock_fails" ] && { echo "gh: Internal Server Error (HTTP 500)" >&2; exit 1; }
+    printf 'HTTP/2.0 200 OK\r\nDate: %s\r\n\r\n{"resources":{}}\n' \
+      "$(cat "$d/api_clock" 2>/dev/null || echo 'Wed, 30 Sep 2026 12:00:00 GMT')"
+    exit ;;
   "pr view")
     jq -n --arg arm "$arm" --arg by "$by" '{autoMergeRequest: (if $arm == "ON" then {enabledBy: {login: $by, is_bot: ($by == "github-actions[bot]")}} else null end)}' | out
     exit ;;
@@ -406,9 +424,17 @@ case "$url" in
     fi
     if [ -e "$d/label_events_on_push_read.json" ]; then
       # The bypass label changes while the enable step's last look reads the
-      # push time, after it read the labels and the timeline.
-      jq -s '.[0] + .[1]' "$d/timeline.json" "$d/label_events_on_push_read.json" > "$d/timeline.next" &&
-        mv "$d/timeline.next" "$d/timeline.json"
+      # push time, after it read the labels and the timeline. GitHub places
+      # a commit by the date its maker set, so with events_before_commits the
+      # new events land before the first commit, as they do before one dated
+      # later than they are.
+      if [ -e "$d/events_before_commits" ]; then
+        jq -s '(.[0] | map(.event == "committed") | index(true) // length) as $i
+          | .[0][:$i] + .[1] + .[0][$i:]' \
+          "$d/timeline.json" "$d/label_events_on_push_read.json" > "$d/timeline.next"
+      else
+        jq -s '.[0] + .[1]' "$d/timeline.json" "$d/label_events_on_push_read.json" > "$d/timeline.next"
+      fi && mv "$d/timeline.next" "$d/timeline.json"
       rm -f "$d/label_events_on_push_read.json"
     fi
     [ -e "$d/labels_on_push_read.json" ] && mv "$d/labels_on_push_read.json" "$d/labels.json"
@@ -486,6 +512,10 @@ class PR:
     files_read_fails: bool = False  # the changed-files listing returns an HTTP error
     comments_before: int = 0  # comments on the timeline before the label events
     comments_deleted_on_last_look_push_read: int = 0  # the first N comments deleted at the last look's push-time read
+    commits_after: tuple = ()  # dates of commits on the timeline after the label events
+    events_before_commits: bool = False  # the last look's push-time label events land before the first commit
+    api_clock: object = None  # the Date header of the API's clock read; None is 30 Sep 2026 12:00:00 GMT
+    clock_read_fails: bool = False  # the API's clock read returns an HTTP error
 
 
 class Stub:
@@ -572,6 +602,15 @@ class Stub:
             }
             for n in pr.labels
         ]
+        timeline += [
+            {
+                "event": "committed",
+                "sha": f"{i:040x}",
+                "author": {"date": date},
+                "committer": {"date": date},
+            }
+            for i, date in enumerate(pr.commits_after, 1)
+        ]
         (d / "timeline.json").write_text(json.dumps(timeline))
         (d / "head_sha").write_text(pr.head_sha + "\n")
         if pr.armed is not None:
@@ -609,6 +648,9 @@ class Stub:
             "timeline_after_user_probe",
             "comments_deleted_on_last_look_push_read",
             "comments_deleted_on_push_read",
+            "events_before_commits",
+            "api_clock",
+            "clock_fails",
             "timeline_on_policy_read",
             "timeline_hangs",
             "timeline_fails",
@@ -672,6 +714,12 @@ class Stub:
             (d / "comments_deleted_on_last_look_push_read").write_text(
                 f"{pr.comments_deleted_on_last_look_push_read}\n"
             )
+        if pr.events_before_commits:
+            (d / "events_before_commits").touch()
+        if pr.api_clock is not None:
+            (d / "api_clock").write_text(pr.api_clock + "\n")
+        if pr.clock_read_fails:
+            (d / "clock_fails").touch()
         if pr.timeline_read_hangs:
             (d / "timeline_hangs").touch()
         if pr.files_read_fails:
@@ -1960,3 +2008,124 @@ def test_a_200_event_timeline_that_does_not_change_still_arms(tmp_path):
     stub = Stub(tmp_path)
     job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=199))
     assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)
+
+
+# ---------------------------------------------------------------------------
+# 14. Codex round 6 (2026-12-08): the last look's slow read holds no commit
+#     dated at or after the API's clock, read right before it, and a timeline
+#     entry the judging programs cannot read fails the read.
+# ---------------------------------------------------------------------------
+FUTURE = "2030-01-01T00:00:00Z"
+
+
+def test_events_added_before_future_dated_commits_do_not_arm(tmp_path):
+    """Codex's case. Two comments, the person's approval and 197 commits dated
+    in the future make 200 events. While the last look reads the push time,
+    the two comments are deleted and an app removes the approval and adds it
+    again: GitHub places those events before the commits, which sort by their
+    own dates, so page 2, the fast read's anchor, stays identical and the
+    step armed on a bot's add. A commit dated after the clock now counts as a
+    change."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(
+            TIER_2_DOCS,
+            labels=(BYPASS,),
+            comments_before=2,
+            commits_after=(FUTURE,) * 197,
+            comments_deleted_on_last_look_push_read=2,
+            label_events_on_last_look_push_read=APP_REMOVED_AND_RE_ADDED,
+            events_before_commits=True,
+        ),
+    )
+    # The events the case places, an arm's own events aside.
+    timeline = [
+        e
+        for e in json.loads((stub.dir / "timeline.json").read_text())
+        if not e["event"].startswith("auto_")
+    ]
+    assert len(timeline) == 200 and timeline[2]["actor"]["login"] == "claude-builder[bot]", (
+        "the case no longer keeps the total at 200 with the app's events before the commits"
+    )
+    assert job.verdict("bypass_recheck") == {"hold": "0"}, str(job)
+    assert job.arms == 0 and job.arm == "OFF", (
+        f"armed on a bot's re-add hidden before future-dated commits:\n{job}"
+    )
+    assert f"a commit dated {FUTURE}, not before 2026-09-30T12:00:00Z" in job.logs[ENABLE], str(job)
+
+
+@pytest.mark.parametrize("armed", [False, True], ids=["unarmed", "armed-earlier"])
+def test_a_future_dated_commit_alone_does_not_arm(tmp_path, armed):
+    """The rule needs no change to be seen: an event added during the slow
+    read could sort before such a commit, so the step does not arm, and
+    disarms a standing arm as github-actions[bot]."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(TIER_2_DOCS, labels=(BYPASS,), armed=armed, commits_after=(FUTURE,) * 197),
+    )
+    assert job.arms == 0 and job.arm == "OFF", str(job)
+    assert job.disarmed_by == [GITHUB_TOKEN], str(job)
+    assert job.outcome(ENABLE) == "success", str(job)
+
+
+@pytest.mark.parametrize(
+    "date, arms",
+    [
+        ("2026-09-30T08:45:00Z", 1),
+        ("2026-09-30T11:59:59Z", 1),
+        ("2026-09-30T12:00:00Z", 0),
+        ("2026-09-30T12:00:00+00:00", 0),
+    ],
+    ids=["before-the-approval", "a-second-before-the-clock", "at-the-clock", "not-a-utc-time"],
+)
+def test_the_clock_rule_counts_commits_dated_at_or_after_it(tmp_path, date, arms):
+    """Control and edges: commits dated before the clock arm; one dated at
+    it, or with a date that is not a UTC time, does not."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), commits_after=(date,) * 197))
+    assert job.arms == arms and job.disables == 1 - arms, str(job)
+    # The clock is read once, right before the last look's full read.
+    clock = [i for i, c in enumerate(job.calls) if c == "api --include rate_limit"]
+    assert len(clock) == 1, str(job)
+    assert re.search(r"/timeline\?per_page=100&page=1$", job.calls[clock[0] + 1]), (
+        f"the clock read is not right before the last look's full read:\n{job}"
+    )
+
+
+@pytest.mark.parametrize(
+    "knobs",
+    [{"clock_read_fails": True}, {"api_clock": "Wed, 30 Foo 2026 12:00:00 GMT"}],
+    ids=["read-fails", "no-month"],
+)
+def test_an_unreadable_clock_does_not_arm(tmp_path, knobs):
+    """The clock read is part of the last look: a reply without a usable Date
+    header, or no reply, arms nothing and disarms a standing arm."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), armed=True, **knobs))
+    assert job.arms == 0 and job.arm == "OFF", str(job)
+    assert job.disarmed_by == [GITHUB_TOKEN], str(job)
+    assert "(unreadable:" in job.logs[ENABLE], str(job)
+    assert job.calls.count("api --include rate_limit") == 1, str(job)
+
+
+@pytest.mark.parametrize(
+    "knobs",
+    [
+        {"label_events_on_user_probe": ({},)},
+        {"label_events_on_last_look_push_read": ({},)},
+        {"label_events_on_last_look_push_read": ({"event": "labeled", "created_at": "2026-09-30T09:30:00Z",
+                                                  "actor": {"login": "claude-builder[bot]", "type": "Bot"}},)},
+    ],
+    ids=["empty-entry-in-the-slow-read", "empty-entry-in-the-fast-read", "nameless-label-in-the-fast-read"],
+)
+def test_a_timeline_entry_that_cannot_be_read_does_not_arm(tmp_path, knobs):
+    """Codex round 6's P2: an entry the judging programs skip (an empty
+    object, or a label event that names no label) read as no change, so a
+    bot's newer change to the approval left the person's add deciding."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), armed=True, **knobs))
+    assert job.arms == 0 and job.arm == "OFF", str(job)
+    assert job.disarmed_by == [GITHUB_TOKEN], str(job)
+    assert "(unreadable:" in job.logs[ENABLE], str(job)

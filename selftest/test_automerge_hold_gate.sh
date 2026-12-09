@@ -80,7 +80,9 @@
 #       removal on page 2 after a page-1 bot removal ⇒ no hold.
 #  21.  fail-safe readings ⇒ hold: a person's add and a bot's removal in
 #       the same (whole) second; a newest touch that is an ADD although the
-#       label list no longer shows the label; a removal with no timestamp.
+#       label list no longer shows the label. A removal with no timestamp,
+#       an empty one or one not in GitHub's form fails the read instead
+#       (nonzero exit; Codex round 6).
 #  22.  a bot's removal plus a newest human auto-merge disable ⇒ reason
 #       label-removed-by-bot:<label> (the reason that needs the revoke).
 #  23.  hold_label input empty ⇒ a bot's removal holds nothing.
@@ -110,6 +112,13 @@
 #       person's removal the timeline shows ⇒ no hold.
 #  30.  started by a person's removal the timeline does not show at all ⇒
 #       held (fail closed: the next run reads it).
+#
+# Codex round 6 (2026-12-08): an entry the jq programs cannot read was
+# skipped, so a malformed newest change left the change before it deciding.
+#
+#  31.  FAIL CLOSED: a timeline of one empty object ([{}]), an entry with no
+#       event name after a person's removal, or a label event with no label
+#       name ⇒ nonzero exit, never "no hold".
 #
 # Structural pins: the extracted run block contains no `${{ }}`
 # interpolation (extraction-safe AND injection-safe); the label read
@@ -429,7 +438,7 @@ fi
 # 3. newest timeline event a HUMAN disable ⇒ hold.
 reset_case
 cat > "$T/timeline.json" <<'JSON'
-[{"event":"labeled","created_at":"2026-07-10T09:00:00Z","actor":{"login":"github-actions[bot]"}},
+[{"event":"labeled","label":{"name":"risk:standard"},"created_at":"2026-07-10T09:00:00Z","actor":{"login":"github-actions[bot]"}},
  {"event":"auto_merge_enabled","created_at":"2026-07-10T10:00:00Z","actor":{"login":"topcoder1"}},
  {"event":"auto_merge_disabled","created_at":"2026-07-10T12:00:00Z","actor":{"login":"topcoder1"}}]
 JSON
@@ -483,7 +492,7 @@ done
 reset_case
 cat > "$T/timeline.json" <<'JSON'
 [{"event":"auto_merge_enabled","created_at":"2026-07-10T10:00:00Z","actor":{"login":"topcoder1"}}]
-[{"event":"labeled","created_at":"2026-07-10T11:00:00Z","actor":{"login":"github-actions[bot]"}},
+[{"event":"labeled","label":{"name":"risk:standard"},"created_at":"2026-07-10T11:00:00Z","actor":{"login":"github-actions[bot]"}},
  {"event":"auto_merge_disabled","created_at":"2026-07-10T12:00:00Z","actor":{"login":"topcoder1"}}]
 JSON
 pad_pages "$T/timeline.json"
@@ -682,17 +691,19 @@ cat > "$T/timeline.json" <<'JSON'
  {"event":"unlabeled","label":{"name":"manual-merge"},"actor":{"login":"topcoder1","type":"User"}}]
 JSON
 run_hold
-expect_hold "a removal with no timestamp ⇒ held" 1 "label-removed-by-bot:manual-merge"
+expect_fail_closed "a removal with no timestamp ⇒ the read fails closed (Codex round 6; it held before)" "could not read the PR timeline"
 
 # An empty time, or one not in GitHub's YYYY-MM-DDTHH:MM:SSZ form, cannot be
 # placed either (Codex round 2): before, the empty one, alone, read as a
-# person's removal, and the other sorted as text.
+# person's removal, and the other sorted as text. Round 2 held on both;
+# since Codex round 6 the timeline read itself fails on a label event
+# whose time is not a UTC time, which fails the step closed.
 reset_case
 cat > "$T/timeline.json" <<'JSON'
 [{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"","actor":{"login":"topcoder1","type":"User"}}]
 JSON
 run_hold
-expect_hold "a person's removal with an empty time ⇒ held" 1 "label-removed-by-bot:manual-merge"
+expect_fail_closed "a person's removal with an empty time ⇒ the read fails closed" "could not read the PR timeline"
 
 reset_case
 cat > "$T/timeline.json" <<'JSON'
@@ -700,7 +711,7 @@ cat > "$T/timeline.json" <<'JSON'
  {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00+00:00","actor":{"login":"topcoder1","type":"User"}}]
 JSON
 run_hold
-expect_hold "a person's removal with a time not in GitHub's form ⇒ held" 1 "label-removed-by-bot:manual-merge"
+expect_fail_closed "a person's removal with a time not in GitHub's form ⇒ the read fails closed" "could not read the PR timeline"
 
 # 22. A bot removed the hold label AND the newest auto-merge event is a
 #     human disable: the label reason wins, being the one that needs the
@@ -725,13 +736,14 @@ run_hold
 expect_hold "hold_label input empty ⇒ a bot's removal of manual-merge holds nothing" 0 ""
 
 # 24. FAIL CLOSED: a body Signal 2 reads but the label check cannot (a
-#     label field that is not an object) is an unknown hold state.
+#     label field that is not an object) is an unknown hold state. Since
+#     Codex round 6 the timeline read itself refuses it.
 reset_case
 cat > "$T/timeline.json" <<'JSON'
 [{"event":"unlabeled","label":"manual-merge","created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
 JSON
 run_hold
-expect_fail_closed "a label event the check cannot read fails closed" "did not parse"
+expect_fail_closed "a label event the check cannot read fails closed" "could not read the PR timeline"
 
 echo ""
 echo "— Codex round 1 (2026-12-08) —"
@@ -849,6 +861,37 @@ reset_case
 CASE_TRIGGER_ACTION=unlabeled; CASE_TRIGGER_LABEL=manual-merge; CASE_TRIGGER_TYPE=User
 run_hold
 expect_hold "started by a person's removal the timeline does not show at all ⇒ held (fail closed)" 1 "label-removed-by-bot:manual-merge"
+
+echo ""
+echo "— Codex round 6 (2026-12-08) —"
+
+# 31. An entry that is not a timeline event fails the read. Codex's case: a
+#     reply of one empty object ([{}]) read as a timeline with no touch of
+#     the hold label, which, with the label off the PR, lifted the hold. So
+#     did an entry with no event name after a person's removal, though it
+#     may be a bot's newer change. A label event with no label name fails
+#     the read too; one with no actor reads, and holds (case 16).
+reset_case
+echo '[{}]' > "$T/timeline.json"
+run_hold
+expect_fail_closed "a timeline of one empty object ([{}]) ⇒ the read fails closed, never 'no hold'" "could not read the PR timeline"
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":2},
+ {"label":{"name":"manual-merge"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":3}]
+JSON
+run_hold
+expect_fail_closed "a person's removal, then an entry with no event name ⇒ the read fails closed" "could not read the PR timeline"
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":2},
+ {"event":"labeled","created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":3}]
+JSON
+run_hold
+expect_fail_closed "a person's removal, then a label event with no label name ⇒ the read fails closed" "could not read the PR timeline"
 
 echo ""
 if [ "$failed" -gt 0 ]; then

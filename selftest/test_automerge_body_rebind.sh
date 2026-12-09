@@ -211,6 +211,10 @@ case "${1:-} ${2:-}" in
   "api user")
     echo '{"login":"pat-user","type":"User"}' | jq -r "$filter"
     exit ;;
+  # The API's clock, read right before the arm step's full timeline read.
+  "api --include")
+    printf 'HTTP/2.0 200 OK\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n{"resources":{}}\n'
+    exit ;;
   # The label re-check before the arm: no labels, an empty timeline.
   "api /repos/stub/repo/issues/42/labels"*)
     exit 0 ;;

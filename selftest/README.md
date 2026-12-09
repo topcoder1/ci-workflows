@@ -274,14 +274,21 @@ arbitrary helper scripts; that's a different kind of repo.
   newer than the head's push (the head branch's activity log) and every
   force push, restore and deletion of the head branch the timeline shows.
   Only these server times count: a commit's own date is its maker's, so a
-  commit dated after the add, 2030 included, makes no approval stale. A
+  commit dated after the add makes no approval stale; but the arm step
+  reads the API's clock right before its full timeline read, and a commit
+  dated at or after it (2030 included) or with a date that is not a UTC
+  time arms nothing (Codex round 6): 197 such commits hide, before them,
+  an app's removal and re-add of the approval that make up for two deleted
+  comments, and one dated a second before the clock still arms. A
   bot or app, a missing actor, a bot's re-add after a person's (in any
   case), a same-second tie that ids cannot order, a deciding event on page
   2, a push after the add, a timeline past 30 pages, a time that is empty
   or not in GitHub's `YYYY-MM-DDTHH:MM:SSZ` form (the push time's, a label
   event's, a head change's), and an unreadable or wrong-shaped label set,
-  timeline or push time all count as no bypass (Option A still exits 0)
-  and do not stop the revoke; ids order a same-second tie. When the
+  timeline or push time, and (Codex round 6) a timeline entry that names
+  no event or a label event that names no label, all count as no bypass
+  (Option A still exits 0) and do not stop the revoke, and the arm step's
+  read of such an entry fails; ids order a same-second tie. When the
   label's own add started the run, the newest change the timeline shows
   must be that add, by that type of account: a timeline that does not show
   it yet counts as no bypass. The arm step reads the hold and the bypass
@@ -312,10 +319,12 @@ arbitrary helper scripts; that's a different kind of repo.
   the `timeline_changes` jq, and the hold step's human-disable jq beside the
   arm step's) identical, with negative controls. Its siblings:
   `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
-  held, in any case, and so does one a person removed at a time that cannot
-  be read, or one whose run a hold-label event started that the timeline
-  does not show yet; a wrong-shaped reply, a timeline past 30 pages, or an
-  auto-merge event whose time cannot be read fails closed) and
+  held, in any case, and so does one whose run a hold-label event started
+  that the timeline does not show yet; a wrong-shaped reply, a timeline
+  past 30 pages, an auto-merge event whose time cannot be read, and since
+  Codex round 6 a person's removal at a time that cannot be read, an entry
+  that names no event (`[{}]` read as no hold before) or a label event
+  that names no label, fails closed) and
   `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2 release, bound
   to the head and the run's own trigger the same way);
   `test_safe_paths_standing_arm_revoke.py` runs safe-paths' whole job, whose
@@ -323,8 +332,11 @@ arbitrary helper scripts; that's a different kind of repo.
   reads it once more right before its arm call, ending in one fast read
   after its slow ones (an approval withdrawn, or removed and re-added by a
   bot, while it reads the push time arms nothing, on a 200-event timeline
-  whose comments are deleted under it too; a head that moves during that
-  read keeps the arm placed for it, as the revoke step leaves it), and
+  whose comments are deleted under it too; since Codex round 6 a commit
+  dated at or after the API's clock, a clock that cannot be read, or a
+  timeline entry that cannot be read arms nothing either; a head that moves
+  during that read keeps the arm placed for it, as the revoke step leaves
+  it), and
   whose revoke, now after the enable step, disarms a standing arm when the
   classify step or the enable step fails or times out once it has picked
   the docs/tests-only route, or once classify has picked the standing-arm

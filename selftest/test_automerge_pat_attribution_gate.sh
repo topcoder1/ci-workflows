@@ -400,6 +400,9 @@ if [ "$1" = "api" ]; then
     # none), STUB_TIMELINE (default empty) and STUB_ACTIVITY, the head
     # branch's activity log (default empty: read only for an arm that rests
     # on the bypass label).
+    # The API's clock, read right before each arm step's full timeline read.
+    "api --include rate_limit")
+      printf 'HTTP/2.0 200 OK\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n{"resources":{}}\n' ;;
     *"/labels?"*) printf '%s\n' "${STUB_LABELS:-}" ;;
     *"/timeline?"*) printf '%s\n' "${STUB_TIMELINE:-[]}" ;;
     *"/activity?"*) printf '%s\n' "${STUB_ACTIVITY:-[]}" ;;
