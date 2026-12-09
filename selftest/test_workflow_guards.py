@@ -1519,13 +1519,16 @@ def _coverage_floor_comment_step():
     workflow = yaml.safe_load((WORKFLOWS_DIR / "coverage-floor.yml").read_text())
     steps = [
         s
-        for s in workflow["jobs"]["measure"]["steps"]
+        for job in workflow["jobs"].values()
+        for s in job["steps"]
         if "marocchino/sticky-pull-request-comment" in (s.get("uses") or "")
     ]
     assert len(steps) == 1, (
-        f"expected exactly one sticky-comment step in coverage-floor.yml's "
-        f"measure job, found {len(steps)}"
+        f"expected exactly one sticky-comment step in coverage-floor.yml, "
+        f"found {len(steps)}"
     )
+    # The enforce job checks out no pull request; the comment's token writes.
+    assert steps[0] in workflow["jobs"]["enforce"]["steps"]
     return steps[0]
 
 
@@ -1555,7 +1558,7 @@ def test_coverage_floor_comment_is_created_only_when_there_is_something_to_act_o
     )
     assert step["with"]["header"] == "coverage-floor", step["with"]["header"]
     assert step["with"].get("only_update") == (
-        "${{ job.status == 'success' && steps.floor.outputs.mode != 'seed' }}"
+        "${{ job.status == 'success' && steps.take.outputs.mode != 'seed' }}"
     ), (
         "the coverage comment must be created only on a failed or seed-mode "
         "run and only updated otherwise, got "
@@ -1564,20 +1567,28 @@ def test_coverage_floor_comment_is_created_only_when_there_is_something_to_act_o
 
 
 def test_coverage_floor_comment_skips_a_cancelled_run():
-    """A cancelled run writes no comment.
+    """A cancelled measurement writes no comment.
 
     The step ran under `always()`, which includes cancellation, so a run
     cancelled before it measured anything rewrote the table with blank
-    values. Under the create-on-failure rule above, `job.status` would be
-    `cancelled`, not `success`, so such a run would also CREATE a blank table,
-    a notification for a run that measured nothing. The step therefore runs
-    on success or failure only: `cancelled()` is a status function, so
-    `!cancelled()` replaces the implicit `success()` instead of joining it.
+    values. Under the create-on-failure rule above, `job.status` would not be
+    `success`, so such a run would also CREATE a blank table, a notification
+    for a run that measured nothing. The step therefore runs on success or
+    failure only: `cancelled()` is a status function, so `!cancelled()`
+    replaces the implicit `success()` instead of joining it.
+
+    Since the split (2026-12-08) the comment is posted by the enforce job,
+    which runs under `always()` so that a cancelled measurement fails the
+    required check instead of skipping it, and is not itself cancelled with
+    the run. So `!cancelled()` no longer skips a cancelled measurement there:
+    `finished`, which the take step writes only when the measuring job ran to
+    its end, passing or failing, does (test_coverage_floor_split.py runs it).
     """
     step = _coverage_floor_comment_step()
-    assert step["if"] == "github.event_name == 'pull_request' && !cancelled()", (
-        f"the coverage comment step must skip cancelled runs, got if={step['if']!r}"
-    )
+    assert step["if"] == (
+        "github.event_name == 'pull_request' && !cancelled() "
+        "&& steps.take.outputs.finished == 'true'"
+    ), f"the coverage comment step must skip cancelled runs, got if={step['if']!r}"
 
 
 def test_coverage_floor_comment_states_its_result():
@@ -1671,13 +1682,15 @@ _MEASURE_PATHS = {
 }
 
 
-def _coverage_floor_steps():
+def _coverage_floor_steps(job="measure"):
+    """A job's steps. Since the split (2026-12-08) `measure` runs the tests,
+    `enforce` judges them and `seed` opens the seed PR."""
     workflow = yaml.safe_load((WORKFLOWS_DIR / "coverage-floor.yml").read_text())
-    return workflow["jobs"]["measure"]["steps"]
+    return workflow["jobs"][job]["steps"]
 
 
-def _coverage_floor_step(name):
-    (step,) = [s for s in _coverage_floor_steps() if s.get("name") == name]
+def _coverage_floor_step(name, job="measure"):
+    (step,) = [s for s in _coverage_floor_steps(job) if s.get("name") == name]
     return step
 
 
@@ -1798,25 +1811,27 @@ def test_coverage_floor_gate_follows_the_floor_verdict():
     Before the comment, whose `job.status` must already include the gate's
     verdict. An empty test_exit means no default invocation ran (the
     pre-measured or test_command paths), so the step stays out of the way.
+    The status arrives from the measuring job through the enforce job's take
+    step, which admits only digits.
     """
-    steps = _coverage_floor_steps()
+    steps = _coverage_floor_steps("enforce")
     names = [s.get("name") for s in steps]
     gate = names.index(_TESTS_GATE_STEP)
     enforce = names.index("Enforce mode — compare measured vs floor")
     comment = names.index("Post sticky PR comment")
     assert enforce < gate < comment, names
     step = steps[gate]
-    assert step["if"] == "steps.measure_fresh.outputs.test_exit != '' && !cancelled()", (
+    assert step["if"] == "steps.take.outputs.test_exit != '' && !cancelled()", (
         step["if"]
     )
-    assert step["env"] == {"TEST_EXIT": "${{ steps.measure_fresh.outputs.test_exit }}"}
+    assert step["env"] == {"TEST_EXIT": "${{ steps.take.outputs.test_exit }}"}
     assert "continue-on-error" not in step, "the gate must be able to fail the job"
 
 
 @pytest.mark.parametrize("status,fails", [("0", False), ("1", True), ("3", True)])
 def test_coverage_floor_gate_fails_a_failed_test_run(tmp_path, status, fails):
     """The gate's own script turns a non-zero status into a red step."""
-    script = _coverage_floor_step(_TESTS_GATE_STEP)["run"]
+    script = _coverage_floor_step(_TESTS_GATE_STEP, "enforce")["run"]
     run = _run_step_script(
         tmp_path, script, {"PATH": os.environ["PATH"], "TEST_EXIT": status}
     )
@@ -1872,13 +1887,17 @@ def _run_seed_step(workdir, script, test_exit):
 def test_coverage_floor_never_seeds_from_a_failing_suite(tmp_path, test_exit, seeds):
     """Seed mode on main opens no seed PR when the tests failed.
 
-    The seed step runs before the gate. It pushes a branch, opens a PR and
-    arms auto-merge, and the gate's red verdict undoes none of that. A floor
-    measured on a failing suite is not a baseline, and the fixed seed branch
-    would block the correct seed PR later (Codex, round 1). An empty status
-    (a pre-measured caller) still seeds. Exit 0 is the positive control.
+    The seed step pushes a branch, opens a PR and arms auto-merge, and a red
+    verdict undoes none of that. A floor measured on a failing suite is not a
+    baseline, and the fixed seed branch would block the correct seed PR later
+    (Codex, round 1). Since the split the seed job starts only after the
+    enforce job passed, which a failing suite fails; the step keeps its own
+    guard in case that ever changes. An empty status (a pre-measured caller)
+    still seeds. Exit 0 is the positive control.
     """
-    run = _run_seed_step(tmp_path, _coverage_floor_step(_SEED_STEP)["run"], test_exit)
+    run = _run_seed_step(
+        tmp_path, _coverage_floor_step(_SEED_STEP, "seed")["run"], test_exit
+    )
     assert run.rc == 0, run.log
     if seeds:
         assert any(c.startswith("gh pr create") for c in run.calls), run.calls
@@ -1888,20 +1907,21 @@ def test_coverage_floor_never_seeds_from_a_failing_suite(tmp_path, test_exit, se
 
 
 def test_coverage_floor_seed_step_reads_the_recorded_status():
-    """The seed guard's input is wired to the measure step's output.
+    """The seed guard's input is wired to the measure step's output, as the
+    enforce job admitted it.
 
     The harness above injects TEST_EXIT itself, so it cannot see this
     mapping go missing. If it did, `set -u` would kill the seed step on
     every seed-mode push to main, pre-measured callers included
     (independent review).
     """
-    env = _coverage_floor_step(_SEED_STEP)["env"]
-    assert env.get("TEST_EXIT") == "${{ steps.measure_fresh.outputs.test_exit }}", env
+    env = _coverage_floor_step(_SEED_STEP, "seed")["env"]
+    assert env.get("TEST_EXIT") == "${{ needs.enforce.outputs.test_exit }}", env
 
 
 def test_coverage_floor_seed_harness_sees_an_unguarded_step(tmp_path):
     """Without the guard, the harness must watch a failing suite seed."""
-    script = _coverage_floor_step(_SEED_STEP)["run"]
+    script = _coverage_floor_step(_SEED_STEP, "seed")["run"]
     guard_start = script.index('if [[ -n "$TEST_EXIT"')
     guard_end = script.index("fi\n", guard_start) + len("fi\n")
     unguarded = script[:guard_start] + script[guard_end:]
@@ -1916,4 +1936,4 @@ def test_coverage_floor_comment_reports_the_test_run():
     read FAILED beside a measured value above the floor.
     """
     message = _coverage_floor_comment_step()["with"]["message"]
-    assert "steps.measure_fresh.outputs.test_exit" in message, message
+    assert "steps.take.outputs.test_exit" in message, message

@@ -23,13 +23,16 @@ Three layers:
    GitHub on 2026-12-02); a reusable job that asks for more fails the
    caller's run at startup. The alert job declares no permissions, so it
    receives the caller's grant: issues: write once a caller opts in, and on
-   every other caller it is skipped without asking for anything. The measure
-   job runs PR-controlled code, so it keeps its own explicit block: an
-   opted-in caller's issues: write must not reach PR code.
+   every other caller it is skipped without asking for anything. Every other
+   job declares its own block, so an opted-in caller's issues: write reaches
+   no job but the alert job: not the measuring jobs, which run PR-controlled
+   code with a token that can only read (test_coverage_floor_split.py pins
+   that), nor the enforce and seed jobs.
 2. Wiring. The alert job's `if:` is evaluated (with the evaluator in
    test_claude_review_live_draft_gate.py) against a hardcoded truth table,
-   and the values its step reads must come from the measure job's outputs.
-   The measure job's main-branch step is run on hand-picked numbers.
+   and the values its step reads must come from the enforce job's outputs,
+   which that job admitted from the measuring job. The enforce job's
+   main-branch step is run on hand-picked numbers.
 3. The shipped bash, run under /bin/bash -eo pipefail (bash 3.2 on a Mac,
    bash 5 on CI) against a fake `gh` that keeps an issue store and behaves
    like the real CLI where the step depends on it: the REST listing honours
@@ -68,22 +71,24 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 PUSHED_SHA = "fedcba9876543210fedcba9876543210fedcba98"
 RUN_URL = "https://github.com/o/r/actions/runs/4242"
 
-MEASURE_OUTPUTS = {
-    "mode": "${{ steps.floor.outputs.mode }}",
+ENFORCE_OUTPUTS = {
+    "mode": "${{ steps.take.outputs.mode }}",
     "main_below_floor": "${{ steps.main_floor.outputs.below_floor }}",
-    "measured": "${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}",
-    "floor": "${{ steps.floor.outputs.current }}",
-    "commit": "${{ steps.measure_cached.outputs.measured && github.sha || steps.checkout.outputs.commit }}",
-    "floor_commit": "${{ steps.checkout.outputs.commit }}",
+    "measured": "${{ steps.take.outputs.measured }}",
+    "floor": "${{ steps.take.outputs.current }}",
+    "target": "${{ steps.take.outputs.target }}",
+    "test_exit": "${{ steps.take.outputs.test_exit }}",
+    "commit": "${{ steps.take.outputs.commit }}",
+    "floor_commit": "${{ steps.take.outputs.floor_commit }}",
 }
 ALERT_ENV = {
     "GH_TOKEN": "${{ github.token }}",
     "GH_REPO": "${{ github.repository }}",
-    "BELOW_FLOOR": "${{ needs.measure.outputs.main_below_floor }}",
-    "MEASURED": "${{ needs.measure.outputs.measured }}",
-    "FLOOR": "${{ needs.measure.outputs.floor }}",
-    "COMMIT": "${{ needs.measure.outputs.commit }}",
-    "FLOOR_COMMIT": "${{ needs.measure.outputs.floor_commit }}",
+    "BELOW_FLOOR": "${{ needs.enforce.outputs.main_below_floor }}",
+    "MEASURED": "${{ needs.enforce.outputs.measured }}",
+    "FLOOR": "${{ needs.enforce.outputs.floor }}",
+    "COMMIT": "${{ needs.enforce.outputs.commit }}",
+    "FLOOR_COMMIT": "${{ needs.enforce.outputs.floor_commit }}",
     "INPUT_WORKDIR": "${{ inputs.working_directory || '.' }}",
     "INPUT_FLOOR_FILE": "${{ inputs.floor_file || '.coverage-floor' }}",
     "ALERT_MENTION": "${{ inputs.alert_mention }}",
@@ -119,12 +124,12 @@ def permission_problems(workflow):
                     f"job {job_id!r} asks for `{scope}: {level}`, beyond the callers' "
                     f"`{scope}: {granted}`: every caller's run would fail at startup"
                 )
-    if jobs.get("measure", {}).get("permissions") != FLEET_GRANT:
-        problems.append(
-            f"the measure job's permissions are {jobs.get('measure', {}).get('permissions')!r}, "
-            f"want exactly {FLEET_GRANT!r}: it runs PR code, and an inherited grant "
-            "would hand that code an opted-in caller's issues: write"
-        )
+    for job_id, job in jobs.items():
+        if job_id != "alert" and "permissions" not in job:
+            problems.append(
+                f"job {job_id!r} has no permissions block, so it would hold the caller's "
+                "whole grant, an opted-in caller's issues: write included"
+            )
     if "alert" not in jobs:
         problems.append("there is no alert job")
     elif "permissions" in jobs["alert"]:
@@ -166,6 +171,10 @@ def _measure_write_all(w):
     w["jobs"]["measure"]["permissions"] = "write-all"
 
 
+def _enforce_inherits(w):
+    del w["jobs"]["enforce"]["permissions"]
+
+
 @pytest.mark.parametrize(
     "mutate",
     [
@@ -175,6 +184,7 @@ def _measure_write_all(w):
         _measure_inherits,
         _measure_widened,
         _measure_write_all,
+        _enforce_inherits,
     ],
 )
 def test_the_permission_guard_catches_each_regression(mutate):
@@ -186,20 +196,20 @@ def test_the_permission_guard_catches_each_regression(mutate):
 # --- layer 2: wiring ---------------------------------------------------------
 
 
-def _expected_alert_runs(opted_in, event, ref, mode, measure_result, cancelled):
+def _expected_alert_runs(opted_in, event, ref, mode, enforce_result, cancelled):
     return (
         opted_in is True
         and event == "push"
         and ref == "refs/heads/main"
         and mode == "enforce"
-        and measure_result == "success"
+        and enforce_result == "success"
         and not cancelled
     )
 
 
-def test_the_alert_runs_only_for_an_opted_in_push_to_main_in_enforce_mode():
-    alert = load()["jobs"]["alert"]
-    assert alert.get("needs") == "measure", alert.get("needs")
+def alert_decisions_wrong(alert):
+    if alert.get("needs") != "enforce":
+        return [f"needs {alert.get('needs')!r}"]
     wrong = []
     for case in itertools.product(
         (True, False, None),  # the input; None on this repo's own runs
@@ -209,17 +219,44 @@ def test_the_alert_runs_only_for_an_opted_in_push_to_main_in_enforce_mode():
         ("success", "failure", "cancelled", "skipped"),
         (False, True),
     ):
-        opted_in, event, ref, mode, measure_result, cancelled = case
+        opted_in, event, ref, mode, enforce_result, cancelled = case
         ctx = {
             "inputs.alert_on_main_below_floor": opted_in,
             "github.event_name": event,
             "github.ref": ref,
-            "needs.measure.outputs.mode": mode,
+            "needs.enforce.outputs.mode": mode,
+            "needs.enforce.result": enforce_result,
         }
-        runs = job_runs(alert, ctx, [measure_result], cancelled)
+        # success() counts every job upstream, and one of the two measuring
+        # jobs always skips.
+        upstream = [enforce_result, "success", "skipped"]
+        runs = job_runs(alert, ctx, upstream, cancelled)
         if runs != _expected_alert_runs(*case):
             wrong.append((case, runs))
+    return wrong
+
+
+def test_the_alert_runs_only_for_an_opted_in_push_to_main_in_enforce_mode():
+    wrong = alert_decisions_wrong(load()["jobs"]["alert"])
     assert not wrong, f"{len(wrong)} wrong decisions, e.g. {wrong[:3]}"
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        # The implicit success(), as before the split: with a measuring job
+        # skipped upstream on every run, the alert would never run.
+        ("!cancelled() && needs.enforce.result == 'success' && ", ""),
+        # It would read a verdict that never arrived.
+        ("needs.enforce.result == 'success' && ", ""),
+        ("!cancelled()", "always()"),
+    ],
+)
+def test_the_alert_table_catches_each_regression(old, new):
+    alert = dict(load()["jobs"]["alert"])
+    assert alert["if"].count(old) == 1, f"re-point this control: {old!r}"
+    alert["if"] = alert["if"].replace(old, new)
+    assert alert_decisions_wrong(alert), f"{old!r} -> {new!r} went unnoticed"
 
 
 def test_the_alert_is_off_unless_a_caller_opts_in():
@@ -234,21 +271,21 @@ def test_the_alert_is_off_unless_a_caller_opts_in():
     assert declared["alert_mention"].get("type") == "string", declared["alert_mention"]
 
 
-def test_the_alert_reads_what_the_measure_job_exports():
+def test_the_alert_reads_what_the_enforce_job_exports():
     """The behaviour tests below inject the step's env themselves, so they
-    cannot see a broken mapping: an empty verdict would fail every alert."""
+    cannot see a broken mapping: an empty verdict would fail every alert.
+    What the measuring jobs export, and how the enforce job takes it, is
+    pinned in test_coverage_floor_split.py."""
     jobs = load()["jobs"]
-    assert jobs["measure"].get("outputs") == MEASURE_OUTPUTS, jobs["measure"].get(
+    assert jobs["enforce"].get("outputs") == ENFORCE_OUTPUTS, jobs["enforce"].get(
         "outputs"
     )
+    step_ids = {s.get("id") for s in jobs["enforce"]["steps"]}
+    assert {"take", "main_floor"} <= step_ids, step_ids
     step_ids = {s.get("id") for s in jobs["measure"]["steps"]}
-    assert {
-        "checkout",
-        "floor",
-        "main_floor",
-        "measure_fresh",
-        "measure_cached",
-    } <= step_ids, step_ids
+    assert {"checkout", "floor", "measure_fresh", "measure_cached"} <= step_ids, (
+        step_ids
+    )
     (checkout,) = [s for s in jobs["measure"]["steps"] if s.get("id") == "checkout"]
     assert checkout["uses"].startswith("actions/checkout@"), checkout
     (step,) = jobs["alert"]["steps"]
@@ -296,7 +333,7 @@ def test_the_floor_commit_is_the_one_the_checkout_took(imported):
 
 def _main_step():
     (step,) = [
-        s for s in load()["jobs"]["measure"]["steps"] if s.get("id") == "main_floor"
+        s for s in load()["jobs"]["enforce"]["steps"] if s.get("id") == "main_floor"
     ]
     return step
 
@@ -316,7 +353,7 @@ def test_the_main_run_reports_its_verdict_and_never_fails(
 ):
     step = _main_step()
     assert step["if"] == (
-        "steps.floor.outputs.mode == 'enforce' && github.event_name == 'push' "
+        "steps.take.outputs.mode == 'enforce' && github.event_name == 'push' "
         "&& github.ref == 'refs/heads/main'"
     ), step["if"]
     script = tmp_path / "main.sh"
@@ -755,7 +792,7 @@ def test_a_failed_create_is_not_retried(tmp_path):
 @pytest.mark.parametrize(
     "below, measured, floor, commit, floor_commit",
     [
-        ("", "85.3", "86.0", SHA, SHA),  # the measure job's output never arrived
+        ("", "85.3", "86.0", SHA, SHA),  # the enforce job's output never arrived
         ("yes", "85.3", "86.0", SHA, SHA),
         ("true", "", "86.0", SHA, SHA),
         ("true", "85.3%", "86.0", SHA, SHA),

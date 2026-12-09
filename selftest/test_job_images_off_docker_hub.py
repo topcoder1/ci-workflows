@@ -281,32 +281,38 @@ def docker_hub_pulls(text: str) -> list:
 # input that feeds its image, and what a caller value resolves to once the
 # service is on (None = no image input). Hardcoded, never read from the
 # workflow: derived expectations cannot fail when the workflow narrows.
+_COVERAGE_POSTGRES = (
+    "services_postgres",
+    "postgres_image",
+    {
+        None: MIRROR + "postgres:16",
+        "": MIRROR + "postgres:16",
+        "postgres:16": MIRROR + "postgres:16",
+        "postgres:15-alpine": MIRROR + "postgres:15-alpine",
+        # Pulled as given; a caller needing pgvector passes the mirror form.
+        "pgvector/pgvector:pg16": "pgvector/pgvector:pg16",
+        "mirror.gcr.io/pgvector/pgvector:pg16": "mirror.gcr.io/pgvector/pgvector:pg16",
+        "ghcr.io/acme/postgres:16": "ghcr.io/acme/postgres:16",
+    },
+)
+_COVERAGE_REDIS = (
+    "services_redis",
+    "redis_image",
+    {
+        None: MIRROR + "redis:7",
+        "": MIRROR + "redis:7",
+        "redis:7": MIRROR + "redis:7",
+        "redis:7-alpine": MIRROR + "redis:7-alpine",
+        "ghcr.io/acme/redis:7": "ghcr.io/acme/redis:7",
+    },
+)
 REQUIRED = {
-    ("coverage-floor.yml", "measure", "services.postgres"): (
-        "services_postgres",
-        "postgres_image",
-        {
-            None: MIRROR + "postgres:16",
-            "": MIRROR + "postgres:16",
-            "postgres:16": MIRROR + "postgres:16",
-            "postgres:15-alpine": MIRROR + "postgres:15-alpine",
-            # Pulled as given; a caller needing pgvector passes the mirror form.
-            "pgvector/pgvector:pg16": "pgvector/pgvector:pg16",
-            "mirror.gcr.io/pgvector/pgvector:pg16": "mirror.gcr.io/pgvector/pgvector:pg16",
-            "ghcr.io/acme/postgres:16": "ghcr.io/acme/postgres:16",
-        },
-    ),
-    ("coverage-floor.yml", "measure", "services.redis"): (
-        "services_redis",
-        "redis_image",
-        {
-            None: MIRROR + "redis:7",
-            "": MIRROR + "redis:7",
-            "redis:7": MIRROR + "redis:7",
-            "redis:7-alpine": MIRROR + "redis:7-alpine",
-            "ghcr.io/acme/redis:7": "ghcr.io/acme/redis:7",
-        },
-    ),
+    ("coverage-floor.yml", "measure", "services.postgres"): _COVERAGE_POSTGRES,
+    ("coverage-floor.yml", "measure", "services.redis"): _COVERAGE_REDIS,
+    # The job that measures instead with the git-deps credential starts the
+    # same services, through a YAML alias of measure's.
+    ("coverage-floor.yml", "measure-git-deps", "services.postgres"): _COVERAGE_POSTGRES,
+    ("coverage-floor.yml", "measure-git-deps", "services.redis"): _COVERAGE_REDIS,
 }
 
 

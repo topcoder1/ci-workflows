@@ -796,7 +796,8 @@ arbitrary helper scripts; that's a different kind of repo.
   Docker Hub. The evaluator models only the expression subset image fields
   use and raises on anything else, so an expression it cannot read fails
   rather than passing unread. Hardcoded expectations pin
-  `coverage-floor.yml`'s two services: a bare name, the default or a
+  `coverage-floor.yml`'s two services, in `measure` and, through a YAML
+  alias, in `measure-git-deps`: a bare name, the default or a
   caller's, goes to `mirror.gcr.io/library/`; a reference with a `/` is
   pulled as given, so a caller passing a Docker Hub `<namespace>/<name>`
   image is still exposed until it passes the mirror form. Negative controls,
@@ -842,19 +843,23 @@ arbitrary helper scripts; that's a different kind of repo.
   merged red. Pins:
   - permissions:
     - no workflow-level block;
-    - the `measure` job, which runs PR code, at exactly the fleet caller's
-      grant (`contents: write`, `pull-requests: write`);
+    - every job but `alert` declares a block inside the fleet caller's grant
+      (`contents: write`, `pull-requests: write`), so none holds an
+      opted-in caller's `issues: write` (`test_coverage_floor_split.py`
+      pins which of them may write);
     - the `alert` job with no block, so it inherits the caller's grant.
       Asking for `issues: write`, which no caller grants, would fail every
       caller's run at startup;
-    - six layout mutants must each be caught.
+    - seven layout mutants must each be caught.
   - wiring:
     - when the `alert` job runs, EVALUATED against a hardcoded truth table
-      over opt-in, event, ref, mode, the `measure` result and cancellation;
+      over opt-in, event, ref, mode, the `enforce` result and cancellation,
+      with a skipped measuring job upstream as on every run; three
+      condition mutants must each be caught;
     - the inputs, off by default;
-    - the outputs the job reads, and the commits it reports: coverage from
-      the one the checkout took, or the pushed one when it comes from a
-      caller's artifact; the floor always from the checkout;
+    - the outputs the job reads from `enforce`, and the commits it reports:
+      coverage from the one the checkout took, or the pushed one when it
+      comes from a caller's artifact; the floor always from the checkout;
     - the `main` step's verdict at the boundaries; it never fails the run.
   - the alert step's shipped bash, under `/bin/bash -eo pipefail` against a
     stub `gh` with an issue store:
@@ -883,6 +888,67 @@ arbitrary helper scripts; that's a different kind of repo.
     prefix title match, pull requests counted, closed issues listed, one
     page only, a parser that reads only the first page's array, the label
     created without `--force`, and `create || create`.
+- `test_coverage_floor_script_inputs.py` — `coverage-floor.yml` pastes no
+  input or job output into a script. Background: the 2026-12-08 review
+  found `${{ inputs.pre_measured_coverage_artifact }}` inside the bash of
+  "Read coverage from pre-measured artifact", in the job holding
+  `contents: write` and `pull-requests: write`. GitHub writes a `${{ }}`
+  value into the script's text before bash reads it, and
+  whois-api-llc/wxa_vpn passes a name its pull-request job sets after
+  running the pull request's code, so an artifact named `x$(cmd)` ran cmd.
+  The artifact was also unpacked into the checkout, where a `.git/config`
+  it carried would run on the next git command. Pins:
+  - no `run:` script in a job with a write scope (a `write` grant,
+    `write-all`, or no block, which holds the caller's grant) holds
+    `${{ inputs.` or `${{ needs.`; and, over every job in the file, a script
+    holds no expression but `${{ github.token }}`: values arrive through
+    `env:`;
+  - the artifact is unpacked under `RUNNER_TEMP`, and the step reads
+    `coverage-percent.txt` from there, not from the checkout;
+  - hardcoded expectations: the jobs holding a write scope (`enforce`,
+    `seed` and `alert` since the split below) and the scripts the scan must
+    see, so a scan that finds nothing fails;
+  - negative controls: the old step as a fixture fails both rules; every
+    kind of write scope counts; a read-only job answers to the stricter
+    rule only; the old step, rendered as GitHub rendered it, runs a hostile
+    artifact name and reads the checkout's `coverage-percent.txt`, where the
+    shipped step prints the name as text and reads the artifact's file.
+- `test_coverage_floor_split.py` — `coverage-floor.yml` runs a pull
+  request's code where it can steal nothing. Background: until 2026-12-08
+  one job checked out the pull request, ran its tests, posted the PR comment
+  and pushed the seed branch. It held `contents: write`,
+  `pull-requests: write`, `AUTOMERGE_PAT` and `GIT_DEPS_PAT` on every run,
+  and any step can read the runner's memory, which holds every secret its
+  job names. The
+  pull request's code now runs in `measure` (read-only, no secret) or in
+  `measure-git-deps` (the same plus the git-deps credential, on a push to
+  the default branch or with `use_pat_for_git_deps`), and `enforce`, which
+  checks out nothing, judges it. Pins, against hardcoded expectations:
+  - the measuring jobs hold exactly `contents: read`; `measure` names no
+    secret, and `measure-git-deps` names only `GIT_DEPS_PAT` and
+    `AUTOMERGE_PAT`, only in its credential step;
+  - routing, EVALUATED over language, event, ref, the opt-in and the
+    pre-measured input: exactly one measuring job runs, and a pull request
+    takes the one without secrets unless the caller opts in;
+  - the two measuring jobs are the same job but for the credential steps;
+  - only `enforce`, `seed` and `alert` hold a write scope, and none checks
+    out pull request code: `seed` checks out the commit the floor was read
+    from, on a push to `main` only; `enforce` asks for exactly
+    `contents: read` and `pull-requests: write`, `seed` for exactly
+    `contents: write` and `pull-requests: write`;
+  - `enforce` keeps the required check's name and starts under `always()`.
+    Its first step, run as shipped under `/bin/bash -eo pipefail` for every
+    pair of measuring-job results, passes only when one succeeded and the
+    other skipped, and admits a value only in its expected shape: 21
+    malformed values each fail the check and reach no output;
+  - `seed` starts only after a passing verdict on a push to `main` in seed
+    mode, EVALUATED with a skipped measuring job upstream;
+  - negative controls: the pre-split job as a fixture, and eleven mutants of
+    the pull-request-code guard, five of the routing, four of the drift
+    check, three of the writer guard, five of the writers' exact scopes,
+    four verdict conditions that can
+    skip, five take-step script mutants and four seed conditions must each
+    be caught.
 - `test_claude_review_live_draft_gate.py` — `claude-review.yml` skips the
   review only while the PR is still a draft. GitHub judges a required check
   by the newest-created run of the caller on the head commit, and a
