@@ -933,7 +933,9 @@ arbitrary helper scripts; that's a different kind of repo.
   - the two measuring jobs are the same job but for the credential steps;
   - only `enforce`, `seed` and `alert` hold a write scope, and none checks
     out pull request code: `seed` checks out the commit the floor was read
-    from, on a push to `main` only;
+    from, on a push to `main` only; `enforce` asks for exactly
+    `contents: read` and `pull-requests: write`, `seed` for exactly
+    `contents: write` and `pull-requests: write`;
   - `enforce` keeps the required check's name and starts under `always()`.
     Its first step, run as shipped under `/bin/bash -eo pipefail` for every
     pair of measuring-job results, passes only when one succeeded and the
@@ -943,7 +945,8 @@ arbitrary helper scripts; that's a different kind of repo.
     mode, EVALUATED with a skipped measuring job upstream;
   - negative controls: the pre-split job as a fixture, and eleven mutants of
     the pull-request-code guard, five of the routing, four of the drift
-    check, three of the writer guard, four verdict conditions that can
+    check, three of the writer guard, five of the writers' exact scopes,
+    four verdict conditions that can
     skip, five take-step script mutants and four seed conditions must each
     be caught.
 - `test_claude_review_live_draft_gate.py` — `claude-review.yml` skips the

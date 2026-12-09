@@ -623,6 +623,14 @@ def test_the_scope_pin_catches_a_wider_grant(job_id, scope):
     assert scope_problems(workflow), f"{job_id} with {scope}: write went unnoticed"
 
 
+@pytest.mark.parametrize("job_id", sorted(WRITER_SCOPES))
+def test_the_scope_pin_catches_a_missing_block(job_id):
+    # Without its block a job takes the caller's whole grant.
+    workflow = load()
+    del workflow["jobs"][job_id]["permissions"]
+    assert scope_problems(workflow), f"{job_id} without a block went unnoticed"
+
+
 def test_the_pre_split_job_was_a_writer_that_ran_pull_request_code():
     """The old single job: write-scoped, checking out the pull request."""
     old = copy.deepcopy(OLD_SHAPE)
