@@ -1060,9 +1060,11 @@ jobs:
       # `risk-tier-hold`, and the enable step needs hold == '0'. A failure of
       # the step itself (its timeout included) revokes through the revoke
       # step's error path. The enable step judges the label once more, right
-      # before its arm call (Codex round 3, 2026-12-08): its PAT probe, the
-      # removal of a bot's arm and its head read run after this read, and can
-      # stall. Pinned by selftest/test_safe_paths_standing_arm_revoke.py.
+      # before its arm call (Codex rounds 3 and 4, 2026-12-08): its PAT probe,
+      # the removal of a bot's arm and its head read run after this read, and
+      # can stall; that last look ends in one fast read after its own slow
+      # reads, and a failure of the enable step revokes through the revoke
+      # step too. Pinned by selftest/test_safe_paths_standing_arm_revoke.py.
       - name: Re-read the bypass label before the arm
         id: bypass_recheck
         if: >-
@@ -1214,198 +1216,6 @@ jobs:
           echo "hold=0" >> "$GITHUB_OUTPUT"
           echo "'$bypass_label' still releases the risk-tier hold: a person added it after the head (${CLASSIFIED_HEAD}) was pushed."
 
-      # Computing all_safe=0 is not enough once auto-merge is already ON.
-      # GitHub PRESERVES an auto-merge request across pushes, so the
-      # sequence "PR touches only docs/foo.md (armed here) → push adds
-      # docs/legal/aup.md" leaves the arm standing: this run recomputes
-      # all_safe=0, exits, and the legal change merges the moment required
-      # checks go green. That is the very bypass the override exists to
-      # stop. Revoke explicitly. (Codex review round 5.)
-      #
-      # ONLY for the override — not for every all_safe=0. The other
-      # not-safe branches mean "defer to another workflow", and those
-      # workflows legitimately arm auto-merge; revoking there would fight
-      # them. The override is the one branch that is a positive "this must
-      # not auto-merge" verdict.
-      # `file-list-truncated` is included because a legal path can hide past
-      # the API's 3000-entry cap: the override scan then sees no hit, yet we
-      # also cannot prove the revision is clean. An arm from an earlier safe
-      # revision must not survive that. Consistent with the sibling gate —
-      # claude-author-automerge.yml also fails closed on truncation — so this
-      # does not fight a workflow that would legitimately arm.
-      # (Codex review round 10 P2.)
-      # `control-character-path` joins for the same reason: a changed name
-      # or rename source holding a control character cannot be read intact
-      # by the one-path-per-line checks, so the revision cannot be shown
-      # clean. claude-author-automerge fails closed on it too, except where
-      # the bypass label skips its path scan on a repo with no
-      # risk-paths.yml: there its arm races this revoke, as it does for
-      # `file-list-truncated` (see the classify step).
-      # `risk-tier-hold` joins the revoke set for the same reason as the
-      # override: GitHub PRESERVES an auto-merge request across pushes, so
-      # "PR touches only kb/*.spec.ts (armed here) → push adds
-      # auth/signup.spec.ts" would otherwise keep the arm and merge the
-      # auth-test change the hold exists to stop. Both are positive "this
-      # must not auto-merge" verdicts, unlike the other all_safe=0 branches
-      # which mean "defer to another workflow". Releasing the hold via the
-      # bypass label sets no reason at all, so an operator who applies the
-      # label never trips this step. (Lesson 2026-08-10, inbox_superpilot#215.)
-      # `classifier_hold` joins the revoke set for exactly the reason the two
-      # above it did: GitHub PRESERVES an auto-merge request across pushes,
-      # so "PR touches only docs/notes.md (armed here) → push adds a path the
-      # caller's risk-paths.yml gates" would otherwise keep the arm. Every
-      # hold=1 it emits is a positive "this must not auto-merge" verdict —
-      # both the classified blocked/sensitive case and its fail-closed
-      # branches, which is why that step holds rather than exiting nonzero
-      # (a failed step would SKIP this revoke and leave the arm standing).
-      # `standing-arm-risk-tier`, and a tier-3 hold on the standing-arm
-      # route, are the same verdicts on a diff with a non-safe file, where
-      # the old arm used to survive because nothing here ran at all
-      # (wxa_webcat#1716). The classify step's STANDING-ARM CHECK emits them
-      # only for a non-Dependabot PR with an arm standing — the scope that
-      # keeps them off every arm a sibling places legitimately, bar the
-      # residual it names.
-      # The bypass re-read's hold=1 is `risk-tier-hold` found right before
-      # the arm (Codex round 2): the label that released tier 2 changed, or
-      # could not be read again, after the classify step read it.
-      #
-      # The last clause is the ERROR path, and it needs `always()`: the
-      # tier-3 step converts every failure mode it ANTICIPATES into hold=1,
-      # but `setup_node` failing (a node download blip) or an unanticipated
-      # error inside the step itself leaves no output at all. Both skip this
-      # step under its implicit success(), so an arm an earlier revision
-      # placed survives and merges once required checks go green — exactly
-      # the bypass the tier exists to stop (codex round 1 P1). The same goes
-      # for the bypass re-read step failing, and for the classify step
-      # failing once it has set standing_arm_check or would_arm_route (Codex
-      # round 2): a tier-2 label, timeline or push-time read that hangs until
-      # the step's timeout leaves no verdict, an arm may be standing, and
-      # nothing after it runs.
-      #
-      # Scoped to the two routes tier 3 runs on, which is what keeps it
-      # from fighting a sibling: with all_safe == '1', or would_arm_route
-      # == '1' before the step got that far, every changed file is
-      # safe-by-glob, so this workflow is the one that arms, and the
-      # standing-arm route has the scope above, which would_arm_route
-      # shares: the classify step never sets it on a Dependabot PR, whose
-      # arm is dependabot-auto-merge's (Codex round 3, 2026-12-08). The
-      # exception is renames_safe == '0' (a rename's old path is not
-      # safe-by-glob): the arm is withheld there and a sibling may hold a
-      # legitimate one, yet a tier-3 error still revokes, failing closed as on
-      # main, where such a diff read all_safe=1 and armed here. A hard failure
-      # of the `classify` step before it picks a route is deliberately NOT
-      # covered — all_safe is then unknown, the diff may carry source files,
-      # and revoking would disarm a sibling's legitimate arm on a PR this
-      # workflow never had a view on. Every new disjunct demands an explicit
-      # `== 'failure'`, so a cancelled run (concurrency cancel-in-progress is
-      # on) never trips it, and the head-ownership guard below still covers
-      # a moved head.
-      - name: Revoke auto-merge on a must-not-merge verdict or gate error
-        if: |
-          always() &&
-          (steps.classify.outputs.reason == 'unsafe-override' ||
-           steps.classify.outputs.reason == 'risk-tier-hold' ||
-           steps.classify.outputs.reason == 'standing-arm-risk-tier' ||
-           steps.classify.outputs.reason == 'file-list-truncated' ||
-           steps.classify.outputs.reason == 'control-character-path' ||
-           steps.classifier_hold.outputs.hold == '1' ||
-           steps.bypass_recheck.outputs.hold == '1' ||
-           ((steps.classify.outputs.all_safe == '1' ||
-             steps.classify.outputs.would_arm_route == '1' ||
-             steps.classify.outputs.standing_arm_check == '1') &&
-            (steps.classify.outcome == 'failure' ||
-             steps.setup_node.outcome == 'failure' ||
-             steps.classifier_hold.outcome == 'failure' ||
-             steps.bypass_recheck.outcome == 'failure')))
-        env:
-          # Revoke as github-actions[bot], the identity every revoke in
-          # claude-author-automerge.yml uses. That workflow reads an
-          # auto_merge_disabled by any OTHER actor as a human's durable hold
-          # and never re-arms after one (its manual-hold Signal 2), so a revoke
-          # recorded as the PAT user would strand a Claude-authored PR that
-          # later clears every gate. GITHUB_TOKEN can disable an arm the PAT
-          # user placed (whois-api-llc/wxa_webcat#1715, 2026-09-30). The PAT is
-          # the fallback only, used when the arm is still on after the bot's
-          # attempts, so the step stays fail-closed; a disarm that needed it is
-          # recorded as the PAT user, the old hold, and a Claude-authored PR
-          # then waits for a human to re-arm it.
-          GH_TOKEN: ${{ github.token }}
-          FALLBACK_TOKEN: ${{ secrets.automerge_pat }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR: ${{ github.event.pull_request.number }}
-          # The head the classify step read before listing — what the verdict
-          # is about. Empty when that read failed, and then nothing counts as
-          # a move (never the event's SHA: a stale re-run's payload SHA would
-          # make the recovered live head look moved).
-          BOUND_HEAD: ${{ steps.classify.outputs.classified_head }}
-          # 'gate-error' is the last case: the error path below runs with no
-          # step having emitted a reason, and "unknown" in the log would read
-          # as a bug rather than the specific condition it is.
-          CLASSIFY_REASON: ${{ steps.classify.outputs.reason || steps.classifier_hold.outputs.reason || steps.bypass_recheck.outputs.reason || 'gate-error' }}
-        run: |
-          set -euo pipefail
-          # Ownership guard, mirroring claude-author-automerge.yml: if the
-          # head moved since the head this run classified (BOUND_HEAD), the
-          # newer head's own run owns the decision and an unconditional
-          # revoke here could land after it validly armed a clean PR, with no
-          # event left to re-arm. Skip only on a POSITIVE head-moved read; if
-          # the read itself fails, revoke anyway (fail toward safety). A read
-          # counts only when it is a SHA: `gh api` prints an HTTP error's JSON
-          # body to stdout even with --jq (gh 2.89), and taking that body for
-          # a moved head skipped the revoke. Checked again before every
-          # disarm attempt below, because a push can land while they retry.
-          head_moved() {
-            local now
-            [ -n "${BOUND_HEAD:-}" ] || return 1
-            now=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha 2>/dev/null) || now=""
-            if [[ "$now" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && [ "$now" != "$BOUND_HEAD" ]; then
-              echo "::notice::head moved (${BOUND_HEAD} → ${now}) — the newer head's own run owns gating; stopping this revoke."
-              return 0
-            fi
-            return 1
-          }
-          if head_moved; then
-            exit 0
-          fi
-          state=$(gh pr view "$PR_URL" --json autoMergeRequest \
-            --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
-          if [ "$state" = "OFF" ]; then
-            echo "Auto-merge already off — nothing to revoke."
-            exit 0
-          fi
-          echo "::warning::Diff touches a path this workflow must not auto-merge (reason=${CLASSIFY_REASON:-unknown}) while auto-merge is armed — revoking."
-          # Fail CLOSED: only a verified OFF is success. A swallowed
-          # `--disable-auto` failure or an unreadable verify both leave the
-          # PR possibly still armed, and treating that as success would let
-          # the legal change merge — exactly what this step exists to stop.
-          # UNKNOWN is not OFF. (Codex review round 6.)
-          disarm() {
-            local attempt
-            for attempt in 1 2 3; do
-              if head_moved; then
-                exit 0
-              fi
-              gh pr merge --disable-auto "$PR_URL" 2>&1 || true
-              after=$(gh pr view "$PR_URL" --json autoMergeRequest \
-                --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
-              echo "Revoke attempt ${attempt} as $1: auto-merge state = $after"
-              [ "$after" = "OFF" ] && return 0
-              sleep 3
-            done
-            return 1
-          }
-          after="UNKNOWN"
-          if ! disarm "github-actions[bot]" && [ -n "${FALLBACK_TOKEN:-}" ]; then
-            echo "::warning::auto-merge is still '$after' after 3 attempts as github-actions[bot] — retrying as the automerge_pat user (fail closed)."
-            export GH_TOKEN="$FALLBACK_TOKEN"
-            disarm "the automerge_pat user" || true
-          fi
-          if [ "$after" != "OFF" ]; then
-            echo "::error::could not VERIFY auto-merge is off (state=$after) after every revoke attempt — a change this workflow must not auto-merge may merge unreviewed. Disable auto-merge on this PR by hand."
-            exit 1
-          fi
-          echo "Auto-merge verified OFF."
-
       # `hold == '0'`, not `hold != '1'`. Arm only on POSITIVE evidence that
       # the classifier ran and cleared the diff: a skipped or hard-failed
       # step leaves the output an empty string, which `!= '1'` reads as
@@ -1419,9 +1229,12 @@ jobs:
       # hold == '0', read right before this step; risk_released == '0' says
       # the arm does not rest on it, and a missing value arms nothing. On
       # risk_released == '1' this step reads the label once more, right
-      # before the arm call (Codex round 3, 2026-12-08; see the script), so it
-      # has a timeout like every step that reads the timeline.
+      # before the arm call (Codex rounds 3 and 4, 2026-12-08; see the
+      # script), so it has a timeout like every step that reads the timeline,
+      # and its id lets the revoke step after it disarm when it fails or times
+      # out.
       - name: Enable auto-merge
+        id: enable
         if: >-
           steps.classify.outputs.all_safe == '1' &&
           steps.classify.outputs.renames_safe == '1' &&
@@ -1736,25 +1549,102 @@ jobs:
             fi
             printf '%s\n' "$who"
           }
-          # The bypass label's last look (Codex round 3, 2026-12-08). The
+          # The timeline's newest events, for the last read before the arm: page
+          # <first> (the last page a full read saw, read again) and the pages
+          # after it, until a short page, at most 3 pages, each one request with
+          # no retry. A page that is not a JSON array of event objects fails it,
+          # and so do 3 full pages.
+          read_timeline_tail() { # <repo> <pr> <first page>
+            local page body n
+            for page in $(seq "$3" "$(($3 + 2))"); do
+              body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
+              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
+                then length else error("not a page of timeline events") end') || return 1
+              printf '%s\n' "$body"
+              if [ "$n" -lt 100 ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          # What changed between a full read of the timeline and a later read of
+          # its newest events, given as two lists of pages (the full read's, as
+          # read_timeline printed them, then read_timeline_tail's from the full
+          # read's last page): the events of the second that the first does not
+          # hold, matched on their type, id, node id, commit, time, actor and
+          # label, that matter to an approval or a hold. Those are an add or
+          # removal of $hold or $bypass, named in any case (an empty name checks
+          # nothing; a label event with no name counts); with $bypass set, a
+          # force push, restore or deletion of the head branch, which can make
+          # an approval older than the head; and, unless $quiet is null, an
+          # auto_merge_disabled by an account not in $quiet (logins), a person's
+          # durable hold. And an entry added or deleted before the full read's
+          # last page: the timeline places a commit by the date its author set,
+          # so a commit dated in the future sorts after every new event, and
+          # enough of them push a new event onto a page the later read does not
+          # read again; a deletion before that page moves entries the same way.
+          # Either shows as the later read holding, of the entries the full read
+          # saw, other than exactly those of its last page (a deletion from that
+          # page shows too, and fails closed with no need). Prints them joined by
+          # "; ", or nothing.
+          # shellcheck disable=SC2016  # $hold, $bypass, $quiet and the rest are jq variables, not shell
+          timeline_changes='
+            def key: [.event, .id, .node_id, .sha, .created_at, .actor.login, .label.name] | tojson;
+            if length != 2 or any(.[]; type != "array" or any(.[]; type != "array"))
+            then error("expected the pages of the timeline and of its newest events") else . end
+            | (.[0] | add // []) as $old
+            | (.[0] | last // [] | map(key) | sort) as $last
+            | (.[1] | add // []) as $newest
+            | (reduce $old[] as $e ({}; .[$e | key] = true)) as $seen
+            | ($hold | ascii_downcase) as $h
+            | ($bypass | ascii_downcase) as $b
+            | [ if ([ $newest[] | key | select($seen[.]) ] | sort) != $last
+                then "an entry of the timeline this step had read was deleted or moved"
+                else empty end,
+                ( $newest[] | select($seen[key] | not)
+                  | if (.event == "labeled" or .event == "unlabeled") and ($h != "" or $b != "") then
+                      if (.label.name | type) != "string" then "a label \(.event) with no name"
+                      elif ($h != "" and (.label.name | ascii_downcase) == $h)
+                        or ($b != "" and (.label.name | ascii_downcase) == $b)
+                      then "\(.label.name) \(.event) by \(.actor.login // "an account GitHub does not name")"
+                      else empty end
+                    elif $b != "" and (.event == "head_ref_force_pushed" or .event == "head_ref_restored"
+                        or .event == "head_ref_deleted")
+                    then "a \(.event) event"
+                    elif $quiet != null and .event == "auto_merge_disabled"
+                        and ((.actor.login // "") as $a | any($quiet[]; . == $a) | not)
+                    then "auto-merge turned off by \(.actor.login // "an account GitHub does not name")"
+                    else empty end ) ]
+            | unique | join("; ")'
+          # The bypass label's last look (Codex rounds 3 and 4, 2026-12-08). The
           # re-read step read it right before this step, but the PAT probe, the
           # removal of a bot's arm with its retries, and the head read above all
           # run between that read and the arm, and a stall in any of them can
           # last up to this step's timeout. A person who withdraws the approval
-          # in that time starts no run (callers subscribe to no label event), so
+          # in that time, or an app or a workflow token that removes it and adds
+          # it again, starts no run (callers subscribe to no label event), so
           # when this arm rests on the label it is judged once more, here, as
           # the classify step judges it: still on the PR under its exact name,
           # the newest change to it a person's add, newer than the push of the
-          # head. Read under github.token, as those steps read it. No network
-          # call follows before the arm. Anything else, a failed read included,
-          # does not arm, and disarms any arm an earlier run placed, as the
-          # re-read step's hold does through the revoke step:
+          # head. Those reads are slow (the timeline with every page, then the
+          # push time with its retries, last), so the label is judged once again
+          # after them, in one fast read with no retry and no network call
+          # between it and the arm (Codex round 4): the labels must still hold
+          # it under its exact name, and the timeline's newest events (a page or
+          # two more only when that page is full) must hold no add or removal of
+          # it, and no force push, restore or deletion of the head branch, that
+          # the slow read did not. The head needs no read there:
+          # --match-head-commit binds the arm to it atomically. All of it is
+          # read under github.token, as those steps read it. Anything else, a
+          # failed read included, does not arm, and disarms any arm an earlier
+          # run placed, as the re-read step's hold does through the revoke step:
           # github-actions[bot]'s three attempts first, then the PAT user's,
           # only a verified OFF counting, each after a read of the head: a head
           # that moved stands down, as in the revoke step, since its own run
           # owns its arm (a push here also leaves this head without a push
-          # time). Residual: the time between this read's answer and the arm
-          # call.
+          # time). A step that fails or times out instead leaves that disarm to
+          # the revoke step after it. Residual: a change while the fast read is
+          # in flight, or between its answers and the arm call.
           if [ "${RISK_RELEASED:-}" = "1" ]; then
             bypass_label="${BYPASS_LABEL:-auto-merge-approved}"
             added_by=unreadable
@@ -1766,6 +1656,25 @@ jobs:
                 if timeline=$(GH_TOKEN="$BOT_TOKEN" read_timeline "$GITHUB_REPOSITORY" "$PR"); then
                   added_by=$(GH_TOKEN="$BOT_TOKEN" bypass_verdict "$timeline" "$bypass_label" "$HEAD_REPO" "$HEAD_REF" "$HEAD_SHA") \
                     || added_by=unreadable
+                fi
+              fi
+            fi
+            # The fast read, after every slow one.
+            if [ "$added_by" = "person" ]; then
+              added_by=unreadable
+              if pr_labels=$(GH_TOKEN="$BOT_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.labels[].name' 2>/dev/null) \
+                && seen_pages=$(printf '%s\n' "$timeline" | jq -s length) \
+                && newest=$(GH_TOKEN="$BOT_TOKEN" read_timeline_tail "$GITHUB_REPOSITORY" "$PR" "$seen_pages"); then
+                added_by=absent
+                if grep -Fxq "$bypass_label" <<<"$pr_labels"; then
+                  added_by=unreadable
+                  if changes=$({ printf '%s\n' "$timeline" | jq -cs .; printf '%s\n' "$newest" | jq -cs .; } \
+                    | jq -rs --arg hold "" --arg bypass "$bypass_label" --argjson quiet null "$timeline_changes"); then
+                    added_by=person
+                    if [ -n "$changes" ]; then
+                      added_by="changed while this step read it: $changes"
+                    fi
+                  fi
                 fi
               fi
             fi
@@ -1838,3 +1747,204 @@ jobs:
               exit 1
             fi
           fi
+
+      # Computing all_safe=0 is not enough once auto-merge is already ON.
+      # GitHub PRESERVES an auto-merge request across pushes, so the
+      # sequence "PR touches only docs/foo.md (armed here) → push adds
+      # docs/legal/aup.md" leaves the arm standing: this run recomputes
+      # all_safe=0, exits, and the legal change merges the moment required
+      # checks go green. That is the very bypass the override exists to
+      # stop. Revoke explicitly. (Codex review round 5.)
+      #
+      # ONLY for the override — not for every all_safe=0. The other
+      # not-safe branches mean "defer to another workflow", and those
+      # workflows legitimately arm auto-merge; revoking there would fight
+      # them. The override is the one branch that is a positive "this must
+      # not auto-merge" verdict.
+      # `file-list-truncated` is included because a legal path can hide past
+      # the API's 3000-entry cap: the override scan then sees no hit, yet we
+      # also cannot prove the revision is clean. An arm from an earlier safe
+      # revision must not survive that. Consistent with the sibling gate —
+      # claude-author-automerge.yml also fails closed on truncation — so this
+      # does not fight a workflow that would legitimately arm.
+      # (Codex review round 10 P2.)
+      # `control-character-path` joins for the same reason: a changed name
+      # or rename source holding a control character cannot be read intact
+      # by the one-path-per-line checks, so the revision cannot be shown
+      # clean. claude-author-automerge fails closed on it too, except where
+      # the bypass label skips its path scan on a repo with no
+      # risk-paths.yml: there its arm races this revoke, as it does for
+      # `file-list-truncated` (see the classify step).
+      # `risk-tier-hold` joins the revoke set for the same reason as the
+      # override: GitHub PRESERVES an auto-merge request across pushes, so
+      # "PR touches only kb/*.spec.ts (armed here) → push adds
+      # auth/signup.spec.ts" would otherwise keep the arm and merge the
+      # auth-test change the hold exists to stop. Both are positive "this
+      # must not auto-merge" verdicts, unlike the other all_safe=0 branches
+      # which mean "defer to another workflow". Releasing the hold via the
+      # bypass label sets no reason at all, so an operator who applies the
+      # label never trips this step. (Lesson 2026-08-10, inbox_superpilot#215.)
+      # `classifier_hold` joins the revoke set for exactly the reason the two
+      # above it did: GitHub PRESERVES an auto-merge request across pushes,
+      # so "PR touches only docs/notes.md (armed here) → push adds a path the
+      # caller's risk-paths.yml gates" would otherwise keep the arm. Every
+      # hold=1 it emits is a positive "this must not auto-merge" verdict —
+      # both the classified blocked/sensitive case and its fail-closed
+      # branches, which is why that step holds rather than exiting nonzero
+      # (a failed step would SKIP this revoke and leave the arm standing).
+      # `standing-arm-risk-tier`, and a tier-3 hold on the standing-arm
+      # route, are the same verdicts on a diff with a non-safe file, where
+      # the old arm used to survive because nothing here ran at all
+      # (wxa_webcat#1716). The classify step's STANDING-ARM CHECK emits them
+      # only for a non-Dependabot PR with an arm standing — the scope that
+      # keeps them off every arm a sibling places legitimately, bar the
+      # residual it names.
+      # The bypass re-read's hold=1 is `risk-tier-hold` found right before
+      # the arm (Codex round 2): the label that released tier 2 changed, or
+      # could not be read again, after the classify step read it.
+      #
+      # The last clause is the ERROR path, and it needs `always()`: the
+      # tier-3 step converts every failure mode it ANTICIPATES into hold=1,
+      # but `setup_node` failing (a node download blip) or an unanticipated
+      # error inside the step itself leaves no output at all. Both skip this
+      # step under its implicit success(), so an arm an earlier revision
+      # placed survives and merges once required checks go green — exactly
+      # the bypass the tier exists to stop (codex round 1 P1). The same goes
+      # for the bypass re-read step failing, and for the classify step
+      # failing once it has set standing_arm_check or would_arm_route (Codex
+      # round 2): a tier-2 label, timeline or push-time read that hangs until
+      # the step's timeout leaves no verdict, an arm may be standing, and
+      # nothing after it runs. And for the enable step failing (Codex round
+      # 4, 2026-12-08), which is why this step runs after it: its last look
+      # reads the timeline and the push time, and a read that hangs until its
+      # timeout, or any other failure there, left an arm an earlier run placed
+      # standing, since nothing ran after it. The enable step runs only when
+      # every step before it succeeded and no verdict above holds, so this
+      # step never removes an arm that step placed in the same run unless that
+      # step failed after placing it.
+      #
+      # Scoped to the two routes tier 3 runs on, which is what keeps it
+      # from fighting a sibling: with all_safe == '1', or would_arm_route
+      # == '1' before the step got that far, every changed file is
+      # safe-by-glob, so this workflow is the one that arms, and the
+      # standing-arm route has the scope above, which would_arm_route
+      # shares: the classify step never sets it on a Dependabot PR, whose
+      # arm is dependabot-auto-merge's (Codex round 3, 2026-12-08). The
+      # exception is renames_safe == '0' (a rename's old path is not
+      # safe-by-glob): the arm is withheld there and a sibling may hold a
+      # legitimate one, yet a tier-3 error still revokes, failing closed as on
+      # main, where such a diff read all_safe=1 and armed here. A hard failure
+      # of the `classify` step before it picks a route is deliberately NOT
+      # covered — all_safe is then unknown, the diff may carry source files,
+      # and revoking would disarm a sibling's legitimate arm on a PR this
+      # workflow never had a view on. Every new disjunct demands an explicit
+      # `== 'failure'`, so a cancelled run (concurrency cancel-in-progress is
+      # on) never trips it, and the head-ownership guard below still covers
+      # a moved head.
+      - name: Revoke auto-merge on a must-not-merge verdict or gate error
+        if: |
+          always() &&
+          (steps.classify.outputs.reason == 'unsafe-override' ||
+           steps.classify.outputs.reason == 'risk-tier-hold' ||
+           steps.classify.outputs.reason == 'standing-arm-risk-tier' ||
+           steps.classify.outputs.reason == 'file-list-truncated' ||
+           steps.classify.outputs.reason == 'control-character-path' ||
+           steps.classifier_hold.outputs.hold == '1' ||
+           steps.bypass_recheck.outputs.hold == '1' ||
+           ((steps.classify.outputs.all_safe == '1' ||
+             steps.classify.outputs.would_arm_route == '1' ||
+             steps.classify.outputs.standing_arm_check == '1') &&
+            (steps.classify.outcome == 'failure' ||
+             steps.setup_node.outcome == 'failure' ||
+             steps.classifier_hold.outcome == 'failure' ||
+             steps.bypass_recheck.outcome == 'failure' ||
+             steps.enable.outcome == 'failure')))
+        env:
+          # Revoke as github-actions[bot], the identity every revoke in
+          # claude-author-automerge.yml uses. That workflow reads an
+          # auto_merge_disabled by any OTHER actor as a human's durable hold
+          # and never re-arms after one (its manual-hold Signal 2), so a revoke
+          # recorded as the PAT user would strand a Claude-authored PR that
+          # later clears every gate. GITHUB_TOKEN can disable an arm the PAT
+          # user placed (whois-api-llc/wxa_webcat#1715, 2026-09-30). The PAT is
+          # the fallback only, used when the arm is still on after the bot's
+          # attempts, so the step stays fail-closed; a disarm that needed it is
+          # recorded as the PAT user, the old hold, and a Claude-authored PR
+          # then waits for a human to re-arm it.
+          GH_TOKEN: ${{ github.token }}
+          FALLBACK_TOKEN: ${{ secrets.automerge_pat }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR: ${{ github.event.pull_request.number }}
+          # The head the classify step read before listing — what the verdict
+          # is about. Empty when that read failed, and then nothing counts as
+          # a move (never the event's SHA: a stale re-run's payload SHA would
+          # make the recovered live head look moved).
+          BOUND_HEAD: ${{ steps.classify.outputs.classified_head }}
+          # 'gate-error' is the last case: the error path below runs with no
+          # step having emitted a reason, and "unknown" in the log would read
+          # as a bug rather than the specific condition it is.
+          # 'enable-step-error' names a failed or timed-out enable step.
+          CLASSIFY_REASON: ${{ steps.classify.outputs.reason || steps.classifier_hold.outputs.reason || steps.bypass_recheck.outputs.reason || (steps.enable.outcome == 'failure' && 'enable-step-error') || 'gate-error' }}
+        run: |
+          set -euo pipefail
+          # Ownership guard, mirroring claude-author-automerge.yml: if the
+          # head moved since the head this run classified (BOUND_HEAD), the
+          # newer head's own run owns the decision and an unconditional
+          # revoke here could land after it validly armed a clean PR, with no
+          # event left to re-arm. Skip only on a POSITIVE head-moved read; if
+          # the read itself fails, revoke anyway (fail toward safety). A read
+          # counts only when it is a SHA: `gh api` prints an HTTP error's JSON
+          # body to stdout even with --jq (gh 2.89), and taking that body for
+          # a moved head skipped the revoke. Checked again before every
+          # disarm attempt below, because a push can land while they retry.
+          head_moved() {
+            local now
+            [ -n "${BOUND_HEAD:-}" ] || return 1
+            now=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha 2>/dev/null) || now=""
+            if [[ "$now" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && [ "$now" != "$BOUND_HEAD" ]; then
+              echo "::notice::head moved (${BOUND_HEAD} → ${now}) — the newer head's own run owns gating; stopping this revoke."
+              return 0
+            fi
+            return 1
+          }
+          if head_moved; then
+            exit 0
+          fi
+          state=$(gh pr view "$PR_URL" --json autoMergeRequest \
+            --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
+          if [ "$state" = "OFF" ]; then
+            echo "Auto-merge already off — nothing to revoke."
+            exit 0
+          fi
+          echo "::warning::Diff touches a path this workflow must not auto-merge (reason=${CLASSIFY_REASON:-unknown}) while auto-merge is armed — revoking."
+          # Fail CLOSED: only a verified OFF is success. A swallowed
+          # `--disable-auto` failure or an unreadable verify both leave the
+          # PR possibly still armed, and treating that as success would let
+          # the legal change merge — exactly what this step exists to stop.
+          # UNKNOWN is not OFF. (Codex review round 6.)
+          disarm() {
+            local attempt
+            for attempt in 1 2 3; do
+              if head_moved; then
+                exit 0
+              fi
+              gh pr merge --disable-auto "$PR_URL" 2>&1 || true
+              after=$(gh pr view "$PR_URL" --json autoMergeRequest \
+                --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
+              echo "Revoke attempt ${attempt} as $1: auto-merge state = $after"
+              [ "$after" = "OFF" ] && return 0
+              sleep 3
+            done
+            return 1
+          }
+          after="UNKNOWN"
+          if ! disarm "github-actions[bot]" && [ -n "${FALLBACK_TOKEN:-}" ]; then
+            echo "::warning::auto-merge is still '$after' after 3 attempts as github-actions[bot] — retrying as the automerge_pat user (fail closed)."
+            export GH_TOKEN="$FALLBACK_TOKEN"
+            disarm "the automerge_pat user" || true
+          fi
+          if [ "$after" != "OFF" ]; then
+            echo "::error::could not VERIFY auto-merge is off (state=$after) after every revoke attempt — a change this workflow must not auto-merge may merge unreviewed. Disable auto-merge on this PR by hand."
+            exit 1
+          fi
+          echo "Auto-merge verified OFF."

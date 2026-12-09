@@ -2784,6 +2784,9 @@ jobs:
             # Without the PAT, GH_TOKEN is github.token: no other identity.
             [ "$USING_PAT" = "1" ] || return 1
             echo "::warning::auto-merge is still '$state' after 3 attempts as github-actions[bot] — retrying as the automerge_pat user (fail closed)."
+            # The last read before the arm takes a disable recorded as the PAT's
+            # user for this step's own (see below).
+            pat_disarmed=1
             disarm_as "$GH_TOKEN"
           }
           disarm_then_exit() {
@@ -2948,14 +2951,82 @@ jobs:
             fi
             printf '%s\n' "$who"
           }
+          # The timeline's newest events, for the last read before the arm: page
+          # <first> (the last page a full read saw, read again) and the pages
+          # after it, until a short page, at most 3 pages, each one request with
+          # no retry. A page that is not a JSON array of event objects fails it,
+          # and so do 3 full pages.
+          read_timeline_tail() { # <repo> <pr> <first page>
+            local page body n
+            for page in $(seq "$3" "$(($3 + 2))"); do
+              body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
+              n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
+                then length else error("not a page of timeline events") end') || return 1
+              printf '%s\n' "$body"
+              if [ "$n" -lt 100 ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          # What changed between a full read of the timeline and a later read of
+          # its newest events, given as two lists of pages (the full read's, as
+          # read_timeline printed them, then read_timeline_tail's from the full
+          # read's last page): the events of the second that the first does not
+          # hold, matched on their type, id, node id, commit, time, actor and
+          # label, that matter to an approval or a hold. Those are an add or
+          # removal of $hold or $bypass, named in any case (an empty name checks
+          # nothing; a label event with no name counts); with $bypass set, a
+          # force push, restore or deletion of the head branch, which can make
+          # an approval older than the head; and, unless $quiet is null, an
+          # auto_merge_disabled by an account not in $quiet (logins), a person's
+          # durable hold. And an entry added or deleted before the full read's
+          # last page: the timeline places a commit by the date its author set,
+          # so a commit dated in the future sorts after every new event, and
+          # enough of them push a new event onto a page the later read does not
+          # read again; a deletion before that page moves entries the same way.
+          # Either shows as the later read holding, of the entries the full read
+          # saw, other than exactly those of its last page (a deletion from that
+          # page shows too, and fails closed with no need). Prints them joined by
+          # "; ", or nothing.
+          # shellcheck disable=SC2016  # $hold, $bypass, $quiet and the rest are jq variables, not shell
+          timeline_changes='
+            def key: [.event, .id, .node_id, .sha, .created_at, .actor.login, .label.name] | tojson;
+            if length != 2 or any(.[]; type != "array" or any(.[]; type != "array"))
+            then error("expected the pages of the timeline and of its newest events") else . end
+            | (.[0] | add // []) as $old
+            | (.[0] | last // [] | map(key) | sort) as $last
+            | (.[1] | add // []) as $newest
+            | (reduce $old[] as $e ({}; .[$e | key] = true)) as $seen
+            | ($hold | ascii_downcase) as $h
+            | ($bypass | ascii_downcase) as $b
+            | [ if ([ $newest[] | key | select($seen[.]) ] | sort) != $last
+                then "an entry of the timeline this step had read was deleted or moved"
+                else empty end,
+                ( $newest[] | select($seen[key] | not)
+                  | if (.event == "labeled" or .event == "unlabeled") and ($h != "" or $b != "") then
+                      if (.label.name | type) != "string" then "a label \(.event) with no name"
+                      elif ($h != "" and (.label.name | ascii_downcase) == $h)
+                        or ($b != "" and (.label.name | ascii_downcase) == $b)
+                      then "\(.label.name) \(.event) by \(.actor.login // "an account GitHub does not name")"
+                      else empty end
+                    elif $b != "" and (.event == "head_ref_force_pushed" or .event == "head_ref_restored"
+                        or .event == "head_ref_deleted")
+                    then "a \(.event) event"
+                    elif $quiet != null and .event == "auto_merge_disabled"
+                        and ((.actor.login // "") as $a | any($quiet[]; . == $a) | not)
+                    then "auto-merge turned off by \(.actor.login // "an account GitHub does not name")"
+                    else empty end ) ]
+            | unique | join("; ")'
           # The attribution gate's GET /user probe (see "Attribution gate"
           # below) runs HERE, before every live-state read (Codex round 3):
           # its retries and backoff take seconds, and none of that time may
           # sit between the revalidations below and the arm — a retarget or
           # body edit in that gap fires no event, and --match-head-commit does
           # not bind the base or body. Only the answer is recorded here; the
-          # decision is taken right before the arm, with no network call.
+          # decision is taken just before the last read, with no network call.
           arm_as=""
+          pat_disarmed=0
           if [ "$PR_AUTHOR" != "dependabot[bot]" ] && [ "$USING_PAT" = "1" ]; then
             for _ in 1 2 3; do
               if arm_as=$(gh api user --jq 'select(.type == "User") | .login' 2>/dev/null); then
@@ -2965,25 +3036,24 @@ jobs:
               sleep 2
             done
           fi
-          # Re-decide the manual hold right before the arm (Codex round 1,
-          # 2026-12-08). The hold and Option A steps decided before the quiet
-          # wait, which can last an hour, and a label added or removed since by
-          # a workflow token, or a person's `gh pr merge --disable-auto`, starts
-          # no run that would replace this one (no caller subscribes to those
-          # events). So the hold is read again whole: the label in any case, who
-          # last removed it, and a person's disable (the hold step's Signal 2,
-          # the same jq). A change, or a read that fails, does not arm: it exits
-          # 1, and the always() error revoke disarms any arm an earlier run
-          # placed. Done before the removal of a bot's arm below: a removal that
-          # needs the automerge_pat is recorded as the PAT's user, and read
-          # after it, that disable would look like a person's and this run would
-          # never arm. The labels are read again later, after every other read
-          # (Codex round 3, 2026-12-08): the hold label, and the bypass label
-          # when the arm rests on it. Residual: a person's disable that lands
-          # after this read and before the arm, which starts no run: seconds,
-          # or up to this step's timeout if a read below stalls. It cannot be
-          # read again later, for the reason above. Pinned by
-          # selftest/test_automerge_bypass_label_actor.sh.
+          # Re-decide the manual hold, and the bypass when the arm rests on it,
+          # before the arm (Codex round 1, 2026-12-08). The hold and Option A
+          # steps decided before the quiet wait, which can last an hour, and a
+          # label added or removed since by a workflow token, or a person's
+          # `gh pr merge --disable-auto`, starts no run that would replace this
+          # one (no caller subscribes to those events). So both are read again
+          # whole: the hold label in any case, who last removed it, and a
+          # person's disable (the hold step's Signal 2, the same jq); and, when
+          # the arm rests on it, the bypass label under its exact name, the
+          # newest change to it a person's add, newer than the push of the head.
+          # A change, or a read that fails, does not arm: it exits 1, and the
+          # always() error revoke disarms any arm an earlier run placed. Done
+          # before the removal of a bot's arm below: a removal that needs the
+          # automerge_pat is recorded as the PAT's user, and read after it, that
+          # disable would look like a person's and this run would never arm.
+          # Everything decided here is judged once more in the last read before
+          # the arm (Codex round 4, 2026-12-08), against what this read saw.
+          # Pinned by selftest/test_automerge_bypass_label_actor.sh.
           labels=$(retry gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/labels?per_page=100" \
             --paginate --jq '.[].name') \
             || fail_to_error_revoke "could not re-read the PR's labels before arming — cannot rule out a hold added during the quiet wait; not arming (fail closed)."
@@ -3018,6 +3088,24 @@ jobs:
               || fail_to_error_revoke "the PR timeline did not parse as a list of timeline events before arming — not arming (fail closed)."
             if [ "$hold_label_removal" = "not-person" ]; then
               fail_to_error_revoke "'$HOLD_LABEL' was removed, but not by a person (a bot or app did, or GitHub did not say who) — the PR stays held; not arming."
+            fi
+          fi
+          # The bypass label's push-time read, inside bypass_verdict, is one of
+          # this step's slow reads: the last read before the arm comes after it.
+          if [ "$BYPASS_LABEL" = "1" ]; then
+            present=0
+            while IFS= read -r live; do
+              if [ "$live" = "$RISK_BYPASS_LABEL" ]; then
+                present=1
+              fi
+            done <<<"$labels"
+            added_by=absent
+            if [ "$present" -eq 1 ]; then
+              added_by=$(bypass_verdict "$timeline" "$RISK_BYPASS_LABEL" "$HEAD_REPO" "$HEAD_REF" "$HEAD_SHA") \
+                || added_by=unreadable
+            fi
+            if [ "$added_by" != "person" ]; then
+              fail_to_error_revoke "this arm rests on the '$RISK_BYPASS_LABEL' approval, which no longer holds ($added_by: removed, last changed by a bot or app, older than the push of the head, or unreadable) — not arming; the error revoke disarms."
             fi
           fi
           # A BOT's arm already on a non-Dependabot PR (placed by
@@ -3126,59 +3214,6 @@ jobs:
               fi
             fi
           fi
-          # The labels once more, after every other read in this step (Codex
-          # round 3, 2026-12-08). The removal of a bot's arm with its retries,
-          # and the base, body, open-head and opt-in re-reads, all run after
-          # the hold re-read at the top of this step, and a stall in any of
-          # them can last up to this step's timeout. A hold label a workflow
-          # token adds in that time, or an approval a person withdraws, starts
-          # no run (a workflow token's label event never starts one, and no
-          # caller subscribes to `unlabeled`), so both are read here, on the
-          # terms of the reads above: the hold label not on the PR, in any
-          # case, and the newest change to it still none or a person's removal
-          # (one a workflow token adds and an app removes in that time holds);
-          # and, when this arm rests on the bypass label, that label still on
-          # the PR under its exact name, the newest change to it a person's
-          # add, newer than the push of the head. No network call follows
-          # before the arm. A change, or a read that fails, does not arm: it
-          # exits 1, and the always() error revoke disarms any arm an earlier
-          # run placed. Residual: the time between this read's answer and the
-          # arm call.
-          if [ -n "$HOLD_LABEL" ] || [ "$BYPASS_LABEL" = "1" ]; then
-            labels=$(retry gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/labels?per_page=100" \
-              --paginate --jq '.[].name') \
-              || fail_to_error_revoke "could not read the PR's labels again right before arming — cannot rule out a hold or a withdrawn approval; not arming (fail closed)."
-            timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR") \
-              || fail_to_error_revoke "could not read the PR timeline again right before arming (or it is longer than 30 pages, or a page was not a list of events) — cannot rule out a hold or a withdrawn approval; not arming (fail closed)."
-          fi
-          if [ -n "$HOLD_LABEL" ]; then
-            if grep -qixF "$HOLD_LABEL" <<<"$labels"; then
-              fail_to_error_revoke "'$HOLD_LABEL' is on the PR now (it landed while this step read the PR) — not arming; the error revoke disarms."
-            fi
-            hold_label_removal=$(printf '%s' "$timeline" | jq -rs \
-              --arg label "$HOLD_LABEL" --arg ev unlabeled --argjson pushed_at null \
-              "$newest_label_touch") \
-              || fail_to_error_revoke "the PR timeline did not parse as a list of timeline events right before arming — not arming (fail closed)."
-            if [ "$hold_label_removal" = "not-person" ]; then
-              fail_to_error_revoke "the newest change to '$HOLD_LABEL' is no longer a person's removal (it changed while this step read the PR: a bot or app removed it, or GitHub did not say who) — the PR stays held; not arming."
-            fi
-          fi
-          if [ "$BYPASS_LABEL" = "1" ]; then
-            present=0
-            while IFS= read -r live; do
-              if [ "$live" = "$RISK_BYPASS_LABEL" ]; then
-                present=1
-              fi
-            done <<<"$labels"
-            added_by=absent
-            if [ "$present" -eq 1 ]; then
-              added_by=$(bypass_verdict "$timeline" "$RISK_BYPASS_LABEL" "$HEAD_REPO" "$HEAD_REF" "$HEAD_SHA") \
-                || added_by=unreadable
-            fi
-            if [ "$added_by" != "person" ]; then
-              fail_to_error_revoke "this arm rests on the '$RISK_BYPASS_LABEL' approval, which no longer holds ($added_by: removed, last changed by a bot or app, older than the push of the head, or unreadable) — not arming; the error revoke disarms."
-            fi
-          fi
           # Attribution gate (2026-09-18): never arm as github-actions[bot].
           # GitHub runs the repo's "Automatically delete head branches" only
           # for a USER-attributed merge. After a GITHUB_TOKEN arm, GitHub
@@ -3232,8 +3267,8 @@ jobs:
             echo "stood_down=no-pat" >> "$GITHUB_OUTPUT"
             exit 0
           }
-          # The decision: no network call between here and the arm (the
-          # probe's answer, arm_as, was taken at the top of this step).
+          # The decision: no network call between here and the last read below
+          # (the probe's answer, arm_as, was taken at the top of this step).
           if [ "$PR_AUTHOR" != "dependabot[bot]" ]; then
             if [ "$USING_PAT" != "1" ]; then
               refuse_unattributed_arm "No automerge_pat reached this workflow."
@@ -3263,7 +3298,7 @@ jobs:
           # behind its head guard, which disarm_then_exit lacks: once the head
           # has moved since this event, the newer head's own run owns the arm,
           # and a disarm here could land after that run validly armed. Decided
-          # after the refusals, with no network call before the arm.
+          # after the refusals, with no network call before the last read.
           # Residual: a head that leaves and comes back between a step's head
           # read and its own listing is invisible to every read.
           stand_down_unlisted() { # step, the head it listed
@@ -3278,6 +3313,108 @@ jobs:
           fi
           if [ -n "${RISKY:-}" ] && ! [[ "${RISK_HEAD:-}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
             fail_to_error_revoke "the risk-tier step could not read the PR's head before listing its files, so this run cannot tell which revision its verdict is about — not arming (fail closed); the error revoke disarms unless the head has moved since this event."
+          fi
+          # The last read before the arm (Codex round 4, 2026-12-08). Every gate
+          # that a person, an app or a workflow token can change while this step
+          # runs, by a change that starts no run to replace this one, is judged
+          # here once more: after the step's last slow read (the labels and the
+          # timeline with their retries, the push time, the PAT probe, the
+          # removal of a bot's arm, and the base, body and open-PR reads), with
+          # no network call between this read and the arm call. It reads the PR
+          # once, for its base, body and labels; the timeline's newest events
+          # once (a page or two more only when that page is full); and, on a
+          # base that is not the default branch, the open PRs whose head is that
+          # base. Nothing retries. The head needs no read here:
+          # --match-head-commit binds the arm to it atomically.
+          #   - The base and the body must still be the ones the gates judged;
+          #     a change stands down and disarms, as the checks above do.
+          #   - On a base that is not the default branch, the opt-in label must
+          #     still be on the PR, and the base must not be an open PR's head.
+          #   - The hold label must not be on the PR, in any case; when the arm
+          #     rests on the bypass label, it must still be on the PR under its
+          #     exact name.
+          #   - The timeline must show no event, missing from the read at the
+          #     top of this step, that adds or removes the hold label, or the
+          #     bypass label when the arm rests on it (so the newest change
+          #     judged there is still the newest); that moves the head branch,
+          #     when the arm rests on the bypass label; or that turns auto-merge
+          #     off by any account but github-actions[bot] (a person's disable
+          #     is a durable hold). When this step's own removal of a bot's arm
+          #     needed the automerge_pat, GitHub records it as the PAT's user,
+          #     whose disables then do not count here: a person disabling under
+          #     that account in those seconds cannot be told from it.
+          # A changed label or timeline, or a read that fails, does not arm: it
+          # exits 1, and the always() error revoke disarms any arm an earlier
+          # run placed. Residual: a change while these reads are in flight, or
+          # between their answers and the arm call. Pinned by
+          # selftest/test_automerge_bypass_label_actor.sh.
+          pr_now=$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" \
+            | curl -fsSL -H @- -H 'Accept: application/vnd.github+json' \
+              "${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/pulls/${PR}") \
+            || fail_to_error_revoke "could not read the PR one last time right before arming — not arming (fail closed); the error revoke disarms."
+          last_base=$(printf '%s' "$pr_now" | jq -er '.base.ref | strings') \
+            || fail_to_error_revoke "the PR's last read before arming held no base branch — not arming (fail closed); the error revoke disarms."
+          last_body=$(printf '%s' "$pr_now" | jq -er '.body // ""') \
+            || fail_to_error_revoke "the PR's last read before arming held no description — not arming (fail closed); the error revoke disarms."
+          last_labels=$(printf '%s' "$pr_now" | jq -r '.labels
+            | if type == "array" and all(.[]; (.name | type) == "string") then .[].name
+              else error("the labels are not a list of names") end') \
+            || fail_to_error_revoke "the PR's last read before arming held no list of label names — not arming (fail closed); the error revoke disarms."
+          seen_pages=$(printf '%s\n' "$timeline" | jq -s length)
+          newest=$(read_timeline_tail "$GITHUB_REPOSITORY" "$PR" "$seen_pages") \
+            || fail_to_error_revoke "could not read the PR timeline's newest events right before arming (a read failed, a page was not a list of events, or more than 3 pages were added after the read at the top of this step) — not arming (fail closed); the error revoke disarms."
+          last_heads=""
+          if [ "$last_base" != "$DEFAULT_BRANCH" ]; then
+            base_uri=$(jq -rn --arg r "$last_base" '$r | @uri')
+            last_heads=$(gh api "/repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${GITHUB_REPOSITORY%%/*}:${base_uri}&per_page=100" \
+              --jq '.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY) | .head.ref') \
+              || fail_to_error_revoke "could not list the open PRs whose head is '$last_base' right before arming — not arming (fail closed); the error revoke disarms."
+          fi
+          if [ "$last_base" != "$GATE_BASE_REF" ]; then
+            echo "::notice::base changed ('$GATE_BASE_REF' → '$last_base') while this step read the PR — not arming, and disarming: no event fires on a retarget, so an arm validated against '$GATE_BASE_REF' must not survive onto '$last_base'."
+            disarm_then_exit 0
+          fi
+          last_body_sha=$(printf '%s' "$last_body" | sha256sum | cut -c1-16)
+          if [ -n "${GATE_BODY_SHA:-}" ] && [ "$last_body_sha" != "$GATE_BODY_SHA" ]; then
+            echo "::notice::PR body changed while this step read the PR — not arming, and disarming: no event fires on a body edit, so an arm validated against the old body must not survive. Push a commit or re-apply a label to re-gate."
+            STOOD_DOWN_BODY=1
+            disarm_then_exit 0
+          fi
+          if [ "$last_base" != "$DEFAULT_BRANCH" ]; then
+            if [ -n "$OPTIN_LABEL" ] && ! grep -qxF "$OPTIN_LABEL" <<<"$last_labels"; then
+              echo "::notice::'$OPTIN_LABEL' is no longer present and the base is not the default branch — not arming."
+              disarm_then_exit 0
+            fi
+            if grep -qxF "$last_base" <<<"$last_heads"; then
+              echo "::notice::base '$last_base' became the head branch of an open PR since this run's gate read — not arming."
+              disarm_then_exit 0
+            fi
+          fi
+          if [ -n "$HOLD_LABEL" ] && grep -qixF "$HOLD_LABEL" <<<"$last_labels"; then
+            fail_to_error_revoke "'$HOLD_LABEL' is on the PR now (it landed while this step read the PR) — not arming; the error revoke disarms."
+          fi
+          bypass_name=""
+          if [ "$BYPASS_LABEL" = "1" ]; then
+            bypass_name="$RISK_BYPASS_LABEL"
+            present=0
+            while IFS= read -r live; do
+              if [ "$live" = "$RISK_BYPASS_LABEL" ]; then
+                present=1
+              fi
+            done <<<"$last_labels"
+            if [ "$present" -ne 1 ]; then
+              fail_to_error_revoke "this arm rests on the '$RISK_BYPASS_LABEL' approval, which no longer holds (removed while this step read the PR) — not arming; the error revoke disarms."
+            fi
+          fi
+          quiet='["github-actions[bot]"]'
+          if [ "$pat_disarmed" = "1" ]; then
+            quiet=$(jq -cn --arg pat "$arm_as" '["github-actions[bot]", $pat]')
+          fi
+          changes=$({ printf '%s\n' "$timeline" | jq -cs .; printf '%s\n' "$newest" | jq -cs .; } \
+            | jq -rs --arg hold "$HOLD_LABEL" --arg bypass "$bypass_name" --argjson quiet "$quiet" "$timeline_changes") \
+            || fail_to_error_revoke "the PR timeline's newest events did not parse right before arming — not arming (fail closed); the error revoke disarms."
+          if [ -n "$changes" ]; then
+            fail_to_error_revoke "the PR changed while this step read it ($changes) — not arming; the error revoke disarms."
           fi
           if [ "$PR_AUTHOR" != "dependabot[bot]" ]; then
             echo "Arming as $arm_as (user credential)."

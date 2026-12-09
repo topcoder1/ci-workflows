@@ -93,9 +93,11 @@ fi
 pass "extracted the gate step and the arm step"
 
 # ---------------------------------------------------------------------------
-# The local API server. It serves GET /repos/stub/repo/pulls/42 from the
-# files in $API: `live_body` (absent ⇒ null), `status` (an HTTP status to
-# fail with), `token` (the only credential it accepts). Bodies are encoded as
+# The local API server. It serves GET /repos/stub/repo/pulls/42 (base main,
+# no labels) from the files in $API: `live_body` (absent ⇒ null), `status`
+# (an HTTP status to fail with), `token` (the only credential it accepts).
+# The arm step reads it twice, the body re-read and its last read before the
+# arm, the same answer both times. Bodies are encoded as
 # GitHub's encoder does: C0 controls escaped, C1 and DEL raw UTF-8. Every
 # request is logged to requests.log with its auth verdict and User-Agent.
 # ---------------------------------------------------------------------------
@@ -136,6 +138,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "number": 42,
                 "body": None if body is None else body.decode("utf-8"),
                 "base": {"ref": "main"},
+                "labels": [],
             }
         data = json.dumps(doc, ensure_ascii=False).encode("utf-8")
         if status == 200 and read("empty_reply") is not None:

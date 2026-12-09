@@ -91,17 +91,44 @@
 #       any case), or one a workflow token adds and an app removes, while it
 #       reads the base ⇒ exits 1 without arming.
 #
+#   Codex round 4 (2026-12-08): every gate a person, an app or a workflow
+#   token can change while the arm step runs is judged once more in one
+#   last read, after the step's last slow read, with nothing slow between
+#   it and the arm call.
+#   20. while the step reads the head's push time (the bypass verdict's
+#       activity-log read, which before round 4 ran after the step's "last"
+#       labels and timeline read): an approval a person withdraws, a hold
+#       label a workflow token adds, an approval an app removes and adds
+#       again, a hold label a workflow token adds and an app removes, or a
+#       person's disable ⇒ exits 1 without arming; a comment ⇒ arms
+#       (control).
+#   21. a person's disable while the step reads the base, for an arm that
+#       does not rest on the bypass ⇒ exits 1 without arming.
+#   22. a retarget, or a body edit, while the step reads the body (after
+#       its base and body checks) ⇒ stands down and disarms; the body the
+#       gates judged on the same base ⇒ arms (control).
+#   23. the last read fails (the PR read, a PR with no base or no label
+#       list, the timeline read) ⇒ exits 1 without arming; on a two-page
+#       timeline: nothing changed ⇒ arms (control); a disable that lands on
+#       a new third page ⇒ not armed, two comments ⇒ arms (control); an
+#       entry inserted on page 1, or one deleted there (entries move across
+#       the page the last read starts at) ⇒ exits 1 without arming.
+#
 #   Drift guard: every copy of the shared definitions is the same text (the
 #   newest_label_touch jq program, read_timeline, head_pushed_at,
 #   bypass_verdict, in claude-author-automerge.yml's steps and in
-#   safe-paths-automerge.yml, and the hold step's human-disable jq beside
-#   the arm step's), with negative controls that edit one copy.
+#   safe-paths-automerge.yml; the hold step's human-disable jq beside the
+#   arm step's; read_timeline_tail and the timeline_changes jq program in
+#   both arm steps), with negative controls that edit one copy.
 #
 # Structural pins: Option A no longer reads the event payload's labels; the
 # always() error revoke counts a failed Option A step and a failed arm
 # step; the steps that read the timeline have timeouts; every step that
 # holds newest_label_touch maps the three trigger variables, with a
-# negative control.
+# negative control; and (round 4) in both workflows' arm steps, nothing
+# slow sits between the last read and the arm call, with a positive control
+# (the probe finds the slow reads before it) and a negative one (a retry
+# planted after it).
 #
 # The hold label's person-only removal is pinned by
 # selftest/test_automerge_hold_gate.sh, safe-paths' bypass check by
@@ -206,6 +233,53 @@ else
   printf '%s\n' "$gaps" | sed 's/^/    /'
   failed=1
 fi
+# Codex round 4: the last read before the arm comes after the step's last
+# slow read, and nothing slow sits between it and the arm call: no retry,
+# no sleep, no paginated read, no full timeline read, no push-time read.
+# Each workflow's region runs from its last read to its arm call, and must
+# hold that read (the timeline's newest pages, and the PR); the same probe
+# over the lines before it must find the slow reads (a positive control in
+# the same step: a probe that finds nothing anywhere proves nothing).
+awk -v name="      - name: Enable auto-merge" '
+  $0 == name { in_step=1; next }
+  in_step && /^        run: \|/ { in_run=1; next }
+  in_run { if ($0 ~ /^          / || $0 == "") { sub(/^          /, ""); print } else { exit } }
+' "$SP" > "$T/sp-arm.sh"
+slow='(^|[^_[:alnum:]])(retry|sleep|bypass_verdict|head_pushed_at) |read_timeline "|--paginate'
+last_read_check() { # <script> <the line that starts the last read> <its PR read>; prints why it fails
+  local region before
+  region=$(awk -v start="$2" 'index($0, start) { f = 1 } f { print } f && index($0, "gh pr merge --auto") { exit }' "$1")
+  before=$(awk -v start="$2" 'index($0, start) { exit } { print }' "$1")
+  if [ -z "$region" ] || ! grep -qF 'gh pr merge --auto' <<<"$region"; then
+    echo "no last read before the arm (the line '$2' followed by the arm call)"
+  elif ! grep -qF 'read_timeline_tail "' <<<"$region" || ! grep -qF -- "$3" <<<"$region"; then
+    echo "the last read before the arm does not read the timeline's newest pages and the PR"
+  elif grep -qE "$slow" <<<"$region"; then
+    echo "something slow sits between the last read and the arm call: $(grep -E "$slow" <<<"$region" | tr -s ' ' | head -3 | tr '\n' ' ')"
+  elif [ "$(grep -oE "$slow" <<<"$before" | sed 's/^[^a-z-]*//' | sort -u | wc -l | tr -d ' ')" -lt 2 ]; then
+    echo "the probe found too few slow reads before the last read — it may find nothing at all (positive control)"
+  fi
+}
+for pair in "arm.sh|pr_now=\$(|curl -fsSL" "sp-arm.sh|# The fast read, after every slow one.|--jq '.labels[].name'"; do
+  script=${pair%%|*}; rest=${pair#*|}; start=${rest%%|*}; pr_read=${rest#*|}
+  why=$(last_read_check "$T/$script" "$start" "$pr_read")
+  if [ -n "$why" ]; then
+    echo "✗ $script: $why"
+    failed=1
+  else
+    echo "✓ $script: nothing slow between the last read and the arm call (the probe finds the slow reads before it)"
+  fi
+done
+sed 's/newest=$(read_timeline_tail /newest=$(retry read_timeline_tail /' "$T/arm.sh" > "$T/arm-slow.sh"
+if cmp -s "$T/arm.sh" "$T/arm-slow.sh"; then
+  echo "✗ negative control: could not plant a retry in the arm step's last read"
+  failed=1
+elif [ -z "$(last_read_check "$T/arm-slow.sh" 'pr_now=$(' 'curl -fsSL')" ]; then
+  echo "✗ negative control: a retry planted in the arm step's last read passed the pin"
+  failed=1
+else
+  echo "✓ negative control: a retry planted in the arm step's last read fails the pin"
+fi
 grep -vxF '          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}' "$SP" > "$T/sp-no-trigger.yml" || true
 if [ "$(trigger_env_gaps "$WF" "$T/sp-no-trigger.yml" | grep -c ': ' || true)" -eq 3 ]; then
   echo "✓ negative control: safe-paths without its TRIGGER_SENDER_TYPE mappings fails the pin (3 steps)"
@@ -216,7 +290,9 @@ fi
 
 # ---------------------------------------------------------------------------
 # 0c. Stubs. `gh` dispatches on argv and logs every call; `sleep` no-ops the
-#     retry backoffs; `curl` answers the arm step's body read. Knobs (env):
+#     retry backoffs; `curl` answers the arm step's PR reads (its body
+#     re-read and its last read before the arm): the base, the description
+#     and the labels, from the same state as `gh`. Knobs (env):
 #       STUB_LABELS              — newline-separated live label names
 #       STUB_LABELS_FAIL_TIMES   — first N label reads fail (HTTP-500 shape)
 #       STUB_TIMELINE_FILE       — the timeline's pages, one JSON array
@@ -235,31 +311,100 @@ fi
 #       STUB_ACTIVITY_FAIL_TIMES — first N activity reads fail
 #       STUB_HEAD                — the live head the revoke's ownership
 #                                  check reads (this run's head: proceed)
-#       $STUB_DIR/bot_arm         — present: a bot armed the PR earlier;
-#                                  github-actions[bot]'s disable leaves it
-#                                  on, the automerge_pat's removes it and
-#                                  adds that user's auto_merge_disabled
-#                                  event to the timeline's last page
-#       $STUB_DIR/withdraw_on_base — present: a person removes the bypass
-#                                  label while the base is read; label
-#                                  reads leave it out from then on, and
-#                                  the timeline's last page gains the
-#                                  removal
-#       $STUB_DIR/hold_on_base    — present: a workflow token adds the hold
-#                                  label, as Manual-Merge, while the base
-#                                  is read; label reads list it from then on
-#       $STUB_DIR/hold_cycled_on_base — present: a workflow token adds the
-#                                  hold label and an app removes it while
-#                                  the base is read; label reads never list
-#                                  it, and the timeline's last page gains
-#                                  both events
+#     and files in $STUB_DIR:
+#       bot_arm          — present: a bot armed the PR earlier;
+#                          github-actions[bot]'s disable leaves it on, the
+#                          automerge_pat's removes it and adds that user's
+#                          auto_merge_disabled event to the timeline
+#       hook-<point>     — actions, one a line, that land while the stub
+#                          serves the first read at <point>, after its
+#                          answer: base (the base read), activity (the
+#                          push-time read) or curl (a PR read with curl).
+#                          withdraw: a person removes the bypass label.
+#                          hold: a workflow token adds the hold label, as
+#                          Manual-Merge. hold_cycled: a workflow token adds
+#                          it and an app removes it. readd: an app removes
+#                          the bypass label and adds it again. disable: a
+#                          person turns auto-merge off. comment: a person
+#                          comments. insert_early: a person's disable lands
+#                          at the top of the timeline (as commits dated in
+#                          the future put a new event before them).
+#                          delete_early: the timeline's first entry is
+#                          deleted. retarget: the base becomes release/x.
+#                          edit_body: the description changes. The timeline
+#                          is re-paged 100 to a page after every change, as
+#                          GitHub pages it.
+#       timeline-fail-at, curl-fail-at — read numbers (one a line) of the
+#                          timeline or curl reads that fail
+#       curl-drop-at     — "<read number> <field>" lines: that curl read
+#                          answers without the field
 # ---------------------------------------------------------------------------
 mkdir -p "$T/bin"
+cat > "$T/bin/hooks.sh" <<'STUB'
+bump() { local f="$1" n; n=$(cat "$f" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$f"; echo "$n"; }
+# The live labels: STUB_LABELS, less a withdrawn bypass label, plus a hold
+# label a workflow token added.
+current_labels() {
+  if [ -e "$STUB_DIR/withdrawn" ]; then
+    printf '%s\n' "${STUB_LABELS:-}" | grep -vxF -- "$RISK_BYPASS_LABEL" || true
+  else
+    printf '%s\n' "${STUB_LABELS:-}"
+  fi
+  if [ -e "$STUB_DIR/held" ]; then echo Manual-Merge; fi
+}
+# repage: the timeline's events on stdin, written back 100 to a page.
+repage() {
+  jq -cs '. as $all | if length == 0 then [] else range(0; length; 100) | $all[.:. + 100] end' \
+    > "$STUB_TIMELINE_FILE.next"
+  mv "$STUB_TIMELINE_FILE.next" "$STUB_TIMELINE_FILE"
+}
+tl_add() { { jq -c '.[]' "$STUB_TIMELINE_FILE"; printf '%s\n' "$@"; } | repage; }
+# lev <labeled|unlabeled> <label> <login> <type> <HH:MM:SS> <id>
+lev() {
+  jq -cn --arg e "$1" --arg l "$2" --arg a "$3" --arg ty "$4" --arg t "2026-12-01T${5}Z" --argjson id "$6" \
+    '{event: $e, label: {name: $l}, actor: {login: $a, type: $ty}, created_at: $t, id: $id}'
+}
+fire() { # <point>: the actions listed for it land, once
+  local f="$STUB_DIR/hook-$1" action n
+  [ -e "$f" ] || return 0
+  mv "$f" "$f.fired"
+  while IFS= read -r action; do
+    case "$action" in
+      withdraw)
+        : > "$STUB_DIR/withdrawn"
+        tl_add "$(lev unlabeled "$RISK_BYPASS_LABEL" topcoder1 User 09:45:00 45)" ;;
+      hold)
+        : > "$STUB_DIR/held"
+        tl_add "$(lev labeled Manual-Merge 'github-actions[bot]' Bot 09:46:00 46)" ;;
+      hold_cycled)
+        tl_add "$(lev labeled Manual-Merge 'github-actions[bot]' Bot 09:46:00 46)" \
+          "$(lev unlabeled Manual-Merge 'claude-builder[bot]' Bot 09:47:00 47)" ;;
+      readd)
+        tl_add "$(lev unlabeled "$RISK_BYPASS_LABEL" 'claude-builder[bot]' Bot 09:48:00 48)" \
+          "$(lev labeled "$RISK_BYPASS_LABEL" 'claude-builder[bot]' Bot 09:49:00 49)" ;;
+      disable)
+        tl_add '{"event":"auto_merge_disabled","created_at":"2026-12-01T09:50:00Z","id":50,"actor":{"login":"topcoder1","type":"User"}}' ;;
+      comment)
+        n=$(jq -s 'map(length) | add // 0' "$STUB_TIMELINE_FILE")
+        tl_add "$(jq -cn --argjson id $((1000 + n)) \
+          '{event: "commented", created_at: "2026-12-01T09:51:00Z", id: $id, actor: {login: "reviewer", type: "User"}}')" ;;
+      insert_early)
+        { echo '{"event":"auto_merge_disabled","created_at":"2026-12-01T09:52:00Z","id":52,"actor":{"login":"topcoder1","type":"User"}}'
+          jq -c '.[]' "$STUB_TIMELINE_FILE"; } | repage ;;
+      delete_early)
+        jq -c '.[]' "$STUB_TIMELINE_FILE" | tail -n +2 | repage ;;
+      retarget) echo release/x > "$STUB_DIR/base" ;;
+      edit_body) echo 'Fixes a typo. Closes #1 follow-up.' > "$STUB_DIR/body" ;;
+      *) echo "stub: unknown hook action '$action'" >&2; exit 64 ;;
+    esac
+  done < "$f.fired"
+}
+STUB
 cat > "$T/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 args="$*"
 echo "$args" >> "$CALLS_LOG"
-bump() { local f="$1" n; n=$(cat "$f" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$f"; echo "$n"; }
+. "$(dirname "$0")/hooks.sh"
 case "$args" in
   *issues/*/labels*)
     n=$(bump "$STUB_DIR/labels-attempts")
@@ -267,16 +412,11 @@ case "$args" in
       echo "gh: Internal Server Error (HTTP 500)" >&2
       exit 1
     fi
-    if [ -e "$STUB_DIR/withdrawn" ]; then
-      printf '%s\n' "${STUB_LABELS:-}" | grep -vxF -- "$RISK_BYPASS_LABEL" || true
-    else
-      printf '%s\n' "${STUB_LABELS:-}"
-    fi
-    if [ -e "$STUB_DIR/held" ]; then echo Manual-Merge; fi
+    current_labels
     ;;
   *issues/*/timeline*)
     n=$(bump "$STUB_DIR/timeline-attempts")
-    if [ "$n" -le "${STUB_TIMELINE_FAIL_TIMES:-0}" ]; then
+    if [ "$n" -le "${STUB_TIMELINE_FAIL_TIMES:-0}" ] || grep -qx "$n" "$STUB_DIR/timeline-fail-at" 2>/dev/null; then
       echo "gh: Internal Server Error (HTTP 500)" >&2
       exit 1
     fi
@@ -300,42 +440,22 @@ case "$args" in
       '[{id: 1, before: "1111111111111111111111111111111111111111", after: $a,
          ref: "refs/heads/claude/fix", timestamp: $t, activity_type: "push",
          actor: {login: "claude-builder[bot]", type: "Bot"}}]'
+    fire activity
     ;;
   "api user "*) echo topcoder1 ;;
   "api repos/"*"/pulls/"*"--jq .base.ref"*)
-    if [ -e "$STUB_DIR/hold_on_base" ]; then
-      rm -f "$STUB_DIR/hold_on_base"
-      : > "$STUB_DIR/held"
-    fi
-    if [ -e "$STUB_DIR/hold_cycled_on_base" ]; then
-      rm -f "$STUB_DIR/hold_cycled_on_base"
-      jq -c -s '.[-1] += [{event: "labeled", label: {name: "Manual-Merge"}, created_at: "2026-12-01T09:46:00Z",
-                           actor: {login: "github-actions[bot]", type: "Bot"}},
-                          {event: "unlabeled", label: {name: "Manual-Merge"}, created_at: "2026-12-01T09:47:00Z",
-                           actor: {login: "claude-builder[bot]", type: "Bot"}}] | .[]' \
-        "$STUB_TIMELINE_FILE" > "$STUB_TIMELINE_FILE.next"
-      mv "$STUB_TIMELINE_FILE.next" "$STUB_TIMELINE_FILE"
-    fi
-    if [ -e "$STUB_DIR/withdraw_on_base" ]; then
-      rm -f "$STUB_DIR/withdraw_on_base"
-      : > "$STUB_DIR/withdrawn"
-      jq -c -s --arg l "$RISK_BYPASS_LABEL" \
-        '.[-1] += [{event: "unlabeled", label: {name: $l}, created_at: "2026-12-01T09:45:00Z",
-                    actor: {login: "topcoder1", type: "User"}}] | .[]' \
-        "$STUB_TIMELINE_FILE" > "$STUB_TIMELINE_FILE.next"
-      mv "$STUB_TIMELINE_FILE.next" "$STUB_TIMELINE_FILE"
-    fi
-    echo main
+    base=$(cat "$STUB_DIR/base" 2>/dev/null || echo main)
+    fire base
+    printf '%s\n' "$base"
     ;;
   "api repos/"*"/pulls/"*) printf '%s\n' "$STUB_HEAD" ;;
+  # The open PRs listed for a base that is not the default branch: none.
+  "api /repos/"*"/pulls?state=open"*) ;;
   "pr merge --disable-auto "*)
     echo disarm >> "$STUB_DIR/disarms"
     if [ -e "$STUB_DIR/bot_arm" ] && [ "$GH_TOKEN" = "pat-stub" ]; then
       rm -f "$STUB_DIR/bot_arm"
-      jq -c -s '.[-1] += [{event: "auto_merge_disabled", created_at: "2026-12-01T09:40:00Z",
-                           actor: {login: "topcoder1", type: "User"}}] | .[]' \
-        "$STUB_TIMELINE_FILE" > "$STUB_TIMELINE_FILE.next"
-      mv "$STUB_TIMELINE_FILE.next" "$STUB_TIMELINE_FILE"
+      tl_add '{"event":"auto_merge_disabled","created_at":"2026-12-01T09:40:00Z","actor":{"login":"topcoder1","type":"User"}}'
     fi
     ;;
   "pr merge --auto "*) echo armed >> "$STUB_DIR/arms" ;;
@@ -357,7 +477,19 @@ chmod +x "$T/bin/sleep"
 cat > "$T/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 cat > /dev/null
-echo '{"body":"Fixes a typo."}'
+. "$(dirname "$0")/hooks.sh"
+n=$(bump "$STUB_DIR/curl-attempts")
+if grep -qx "$n" "$STUB_DIR/curl-fail-at" 2>/dev/null; then
+  echo "curl: (22) The requested URL returned error: 502" >&2
+  exit 22
+fi
+drop=$(sed -n "s/^$n //p" "$STUB_DIR/curl-drop-at" 2>/dev/null)
+answer=$(jq -cn --arg b "$(cat "$STUB_DIR/body" 2>/dev/null || echo 'Fixes a typo.')" \
+  --arg r "$(cat "$STUB_DIR/base" 2>/dev/null || echo main)" --arg l "$(current_labels)" --arg drop "$drop" \
+  '{body: $b, base: {ref: $r}, labels: [$l | splits("\n") | select(length > 0) | {name: .}]}
+   | if $drop == "" then . else del(.[$drop]) end')
+fire curl
+printf '%s\n' "$answer"
 STUB
 chmod +x "$T/bin/curl"
 
@@ -417,8 +549,11 @@ reset_case() {
   STUB_LABELS=""; STUB_LABELS_FAIL_TIMES=0; STUB_TIMELINE_FAIL_TIMES=0
   STUB_ACTIVITY_TIME=2026-12-01T08:00:00Z; STUB_ACTIVITY_AFTER="$HEAD"; STUB_ACTIVITY_FAIL_TIMES=0
   CASE_BYPASS_LABEL="$L"; CASE_EVENT_LABELS_JSON='[]'
-  CASE_BYPASS=1; CASE_RISKY=""; CASE_RISK_HEAD=""; CASE_BOT_ARM=0; CASE_WITHDRAW_ON_BASE=0; CASE_HOLD_ON_BASE=0
-  CASE_HOLD_CYCLED_ON_BASE=0
+  CASE_BYPASS=1; CASE_RISKY=""; CASE_RISK_HEAD=""; CASE_BOT_ARM=0
+  # "<action>@<point>" words (see the stubs) and stub read failures.
+  CASE_HOOKS=""; CASE_TIMELINE_FAIL_AT=""; CASE_CURL_FAIL_AT=""; CASE_CURL_DROP_AT=""
+  # The body hash the gates judged; empty skips the arm step's body checks.
+  CASE_GATE_BODY_SHA=""
   # The event that started the run: by default a push, not a label event.
   CASE_TRIGGER_ACTION=synchronize; CASE_TRIGGER_LABEL=""; CASE_TRIGGER_TYPE=Bot
   echo '[]' > "$T/timeline.json"
@@ -429,12 +564,15 @@ run_step() { # <extracted script>
   CALLS_LOG="$T/calls.log"
   : > "$OUT_FILE"
   : > "$CALLS_LOG"
-  rm -f "$T/labels-attempts" "$T/timeline-attempts" "$T/activity-attempts" "$T/disarms" "$T/arms" "$T/bot_arm" \
-    "$T/withdraw_on_base" "$T/withdrawn" "$T/hold_on_base" "$T/held" "$T/hold_cycled_on_base"
+  rm -f "$T/labels-attempts" "$T/timeline-attempts" "$T/activity-attempts" "$T/curl-attempts" "$T/disarms" \
+    "$T/arms" "$T/bot_arm" "$T/withdrawn" "$T/held" "$T/base" "$T/body" "$T"/hook-* \
+    "$T/timeline-fail-at" "$T/curl-fail-at" "$T/curl-drop-at"
   if [ "$CASE_BOT_ARM" = "1" ]; then : > "$T/bot_arm"; fi
-  if [ "$CASE_WITHDRAW_ON_BASE" = "1" ]; then : > "$T/withdraw_on_base"; fi
-  if [ "$CASE_HOLD_ON_BASE" = "1" ]; then : > "$T/hold_on_base"; fi
-  if [ "$CASE_HOLD_CYCLED_ON_BASE" = "1" ]; then : > "$T/hold_cycled_on_base"; fi
+  local hook
+  for hook in $CASE_HOOKS; do echo "${hook%@*}" >> "$T/hook-${hook#*@}"; done
+  if [ -n "$CASE_TIMELINE_FAIL_AT" ]; then printf '%s\n' $CASE_TIMELINE_FAIL_AT > "$T/timeline-fail-at"; fi
+  if [ -n "$CASE_CURL_FAIL_AT" ]; then printf '%s\n' $CASE_CURL_FAIL_AT > "$T/curl-fail-at"; fi
+  if [ -n "$CASE_CURL_DROP_AT" ]; then printf '%s\n' "$CASE_CURL_DROP_AT" > "$T/curl-drop-at"; fi
   # BYPASS_LABEL is the label's name in Option A and the revoke, and the
   # Option A verdict in the arm step, whose name for the label is
   # RISK_BYPASS_LABEL (as in the workflow's env blocks).
@@ -451,7 +589,7 @@ run_step() { # <extracted script>
     TRIGGER_SENDER_TYPE="$CASE_TRIGGER_TYPE" \
     METHOD=squash REASON="claude-authored" RISKY="$CASE_RISKY" RISK_HEAD="$CASE_RISK_HEAD" \
     CLASSIFIER_HEAD="" BYPASS_CODEX="" USING_PAT=1 PR_AUTHOR="$APP" \
-    GATE_BASE_REF=main GATE_BODY_SHA="" DEFAULT_BRANCH=main OPTIN_LABEL=auto-merge-nonmain \
+    GATE_BASE_REF=main GATE_BODY_SHA="$CASE_GATE_BODY_SHA" DEFAULT_BRANCH=main OPTIN_LABEL=auto-merge-nonmain \
     GITHUB_OUTPUT="$OUT_FILE" STUB_DIR="$T" CALLS_LOG="$CALLS_LOG" \
     STUB_LABELS="$STUB_LABELS" STUB_LABELS_FAIL_TIMES="$STUB_LABELS_FAIL_TIMES" \
     STUB_TIMELINE_FILE="$T/timeline.json" STUB_TIMELINE_FAIL_TIMES="$STUB_TIMELINE_FAIL_TIMES" \
@@ -513,6 +651,24 @@ expect_arm() {
     return
   fi
   echo "✗ $desc — rc=$STEP_RC armed=$armed armed_out='$armed_out' disarmed=$disarmed (want $want${needle:+, '$needle'}). Output:"
+  echo "$STEP_LOG" | sed 's/^/    /'
+  failed=1
+}
+
+# expect_standdown <desc> <needle> <stood_down>: exit 0, no arm, a disarm
+# here (the base and body stand-downs disarm in the step), the notice, and
+# the stood_down output the decision-label reconciler reads.
+expect_standdown() {
+  local desc="$1" needle="$2" want_sd="$3" armed=no disarmed=no sd
+  [ -s "$T/arms" ] && armed=yes
+  [ -s "$T/disarms" ] && disarmed=yes
+  sd=$(grep '^stood_down=' "$OUT_FILE" | tail -1 | cut -d= -f2- || true)
+  if [ "$STEP_RC" = "0" ] && [ "$armed" = "no" ] && [ "$disarmed" = "yes" ] && [ "$sd" = "$want_sd" ] \
+      && grep -qF -- "$needle" <<<"$STEP_LOG"; then
+    echo "✓ $desc"
+    return
+  fi
+  echo "✗ $desc — rc=$STEP_RC armed=$armed disarmed=$disarmed stood_down='$sd' (want rc 0, not armed, disarmed, stood_down=$want_sd, '$needle'). Output:"
   echo "$STEP_LOG" | sed 's/^/    /'
   failed=1
 }
@@ -1099,34 +1255,170 @@ expect_arm "the arm step, started by a bot's add of the approval the timeline do
 #     adds the hold label, while it reads the base starts no run, and must
 #     not see the PR armed.
 reset_case
-STUB_LABELS="$L"; CASE_WITHDRAW_ON_BASE=1
+STUB_LABELS="$L"; CASE_HOOKS="withdraw@base"
 approval > "$T/timeline.json"
 run_step arm.sh
 expect_arm "a person withdrew the approval while the arm step read the base ⇒ not armed" refused "no longer holds"
 
 reset_case
-STUB_LABELS="$L"; CASE_HOLD_ON_BASE=1
+STUB_LABELS="$L"; CASE_HOOKS="hold@base"
 approval > "$T/timeline.json"
 run_step arm.sh
 expect_arm "a workflow token added the hold label (Manual-Merge) while the arm step read the base ⇒ not armed" refused "landed while this step read"
 
 reset_case
-STUB_LABELS="$L"; CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"; CASE_HOLD_ON_BASE=1
+STUB_LABELS="$L"; CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"; CASE_HOOKS="hold@base"
 approval > "$T/timeline.json"
 run_step arm.sh
 expect_arm "  … also for an arm that does not rest on the bypass label" refused "landed while this step read"
 
 reset_case
-STUB_LABELS="$L"; CASE_HOLD_CYCLED_ON_BASE=1
+STUB_LABELS="$L"; CASE_HOOKS="hold_cycled@base"
 approval > "$T/timeline.json"
 run_step arm.sh
-expect_arm "a workflow token added the hold label and an app removed it while the arm step read the base ⇒ not armed" refused "no longer a person's removal"
+expect_arm "a workflow token added the hold label and an app removed it while the arm step read the base ⇒ not armed" refused "Manual-Merge labeled by github-actions[bot]"
 
 reset_case
-STUB_LABELS="$L"; CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"; CASE_HOLD_CYCLED_ON_BASE=1
+STUB_LABELS="$L"; CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"; CASE_HOOKS="hold_cycled@base"
 approval > "$T/timeline.json"
 run_step arm.sh
-expect_arm "  … also for an arm that does not rest on the bypass label" refused "no longer a person's removal"
+expect_arm "  … also for an arm that does not rest on the bypass label" refused "Manual-Merge labeled by github-actions[bot]"
+
+echo ""
+echo "— Codex round 4: the last read before the arm, after every slow read —"
+
+# 20. The bypass verdict's push-time read (the head branch's activity log,
+#     three attempts) is the step's slowest read. Before round 4 it ran after
+#     the step's "last" labels and timeline read, so anything that landed
+#     while it ran went unseen; now the last read comes after it.
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="withdraw@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a person withdrew the approval while the step read the push time ⇒ not armed" refused "no longer holds"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="hold@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a workflow token added the hold label while the step read the push time ⇒ not armed" refused "landed while this step read"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="readd@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "an app removed the approval and added it again while the step read the push time ⇒ not armed" refused "auto-merge-approved labeled by claude-builder[bot]"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="hold_cycled@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a workflow token added the hold label and an app removed it while the step read the push time ⇒ not armed" refused "Manual-Merge labeled by github-actions[bot]"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="disable@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a person turned auto-merge off while the step read the push time ⇒ not armed" refused "auto-merge turned off by topcoder1"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="comment@activity"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a comment while the step read the push time ⇒ arms (control: only a hold, an approval or a disable counts)" armed
+
+# 21. A person's disable after the step's first read, for an arm that does
+#     not rest on the bypass: before round 4 only that first read looked for
+#     one.
+reset_case
+STUB_LABELS="$L"; CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"; CASE_HOOKS="disable@base"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a person turned auto-merge off while the step read the base (no bypass) ⇒ not armed" refused "auto-merge turned off by topcoder1"
+
+# 22. The base and the description, re-checked in the last read: a retarget
+#     or an edit after the step's base and body checks starts no run, and
+#     --match-head-commit binds only the head.
+BODY_SHA=$(printf '%s' 'Fixes a typo.' | sha256sum | cut -c1-16)
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="retarget@curl"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_standdown "a retarget while the step read the body ⇒ stands down and disarms" "base changed ('main' → 'release/x') while this step read the PR" base
+
+reset_case
+STUB_LABELS="$L"; CASE_GATE_BODY_SHA="$BODY_SHA"; CASE_HOOKS="edit_body@curl"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_standdown "a body edit while the step read the body ⇒ stands down and disarms" "PR body changed while this step read the PR" body
+
+reset_case
+STUB_LABELS="$L"; CASE_GATE_BODY_SHA="$BODY_SHA"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the body the gates judged, the same base ⇒ arms (control)" armed
+
+# 23. The last read itself: one try of each read, failing closed.
+reset_case
+STUB_LABELS="$L"; CASE_CURL_FAIL_AT=2
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the last PR read fails ⇒ not armed" refused "could not read the PR one last time"
+
+reset_case
+STUB_LABELS="$L"; CASE_CURL_DROP_AT="2 base"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the last PR read holds no base ⇒ not armed" refused "held no base branch"
+
+reset_case
+STUB_LABELS="$L"; CASE_CURL_DROP_AT="2 labels"
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the last PR read holds no label list ⇒ not armed" refused "held no list of label names"
+
+reset_case
+STUB_LABELS="$L"; CASE_TIMELINE_FAIL_AT=2
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the last timeline read fails (no retry) ⇒ not armed" refused "could not read the PR timeline's newest events"
+
+# Two pages: 100 older comments, then the approval and 98 more (page 2 is
+# short, so the first read stops there and the last read starts there).
+two_pages() {
+  filler_pages 1
+  jq -cn --argjson a "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" \
+    '[$a] + [range(98) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]'
+}
+reset_case
+STUB_LABELS="$L"
+two_pages > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a two-page timeline, nothing changed ⇒ arms (control)" armed
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="comment@activity disable@activity"
+two_pages > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a person's disable that lands on a new third page ⇒ not armed (the last read follows a full page)" refused "auto-merge turned off by topcoder1"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="comment@activity comment@activity"
+two_pages > "$T/timeline.json"
+run_step arm.sh
+expect_arm "two comments, the second on a new third page ⇒ arms (control)" armed
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="insert_early@activity"
+two_pages > "$T/timeline.json"
+run_step arm.sh
+expect_arm "an event that lands on page 1, before the page the last read starts at ⇒ not armed" refused "this step had read was deleted or moved"
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="delete_early@activity"
+two_pages > "$T/timeline.json"
+run_step arm.sh
+expect_arm "an entry on page 1 deleted (entries move across the page start) ⇒ not armed (fail closed)" refused "this step had read was deleted or moved"
 
 echo ""
 echo "— drift guard —"
@@ -1148,6 +1440,8 @@ checks = [
     ("head_pushed_at", function("head_pushed_at"), {ca: 3, sp: 3}),
     ("bypass_verdict", function("bypass_verdict"), {ca: 3, sp: 3}),
     ("the human-disable jq", human_disable, {ca: 2, sp: 0}),
+    ("read_timeline_tail", function("read_timeline_tail"), {ca: 1, sp: 1}),
+    ("timeline_changes", quoted("timeline_changes"), {ca: 1, sp: 1}),
 ]
 ok = True
 for name, find, want in checks:
@@ -1199,6 +1493,9 @@ mutate "$SP" 'for page in $(seq 1 30); do' 'for page in $(seq 1 300); do' 2 "saf
 mutate "$SP" '$last.actor.type != "User"' '$last.actor.type == "Bot"' 3 "safe-paths' enable step jq program edited"
 mutate "$SP" 'for page in $(seq 1 30); do' 'for page in $(seq 1 300); do' 3 "safe-paths' enable step page cap raised"
 mutate "$WF" 'and (.[0].timestamp | test(' 'and (.[0].timestamp | ascii_downcase | test(' 3 "the arm step's push-time check edited"
+mutate "$SP" 'select($seen[key] | not)' 'select($seen[key] | not | not)' 1 "safe-paths' timeline_changes edited"
+mutate "$WF" 'select($seen[key] | not)' 'select($seen[key] | not | not)' 1 "the arm step's timeline_changes edited"
+mutate "$SP" 'for page in $(seq "$3" "$(($3 + 2))"); do' 'for page in $(seq "$3" "$(($3 + 9))"); do' 1 "safe-paths' read_timeline_tail page cap raised"
 # The arm step's copy is the second human-disable jq in the file.
 awk '/and \(\(\.actor\.login \/\/ ""\) != "github-actions\[bot\]"\)\)/ { n++; if (n == 2) sub(/!= "github-actions\[bot\]"/, "== \"x\"") } { print }' "$WF" > "$T/wf-mutant.yml"
 if [ "$(diff "$WF" "$T/wf-mutant.yml" | grep -c '^[<>]' || true)" -ne 2 ]; then

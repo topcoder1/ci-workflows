@@ -228,14 +228,15 @@ echo "STUB: unexpected 'gh $*'" >&2
 exit 99
 STUB
 # The arm step re-reads the PR body with curl, never gh (gh's JSON sanitizer
-# rewrites control characters; selftest/test_automerge_body_rebind.sh). It
-# gets the empty body the gh stub serves; GATE_BODY_SHA is empty here, so
-# nothing is compared.
+# rewrites control characters; selftest/test_automerge_body_rebind.sh), and
+# reads the PR once more with curl right before the arm (its base, body and
+# labels). It gets the empty body the gh stub serves, the gate's base and no
+# labels; GATE_BODY_SHA is empty here, so no body is compared.
 cat > "$T/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 cat > /dev/null # the token header, piped in on stdin
 printf 'curl %s\n' "$*" >> "$STUB_DIR/gh.log"
-echo '{"body":""}'
+echo '{"body":"","base":{"ref":"main"},"labels":[]}'
 STUB
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/sleep"
 chmod +x "$T/bin/gh" "$T/bin/curl" "$T/bin/sleep"

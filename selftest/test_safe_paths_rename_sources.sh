@@ -62,13 +62,15 @@ trap 'rm -rf "$T"' EXIT
 
 # 0. Structural pins, read with comments stripped: the workflow discusses
 #    renames_safe in prose, and matching that would pass a job that stopped
-#    wiring it. A step's `timeout-minutes:` line is not part of its `if:`.
+#    wiring it. A step's `timeout-minutes:` and `id:` lines are not part of
+#    its `if:`.
 step_if() {
   awk -v name="$1" '
     $0 ~ "^      - name: " name { f = 1; next }
     f && /^      - name:/ { exit }
     f && /^        env:/ { exit }
     f && /^        timeout-minutes:/ { next }
+    f && /^        id:/ { next }
     f { print }
   ' "$WF" | grep -vE '^[[:space:]]*#' || true
 }

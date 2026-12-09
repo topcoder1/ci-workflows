@@ -636,8 +636,9 @@ finally:
 # ---------------------------------------------------------------------------
 # The curl stub: the arm step re-reads the PR body with curl and jq, never gh
 # (gh's JSON sanitizer rewrites control characters, so its copy of a body can
-# differ from the event payload's; selftest/test_automerge_body_rebind.sh). It
-# serves GET pulls/7 from the gh stub's state, fails on the same knobs the way
+# differ from the event payload's; selftest/test_automerge_body_rebind.sh), and
+# reads the PR once more with curl right before the arm (its base, body and
+# labels). It serves GET pulls/7 from the gh stub's state, fails on the same knobs the way
 # `curl -f` does (exit 22, nothing on stdout), and logs the call under the
 # token the step pipes in on stdin.
 # ---------------------------------------------------------------------------
@@ -678,6 +679,7 @@ print(json.dumps({
     "head": {"sha": state["head_sha"]},
     "base": {"ref": state["base_ref"]},
     "body": state["body"],
+    "labels": [{"name": n} for n in state["labels"]],
 }))
 """
 
