@@ -968,7 +968,7 @@ jobs:
             echo "PASS: measured $MEASURED% >= floor $FLOOR%"
           else
             DROP=$(awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {printf "%.1f", f - m}')
-            echo "::error::FAIL: measured $MEASURED% < floor $FLOOR% (drop of $DROP%)"
+            echo "::error::FAIL: measured $MEASURED% < floor $FLOOR% (drop of $DROP%). To measure again, re-run all jobs: re-running failed jobs runs only this check again, on the same measurement."
             exit 1
           fi
 
@@ -1007,7 +1007,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$TEST_EXIT" != "0" ]]; then
-            echo "::error::the test run exited $TEST_EXIT: tests failed, or the runner could not run them. See the 'Measure coverage' step's log in the job that ran the tests. Some callers run tests in this workflow that no other CI lane runs."
+            echo "::error::the test run exited $TEST_EXIT: tests failed, or the runner could not run them. See the 'Measure coverage' step's log in the job that ran the tests. Some callers run tests in this workflow that no other CI lane runs. To run the tests again, re-run all jobs: re-running failed jobs runs only this check again, on the same measurement."
             exit 1
           fi
           echo "the test run passed (exit 0)"

@@ -31,7 +31,9 @@ Pins, each against hardcoded expectations:
 3. The two measuring jobs are one job but for the two credential steps.
 4. Only the jobs that check out no pull request hold a write scope: enforce
    and alert check out nothing, seed checks out the commit the floor was read
-   from and runs only on a push to main.
+   from and runs only on a push to main. enforce asks for exactly contents:
+   read and pull-requests: write, seed for exactly contents: write and
+   pull-requests: write.
 5. The verdict job keeps the required name and starts whatever the measuring
    jobs did; its first step, run as shipped, passes only when exactly one of
    them succeeded and handed over values of the right shape, and admits no
@@ -588,6 +590,37 @@ def test_the_writer_guard_catches_each_regression(mutate):
     workflow = load()
     mutate(workflow)
     assert writer_problems(workflow), f"{mutate.__name__} went unnoticed"
+
+
+# Holding a write scope at all is writer_problems' check; this one pins how
+# much each writer asks for, so a later edit cannot widen it unnoticed.
+WRITER_SCOPES = {
+    "enforce": {"contents": "read", "pull-requests": "write"},
+    "seed": {"contents": "write", "pull-requests": "write"},
+}
+
+
+def scope_problems(workflow):
+    jobs = workflow["jobs"]
+    return [
+        f"{job_id} asks for {jobs[job_id].get('permissions')!r}, want {want!r}"
+        for job_id, want in WRITER_SCOPES.items()
+        if jobs[job_id].get("permissions") != want
+    ]
+
+
+def test_each_writer_asks_for_exactly_its_scopes():
+    assert scope_problems(load()) == []
+
+
+@pytest.mark.parametrize(
+    "job_id, scope",
+    [("enforce", "contents"), ("enforce", "issues"), ("seed", "issues")],
+)
+def test_the_scope_pin_catches_a_wider_grant(job_id, scope):
+    workflow = load()
+    workflow["jobs"][job_id]["permissions"][scope] = "write"
+    assert scope_problems(workflow), f"{job_id} with {scope}: write went unnoticed"
 
 
 def test_the_pre_split_job_was_a_writer_that_ran_pull_request_code():
