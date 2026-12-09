@@ -945,21 +945,29 @@ arbitrary helper scripts; that's a different kind of repo.
   before their first step on `docker pull postgres:16` -> `toomanyrequests`:
   Docker Hub rate-limits anonymous pulls per IP, and GitHub-hosted runners
   share egress IPs.
-- `test_workflow_run_length.py` — no run step in `.github/workflows/` longer
-  than 21,000 characters holds a `${{ }}` expression. GitHub caps an
-  expression at 21,000 characters and evaluates a run that holds any
-  expression as one, so such a run makes GitHub refuse the whole workflow
-  file, and every caller's run fails before any step starts (measured
+- `test_workflow_run_length.py` — no run step in `.github/workflows/` that
+  holds a `${{ }}` expression makes GitHub build an expression longer than
+  20,000 characters. GitHub rewrites such a run as one expression,
+  `format('<literal>', expr0, ...)`, the run's text with every `'`, `{` and
+  `}` doubled and each expression replaced by `{N}` and passed after it, and
+  refuses one longer than 21,000 characters, and with it the whole workflow
+  file: every caller's run fails before any step starts (measured
   2026-12-09, Codex round 8: one `${{ github.sha }}` in a run of 19,977
   characters ran, in one of 22,109 the file was refused; plain runs of
   55,044 and 110,066 characters ran). Several steps here are far past the
   cap with no expression (claude-author's arm step, safe-paths' classify
-  and arm steps). The length is the parsed value's, without the block
-  scalar's indentation. Negative controls: one expression added to the
-  longest real run step's YAML text is the one offender; synthetic steps
-  pin the boundary (21,000 characters with an expression pass, 21,001
-  fail), a plain run of 110,066 passes, and a run whose YAML text is over
-  the cap but whose parsed value is not passes.
+  and arm steps). The length is that expression's, built from the run's
+  parsed value (without the block scalar's indentation) and counted in
+  UTF-16 code units, as .NET counts; the limit sits 1,000 under the cap for
+  what the computation may miss. Controls: origin/main's claude-author arm
+  step at 05fd263, kept in `run_length_claude_author_arm_step_05fd263.txt`,
+  with one expression added is 20,980 characters but 21,155 in that form,
+  pinned by hand and caught; synthetic runs pin the boundary (20,000 in
+  that form pass, 20,001 fail), one quote more fails, a run of 18,000
+  characters full of quotes and braces fails, a plain run of 110,066
+  passes, and a run whose YAML text is over the limit but whose parsed
+  value is not passes; one expression added to the longest real run step's
+  YAML text is the one offender.
 - `test_concurrency_draft_split.py` — a draft-gated workflow's concurrency
   group must split by the payload's draft flag. Behind a `draft == false`
   gate a draft-payload run is a no-op, but in a group it shares with live
