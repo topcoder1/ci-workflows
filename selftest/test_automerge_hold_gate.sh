@@ -446,6 +446,19 @@ JSON
 run_hold
 expect_hold "same-second enable/disable tie resolves toward the human disable" 1 "timeline:human-disable-newest"
 
+# 6a. An auto-merge event whose time is missing, empty or not in GitHub's
+#     YYYY-MM-DDTHH:MM:SSZ form cannot be placed (Codex round 2: a time
+#     that cannot be read is no time). Before, a person's disable with such
+#     a time sorted below every real time and read as no hold.
+for created in '"created_at":"",' '' '"created_at":"2026-07-10 12:00:00",'; do
+  reset_case
+  printf '%s\n' \
+    '[{"event":"auto_merge_enabled","created_at":"2026-07-10T10:00:00Z","actor":{"login":"topcoder1"}},' \
+    " {\"event\":\"auto_merge_disabled\",${created}\"actor\":{\"login\":\"topcoder1\"}}]" > "$T/timeline.json"
+  run_hold
+  expect_fail_closed "a human disable with time '${created:-<none>}' fails closed, never 'no hold'" "could not be read"
+done
+
 # 7. MULTI-PAGE: `gh api --paginate` emits one JSON array PER PAGE. The
 #    newest event (human disable) sits on page 2. The old per-page jq
 #    computed a per-page max and printed one verdict line per page —
@@ -653,6 +666,24 @@ cat > "$T/timeline.json" <<'JSON'
 JSON
 run_hold
 expect_hold "a removal with no timestamp ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+# An empty time, or one not in GitHub's YYYY-MM-DDTHH:MM:SSZ form, cannot be
+# placed either (Codex round 2): before, the empty one, alone, read as a
+# person's removal, and the other sorted as text.
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"","actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "a person's removal with an empty time ⇒ held" 1 "label-removed-by-bot:manual-merge"
+
+reset_case
+cat > "$T/timeline.json" <<'JSON'
+[{"event":"labeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"manual-merge"},"created_at":"2026-12-01T10:00:00+00:00","actor":{"login":"topcoder1","type":"User"}}]
+JSON
+run_hold
+expect_hold "a person's removal with a time not in GitHub's form ⇒ held" 1 "label-removed-by-bot:manual-merge"
 
 # 22. A bot removed the hold label AND the newest auto-merge event is a
 #     human disable: the label reason wins, being the one that needs the

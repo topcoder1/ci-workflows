@@ -57,6 +57,14 @@ condition or an env mapping that drifts changes the verdict.
    is the PR's newest auto-merge event, and claude-author-automerge's own
    manual-hold step, run against the same PR, must not read it as a human's
    hold.
+10. Codex round 2: an arm that rests on the bypass label rests on it as it
+   stands right before the arm. A label a person removes, or a workflow
+   token re-adds, while tier 3 runs (no run starts for either) is read again
+   by the bypass re-read step, which holds; the revoke step then disarms a
+   standing arm and the enable step does not arm. A re-read that fails or
+   hangs does the same. And a classify step that fails or hangs once it has
+   picked the docs/tests-only route revokes a standing arm, while one that
+   fails before it picks a route still revokes nothing.
 """
 
 import json
@@ -285,6 +293,7 @@ url=""
 for a in "$@"; do case "$a" in repos/* | /repos/*) url="${a#/}"; break ;; esac; done
 case "$url" in
   "repos/__REPO__/pulls/__PR__/files"*)
+    [ -e "$d/files_fail" ] && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
     if [ -e "$d/move_head_on_listing" ]; then
       # A push lands just as the first listing is served.
       rm -f "$d/move_head_on_listing"; echo "__NEW_HEAD__" > "$d/head_sha"
@@ -311,6 +320,14 @@ case "$url" in
   "repos/__REPO__/issues/__PR__/labels"*)
     out < "$d/labels.json"; exit ;;
   "repos/__REPO__/issues/__PR__/timeline"*)
+    if [ -e "$d/timeline_hangs" ]; then
+      # A read that never answers. The runner kills a step at its
+      # timeout-minutes, records a failure and keeps the outputs the step
+      # wrote; run_job runs each step in a process group of its own, so this
+      # ends the step the same way.
+      kill -KILL 0
+    fi
+    [ -e "$d/timeline_fails" ] && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
     out < "$d/timeline.json"; exit ;;
   "repos/__REPO__/activity?"*)
     # The head branch's activity log: the live head, pushed before every
@@ -319,6 +336,17 @@ case "$url" in
       '[{after: $sha, timestamp: "2026-09-30T08:00:00Z", activity_type: "push"}]' | out
     exit ;;
   "repos/__REPO__/contents/.github/risk-paths.yml")
+    if [ -e "$d/label_events_on_policy_read.json" ]; then
+      # The bypass label changes while tier 3 runs, after classify read it.
+      jq -s '.[0] + .[1]' "$d/timeline.json" "$d/label_events_on_policy_read.json" > "$d/timeline.next" &&
+        mv "$d/timeline.next" "$d/timeline.json"
+      rm -f "$d/label_events_on_policy_read.json"
+    fi
+    [ -e "$d/labels_on_policy_read.json" ] && mv "$d/labels_on_policy_read.json" "$d/labels.json"
+    if [ -e "$d/timeline_on_policy_read" ]; then
+      # From now on every timeline read fails, or hangs.
+      touch "$d/timeline_$(cat "$d/timeline_on_policy_read")"; rm -f "$d/timeline_on_policy_read"
+    fi
     if [ -e "$d/files_on_policy_read.json" ]; then
       # A push lands as tier 3 reads the policy, before its own listing.
       mv "$d/files_on_policy_read.json" "$d/files.json"; echo "__NEW_HEAD__" > "$d/head_sha"
@@ -362,6 +390,11 @@ class PR:
     classify_mktemp_fails: bool = False  # an unanticipated error inside classify
     head_returns_on_arm: bool = False  # the event's head returns before the arm
     files_on_policy_read: object = None  # NEW_HEAD lands with these files at tier 3
+    label_events_on_policy_read: tuple = ()  # timeline events added at tier 3's policy read
+    labels_on_policy_read: object = None  # the live labels from then on; None keeps them
+    timeline_on_policy_read: object = None  # "fails" or "hangs": each timeline read from then on
+    timeline_read_hangs: bool = False  # every timeline read hangs, classify's included
+    files_read_fails: bool = False  # the changed-files listing returns an HTTP error
 
 
 class Stub:
@@ -463,6 +496,12 @@ class Stub:
             "move_head_on_listing",
             "head_on_arm",
             "files_on_policy_read.json",
+            "label_events_on_policy_read.json",
+            "labels_on_policy_read.json",
+            "timeline_on_policy_read",
+            "timeline_hangs",
+            "timeline_fails",
+            "files_fail",
             "calls.log",
             "disable.log",
             "arm.log",
@@ -486,6 +525,20 @@ class Stub:
             (d / "move_head_on_listing").touch()
         if pr.head_returns_on_arm:
             (d / "head_on_arm").write_text((pr.event_head_sha or pr.head_sha) + "\n")
+        if pr.label_events_on_policy_read:
+            (d / "label_events_on_policy_read.json").write_text(
+                json.dumps(list(pr.label_events_on_policy_read))
+            )
+        if pr.labels_on_policy_read is not None:
+            (d / "labels_on_policy_read.json").write_text(
+                json.dumps([{"name": n} for n in pr.labels_on_policy_read])
+            )
+        if pr.timeline_on_policy_read is not None:
+            (d / "timeline_on_policy_read").write_text(pr.timeline_on_policy_read)
+        if pr.timeline_read_hangs:
+            (d / "timeline_hangs").touch()
+        if pr.files_read_fails:
+            (d / "files_fail").touch()
         if pr.files_on_policy_read is not None:
             moved = pr.files_on_policy_read
             rows = [{"filename": f, "status": "modified"} for f in moved]
@@ -612,6 +665,7 @@ def run_job(stub, pr):
                 capture_output=True,
                 text=True,
                 timeout=120,
+                start_new_session=True,
             )
             logs[key] = proc.stdout + proc.stderr
             steps[key] = {
@@ -797,9 +851,11 @@ def test_the_all_safe_path_still_arms_and_keeps_its_arm(tmp_path):
     assert fresh.arms == 1 and fresh.arm == "ON" and fresh.disables == 0, (
         f"a docs/tests-only PR was not armed:\n{fresh}"
     )
-    assert fresh.verdict("classify") == {"all_safe": "1", "renames_safe": "1"}, str(
+    assert fresh.verdict("classify") == {"would_arm_route": "1", "renames_safe": "1", "risk_released": "0", "all_safe": "1"}, str(
         fresh
     )
+    # The arm does not rest on the bypass label, so it is not read again.
+    assert fresh.outcome("bypass_recheck") == "skipped", str(fresh)
     assert fresh.verdict("classifier_hold") == {"hold": "0"}, str(fresh)
     assert fresh.reads("auto_merge") == 0, (
         f"the would-arm branch read the arm state:\n{fresh}"
@@ -827,7 +883,7 @@ def test_the_all_safe_path_still_arms_and_keeps_its_arm(tmp_path):
             ["docs/decisions/0007-cache.md"],
             None,
             "classify",
-            {"all_safe": "0", "reason": "risk-tier-hold"},
+            {"would_arm_route": "1", "all_safe": "0", "reason": "risk-tier-hold"},
             id="tier-2",
         ),
     ],
@@ -1242,7 +1298,7 @@ def test_a_head_that_came_back_is_not_armed_on_a_verdict_about_another(tmp_path)
     assert job.arms == 0 and job.arm == "OFF", (
         f"the run armed its event's head on a verdict about another head's files:\n{job}"
     )
-    assert job.verdict("classify") == {"all_safe": "1", "renames_safe": "1"}, str(job)
+    assert job.verdict("classify") == {"would_arm_route": "1", "renames_safe": "1", "risk_released": "0", "all_safe": "1"}, str(job)
     assert job.out("classify").get("classified_head") == "2" * 40, str(job)
     assert job.outcome("Enable auto-merge") == "success", str(job)
 
@@ -1335,3 +1391,134 @@ def test_the_bot_arm_removal_falls_back_to_the_pat_when_the_bot_cannot(tmp_path)
         f"the bot's arm was not replaced by the PAT user's:\n{job}"
     )
     assert (stub.dir / "enabler").read_text().strip() == "pat-user", str(job)
+
+
+# ---------------------------------------------------------------------------
+# 10. Codex round 2 (2026-12-08).
+# ---------------------------------------------------------------------------
+BYPASS = INPUT_DEFAULTS["risk_bypass_label"]
+TIER_2_DOCS = ["docs/decisions/0007-cache.md"]  # docs/tests-only, and tier-2
+
+
+def bypass_event(event, login, kind, at):
+    return {
+        "event": event,
+        "label": {"name": BYPASS},
+        "created_at": f"2026-09-30T{at}Z",
+        "actor": {"login": login, "type": kind},
+    }
+
+
+# While tier 3 runs, a person removes the approval the classify step read and
+# a workflow token adds it back; or the person only removes it. Neither starts
+# a run when the caller does not subscribe to `unlabeled`.
+RE_ADDED_BY_A_BOT = (
+    bypass_event("unlabeled", "octo-human", "User", "09:30:00"),
+    bypass_event("labeled", "github-actions[bot]", "Bot", "09:31:00"),
+)
+REMOVED_BY_A_PERSON = (bypass_event("unlabeled", "octo-human", "User", "09:30:00"),)
+
+
+@pytest.mark.parametrize("armed", [False, True], ids=["unarmed", "armed-earlier"])
+@pytest.mark.parametrize(
+    "events, labels",
+    [
+        pytest.param(RE_ADDED_BY_A_BOT, None, id="a-bot-re-added-it"),
+        pytest.param(REMOVED_BY_A_PERSON, (), id="a-person-removed-it"),
+    ],
+)
+def test_a_bypass_that_changed_during_tier_3_does_not_arm(tmp_path, events, labels, armed):
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(
+            TIER_2_DOCS,
+            labels=(BYPASS,),
+            armed=armed,
+            label_events_on_policy_read=events,
+            labels_on_policy_read=labels,
+        ),
+    )
+    assert job.arms == 0 and job.arm == "OFF", (
+        f"armed on an approval that changed after the classify step read it:\n{job}"
+    )
+    if armed:
+        assert job.disarmed_by[:1] == [GITHUB_TOKEN], (
+            f"the standing arm was not revoked as github-actions[bot]:\n{job}"
+        )
+    assert job.out("classify").get("risk_released") == "1", (
+        f"the classify step did not release on the person's add it read:\n{job}"
+    )
+    assert job.verdict("bypass_recheck") == {"hold": "1", "reason": "bypass-recheck"}, str(
+        job
+    )
+    assert job.outcome("Enable auto-merge") == "skipped", str(job)
+
+
+def test_an_unchanged_bypass_is_read_again_and_arms(tmp_path):
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,)))
+    assert job.verdict("classify") == {
+        "would_arm_route": "1",
+        "renames_safe": "1",
+        "risk_released": "1",
+        "all_safe": "1",
+    }, str(job)
+    assert job.verdict("bypass_recheck") == {"hold": "0"}, str(job)
+    assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)
+    assert job.reads("/timeline") == 2 and job.reads("/activity") == 2, (
+        f"expected one timeline and one push-time read each in classify and the re-read:\n{job}"
+    )
+
+
+@pytest.mark.parametrize("mode, outcome", [("fails", "success"), ("hangs", "failure")])
+def test_a_re_read_that_fails_or_hangs_revokes_and_does_not_arm(tmp_path, mode, outcome):
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub, PR(TIER_2_DOCS, labels=(BYPASS,), armed=True, timeline_on_policy_read=mode)
+    )
+    assert job.arms == 0 and job.arm == "OFF" and job.disables >= 1, (
+        f"a re-read that {mode} left the arm standing:\n{job}"
+    )
+    assert job.out("classify").get("risk_released") == "1", str(job)
+    assert job.outcome("bypass_recheck") == outcome, str(job)
+    assert job.outcome(REVOKE) == "success", str(job)
+
+
+def test_a_tier_2_read_that_hangs_on_the_would_arm_route_revokes(tmp_path):
+    """The classify step reads the label's history only for a tier-2 hit, on a
+    docs/tests-only diff here. That read hangs until the step's timeout, which
+    ends the step with no all_safe and no reason; an arm an earlier head was
+    given must not outlive a release nobody could check."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub, PR(TIER_2_DOCS, labels=(BYPASS,), armed=True, timeline_read_hangs=True)
+    )
+    assert job.arm == "OFF" and job.disables >= 1 and job.arms == 0, (
+        f"a hung tier-2 read left the earlier head's arm standing:\n{job}"
+    )
+    assert job.outcome("classify") == "failure", str(job)
+    assert job.verdict("classify") == {"would_arm_route": "1"}, str(job)
+    assert job.outcome(REVOKE) == "success", str(job)
+
+
+def test_a_classify_crash_on_the_would_arm_route_revokes(tmp_path):
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(["docs/guide.md"], armed=True, classify_mktemp_fails=True))
+    assert job.arm == "OFF" and job.disables >= 1, (
+        f"a classify crash on the docs/tests-only route left the arm standing:\n{job}"
+    )
+    assert job.outcome("classify") == "failure", str(job)
+    assert job.verdict("classify") == {"would_arm_route": "1"}, str(job)
+
+
+def test_a_classify_failure_before_it_picks_a_route_revokes_nothing(tmp_path):
+    """The exclusion the error path keeps: before a route is picked the diff
+    may carry source files, and a sibling's legitimate arm must not be revoked
+    on a PR this workflow never had a view on."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(["docs/guide.md"], armed=True, files_read_fails=True))
+    assert job.outcome("classify") == "failure", str(job)
+    assert "would_arm_route" not in job.out("classify"), str(job)
+    assert job.outcome(REVOKE) == "skipped", str(job)
+    assert job.arm == "ON" and job.disables == 0, str(job)

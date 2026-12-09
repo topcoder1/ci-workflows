@@ -267,17 +267,21 @@ arbitrary helper scripts; that's a different kind of repo.
   for the head that person saw: any account with issues write can apply a
   label, the unattended builder's GitHub App (account type Bot) included,
   so a label the PR's own author can apply approves nothing (CI security
-  review and Codex round 1, 2026-12-08). Runs claude-author's extracted
+  review and Codex rounds 1 and 2, 2026-12-08). Runs claude-author's extracted
   Option A step, risk-tier revoke and arm step against a stubbed `gh`: the
   newest timeline event that added or removed the label, read 100 events a
   page and at most 30 pages, must be an add by an account of type User,
   newer than the head's push (the head branch's activity log) and every
-  head change the timeline shows. A bot or app, a missing actor, a bot's
-  re-add after a person's (in any case), a same-second tie that ids cannot
-  order, a deciding event on page 2, a push after the add, a timeline past
-  30 pages, and an unreadable or wrong-shaped label set, timeline or push
-  time all count as no bypass (Option A still exits 0) and do not stop the
-  revoke; ids order a same-second tie. The arm step reads the hold and the
+  force push, restore and deletion of the head branch the timeline shows.
+  Only these server times count: a commit's own date is its maker's, so a
+  commit dated after the add, 2030 included, makes no approval stale. A
+  bot or app, a missing actor, a bot's re-add after a person's (in any
+  case), a same-second tie that ids cannot order, a deciding event on page
+  2, a push after the add, a timeline past 30 pages, a time that is empty
+  or not in GitHub's `YYYY-MM-DDTHH:MM:SSZ` form (the push time's, a label
+  event's, a head change's), and an unreadable or wrong-shaped label set,
+  timeline or push time all count as no bypass (Option A still exits 0)
+  and do not stop the revoke; ids order a same-second tie. The arm step reads the hold and the
   bypass again after its quiet wait and exits 1 without arming when either
   changed or a read fails. A CONTROL loosens the name match; structural
   pins keep the steps' timeouts and the error revoke's count of a failed
@@ -286,9 +290,25 @@ arbitrary helper scripts; that's a different kind of repo.
   `bypass_verdict`, and the hold step's human-disable jq beside the arm
   step's) identical, with negative controls. Its siblings:
   `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
-  held, in any case; a wrong-shaped reply or a timeline past 30 pages fails
-  closed) and `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2
-  release, bound to the head the same way).
+  held, in any case, and so does one a person removed at a time that cannot
+  be read; a wrong-shaped reply, a timeline past 30 pages, or an auto-merge
+  event whose time cannot be read fails closed) and
+  `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2
+  release, bound to the head the same way); `test_safe_paths_standing_arm_revoke.py`
+  runs safe-paths' whole job, whose bypass re-read step reads the label
+  again right before the arm, and whose revoke disarms a standing arm when
+  the classify step fails or times out once it has picked the
+  docs/tests-only route.
+- `test_readme_rollout_audit.sh` — the README's rollout audit (the loop
+  that lists open PRs armed on an approval a bot added), its fenced bash
+  block extracted from the README and run against a stub `gh` that applies
+  the loop's own `--jq` filter to fixture timeline pages (Codex round 2,
+  2026-12-08). A same-second tie goes to the higher numeric event id, as
+  the workflows order it, across a change in digit count too (1000 after
+  999); a timeline page that fails mid-pagination gives that PR no
+  verdict, only an `UNREAD` line, and the loop exits 1 (a partial read can
+  miss a bot's later re-add); a failed PR listing exits 1 with no
+  verdicts; a PR with no add of the label says so.
 - `test_dependabot_pat_warning.sh` — `dependabot-auto-merge.yml` still arms
   without the PAT, since Dependabot deletes its own branch and refusing would
   stall every unprovisioned caller, but never silently. A GITHUB_TOKEN arm

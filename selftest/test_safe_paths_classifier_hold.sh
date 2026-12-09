@@ -115,10 +115,13 @@ fi
 # Asserted on what the step CONSUMES — the BYPASS_LABEL env it would need and
 # any label read it would have to make — not on the word "bypass", which the
 # step's own hold message uses to tell the operator the label will not help.
-# (A bare `grep -i bypass` here failed on exactly that sentence.)
+# (A bare `grep -i bypass` here failed on exactly that sentence.) The block
+# ends at the next step: the bypass re-read step after it reads the label on
+# purpose, for the tier-2 release only, and the enable step still needs this
+# step's hold == '0' whatever the label says.
 step_block=$(awk '
-  /^      - name: Check the caller/ { f=1 }
-  f && /^      - name: Revoke/      { f=0 }
+  /^      - name: Check the caller/ { f=1; print; next }
+  f && /^      - name: /             { f=0 }
   f { print }
 ' "$WF")
 if grep -qE 'BYPASS_LABEL|risk_bypass_label|labels\[\]\.name|issues/[^ ]*/labels' <<<"$step_block"; then

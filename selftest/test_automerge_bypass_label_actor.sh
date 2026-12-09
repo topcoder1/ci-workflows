@@ -156,7 +156,7 @@ for s in bypass_label arm; do
 done
 for pair in "$WF|Check manual hold" "$WF|Check risk bypass label (Option A)" \
   "$WF|Revoke auto-merge if risk-tier blocked" "$WF|Enable auto-merge" \
-  "$SP|Check if every changed file is in a safe path"; do
+  "$SP|Check if every changed file is in a safe path" "$SP|Re-read the bypass label before the arm"; do
   wf=${pair%%|*}; step=${pair#*|}
   if step_header "$wf" "$step" | grep -qE '^        timeout-minutes: [0-9]+$'; then
     echo "✓ '$step' has a timeout (a hung timeline read fails it, leaving the revoke its time)"
@@ -180,7 +180,8 @@ done
 #                                  `--paginate` read before round 1 did.
 #       STUB_TIMELINE_FAIL_TIMES — first N timeline reads fail
 #       STUB_ACTIVITY_TIME       — when the head branch's newest activity
-#                                  entry says it moved (default 08:00)
+#                                  entry says it moved (default 08:00; an
+#                                  empty value is served as "timestamp": "")
 #       STUB_ACTIVITY_AFTER      — the commit that entry names (default
 #                                  this run's head)
 #       STUB_ACTIVITY_FAIL_TIMES — first N activity reads fail
@@ -229,7 +230,7 @@ case "$args" in
       echo "gh: Internal Server Error (HTTP 500)" >&2
       exit 1
     fi
-    jq -cn --arg a "${STUB_ACTIVITY_AFTER:-$HEAD_SHA}" --arg t "${STUB_ACTIVITY_TIME:-2026-12-01T08:00:00Z}" \
+    jq -cn --arg a "${STUB_ACTIVITY_AFTER:-$HEAD_SHA}" --arg t "${STUB_ACTIVITY_TIME-2026-12-01T08:00:00Z}" \
       '[{id: 1, before: "1111111111111111111111111111111111111111", after: $a,
          ref: "refs/heads/claude/fix", timestamp: $t, activity_type: "push",
          actor: {login: "claude-builder[bot]", type: "Bot"}}]'
@@ -287,10 +288,12 @@ other() {
   jq -cn --arg e "$1" --arg t "2026-12-01T${2}Z" --arg a "${3:-claude-builder[bot]}" \
     '{event: $e, created_at: $t, actor: {login: $a, type: (if ($a | endswith("[bot]")) then "Bot" else "User" end)}}'
 }
-# commit <HH:MM:SS> — a committed event, dated by its committer, as GitHub
-# places it (it has no created_at, id or actor)
+# commit <HH:MM:SS, or YYYY-MM-DDTHH:MM:SS> — a committed event, dated by
+# its committer, as GitHub places it (it has no created_at, id or actor)
 commit() {
-  jq -cn --arg t "2026-12-01T${1}Z" \
+  local t="2026-12-01T${1}Z"
+  case "$1" in *T*) t="${1}Z" ;; esac
+  jq -cn --arg t "$t" \
     '{event: "committed", sha: "2222222222222222222222222222222222222222", author: {date: $t}, committer: {date: $t}}'
 }
 # page <event JSON>... — one page of the timeline, as one JSON array
@@ -625,11 +628,13 @@ else
 fi
 
 # 9. Bound to the head the person saw, as "dismiss stale approvals" binds a
-#    review: a push after the add needs a fresh add. The push time comes
-#    from the head branch's activity log (server time). The timeline's own
-#    head changes count too, but a commit's date is set by whoever made it
-#    and the timeline places commits by it, so only the log shows a push
-#    of a backdated commit (the first case).
+#    review: a push after the add needs a fresh add. Only server times
+#    count: the push time from the head branch's activity log, and the
+#    timeline's force pushes, restores and deletions of the head branch. A
+#    commit's date is set by whoever made it and the timeline places
+#    commits by it, so it counts for nothing (Codex round 2): a backdated
+#    commit cannot make an approval fresh (the first case), and one dated
+#    after the add, the future included, cannot make it stale.
 reset_case
 STUB_LABELS="$L"; STUB_ACTIVITY_TIME=2026-12-01T09:30:00Z
 page "$(commit 08:30:00)" "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" > "$T/timeline.json"
@@ -652,7 +657,13 @@ reset_case
 STUB_LABELS="$L"
 page "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" "$(commit 09:05:00)" > "$T/timeline.json"
 run_step optiona.sh
-expect_bypass "a person's add, then a commit dated after it ⇒ does not count" 0
+expect_bypass "a commit dated after the person's add, pushed before it ⇒ counts (a commit's date is its maker's)" 1
+
+reset_case
+STUB_LABELS="$L"
+page "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" "$(commit 2030-01-01T00:00:00)" > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "a commit dated in 2030, pushed before the person's add ⇒ counts (a future date cannot make an approval stale)" 1
 
 reset_case
 STUB_LABELS="$L"
@@ -678,6 +689,36 @@ STUB_LABELS="$L"; STUB_ACTIVITY_FAIL_TIMES=2
 page "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" > "$T/timeline.json"
 run_step optiona.sh
 expect_bypass "the push-time read fails ×2 then succeeds ⇒ counts" 1
+
+# Every time these steps read must be a UTC time in GitHub's form
+# (YYYY-MM-DDTHH:MM:SSZ; Codex round 2): an empty or malformed one releases
+# nothing, and an empty push time is never "no time, so no check".
+reset_case
+STUB_LABELS="$L"; STUB_ACTIVITY_TIME=""
+page "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "the head's push time empty (\"timestamp\": \"\") ⇒ does not count" 0
+expect_count "  … read as no answer, 3 times" "$T/activity-attempts" 3
+
+reset_case
+STUB_LABELS="$L"; STUB_ACTIVITY_TIME="2026-12-01 08:00:00"
+page "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "the head's push time not a UTC time ⇒ does not count" 0
+expect_count "  … read as no answer, 3 times" "$T/activity-attempts" 3
+
+reset_case
+STUB_LABELS="$L"
+page "$(ev labeled "$L" "$PERSON" User 09:00:00 1 | jq -c '.created_at = ""')" > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "a person's add with an empty time ⇒ does not count" 0
+
+reset_case
+STUB_LABELS="$L"
+page "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" "$(other head_ref_force_pushed 09:10:00 | jq -c '.created_at = ""')" \
+  > "$T/timeline.json"
+run_step optiona.sh
+expect_bypass "a force push with an empty time beside a person's add ⇒ does not count" 0
 
 # 10. The timeline read is bounded: 30 pages of 100 at most.
 reset_case
@@ -756,6 +797,18 @@ run_step revoke.sh
 expect_revoke "the head's push time unreadable ⇒ disarmed" disarm
 
 reset_case
+STUB_LABELS="$L"; STUB_ACTIVITY_TIME=""
+page "$(ev labeled "$L" "$PERSON" User 09:00:00)" > "$T/timeline.json"
+run_step revoke.sh
+expect_revoke "the head's push time empty ⇒ disarmed (an empty time is no time, never a pass)" disarm
+
+reset_case
+STUB_LABELS="$L"
+page "$(ev labeled "$L" "$PERSON" User 09:00:00)" "$(commit 2030-01-01T00:00:00)" > "$T/timeline.json"
+run_step revoke.sh
+expect_revoke "a commit dated in 2030 beside a person's add after the push ⇒ the revoke stands down" skip
+
+reset_case
 STUB_LABELS="$L"; STUB_TIMELINE_FAIL_TIMES=1
 page "$(ev labeled "$L" "$PERSON" User 09:00:00)" > "$T/timeline.json"
 run_step revoke.sh
@@ -808,6 +861,15 @@ STUB_LABELS="$L"
 approval "$(other auto_merge_enabled 09:05:00 "$PERSON")" "$(other auto_merge_disabled 09:30:00 "$GHA")" > "$T/timeline.json"
 run_step arm.sh
 expect_arm "github-actions[bot]'s own disable newest ⇒ arms (only a person's disable holds)" armed
+
+# A disable whose time cannot be read cannot be placed (Codex round 2):
+# before, an empty time sorted below every real one and the run armed.
+reset_case
+STUB_LABELS="$L"
+approval "$(other auto_merge_enabled 09:05:00 "$PERSON")" "$(other auto_merge_disabled 09:30:00 "$PERSON" | jq -c '.created_at = ""')" \
+  > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a person's disable with an empty time during the wait ⇒ not armed (fail closed)" refused "could not be read"
 
 reset_case
 STUB_LABELS="$L"
@@ -866,6 +928,18 @@ approval > "$T/timeline.json"
 run_step arm.sh
 expect_arm "the head's push time unreadable before an arm resting on the bypass ⇒ not armed" refused "no longer holds"
 
+reset_case
+STUB_LABELS="$L"; STUB_ACTIVITY_TIME=""
+approval > "$T/timeline.json"
+run_step arm.sh
+expect_arm "the head's push time empty before an arm resting on the bypass ⇒ not armed" refused "no longer holds"
+
+reset_case
+STUB_LABELS="$L"
+approval "$(commit 2030-01-01T00:00:00)" > "$T/timeline.json"
+run_step arm.sh
+expect_arm "a commit dated in 2030 does not make the approval stale before the arm ⇒ arms" armed
+
 # 17. A bot's earlier arm, which github-actions[bot] cannot remove and the
 #     automerge_pat then does: GitHub records that disable as the PAT's user,
 #     the same as a person's. The re-read must come before that removal, or
@@ -899,10 +973,10 @@ def function(name):
 def human_disable(s):
     return re.findall(r"human_disable=\$\(printf '%s' \"\$timeline\" \| jq -rs '(.*?)'\)", s, re.S)
 checks = [
-    ("newest_label_touch", quoted("newest_label_touch"), {ca: 4, sp: 1}),
-    ("read_timeline", function("read_timeline"), {ca: 4, sp: 1}),
-    ("head_pushed_at", function("head_pushed_at"), {ca: 3, sp: 1}),
-    ("bypass_verdict", function("bypass_verdict"), {ca: 3, sp: 1}),
+    ("newest_label_touch", quoted("newest_label_touch"), {ca: 4, sp: 2}),
+    ("read_timeline", function("read_timeline"), {ca: 4, sp: 2}),
+    ("head_pushed_at", function("head_pushed_at"), {ca: 3, sp: 2}),
+    ("bypass_verdict", function("bypass_verdict"), {ca: 3, sp: 2}),
     ("the human-disable jq", human_disable, {ca: 2, sp: 0}),
 ]
 ok = True
@@ -923,23 +997,36 @@ sys.exit(0 if ok else 1)
 PY
 python3 "$T/drift.py" "$WF" "$SP" || failed=1
 # Negative controls: one copy edited must fail the guard, or it guards
-# nothing — in safe-paths' jq program, its read_timeline cap, and the arm
-# step's human-disable jq.
-mutate() { # <file> <sed expression> <description>
-  sed "$2" "$1" > "$T/mutant.yml"
+# nothing — in each of safe-paths' two copies, in an arm-step copy, and in
+# the arm step's human-disable jq. mutate edits one line only: the Nth that
+# holds the text, by plain string match (awk index, no regex).
+mutate() { # <file> <text> <replacement> <which occurrence> <description>
+  awk -v from="$2" -v to="$3" -v want="$4" '
+    !done && index($0, from) {
+      n++
+      if (n == want) {
+        i = index($0, from)
+        $0 = substr($0, 1, i - 1) to substr($0, i + length(from))
+        done = 1
+      }
+    }
+    { print }' "$1" > "$T/mutant.yml"
   if [ "$(diff "$1" "$T/mutant.yml" | grep -c '^[<>]' || true)" -ne 2 ]; then
-    echo "✗ negative control: could not edit exactly one line ($3)"
+    echo "✗ negative control: could not edit exactly one line ($5)"
     failed=1
   elif { [ "$1" = "$SP" ] && python3 "$T/drift.py" "$WF" "$T/mutant.yml" > /dev/null; } \
       || { [ "$1" = "$WF" ] && python3 "$T/drift.py" "$T/mutant.yml" "$SP" > /dev/null; }; then
-    echo "✗ negative control: the guard passed with $3 — it cannot catch drift"
+    echo "✗ negative control: the guard passed with $5 — it cannot catch drift"
     failed=1
   else
-    echo "✓ negative control: $3 fails the guard"
+    echo "✓ negative control: $5 fails the guard"
   fi
 }
-mutate "$SP" 's/\$last\.actor\.type != "User"/$last.actor.type == "Bot"/' "safe-paths' jq program edited"
-mutate "$SP" 's/for page in \$(seq 1 30); do/for page in $(seq 1 300); do/' "safe-paths' page cap raised"
+mutate "$SP" '$last.actor.type != "User"' '$last.actor.type == "Bot"' 1 "safe-paths' classify jq program edited"
+mutate "$SP" '$last.actor.type != "User"' '$last.actor.type == "Bot"' 2 "safe-paths' bypass re-read jq program edited"
+mutate "$SP" 'for page in $(seq 1 30); do' 'for page in $(seq 1 300); do' 1 "safe-paths' classify page cap raised"
+mutate "$SP" 'for page in $(seq 1 30); do' 'for page in $(seq 1 300); do' 2 "safe-paths' bypass re-read page cap raised"
+mutate "$WF" 'and (.[0].timestamp | test(' 'and (.[0].timestamp | ascii_downcase | test(' 3 "the arm step's push-time check edited"
 # The arm step's copy is the second human-disable jq in the file.
 awk '/and \(\(\.actor\.login \/\/ ""\) != "github-actions\[bot\]"\)\)/ { n++; if (n == 2) sub(/!= "github-actions\[bot\]"/, "== \"x\"") } { print }' "$WF" > "$T/wf-mutant.yml"
 if [ "$(diff "$WF" "$T/wf-mutant.yml" | grep -c '^[<>]' || true)" -ne 2 ]; then

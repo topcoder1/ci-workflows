@@ -49,6 +49,11 @@
 #      bounded to 30 pages of 100 (a longer one holds); a reply of the
 #      wrong shape holds. Unless a case says otherwise, the head was pushed
 #      at 08:00, before every label event.
+#   9. Codex round 2 (2026-12-08): only server times count, and each must
+#      be a UTC time in GitHub's form. An empty or malformed push time holds
+#      (an empty one used to skip the check and release); a commit dated
+#      after the add, 2030 included, releases (a commit's date is its
+#      maker's, and used to make every approval stale).
 #
 # The classify block is EXTRACTED from the workflow YAML and executed, so
 # this exercises the shipped bash rather than a mirrored copy that can drift.
@@ -419,6 +424,18 @@ run_case "bypass-on-page-31-holds" 0 risk-tier-hold "$SPEC"
 # A successful reply of the wrong shape is no answer.
 LABELS="auto-merge-approved"; TIMELINE="null"
 run_case "bypass-timeline-null-holds" 0 risk-tier-hold "$SPEC"
+# 2d. Codex round 2 (2026-12-08). Every time read must be a UTC time in
+#     GitHub's form, and an empty push time is never "no time, so no check".
+LABELS="auto-merge-approved"; PUSHED=""
+run_case "bypass-push-time-empty-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; PUSHED="2026-12-01 08:00:00"
+run_case "bypass-push-time-not-utc-holds" 0 risk-tier-hold "$SPEC"
+# Only server times count: a commit dated after the person's add (here in
+# 2030), but pushed at 08:00, before it, does not make the approval stale.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"committed","sha":"2222222222222222222222222222222222222222","author":{"date":"2030-01-01T00:00:00Z"},"committer":{"date":"2030-01-01T00:00:00Z"}}]'
+run_case "bypass-future-dated-commit-releases" 1 none "$SPEC"
 
 # A bot's label does not keep a standing arm either: the STANDING-ARM CHECK
 # still revokes it.

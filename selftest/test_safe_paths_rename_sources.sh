@@ -77,9 +77,11 @@ step_if() {
 enable_if=$(step_if 'Enable auto-merge' \
   | sed -e 's/^[[:space:]]*if:[[:space:]]*//' -e 's/^[>|][-+]\{0,1\}[[:space:]]*$//' \
   | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')
-want_if="steps.classify.outputs.all_safe == '1' && steps.classify.outputs.renames_safe == '1' && steps.classifier_hold.outputs.hold == '0'"
+# The last clause: an arm resting on the bypass label also needs the label's
+# re-read right before the arm to hold (Codex round 2).
+want_if="steps.classify.outputs.all_safe == '1' && steps.classify.outputs.renames_safe == '1' && steps.classifier_hold.outputs.hold == '0' && (steps.classify.outputs.risk_released == '0' || steps.bypass_recheck.outputs.hold == '0')"
 if [ "$enable_if" = "$want_if" ]; then
-  echo "✓ the enable step arms only when all_safe, renames_safe and tier 3 all clear the diff"
+  echo "✓ the enable step arms only when all_safe, renames_safe and tier 3 all clear the diff, and a bypass still holds"
 else
   echo "✗ the enable step's condition is '$enable_if', want '$want_if' — an unsafe old path could arm"
   failed=1

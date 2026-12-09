@@ -821,10 +821,14 @@ jobs:
           # position. It is "person" when that event is an $ev event (labeled or
           # unlabeled) by an account of type User, and "not-person" for anything
           # else: a bot or app, a missing actor, the other kind of event, a
-          # missing timestamp, a same-second tie with a non-person that ids
-          # cannot order. With $pushed_at set (head_pushed_at's answer), a
-          # person's add counts only when it is newer than that push and than
-          # every head change the timeline shows; "stale" otherwise. The same
+          # missing or malformed timestamp (each must read YYYY-MM-DDTHH:MM:SSZ,
+          # as GitHub writes them), a same-second tie with a non-person that ids
+          # cannot order. With $pushed_at a time (head_pushed_at's answer; null
+          # skips this), a person's add counts only when it is newer than that
+          # push and than every force push, restore and deletion of the head
+          # branch the timeline shows, all server times; "stale" otherwise, a
+          # malformed time included. A commit's own date is set by whoever made
+          # it, so commits count for nothing here. The same
           # definitions are in every step that reads these labels, here and in
           # safe-paths-automerge.yml; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -834,11 +838,13 @@ jobs:
             else add end
             | . as $events
             | ($label | ascii_downcase) as $want
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
             | if ($touches | length) == 0 then "none"
-              elif any($touches[]; (.created_at | type) != "string") then "not-person"
+              elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+              then "not-person"
               else ($touches | map(.created_at) | max) as $t
                 | [ $touches[] | select(.created_at == $t) ] as $tie
                 | (if ($tie | length) == 1 then $tie[0]
@@ -847,13 +853,12 @@ jobs:
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
                   then "not-person"
-                  elif $pushed_at == "" then "person"
+                  elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
                         + [ $events[] | select(.event == "head_ref_force_pushed"
                               or .event == "head_ref_restored" or .event == "head_ref_deleted")
-                            | .created_at ]
-                        + [ $events[] | select(.event == "committed") | .committer.date ]) as $heads
-                    | if any($heads[]; type != "string") then "stale"
+                            | .created_at ]) as $heads
+                    | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
                       elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
                       then "person" else "stale" end
                   end
@@ -916,7 +921,10 @@ jobs:
           # below can never equal, i.e. any PR whose timeline crossed one
           # page silently reported "no hold". And no `try`: a body that
           # does not parse or shape-check is an UNKNOWN hold state, which
-          # fails closed below, never open.
+          # fails closed below, never open. An auto-merge event whose time
+          # is missing, empty or not in GitHub's YYYY-MM-DDTHH:MM:SSZ form
+          # cannot be placed, so it is one too (Codex round 2): sorted as
+          # text, it would fall below every real time and hide a disable.
           if [ "$hold" -eq 0 ]; then
             timeline=$(retry read_timeline "$GITHUB_REPOSITORY" "$PR") || {
               echo "::error::could not read the PR timeline after 3 attempts (or it is longer than 30 pages, or a page was not a list of events) — cannot rule out a human auto-merge disable, or a '$HOLD_LABEL' hold that a bot removed; refusing to arm auto-merge (fail closed). Re-run when the API recovers, or merge manually."
@@ -928,13 +936,16 @@ jobs:
                       or .event == "auto_merge_enabled"
                       or .event == "auto_squash_enabled"
                       or .event == "auto_rebase_enabled") ]
+                | if any(.[]; (.created_at | type) != "string"
+                      or (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") | not))
+                  then error("an auto-merge event time could not be read") else . end
                 | (map(.created_at) | max) as $t
                 | if $t == null then "no"
                   elif any(.[]; .created_at == $t
                         and .event == "auto_merge_disabled"
                         and ((.actor.login // "") != "github-actions[bot]"))
                   then "yes" else "no" end') || {
-              echo "::error::PR timeline response did not parse — refusing to arm auto-merge (fail closed)."
+              echo "::error::PR timeline response did not parse, or an auto-merge event's time could not be read — refusing to arm auto-merge (fail closed)."
               exit 1
             }
             if [ "$human_disable" = "yes" ]; then
@@ -950,7 +961,7 @@ jobs:
             # A body jq cannot read fails closed, as in Signal 2.
             if [ -n "$HOLD_LABEL" ]; then
               hold_label_removal=$(printf '%s' "$timeline" | jq -rs \
-                --arg label "$HOLD_LABEL" --arg ev unlabeled --arg pushed_at "" \
+                --arg label "$HOLD_LABEL" --arg ev unlabeled --argjson pushed_at null \
                 "$newest_label_touch") || {
                 echo "::error::PR timeline response did not parse as a list of timeline events — refusing to arm auto-merge (fail closed)."
                 exit 1
@@ -1432,10 +1443,13 @@ jobs:
       # as GitHub's "dismiss stale approvals" does for reviews: the add
       # must be newer than the push that made the PR's head its current
       # commit, read from the head branch's activity log (server time), and
-      # than every head change the timeline shows (a force push, a restored
-      # branch, a commit's date). After a push, a person removes the label
-      # and adds it again to approve the new head. An unreadable push time
-      # counts as no bypass. The arm step re-reads all of this right before
+      # than every force push, restore or deletion of the head branch the
+      # timeline shows (server times too). A commit's own date is whatever
+      # its maker set, so it counts for nothing (Codex round 2): a commit
+      # dated in the future cannot make an approval stale. After a push, a
+      # person removes the label and adds it again to approve the new head.
+      # An unreadable push time, or one that is not a UTC time, counts as
+      # no bypass. The arm step re-reads all of this right before
       # it arms. Pinned by selftest/test_automerge_bypass_label_actor.sh.
       - name: Check risk bypass label (Option A)
         id: bypass_label
@@ -1465,10 +1479,14 @@ jobs:
           # position. It is "person" when that event is an $ev event (labeled or
           # unlabeled) by an account of type User, and "not-person" for anything
           # else: a bot or app, a missing actor, the other kind of event, a
-          # missing timestamp, a same-second tie with a non-person that ids
-          # cannot order. With $pushed_at set (head_pushed_at's answer), a
-          # person's add counts only when it is newer than that push and than
-          # every head change the timeline shows; "stale" otherwise. The same
+          # missing or malformed timestamp (each must read YYYY-MM-DDTHH:MM:SSZ,
+          # as GitHub writes them), a same-second tie with a non-person that ids
+          # cannot order. With $pushed_at a time (head_pushed_at's answer; null
+          # skips this), a person's add counts only when it is newer than that
+          # push and than every force push, restore and deletion of the head
+          # branch the timeline shows, all server times; "stale" otherwise, a
+          # malformed time included. A commit's own date is set by whoever made
+          # it, so commits count for nothing here. The same
           # definitions are in every step that reads these labels, here and in
           # safe-paths-automerge.yml; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -1478,11 +1496,13 @@ jobs:
             else add end
             | . as $events
             | ($label | ascii_downcase) as $want
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
             | if ($touches | length) == 0 then "none"
-              elif any($touches[]; (.created_at | type) != "string") then "not-person"
+              elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+              then "not-person"
               else ($touches | map(.created_at) | max) as $t
                 | [ $touches[] | select(.created_at == $t) ] as $tie
                 | (if ($tie | length) == 1 then $tie[0]
@@ -1491,13 +1511,12 @@ jobs:
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
                   then "not-person"
-                  elif $pushed_at == "" then "person"
+                  elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
                         + [ $events[] | select(.event == "head_ref_force_pushed"
                               or .event == "head_ref_restored" or .event == "head_ref_deleted")
-                            | .created_at ]
-                        + [ $events[] | select(.event == "committed") | .committer.date ]) as $heads
-                    | if any($heads[]; type != "string") then "stale"
+                            | .created_at ]) as $heads
+                    | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
                       elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
                       then "person" else "stale" end
                   end
@@ -1525,7 +1544,9 @@ jobs:
           # commit. A commit's own dates are set by whoever made it, and the
           # timeline places commits by them, so only the activity log says when
           # a push happened. Three attempts, since the log can trail a push by
-          # seconds; no entry for the head, or no answer, fails.
+          # seconds; no entry for the head, a push time that is missing, empty
+          # or not a UTC time (YYYY-MM-DDTHH:MM:SSZ, as GitHub writes them), or
+          # no answer, fails.
           head_pushed_at() { # <head repo> <head branch> <head sha>
             local ref body i
             [ -n "$3" ] || return 1
@@ -1535,7 +1556,8 @@ jobs:
                 && printf '%s' "$body" | jq -er --arg h "$3" '
                   if type == "array" and length == 1 and (.[0] | type) == "object"
                     and .[0].after == $h and (.[0].timestamp | type) == "string"
-                  then .[0].timestamp else error("no activity entry names the head") end'; then
+                    and (.[0].timestamp | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                  then .[0].timestamp else error("no activity entry names the head with a UTC push time") end'; then
                 return 0
               fi
               [ "$i" -lt 3 ] && sleep $((i * 5))
@@ -1549,7 +1571,7 @@ jobs:
           # timeline does not parse.
           bypass_verdict() { # <timeline> <label> <head repo> <head branch> <head sha>
             local who at
-            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --arg pushed_at "" \
+            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --argjson pushed_at null \
               "$newest_label_touch") || return 1
             if [ "$who" = "person" ]; then
               if ! at=$(head_pushed_at "$3" "$4" "$5"); then
@@ -2002,10 +2024,14 @@ jobs:
           # position. It is "person" when that event is an $ev event (labeled or
           # unlabeled) by an account of type User, and "not-person" for anything
           # else: a bot or app, a missing actor, the other kind of event, a
-          # missing timestamp, a same-second tie with a non-person that ids
-          # cannot order. With $pushed_at set (head_pushed_at's answer), a
-          # person's add counts only when it is newer than that push and than
-          # every head change the timeline shows; "stale" otherwise. The same
+          # missing or malformed timestamp (each must read YYYY-MM-DDTHH:MM:SSZ,
+          # as GitHub writes them), a same-second tie with a non-person that ids
+          # cannot order. With $pushed_at a time (head_pushed_at's answer; null
+          # skips this), a person's add counts only when it is newer than that
+          # push and than every force push, restore and deletion of the head
+          # branch the timeline shows, all server times; "stale" otherwise, a
+          # malformed time included. A commit's own date is set by whoever made
+          # it, so commits count for nothing here. The same
           # definitions are in every step that reads these labels, here and in
           # safe-paths-automerge.yml; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -2015,11 +2041,13 @@ jobs:
             else add end
             | . as $events
             | ($label | ascii_downcase) as $want
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
             | if ($touches | length) == 0 then "none"
-              elif any($touches[]; (.created_at | type) != "string") then "not-person"
+              elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+              then "not-person"
               else ($touches | map(.created_at) | max) as $t
                 | [ $touches[] | select(.created_at == $t) ] as $tie
                 | (if ($tie | length) == 1 then $tie[0]
@@ -2028,13 +2056,12 @@ jobs:
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
                   then "not-person"
-                  elif $pushed_at == "" then "person"
+                  elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
                         + [ $events[] | select(.event == "head_ref_force_pushed"
                               or .event == "head_ref_restored" or .event == "head_ref_deleted")
-                            | .created_at ]
-                        + [ $events[] | select(.event == "committed") | .committer.date ]) as $heads
-                    | if any($heads[]; type != "string") then "stale"
+                            | .created_at ]) as $heads
+                    | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
                       elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
                       then "person" else "stale" end
                   end
@@ -2062,7 +2089,9 @@ jobs:
           # commit. A commit's own dates are set by whoever made it, and the
           # timeline places commits by them, so only the activity log says when
           # a push happened. Three attempts, since the log can trail a push by
-          # seconds; no entry for the head, or no answer, fails.
+          # seconds; no entry for the head, a push time that is missing, empty
+          # or not a UTC time (YYYY-MM-DDTHH:MM:SSZ, as GitHub writes them), or
+          # no answer, fails.
           head_pushed_at() { # <head repo> <head branch> <head sha>
             local ref body i
             [ -n "$3" ] || return 1
@@ -2072,7 +2101,8 @@ jobs:
                 && printf '%s' "$body" | jq -er --arg h "$3" '
                   if type == "array" and length == 1 and (.[0] | type) == "object"
                     and .[0].after == $h and (.[0].timestamp | type) == "string"
-                  then .[0].timestamp else error("no activity entry names the head") end'; then
+                    and (.[0].timestamp | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                  then .[0].timestamp else error("no activity entry names the head with a UTC push time") end'; then
                 return 0
               fi
               [ "$i" -lt 3 ] && sleep $((i * 5))
@@ -2086,7 +2116,7 @@ jobs:
           # timeline does not parse.
           bypass_verdict() { # <timeline> <label> <head repo> <head branch> <head sha>
             local who at
-            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --arg pushed_at "" \
+            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --argjson pushed_at null \
               "$newest_label_touch") || return 1
             if [ "$who" = "person" ]; then
               if ! at=$(head_pushed_at "$3" "$4" "$5"); then
@@ -2734,10 +2764,14 @@ jobs:
           # position. It is "person" when that event is an $ev event (labeled or
           # unlabeled) by an account of type User, and "not-person" for anything
           # else: a bot or app, a missing actor, the other kind of event, a
-          # missing timestamp, a same-second tie with a non-person that ids
-          # cannot order. With $pushed_at set (head_pushed_at's answer), a
-          # person's add counts only when it is newer than that push and than
-          # every head change the timeline shows; "stale" otherwise. The same
+          # missing or malformed timestamp (each must read YYYY-MM-DDTHH:MM:SSZ,
+          # as GitHub writes them), a same-second tie with a non-person that ids
+          # cannot order. With $pushed_at a time (head_pushed_at's answer; null
+          # skips this), a person's add counts only when it is newer than that
+          # push and than every force push, restore and deletion of the head
+          # branch the timeline shows, all server times; "stale" otherwise, a
+          # malformed time included. A commit's own date is set by whoever made
+          # it, so commits count for nothing here. The same
           # definitions are in every step that reads these labels, here and in
           # safe-paths-automerge.yml; the selftests compare the copies.
           # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
@@ -2747,11 +2781,13 @@ jobs:
             else add end
             | . as $events
             | ($label | ascii_downcase) as $want
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
             | [ .[] | select((.event == "labeled" or .event == "unlabeled")
                   and ((.label.name | type) == "string")
                   and (.label.name | ascii_downcase) == $want) ] as $touches
             | if ($touches | length) == 0 then "none"
-              elif any($touches[]; (.created_at | type) != "string") then "not-person"
+              elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+              then "not-person"
               else ($touches | map(.created_at) | max) as $t
                 | [ $touches[] | select(.created_at == $t) ] as $tie
                 | (if ($tie | length) == 1 then $tie[0]
@@ -2760,13 +2796,12 @@ jobs:
                    else null end) as $last
                 | if $last == null or $last.event != $ev or $last.actor.type != "User"
                   then "not-person"
-                  elif $pushed_at == "" then "person"
+                  elif $pushed_at == null then "person"
                   else ([ $pushed_at ]
                         + [ $events[] | select(.event == "head_ref_force_pushed"
                               or .event == "head_ref_restored" or .event == "head_ref_deleted")
-                            | .created_at ]
-                        + [ $events[] | select(.event == "committed") | .committer.date ]) as $heads
-                    | if any($heads[]; type != "string") then "stale"
+                            | .created_at ]) as $heads
+                    | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
                       elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
                       then "person" else "stale" end
                   end
@@ -2794,7 +2829,9 @@ jobs:
           # commit. A commit's own dates are set by whoever made it, and the
           # timeline places commits by them, so only the activity log says when
           # a push happened. Three attempts, since the log can trail a push by
-          # seconds; no entry for the head, or no answer, fails.
+          # seconds; no entry for the head, a push time that is missing, empty
+          # or not a UTC time (YYYY-MM-DDTHH:MM:SSZ, as GitHub writes them), or
+          # no answer, fails.
           head_pushed_at() { # <head repo> <head branch> <head sha>
             local ref body i
             [ -n "$3" ] || return 1
@@ -2804,7 +2841,8 @@ jobs:
                 && printf '%s' "$body" | jq -er --arg h "$3" '
                   if type == "array" and length == 1 and (.[0] | type) == "object"
                     and .[0].after == $h and (.[0].timestamp | type) == "string"
-                  then .[0].timestamp else error("no activity entry names the head") end'; then
+                    and (.[0].timestamp | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                  then .[0].timestamp else error("no activity entry names the head with a UTC push time") end'; then
                 return 0
               fi
               [ "$i" -lt 3 ] && sleep $((i * 5))
@@ -2818,7 +2856,7 @@ jobs:
           # timeline does not parse.
           bypass_verdict() { # <timeline> <label> <head repo> <head branch> <head sha>
             local who at
-            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --arg pushed_at "" \
+            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --argjson pushed_at null \
               "$newest_label_touch") || return 1
             if [ "$who" = "person" ]; then
               if ! at=$(head_pushed_at "$3" "$4" "$5"); then
@@ -2879,19 +2917,22 @@ jobs:
                     or .event == "auto_merge_enabled"
                     or .event == "auto_squash_enabled"
                     or .event == "auto_rebase_enabled") ]
+              | if any(.[]; (.created_at | type) != "string"
+                    or (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") | not))
+                then error("an auto-merge event time could not be read") else . end
               | (map(.created_at) | max) as $t
               | if $t == null then "no"
                 elif any(.[]; .created_at == $t
                       and .event == "auto_merge_disabled"
                       and ((.actor.login // "") != "github-actions[bot]"))
                 then "yes" else "no" end') \
-            || fail_to_error_revoke "the PR timeline did not parse before arming — not arming (fail closed)."
+            || fail_to_error_revoke "the PR timeline did not parse, or an auto-merge event's time could not be read, before arming — not arming (fail closed)."
           if [ "$human_disable" = "yes" ]; then
             fail_to_error_revoke "a person turned auto-merge off during the quiet wait (their disable is a durable hold) — not arming."
           fi
           if [ -n "$HOLD_LABEL" ]; then
             hold_label_removal=$(printf '%s' "$timeline" | jq -rs \
-              --arg label "$HOLD_LABEL" --arg ev unlabeled --arg pushed_at "" \
+              --arg label "$HOLD_LABEL" --arg ev unlabeled --argjson pushed_at null \
               "$newest_label_touch") \
               || fail_to_error_revoke "the PR timeline did not parse as a list of timeline events before arming — not arming (fail closed)."
             if [ "$hold_label_removal" = "not-person" ]; then
