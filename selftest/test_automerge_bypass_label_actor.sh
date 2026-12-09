@@ -114,12 +114,23 @@
 #       entry inserted on page 1, or one deleted there (entries move across
 #       the page the last read starts at) ⇒ exits 1 without arming.
 #
+#   Codex round 5 (2026-12-08): the last read starts at the last page the
+#   first read saw entries on, not at an empty last page.
+#   24. exactly 200 events (two full pages, an empty third): nothing
+#       changed ⇒ arms (control); two comments deleted from page 1 and the
+#       approval removed and re-added by an app, which keeps the total at
+#       200 and page 3 empty ⇒ exits 1 without arming.
+#   25. a timeline with no entry when the step first read it, which gains
+#       one ⇒ exits 1 without arming; one that stays empty ⇒ arms
+#       (control).
+#
 #   Drift guard: every copy of the shared definitions is the same text (the
 #   newest_label_touch jq program, read_timeline, head_pushed_at,
 #   bypass_verdict, in claude-author-automerge.yml's steps and in
-#   safe-paths-automerge.yml; the hold step's human-disable jq beside the
-#   arm step's; read_timeline_tail and the timeline_changes jq program in
-#   both arm steps), with negative controls that edit one copy.
+#   safe-paths-automerge.yml, and newest_label_touch in README.md's rollout
+#   audit; the hold step's human-disable jq beside the arm step's;
+#   read_timeline_tail and the timeline_changes jq program in both arm
+#   steps), with negative controls that edit one copy.
 #
 # Structural pins: Option A no longer reads the event payload's labels; the
 # always() error revoke counts a failed Option A step and a failed arm
@@ -330,7 +341,8 @@ fi
 #                          at the top of the timeline (as commits dated in
 #                          the future put a new event before them).
 #                          delete_early: the timeline's first entry is
-#                          deleted. retarget: the base becomes release/x.
+#                          deleted. delete_comments: its first two comments
+#                          are deleted. retarget: the base becomes release/x.
 #                          edit_body: the description changes. The timeline
 #                          is re-paged 100 to a page after every change, as
 #                          GitHub pages it.
@@ -393,6 +405,8 @@ fire() { # <point>: the actions listed for it land, once
           jq -c '.[]' "$STUB_TIMELINE_FILE"; } | repage ;;
       delete_early)
         jq -c '.[]' "$STUB_TIMELINE_FILE" | tail -n +2 | repage ;;
+      delete_comments)
+        jq -c '.[]' "$STUB_TIMELINE_FILE" | awk '!/"event":"commented"/ || ++n > 2' | repage ;;
       retarget) echo release/x > "$STUB_DIR/base" ;;
       edit_body) echo 'Fixes a typo. Closes #1 follow-up.' > "$STUB_DIR/body" ;;
       *) echo "stub: unknown hook action '$action'" >&2; exit 64 ;;
@@ -1421,11 +1435,49 @@ run_step arm.sh
 expect_arm "an entry on page 1 deleted (entries move across the page start) ⇒ not armed (fail closed)" refused "this step had read was deleted or moved"
 
 echo ""
+echo "— Codex round 5: the last read starts at a page the first read saw entries on —"
+
+# 24. Exactly 200 events: the first read's pages are two full ones and an
+#     empty third. Before round 5 the last read started at that empty page,
+#     which anchors nothing: two comments deleted from page 1 and an app's
+#     removal and re-add of the approval keep the total at 200, page 3 stays
+#     empty, and the step armed on a bot's add (Codex's case). It now starts
+#     at page 2, the last page that held an entry.
+two_full_pages() {
+  jq -cn --argjson a "$(ev labeled "$L" "$PERSON" User 09:00:00 1)" \
+    '[$a] + [range(99) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]'
+  filler_pages 1
+}
+reset_case
+STUB_LABELS="$L"
+two_full_pages > "$T/timeline.json"
+run_step arm.sh
+expect_arm "exactly 200 events, nothing changed ⇒ arms (control)" armed
+
+reset_case
+STUB_LABELS="$L"; CASE_HOOKS="delete_comments@activity readd@activity"
+two_full_pages > "$T/timeline.json"
+run_step arm.sh
+expect_arm "exactly 200 events, two comments deleted and the approval removed and re-added by an app ⇒ not armed" refused "this step had read was deleted or moved"
+
+# 25. A first read with no entry at all has no anchor: any entry the last
+#     read finds counts as a change.
+reset_case
+CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"; CASE_HOOKS="comment@base"
+run_step arm.sh
+expect_arm "an empty timeline that gains an entry while the step reads the base ⇒ not armed" refused "the timeline held no entry when this step read it"
+
+reset_case
+CASE_BYPASS=0; CASE_RISKY=0; CASE_RISK_HEAD="$HEAD"
+run_step arm.sh
+expect_arm "an empty timeline that stays empty ⇒ arms (control)" armed
+
+echo ""
 echo "— drift guard —"
 cat > "$T/drift.py" <<'PY'
 import re, sys
-ca, sp = sys.argv[1], sys.argv[2]
-src = {ca: open(ca).read(), sp: open(sp).read()}
+ca, sp, readme = sys.argv[1], sys.argv[2], sys.argv[3]
+src = {ca: open(ca).read(), sp: open(sp).read(), readme: open(readme).read()}
 def norm(t):
     return [l.strip() for l in t.splitlines() if l.strip()]
 def quoted(name):
@@ -1435,7 +1487,7 @@ def function(name):
 def human_disable(s):
     return re.findall(r"human_disable=\$\(printf '%s' \"\$timeline\" \| jq -rs '(.*?)'\)", s, re.S)
 checks = [
-    ("newest_label_touch", quoted("newest_label_touch"), {ca: 4, sp: 3}),
+    ("newest_label_touch", quoted("newest_label_touch"), {ca: 4, sp: 3, readme: 1}),
     ("read_timeline", function("read_timeline"), {ca: 4, sp: 3}),
     ("head_pushed_at", function("head_pushed_at"), {ca: 3, sp: 3}),
     ("bypass_verdict", function("bypass_verdict"), {ca: 3, sp: 3}),
@@ -1459,10 +1511,10 @@ for name, find, want in checks:
         print(f"✓ all {len(copies)} copies of {name} are the same text")
 sys.exit(0 if ok else 1)
 PY
-python3 "$T/drift.py" "$WF" "$SP" || failed=1
+python3 "$T/drift.py" "$WF" "$SP" README.md || failed=1
 # Negative controls: one copy edited must fail the guard, or it guards
-# nothing — in each of safe-paths' three copies, in an arm-step copy, and in
-# the arm step's human-disable jq. mutate edits one line only: the Nth that
+# nothing — in each of safe-paths' three copies, in an arm-step copy, in the
+# README audit's copy, and in the arm step's human-disable jq. mutate edits one line only: the Nth that
 # holds the text, by plain string match (awk index, no regex).
 mutate() { # <file> <text> <replacement> <which occurrence> <description>
   awk -v from="$2" -v to="$3" -v want="$4" '
@@ -1478,8 +1530,9 @@ mutate() { # <file> <text> <replacement> <which occurrence> <description>
   if [ "$(diff "$1" "$T/mutant.yml" | grep -c '^[<>]' || true)" -ne 2 ]; then
     echo "✗ negative control: could not edit exactly one line ($5)"
     failed=1
-  elif { [ "$1" = "$SP" ] && python3 "$T/drift.py" "$WF" "$T/mutant.yml" > /dev/null; } \
-      || { [ "$1" = "$WF" ] && python3 "$T/drift.py" "$T/mutant.yml" "$SP" > /dev/null; }; then
+  elif { [ "$1" = "$SP" ] && python3 "$T/drift.py" "$WF" "$T/mutant.yml" README.md > /dev/null; } \
+      || { [ "$1" = "$WF" ] && python3 "$T/drift.py" "$T/mutant.yml" "$SP" README.md > /dev/null; } \
+      || { [ "$1" = README.md ] && python3 "$T/drift.py" "$WF" "$SP" "$T/mutant.yml" > /dev/null; }; then
     echo "✗ negative control: the guard passed with $5 — it cannot catch drift"
     failed=1
   else
@@ -1495,13 +1548,15 @@ mutate "$SP" 'for page in $(seq 1 30); do' 'for page in $(seq 1 300); do' 3 "saf
 mutate "$WF" 'and (.[0].timestamp | test(' 'and (.[0].timestamp | ascii_downcase | test(' 3 "the arm step's push-time check edited"
 mutate "$SP" 'select($seen[key] | not)' 'select($seen[key] | not | not)' 1 "safe-paths' timeline_changes edited"
 mutate "$WF" 'select($seen[key] | not)' 'select($seen[key] | not | not)' 1 "the arm step's timeline_changes edited"
-mutate "$SP" 'for page in $(seq "$3" "$(($3 + 2))"); do' 'for page in $(seq "$3" "$(($3 + 9))"); do' 1 "safe-paths' read_timeline_tail page cap raised"
+mutate "$SP" 'for page in $(seq "$first" "$((first + 2))"); do' 'for page in $(seq "$first" "$((first + 9))"); do' 1 "safe-paths' read_timeline_tail page cap raised"
+mutate "$WF" 'select(.value > 0)' 'select(.value >= 0)' 1 "the arm step's read_timeline_tail anchored on an empty page"
+mutate README.md '$last.actor.type != "User"' '$last.actor.type == "Bot"' 1 "the README audit's newest_label_touch edited"
 # The arm step's copy is the second human-disable jq in the file.
 awk '/and \(\(\.actor\.login \/\/ ""\) != "github-actions\[bot\]"\)\)/ { n++; if (n == 2) sub(/!= "github-actions\[bot\]"/, "== \"x\"") } { print }' "$WF" > "$T/wf-mutant.yml"
 if [ "$(diff "$WF" "$T/wf-mutant.yml" | grep -c '^[<>]' || true)" -ne 2 ]; then
   echo "✗ negative control: could not edit the arm step's human-disable jq"
   failed=1
-elif python3 "$T/drift.py" "$T/wf-mutant.yml" "$SP" > /dev/null; then
+elif python3 "$T/drift.py" "$T/wf-mutant.yml" "$SP" README.md > /dev/null; then
   echo "✗ negative control: the guard passed with the arm step's human-disable jq edited"
   failed=1
 else

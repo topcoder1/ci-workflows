@@ -83,6 +83,15 @@ condition or an env mapping that drifts changes the verdict.
    disarms: the revoke step now runs after it and counts its failure, behind
    the same head guard (a head that moved keeps the newer head's arm), while
    an enable step that succeeds leaves the revoke step skipped.
+13. Codex round 5: the standing-arm route is marked before its first read,
+   so an arm-state read that hangs until classify's timeout revokes a
+   standing arm (not on a Dependabot PR, which never reaches that read; an
+   unarmed PR still costs one read and no classifier run). And the last
+   look's fast read starts at the last page its slow read saw entries on: on
+   a timeline of exactly 200 events (two full pages and an empty third), two
+   comments deleted from page 1 and the approval removed and added again by
+   an app, which keep the total at 200, arm nothing; the same timeline
+   unchanged arms.
 """
 
 import json
@@ -319,6 +328,9 @@ case "${1:-} ${2:-}" in
     if [ -e "$d/labels_on_last_look_push_read.json" ]; then
       mv "$d/labels_on_last_look_push_read.json" "$d/labels_on_push_read.json"
     fi
+    if [ -e "$d/comments_deleted_on_last_look_push_read" ]; then
+      mv "$d/comments_deleted_on_last_look_push_read" "$d/comments_deleted_on_push_read"
+    fi
     if [ -e "$d/timeline_after_user_probe" ]; then
       # From now on every timeline read fails, or hangs.
       touch "$d/timeline_$(cat "$d/timeline_after_user_probe")"; rm -f "$d/timeline_after_user_probe"
@@ -338,7 +350,11 @@ case "$url" in
     out < "$d/files.json"; exit ;;
   "repos/__REPO__/pulls/__PR__")
     case "$filter" in
-      *auto_merge*) [ -e "$d/arm_read_fails" ] && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; } ;;
+      *auto_merge*)
+        # classify's arm-state read. One that never answers ends the step
+        # the way the timeline read's hang below does.
+        [ -e "$d/arm_read_hangs" ] && kill -KILL 0
+        [ -e "$d/arm_read_fails" ] && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; } ;;
       .labels[].name)
         if [ -e "$d/move_head_on_labels_read" ]; then
           # The first label read after the enable step's PAT probe is its
@@ -372,8 +388,22 @@ case "$url" in
       kill -KILL 0
     fi
     [ -e "$d/timeline_fails" ] && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
+    # A page=N read gets the Nth 100 events, as GitHub pages them.
+    page=$(printf '%s\n' "$url" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
+    if [ -n "$page" ]; then
+      jq -c --argjson p "$page" '.[($p - 1) * 100:$p * 100]' "$d/timeline.json" | out; exit
+    fi
     out < "$d/timeline.json"; exit ;;
   "repos/__REPO__/activity?"*)
+    if [ -e "$d/comments_deleted_on_push_read" ]; then
+      # The first N comments are deleted while the enable step's last look
+      # reads the push time; the events after them move back a place.
+      jq --argjson n "$(cat "$d/comments_deleted_on_push_read")" \
+        '[foreach .[] as $e (0; if $e.event == "commented" then . + 1 else . end;
+            if $e.event == "commented" and . <= $n then empty else $e end)]' \
+        "$d/timeline.json" > "$d/timeline.next" && mv "$d/timeline.next" "$d/timeline.json"
+      rm -f "$d/comments_deleted_on_push_read"
+    fi
     if [ -e "$d/label_events_on_push_read.json" ]; then
       # The bypass label changes while the enable step's last look reads the
       # push time, after it read the labels and the timeline.
@@ -431,6 +461,7 @@ class PR:
     policy: object = None  # risk-paths.yml text; None is a 404
     risk_500: bool = False
     arm_read_fails: bool = False
+    arm_read_hangs: bool = False  # classify's arm-state read never answers
     setup_node_fails: bool = False
     classify_mjs: object = None  # replacement classifier source
     bot_cannot_disarm: bool = False  # GITHUB_TOKEN's --disable-auto is refused
@@ -453,6 +484,8 @@ class PR:
     labels_on_last_look_push_read: object = None  # the live labels from then on; None keeps them
     timeline_after_user_probe: object = None  # "fails" or "hangs": each timeline read after the enable step's PAT probe
     files_read_fails: bool = False  # the changed-files listing returns an HTTP error
+    comments_before: int = 0  # comments on the timeline before the label events
+    comments_deleted_on_last_look_push_read: int = 0  # the first N comments deleted at the last look's push-time read
 
 
 class Stub:
@@ -524,6 +557,14 @@ class Stub:
         timeline = json.loads((d / "timeline.json").read_text())
         timeline += [
             {
+                "event": "commented",
+                "created_at": "2026-09-30T08:30:00Z",
+                "actor": {"login": "octo-human", "type": "User"},
+            }
+            for _ in range(pr.comments_before)
+        ]
+        timeline += [
+            {
                 "event": "labeled",
                 "label": {"name": n},
                 "created_at": "2026-09-30T09:00:00Z",
@@ -546,6 +587,7 @@ class Stub:
             "risk.yml",
             "risk_500",
             "arm_read_fails",
+            "arm_read_hangs",
             "bot_cannot_disarm",
             "first_head_read_fails",
             "later_head_reads_fail",
@@ -565,6 +607,8 @@ class Stub:
             "label_events_on_push_read.json",
             "labels_on_push_read.json",
             "timeline_after_user_probe",
+            "comments_deleted_on_last_look_push_read",
+            "comments_deleted_on_push_read",
             "timeline_on_policy_read",
             "timeline_hangs",
             "timeline_fails",
@@ -580,6 +624,8 @@ class Stub:
             (d / "risk_500").touch()
         if pr.arm_read_fails:
             (d / "arm_read_fails").touch()
+        if pr.arm_read_hangs:
+            (d / "arm_read_hangs").touch()
         if pr.bot_cannot_disarm:
             (d / "bot_cannot_disarm").touch()
         if pr.first_head_read_fails:
@@ -622,6 +668,10 @@ class Stub:
             )
         if pr.timeline_after_user_probe is not None:
             (d / "timeline_after_user_probe").write_text(pr.timeline_after_user_probe)
+        if pr.comments_deleted_on_last_look_push_read:
+            (d / "comments_deleted_on_last_look_push_read").write_text(
+                f"{pr.comments_deleted_on_last_look_push_read}\n"
+            )
         if pr.timeline_read_hangs:
             (d / "timeline_hangs").touch()
         if pr.files_read_fails:
@@ -861,6 +911,7 @@ def armed_by_a_docs_only_revision(tmp_path):
             "classify",
             {
                 "all_safe": "0",
+                "standing_arm_route": "1",
                 "standing_arm_check": "1",
                 "reason": "standing-arm-risk-tier",
             },
@@ -1006,9 +1057,11 @@ def test_a_standard_mixed_diff_keeps_a_siblings_arm(tmp_path):
     assert job.arm == "ON" and job.disables == 0, (
         f"a sibling's standard-class arm was revoked:\n{job}"
     )
-    assert job.verdict("classify") == {"all_safe": "0", "standing_arm_check": "1"}, str(
-        job
-    )
+    assert job.verdict("classify") == {
+        "all_safe": "0",
+        "standing_arm_route": "1",
+        "standing_arm_check": "1",
+    }, str(job)
     assert job.verdict("classifier_hold") == {"hold": "0"}, str(job)
 
 
@@ -1023,6 +1076,7 @@ def test_the_bypass_label_releases_the_tier_2_verdict_only(tmp_path):
     )
     assert released.verdict("classify") == {
         "all_safe": "0",
+        "standing_arm_route": "1",
         "standing_arm_check": "1",
     }, str(released)
 
@@ -1068,7 +1122,7 @@ def test_an_unarmed_mixed_diff_costs_one_read_and_no_classifier_run(tmp_path):
         stub, PR(["docs/website/pricing.md", "src/x.py"], armed=False, policy=POLICY)
     )
     assert job.disables == 0 and job.arm == "OFF", str(job)
-    assert job.verdict("classify") == {"all_safe": "0"}, str(job)
+    assert job.verdict("classify") == {"all_safe": "0", "standing_arm_route": "1"}, str(job)
     assert job.reads("auto_merge") == 1, f"expected exactly one arm-state read:\n{job}"
     assert job.reads("/contents/") == 0, (
         f"the classifier ran with nothing to revoke:\n{job}"
@@ -1229,6 +1283,7 @@ def test_a_crafted_file_name_cannot_steer_the_new_branch(tmp_path):
     job = run_job(stub, PR([crafted, "src/x.py"], armed=True))
     assert job.verdict("classify") == {
         "all_safe": "0",
+        "standing_arm_route": "1",
         "standing_arm_check": "1",
         "reason": "standing-arm-risk-tier",
     }, str(job)
@@ -1829,3 +1884,79 @@ def test_an_enable_step_that_times_out_after_a_push_keeps_the_newer_heads_arm(tm
     assert job.disarmed_by == [] and job.arm == "ON", (
         f"the error revoke disarmed the arm placed for the newer head:\n{job}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 13. Codex round 5 (2026-12-08): the standing-arm route is marked before its
+#     first read, and the last look's fast read starts at a page its slow read
+#     saw entries on.
+# ---------------------------------------------------------------------------
+def test_a_hung_arm_state_read_on_the_standing_arm_route_revokes(tmp_path):
+    """The standing-arm route reads the PR's auto-merge state first. A read
+    that hung until classify's timeout ended the step before it wrote
+    standing_arm_check, the only marker the revoke step counted there, so an
+    arm an earlier revision was given outlived checks that never ran."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub, PR(["src/auth/login.py", "src/x.py"], armed=True, arm_read_hangs=True)
+    )
+    assert job.outcome("classify") == "failure", str(job)
+    assert job.arm == "OFF" and job.disarmed_by[:1] == [GITHUB_TOKEN], (
+        f"a hung arm-state read left the arm standing:\n{job}"
+    )
+    assert job.out("classify").get("standing_arm_route") == "1", str(job)
+    assert "standing_arm_check" not in job.out("classify"), str(job)
+    assert job.outcome("classifier_hold") == "skipped", str(job)
+
+
+def test_a_dependabot_pr_never_reaches_the_arm_state_read(tmp_path):
+    """Control: the marker comes after round 3's Dependabot exclusion, so a
+    Dependabot PR's mixed diff reads no arm state, is not marked, and keeps
+    dependabot-auto-merge's arm."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(["src/auth/login.py", "src/x.py"], armed=True, arm_read_hangs=True, **DEPENDABOT),
+    )
+    assert job.outcome("classify") == "success", str(job)
+    assert "standing_arm_route" not in job.out("classify"), str(job)
+    assert job.reads("auto_merge") == 0, str(job)
+    assert job.arm == "ON" and job.disables == 0, str(job)
+
+
+APP_REMOVED_AND_RE_ADDED = (
+    bypass_event("unlabeled", "claude-builder[bot]", "Bot", "09:30:00"),
+    bypass_event("labeled", "claude-builder[bot]", "Bot", "09:31:00"),
+)
+
+
+def test_a_200_event_timeline_that_moves_under_the_last_look_does_not_arm(tmp_path):
+    """Codex round 5's case. With exactly 200 events the slow read's pages are
+    two full ones and an empty third, and the fast read started at that empty
+    page, which anchors nothing: two comments deleted from page 1 and the
+    app's removal and re-add of the approval keep the total at 200, page 3
+    stays empty, and the step armed on a bot's add. It now starts at page 2,
+    the last page that held an entry."""
+    stub = Stub(tmp_path)
+    job = run_job(
+        stub,
+        PR(
+            TIER_2_DOCS,
+            labels=(BYPASS,),
+            comments_before=199,
+            comments_deleted_on_last_look_push_read=2,
+            label_events_on_last_look_push_read=APP_REMOVED_AND_RE_ADDED,
+        ),
+    )
+    assert job.verdict("bypass_recheck") == {"hold": "0"}, str(job)
+    assert job.arms == 0 and job.arm == "OFF", (
+        f"armed on a bot's re-add that an empty last page hid:\n{job}"
+    )
+    assert "deleted or moved" in job.logs[ENABLE], str(job)
+
+
+def test_a_200_event_timeline_that_does_not_change_still_arms(tmp_path):
+    """Control: the same two full pages and empty third, nothing changed."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(TIER_2_DOCS, labels=(BYPASS,), comments_before=199))
+    assert job.arms == 1 and job.arm == "ON" and job.disables == 0, str(job)

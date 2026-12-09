@@ -702,6 +702,15 @@ jobs:
               echo "Dependabot PR — its arm is dependabot-auto-merge's; not checking for a standing arm."
               exit 0
             fi
+            # Marks this route BEFORE its first read (Codex round 5,
+            # 2026-12-08): the arm-state read below can hang until this step's
+            # timeout, which ends the step with no standing_arm_check and no
+            # reason, so an arm an earlier revision was given outlived checks
+            # that never ran. The revoke step counts a failure of this step
+            # once this is set. standing_arm_check still comes after the read:
+            # tier 3 runs on it, and an unarmed PR keeps the classifier off its
+            # path.
+            echo "standing_arm_route=1" >> "$GITHUB_OUTPUT"
             armed=$(gh api "repos/${REPO}/pulls/${PR}" \
               --jq 'if .auto_merge == null then "none" else "armed" end' 2>/dev/null || echo "")
             case "$armed" in
@@ -1549,14 +1558,18 @@ jobs:
             fi
             printf '%s\n' "$who"
           }
-          # The timeline's newest events, for the last read before the arm: page
-          # <first> (the last page a full read saw, read again) and the pages
-          # after it, until a short page, at most 3 pages, each one request with
-          # no retry. A page that is not a JSON array of event objects fails it,
-          # and so do 3 full pages.
-          read_timeline_tail() { # <repo> <pr> <first page>
-            local page body n
-            for page in $(seq "$3" "$(($3 + 2))"); do
+          # The timeline's newest events, for the last read before the arm: the
+          # last page of a full read that held an entry (the anchor, read again;
+          # Codex round 5, 2026-12-08: a full read of exactly 200 events ends on
+          # an empty page 3, which anchors nothing) and the pages after it,
+          # until a short page, at most 3 pages, each one request with no retry.
+          # A full read with no entry at all starts at page 1. A page that is
+          # not a JSON array of event objects fails it, and so do 3 full pages.
+          read_timeline_tail() { # <repo> <pr> <the full read's pages, as read_timeline printed them>
+            local first page body n
+            first=$(printf '%s\n' "$3" | jq -s '[.[] | length] | [to_entries[] | select(.value > 0) | .key + 1] | last // 1') \
+              || return 1
+            for page in $(seq "$first" "$((first + 2))"); do
               body=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=${page}") || return 1
               n=$(printf '%s' "$body" | jq -e 'if type == "array" and all(.[]; type == "object")
                 then length else error("not a page of timeline events") end') || return 1
@@ -1569,8 +1582,8 @@ jobs:
           }
           # What changed between a full read of the timeline and a later read of
           # its newest events, given as two lists of pages (the full read's, as
-          # read_timeline printed them, then read_timeline_tail's from the full
-          # read's last page): the events of the second that the first does not
+          # read_timeline printed them, then read_timeline_tail's, from the
+          # anchor on): the events of the second that the first does not
           # hold, matched on their type, id, node id, commit, time, actor and
           # label, that matter to an approval or a hold. Those are an add or
           # removal of $hold or $bypass, named in any case (an empty name checks
@@ -1579,27 +1592,32 @@ jobs:
           # an approval older than the head; and, unless $quiet is null, an
           # auto_merge_disabled by an account not in $quiet (logins), a person's
           # durable hold. And an entry added or deleted before the full read's
-          # last page: the timeline places a commit by the date its author set,
-          # so a commit dated in the future sorts after every new event, and
-          # enough of them push a new event onto a page the later read does not
-          # read again; a deletion before that page moves entries the same way.
+          # last page that held an entry (the anchor read_timeline_tail starts
+          # at): the timeline places a commit by the date its author set, so a
+          # commit dated in the future sorts after every new event, and enough
+          # of them push a new event onto a page the later read does not read
+          # again; a deletion before that page moves entries the same way.
           # Either shows as the later read holding, of the entries the full read
-          # saw, other than exactly those of its last page (a deletion from that
-          # page shows too, and fails closed with no need). Prints them joined by
-          # "; ", or nothing.
+          # saw, other than exactly those of the anchor (a deletion from it shows
+          # too, and fails closed with no need). A full read with no entry has no
+          # anchor, so any entry the later read finds counts. Prints them joined
+          # by "; ", or nothing.
           # shellcheck disable=SC2016  # $hold, $bypass, $quiet and the rest are jq variables, not shell
           timeline_changes='
             def key: [.event, .id, .node_id, .sha, .created_at, .actor.login, .label.name] | tojson;
             if length != 2 or any(.[]; type != "array" or any(.[]; type != "array"))
             then error("expected the pages of the timeline and of its newest events") else . end
             | (.[0] | add // []) as $old
-            | (.[0] | last // [] | map(key) | sort) as $last
+            | (.[0] | map(select(length > 0)) | last // [] | map(key) | sort) as $last
             | (.[1] | add // []) as $newest
             | (reduce $old[] as $e ({}; .[$e | key] = true)) as $seen
             | ($hold | ascii_downcase) as $h
             | ($bypass | ascii_downcase) as $b
             | [ if ([ $newest[] | key | select($seen[.]) ] | sort) != $last
                 then "an entry of the timeline this step had read was deleted or moved"
+                else empty end,
+                if ($old | length) == 0 and ($newest | length) > 0
+                then "the timeline held no entry when this step read it, and now holds \($newest | length)"
                 else empty end,
                 ( $newest[] | select($seen[key] | not)
                   | if (.event == "labeled" or .event == "unlabeled") and ($h != "" or $b != "") then
@@ -1663,8 +1681,7 @@ jobs:
             if [ "$added_by" = "person" ]; then
               added_by=unreadable
               if pr_labels=$(GH_TOKEN="$BOT_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.labels[].name' 2>/dev/null) \
-                && seen_pages=$(printf '%s\n' "$timeline" | jq -s length) \
-                && newest=$(GH_TOKEN="$BOT_TOKEN" read_timeline_tail "$GITHUB_REPOSITORY" "$PR" "$seen_pages"); then
+                && newest=$(GH_TOKEN="$BOT_TOKEN" read_timeline_tail "$GITHUB_REPOSITORY" "$PR" "$timeline"); then
                 added_by=absent
                 if grep -Fxq "$bypass_label" <<<"$pr_labels"; then
                   added_by=unreadable
@@ -1814,7 +1831,9 @@ jobs:
       # failing once it has set standing_arm_check or would_arm_route (Codex
       # round 2): a tier-2 label, timeline or push-time read that hangs until
       # the step's timeout leaves no verdict, an arm may be standing, and
-      # nothing after it runs. And for the enable step failing (Codex round
+      # nothing after it runs. standing_arm_route marks the standing-arm route
+      # before its arm-state read (Codex round 5, 2026-12-08): a hang there
+      # left neither marker. And for the enable step failing (Codex round
       # 4, 2026-12-08), which is why this step runs after it: its last look
       # reads the timeline and the push time, and a read that hangs until its
       # timeout, or any other failure there, left an arm an earlier run placed
@@ -1853,6 +1872,7 @@ jobs:
            steps.bypass_recheck.outputs.hold == '1' ||
            ((steps.classify.outputs.all_safe == '1' ||
              steps.classify.outputs.would_arm_route == '1' ||
+             steps.classify.outputs.standing_arm_route == '1' ||
              steps.classify.outputs.standing_arm_check == '1') &&
             (steps.classify.outcome == 'failure' ||
              steps.setup_node.outcome == 'failure' ||

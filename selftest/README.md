@@ -267,7 +267,7 @@ arbitrary helper scripts; that's a different kind of repo.
   for the head that person saw: any account with issues write can apply a
   label, the unattended builder's GitHub App (account type Bot) included,
   so a label the PR's own author can apply approves nothing (CI security
-  review and Codex rounds 1 to 4, 2026-12-08). Runs claude-author's extracted
+  review and Codex rounds 1 to 5, 2026-12-08). Runs claude-author's extracted
   Option A step, risk-tier revoke and arm step against a stubbed `gh`: the
   newest timeline event that added or removed the label, read 100 events a
   page and at most 30 pages, must be an add by an account of type User,
@@ -296,17 +296,21 @@ arbitrary helper scripts; that's a different kind of repo.
   read that fails, an event on a new page that the last read follows, or a
   timeline entry the step had read that moved or was deleted (as commits
   dated in the future or a deleted comment move them) exits 1 without
-  arming. A CONTROL
+  arming. The last read starts at the last page the first read saw entries
+  on (Codex round 5): on exactly 200 events, whose third page is empty, two
+  comments deleted and the approval removed and re-added by an app exit 1
+  without arming, and a timeline that was empty and gains an entry does
+  too. A CONTROL
   loosens the name match; structural pins keep the steps' timeouts, the
   error revoke's count of a failed arm, the trigger env of every step
   that holds `newest_label_touch` (with a negative control), and, in both
   workflows' arm steps, no retry, sleep, paginated, push-time or full
   timeline read between the last read and the arm call (with a positive
   and a negative control); a drift guard keeps every copy of the shared
-  definitions (`newest_label_touch`, `read_timeline`, `head_pushed_at`,
-  `bypass_verdict`, `read_timeline_tail`, the `timeline_changes` jq, and
-  the hold step's human-disable jq beside the arm step's) identical, with
-  negative controls. Its siblings:
+  definitions (`newest_label_touch`, in the README's rollout audit too,
+  `read_timeline`, `head_pushed_at`, `bypass_verdict`, `read_timeline_tail`,
+  the `timeline_changes` jq, and the hold step's human-disable jq beside the
+  arm step's) identical, with negative controls. Its siblings:
   `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
   held, in any case, and so does one a person removed at a time that cannot
   be read, or one whose run a hold-label event started that the timeline
@@ -318,29 +322,36 @@ arbitrary helper scripts; that's a different kind of repo.
   bypass re-read step reads the label again before the enable step, which
   reads it once more right before its arm call, ending in one fast read
   after its slow ones (an approval withdrawn, or removed and re-added by a
-  bot, while it reads the push time arms nothing; a head that moves during
-  that read keeps the arm placed for it, as the revoke step leaves it), and
+  bot, while it reads the push time arms nothing, on a 200-event timeline
+  whose comments are deleted under it too; a head that moves during that
+  read keeps the arm placed for it, as the revoke step leaves it), and
   whose revoke, now after the enable step, disarms a standing arm when the
   classify step or the enable step fails or times out once it has picked
-  the docs/tests-only route, except on a Dependabot PR, whose arm is
-  dependabot-auto-merge's;
+  the docs/tests-only route, or once classify has picked the standing-arm
+  route, before its arm-state read (Codex round 5), except on a Dependabot
+  PR, whose arm is dependabot-auto-merge's;
   `test_automerge_standing_arm_revoke.py` runs
   claude-author's, in which every step that disarms is retried by the
   always() error revoke when its own attempt fails.
 - `test_readme_rollout_audit.sh` — the README's rollout audit (the loop
-  that lists open PRs armed on an approval a bot added), its fenced bash
-  block extracted from the README and run against a stub `gh` that applies
-  the loop's own `--jq` filter to fixture pages of open PRs and of their
-  timelines (Codex rounds 2 and 4, 2026-12-08). A same-second tie goes to
-  the higher numeric event id, as
+  that flags open armed PRs whose approval the person rule would not
+  accept), its fenced bash block extracted from the README and run against
+  a stub `gh` that applies the loop's own `--jq` filter to fixture pages of
+  open PRs, and answers timeline reads with one array as gh does (Codex
+  rounds 2, 4 and 5, 2026-12-08). The loop judges each history with the
+  workflows' own `newest_label_touch` jq (the drift guard above compares
+  the copies). A same-second tie goes to the higher numeric event id, as
   the workflows order it, across a change in digit count too (1000 after
-  999); a timeline page that fails mid-pagination gives that PR no
-  verdict, only an `UNREAD` line, and the loop exits 1 (a partial read can
-  miss a bot's later re-add); a PR listing that fails on its second page
-  exits 1 with no verdicts; a PR with no add of the label says so; every
-  open PR is read (an armed PR after 1006 labeled ones still gets its line,
-  where `gh pr list -L 1000` stopped silently), and only armed PRs that
-  carry the label are checked.
+  999), and one with no ids that a bot is in is flagged; a timeline page
+  that fails mid-pagination gives that PR no verdict, only an `UNREAD`
+  line, and the loop exits 1 (a partial read can miss a bot's later
+  re-add); a PR listing that fails on its second page exits 1 with no
+  verdicts; a PR that carries the label with no touch of it on its
+  timeline is flagged; every open PR is read (an armed PR after 1006
+  labeled ones still gets its line, where `gh pr list -L 1000` stopped
+  silently); every armed PR is checked whatever its labels, so one whose
+  bot-added label was removed later is flagged; and the loop reads the PR
+  list line by line, since zsh does not split an unquoted list.
 - `test_dependabot_pat_warning.sh` — `dependabot-auto-merge.yml` still arms
   without the PAT, since Dependabot deletes its own branch and refusing would
   stall every unprovisioned caller, but never silently. A GITHUB_TOKEN arm
