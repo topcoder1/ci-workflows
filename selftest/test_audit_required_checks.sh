@@ -78,10 +78,18 @@
 #      and quotes around the value are fine), the rules must require
 #      `review-gate` with integration_id 15368, else exit 6 with the FAIL
 #      line: no rule for it, no pin, another app's id, `review-gate (shadow)`
-#      pinned, and no required check at all each exit 6. `shadow`, no key, a
-#      commented key, a nested key, `enforced` and no file add nothing. A
-#      file that cannot be read is never "not enforce": a 403 or content that
-#      is not base64 exits 3, one that is no YAML mapping exits 4. A finding
+#      pinned, and no required check at all each exit 6, after a line that
+#      names the file read and the rollback way out. `shadow`, no key, a
+#      commented key, a nested key, a blank file, a zero-byte file and no
+#      file add nothing. A file that cannot be read is never "not enforce": a
+#      403 or content that is not base64 exits 3; one that does not parse, is
+#      no YAML mapping, or (k8, 2026-12-10) repeats a key in any mapping or
+#      has a review_gate that is not exactly `shadow` or `enforce` (`"enforce
+#      "`, `Enforce`, `enforced`, a bare key, `[enforce]`) exits 4, each with
+#      its own message and none of the file printed; with PyYAML missing it
+#      exits 2. k9: a branch with no file reads the default branch's (one GET
+#      /repos/<owner>/<repo> names it; an odd answer or a 403 there exits 3),
+#      and a branch with its own file is judged by it alone. A finding
 #      outranks 6 (exit 1, both FAIL lines). The fleet files 6 as its own
 #      class and exits 1.
 #   l  the audited branch, every file, retries (2026-12-10): every contents
@@ -1501,14 +1509,24 @@ for r in gate-nocaller gate-pushonly; do
   fi
 done
 
-# enforce: each way the rules can fail to require the pinned gate.
+# enforce: each way the rules can fail to require the pinned gate. Before the
+# FAIL line, one line names the file read and both ways out: during a
+# rollback (the rule goes first, then the mode, in a later PR) requiring the
+# check again would undo it.
+line_of() { awk -v s="$2" 'index($0, s) { print NR; exit }' "$1"; } # file, literal -> first line number
+GATE_ADVICE="or, when rolling the gate back, set review_gate to shadow or remove it"
 gate_exit6() { # repo, label
   run_validator "acme/$1"
+  local advice_at fail_at
+  advice_at=$(line_of "$T/v.out" "$GATE_ADVICE")
+  fail_at=$(line_of "$T/v.out" "$GATE_FAIL_LINE")
   if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && ! has "$T/v.out" "==> OK" &&
-    ! grep -q "internal error" "$T/v.err"; then
-    pass "k2: $2: enforce without the pinned required review-gate exits 6"
+    ! grep -q "internal error" "$T/v.err" &&
+    has "$T/v.out" "review_gate is enforce in main's .github/risk-paths.yml:" &&
+    [[ -n "$advice_at" && -n "$fail_at" && $advice_at -lt $fail_at ]]; then
+    pass "k2: $2: enforce without the pinned required review-gate exits 6, naming main's file and the rollback"
   else
-    fail "k2: $2: should exit 6 with the FAIL line (got $VRC)"
+    fail "k2: $2: should exit 6 with the advice line, then the FAIL line (got $VRC)"
     show "$T/v.out" "$T/v.err"
   fi
 }
@@ -1547,7 +1565,7 @@ else
   show "$T/v.out" "$T/v.err"
 fi
 
-# Nothing that is not exactly `review_gate: enforce` adds a check.
+# Shadow, no key and no file add no check.
 no_new_check() { # repo, label, file content
   fake_repo "acme/$1" "$(rules_ids test:)" ci.yml
   risk "acme/$1" "$3"
@@ -1565,8 +1583,18 @@ no_new_check s-none "no review_gate key" "risk:
 no_new_check s-comment "a commented-out key" "# review_gate: enforce"
 no_new_check s-nested "a nested review_gate key" "other:
   review_gate: enforce"
-no_new_check s-longer "review_gate: enforced" "review_gate: enforced"
-no_new_check s-empty "an empty file" ""
+no_new_check s-empty "a file of one blank line" ""
+# A zero-byte file is a file with no key (the contents API answers ""), never
+# an API error.
+fake_repo acme/s-zero "$(rules_ids test:)" ci.yml
+: > "$T/gh/acme/s-zero/risk-paths.yml"
+run_validator acme/s-zero
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "==> OK" && ! grep -q "API error" "$T/v.err"; then
+  pass "k4: a zero-byte risk-paths.yml is a file with no key (exit 0)"
+else
+  fail "k4: a zero-byte risk-paths.yml should exit 0 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
 fake_repo acme/s-nofile "$(rules_ids test:)" ci.yml
 run_validator acme/s-nofile
 if [[ $VRC -eq 0 ]] && has "$T/gh/calls.log" "contents/.github/risk-paths.yml?ref=main"; then
@@ -1574,6 +1602,103 @@ if [[ $VRC -eq 0 ]] && has "$T/gh/calls.log" "contents/.github/risk-paths.yml?re
 else
   fail "k4: a repo with no risk-paths.yml should exit 0 (got $VRC)"
   show "$T/v.out" "$T/v.err" "$T/gh/calls.log"
+fi
+
+# k8. review_gate is read exactly as the gate reads it. A key present with any
+# value but exactly `shadow` or `enforce` exits 4 (the gate's config check
+# refuses each one, so the gate cannot run there): never "not enforce", which
+# no digest would show for an otherwise clean repo. So does a key repeated in
+# any mapping, which the gate's YAML parser refuses. No value is printed.
+bad_mode() { # repo, label, file content, message
+  fake_repo "acme/$1" "$(rules_ids test:)" ci.yml
+  risk "acme/$1" "$3"
+  run_validator "acme/$1"
+  if [[ $VRC -eq 4 ]] && has "$T/v.err" "$4" && no_body_bytes && ! grep -qE "==> (FAIL|OK|MISSING)" "$T/v.out"; then
+    pass "k8: $2 exits 4"
+  else
+    fail "k8: $2 should exit 4 naming '$4' (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+NOT_A_MODE="review_gate in main's .github/risk-paths.yml is neither shadow nor enforce"
+bad_mode m-blank 'a trailing blank, "enforce "' 'review_gate: "enforce "' "$NOT_A_MODE"
+bad_mode m-case "Enforce" "review_gate: Enforce" "$NOT_A_MODE"
+bad_mode m-longer "enforced" "review_gate: enforced" "$NOT_A_MODE"
+bad_mode m-bare "a bare review_gate: key" "review_gate:" "$NOT_A_MODE"
+bad_mode m-list "[enforce]" "review_gate: [enforce]" "$NOT_A_MODE"
+bad_mode m-canary "a value that is a canary" "review_gate: PRIVATE-BODY-CANARY-mode" "$NOT_A_MODE"
+bad_mode m-repeat "review_gate given twice" "review_gate: enforce
+review_gate: shadow" "main's .github/risk-paths.yml repeats a key"
+bad_mode m-repeat-nested "a key repeated in a nested mapping" "review_gate: shadow
+always_review:
+  PRIVATE-BODY-CANARY-key: ['a/**']
+  PRIVATE-BODY-CANARY-key: ['b/**']" "main's .github/risk-paths.yml repeats a key"
+
+# k9. A branch with no risk-paths.yml (404) reads the default branch's, as the
+# gate does, and the lines name the file read; a branch with its own file is
+# judged by that file alone.
+on_release() { # owner/repo, rules answer -> release has those rules and ci.yml
+  mkdir -p "$T/gh/$1/branch-rules/release" "$T/gh/$1/refs/release/workflows"
+  printf '%s\n' "$2" > "$T/gh/$1/branch-rules/release/rules.json"
+  cp "$T/wf/ci.yml" "$T/gh/$1/refs/release/workflows/"
+}
+fake_repo acme/fb-enforce '[]' ci.yml
+on_release acme/fb-enforce "$(rules_ids test:)"
+risk acme/fb-enforce "review_gate: enforce"
+run_validator acme/fb-enforce --branch release
+if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" &&
+  has "$T/v.out" "review_gate is enforce in main's .github/risk-paths.yml (release has none)"; then
+  pass "k9: release has no risk-paths.yml, main's says enforce: exit 6, naming main's file"
+else
+  fail "k9: fb-enforce should exit 6 naming main's file (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/fb-none '[]' ci.yml
+on_release acme/fb-none "$(rules_ids test:)"
+: > "$T/gh/calls.log"
+run_validator acme/fb-none --branch release
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "==> OK" &&
+  grep -qxF "api /repos/acme/fb-none/contents/.github/risk-paths.yml?ref=release" "$T/gh/calls.log" &&
+  grep -qxF "api /repos/acme/fb-none" "$T/gh/calls.log" &&
+  grep -qxF "api /repos/acme/fb-none/contents/.github/risk-paths.yml?ref=main" "$T/gh/calls.log"; then
+  pass "k9: neither branch has a risk-paths.yml: exit 0, after asking release, the default branch's name, then main"
+else
+  fail "k9: fb-none should exit 0 having asked for both files (got $VRC)"
+  show "$T/v.out" "$T/v.err" "$T/gh/calls.log"
+fi
+fake_repo acme/fb-own '[]' ci.yml
+on_release acme/fb-own "$(rules_ids test:)"
+risk acme/fb-own "review_gate: shadow"
+printf 'review_gate: enforce\n' > "$T/gh/acme/fb-own/refs/release/risk-paths.yml"
+run_validator acme/fb-own --branch release
+if [[ $VRC -eq 6 ]] && has "$T/v.out" "review_gate is enforce in release's .github/risk-paths.yml:"; then
+  pass "k9: release's own file (enforce) decides over main's (shadow)"
+else
+  fail "k9: fb-own should be judged by release's file, exit 6 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# The default branch's name comes from GET /repos/<owner>/<repo>: an answer
+# that names none, or a failure, exits 3, echoing none of the answer.
+fake_repo acme/fb-oddrepo '[]' ci.yml
+on_release acme/fb-oddrepo "$(rules_ids test:)"
+echo '{"name":"fb-oddrepo","leak":"PRIVATE-BODY-CANARY-repo"}' > "$T/gh/acme/fb-oddrepo/repo.json"
+run_validator acme/fb-oddrepo --branch release
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "API error: GET /repos/acme/fb-oddrepo did not answer a default branch" &&
+  api_error_only && no_body_bytes; then
+  pass "k9: a repo answer that names no default branch exits 3, echoing none of it"
+else
+  fail "k9: fb-oddrepo should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/fb-repo403 '[]' ci.yml
+on_release acme/fb-repo403 "$(rules_ids test:)"
+echo ". 403" > "$T/gh/acme/fb-repo403/fail"
+run_validator acme/fb-repo403 --branch release
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "API error: GET /repos/acme/fb-repo403 failed (HTTP 403)" && api_error_only; then
+  pass "k9: a 403 on the repo itself, asking its default branch, exits 3"
+else
+  fail "k9: fb-repo403 should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
 fi
 
 # A risk-paths.yml that cannot be read is never "not enforce".
@@ -1600,20 +1725,49 @@ fake_repo acme/u-yaml "$(rules_ids test:)" ci.yml
 risk acme/u-yaml "review_gate: [enforce
   PRIVATE-BODY-CANARY: : :"
 run_validator acme/u-yaml
-if [[ $VRC -eq 4 ]] && has "$T/v.err" "risk-paths.yml" && no_body_bytes; then
-  pass "k5: a risk-paths.yml that does not parse exits 4, echoing none of it"
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: main's .github/risk-paths.yml cannot be read as YAML" &&
+  ! has "$T/v.err" "not a YAML mapping" && no_body_bytes; then
+  pass "k5: a risk-paths.yml that does not parse exits 4 with its own message, echoing none of it"
 else
-  fail "k5: an unparseable risk-paths.yml should exit 4 (got $VRC)"
+  fail "k5: an unparseable risk-paths.yml should exit 4 saying it cannot be read as YAML (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 fake_repo acme/u-list "$(rules_ids test:)" ci.yml
 risk acme/u-list "- review_gate
 - enforce"
 run_validator acme/u-list
-if [[ $VRC -eq 4 ]] && has "$T/v.err" "not a YAML mapping"; then
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: main's .github/risk-paths.yml is not a YAML mapping"; then
   pass "k5: a risk-paths.yml that is no mapping exits 4"
 else
   fail "k5: a non-mapping risk-paths.yml should exit 4 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# A valid file is read quietly too: nothing in it reaches the output.
+fake_repo acme/u-quiet "$(rules_ids test:)" ci.yml
+risk acme/u-quiet "review_gate: enforce
+always_review:
+  - 'PRIVATE-BODY-CANARY-glob/**'"
+run_validator acme/u-quiet
+if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && no_body_bytes; then
+  pass "k5: a valid enforce file is judged (exit 6) and none of its content is printed"
+else
+  fail "k5: u-quiet should exit 6 printing no canary (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# Without PyYAML a risk file cannot be read for its key: exit 2, never "no
+# key". A yaml.py that raises ImportError, first on PYTHONPATH, hides it.
+mkdir -p "$T/noyaml"
+echo 'raise ImportError("PyYAML hidden by the selftest")' > "$T/noyaml/yaml.py"
+fake_repo acme/u-noyaml "$(rules_ids test:)" ci.yml
+risk acme/u-noyaml "review_gate: enforce"
+VRC=0
+PATH="$T/bin:$PATH" GH_FAKE="$T/gh" PYTHONPATH="$T/noyaml" bash "$VALIDATOR" acme/u-noyaml \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 2 ]] && has "$T/v.err" "PyYAML is not installed (python3-yaml)" &&
+  ! grep -qE "==> (FAIL|OK|MISSING)" "$T/v.out"; then
+  pass "k5: a risk file with PyYAML missing exits 2"
+else
+  fail "k5: u-noyaml should exit 2 naming PyYAML (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 

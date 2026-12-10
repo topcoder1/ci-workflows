@@ -25,8 +25,9 @@
 #      on a SyntaxError) prints no FAIL line, so the fleet wrapper also
 #      requires that line before it files a finding.
 #   2  usage error, or gh / jq / python3 missing, or PyYAML missing where it
-#      decides the verdict (no required check applies, and no workflow's
-#      `uses:` lines show a caller).
+#      decides the verdict: a .github/risk-paths.yml is read (it always is
+#      when the branch, or else the default branch, has one), or no required
+#      check applies and no workflow's `uses:` lines show a caller.
 #   3  GitHub API error: a call failed (401, 403, 404; a 5xx or no response
 #      on each of 3 tries) or answered something that is not the JSON it
 #      should be. stderr names the endpoint, the HTTP status and gh's
@@ -38,7 +39,11 @@
 #      and the repo is audited with no workflows of its own.
 #   4  internal error: the validator itself failed (an uncaught Python
 #      exception, or a command that failed unexpectedly), or could not read
-#      a workflow that might hold the only call to a ci-workflows reusable.
+#      a workflow that might hold the only call to a ci-workflows reusable,
+#      or cannot judge the .github/risk-paths.yml it read: the file does not
+#      parse, is not a mapping, repeats a key in any mapping, or has a
+#      `review_gate` that is not exactly `shadow` or `enforce`. The gate
+#      refuses each of these, so the audit cannot tell what it posts.
 #   5  REQUIRED CHECKS MISSING: no required_status_checks rule applies to the
 #      branch, yet a workflow under .github/workflows calls a
 #      topcoder1/ci-workflows reusable, so the repo runs the fleet's CI with
@@ -51,12 +56,17 @@
 #      context `review-gate` pinned to the GitHub Actions app (integration_id
 #      15368). `review-gate (shadow)` never satisfies it. Always with a
 #      `==> FAIL: review_gate is enforce ...` line, which the fleet wrapper
-#      also requires. A finding (1) outranks it: with both, the exit is 1 and
-#      both FAIL lines print. With no required check at all it outranks 5.
-#      A risk-paths.yml that cannot be read is never read as "not enforce": a
-#      GitHub API error or content that is not base64 exits 3, one that does
-#      not parse as a YAML mapping exits 4, and no PyYAML exits 2. A 404 is a
-#      repo with no such file: no `review_gate`, nothing changes.
+#      also requires, after a line that names the file read and the two ways
+#      out (require the pinned check, or, rolling the gate back, set the mode
+#      to shadow or remove it). A finding (1) outranks it: with both, the
+#      exit is 1 and both FAIL lines print. With no required check at all it
+#      outranks 5. The audited branch's file decides; only when it has none
+#      (404) is the default branch's read, as the gate does, and a 404 there
+#      too is a repo with no such file: no `review_gate`, nothing changes. A
+#      zero-byte file is a file with no key. A risk-paths.yml the audit
+#      cannot judge is never read as "not enforce": a GitHub API error or
+#      content that is not base64 exits 3, PyYAML missing exits 2, and
+#      everything else exit 4 lists.
 #
 # What it checks for each context, against the audited repo's workflows as
 # the audited branch holds them (dotfiles included) and the central
@@ -198,6 +208,23 @@ uri() {
   jq -rn --arg v "$1" '$v | @uri | split("%2F") | join("/")'
 }
 
+# default_branch: the repo's default branch in $DEFAULT_BRANCH, read once from
+# GET /repos/<owner>/<repo>. An answer that names none exits 3, echoing none
+# of it. Call it as a plain command, like api_get.
+DEFAULT_BRANCH=""
+default_branch() {
+  if [[ -n "$DEFAULT_BRANCH" ]]; then
+    return 0
+  fi
+  api_get "/repos/$REPO"
+  if ! DEFAULT_BRANCH=$(jq -er 'if type == "object" and (.default_branch | type) == "string" and .default_branch != ""
+      then .default_branch else error("no default branch") end' 2>/dev/null <<< "$API_BODY"); then
+    DEFAULT_BRANCH=""
+    echo "  API error: GET /repos/$REPO did not answer a default branch" >&2
+    exit 3
+  fi
+}
+
 # 1. Fetch ruleset for the branch and pull required contexts.
 #    Use the branch-rules endpoint (lists rulesets that apply to a branch),
 #    then filter to the matching ruleset name. It pages its answer, 30 rules
@@ -236,47 +263,110 @@ CONTEXTS=$(echo "$RULESET_DATA" | jq -r \
   | sort -u)
 
 # The review gate. A repo opts in through its BASE branch's
-# .github/risk-paths.yml key `review_gate:`; `enforce` means its rules must
-# require `review-gate` pinned to the GitHub Actions app. Read here, before the
-# no-required-checks exit, because it applies to that case too.
+# .github/risk-paths.yml key `review_gate:`, read exactly as the gate reads
+# it: `shadow` posts `review-gate (shadow)`, `enforce` posts `review-gate`,
+# and with no key, or no file, the gate posts nothing. `enforce` means the
+# rules must require `review-gate` pinned to the GitHub Actions app. Read
+# here, before the no-required-checks exit, because it applies to that case
+# too.
+#
+# The audited branch's file decides. Only a missing one (404) falls back to
+# the default branch's, as the gate itself does; a file that exists decides
+# alone, with or without the key. A 404 reads as "no file" safely only
+# because every path after this one calls dump_workflows, whose root-listing
+# check proves the token can read the repo's contents (a private repo answers
+# 404 to a token that cannot): a reorder that skipped it would fail open.
+#
+# A file the audit cannot judge is never "not enforce": a failed read exits
+# 3; a file that does not parse, is no mapping, repeats a key in any mapping
+# (the gate's YAML parser refuses it), or has a review_gate that is not
+# exactly `shadow` or `enforce` (the gate refuses it) exits 4. Neither the
+# file's content nor PyYAML's message is printed: the digest is public.
 GATE_CTX="review-gate"
 GATE_INTEGRATION_ID=15368
 GATE_REUSABLE="topcoder1/ci-workflows/.github/workflows/review-gate.yml@"
 GATE_FAIL="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
+GATE_MODE=none # none (no key, or no file), shadow or enforce
+RISK_LABEL="$BRANCH's .github/risk-paths.yml"
 RISK_ENDPOINT="/repos/$REPO/contents/.github/risk-paths.yml?ref=$(uri "$BRANCH")"
-GATE_ENFORCED=no
+RISK_FOUND=0
 if api_get --allow-404 "$RISK_ENDPOINT"; then
-  # Whole base64 content, or exit 3, as for a workflow file.
+  RISK_FOUND=1
+else
+  default_branch
+  if [[ "$DEFAULT_BRANCH" != "$BRANCH" ]]; then
+    RISK_ENDPOINT="/repos/$REPO/contents/.github/risk-paths.yml?ref=$(uri "$DEFAULT_BRANCH")"
+    if api_get --allow-404 "$RISK_ENDPOINT"; then
+      RISK_FOUND=1
+      # shellcheck disable=SC2089 # display text: its apostrophe is meant literally
+      RISK_LABEL="$DEFAULT_BRANCH's .github/risk-paths.yml ($BRANCH has none)"
+    fi
+  fi
+fi
+if [[ $RISK_FOUND -eq 1 ]]; then
+  # Whole base64 content, or exit 3, as for a workflow file. A zero-byte file
+  # answers "", which decodes to a file with no key.
   if ! content=$(jq -er 'select(type == "object" and .encoding == "base64" and (.content | type) == "string" and (.content | gsub("\\s"; "") | test("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"))) | .content' 2>/dev/null <<< "$API_BODY") ||
     ! printf '%s\n' "$content" | base64 -d > "$TMP/risk-paths.yml" 2>/dev/null; then
     echo "  API error: GET $RISK_ENDPOINT did not answer base64 file content" >&2
     exit 3
   fi
-  # Neither its content nor PyYAML's message is printed: the digest is public.
   cat > "$TMP/riskgate.py" <<'PY'
 import sys
+label = sys.argv[2]
 try:
     import yaml
 except ImportError:
-    print("  PyYAML is not installed (python3-yaml), so .github/risk-paths.yml cannot be read for its review_gate key", file=sys.stderr)
+    print(f"  PyYAML is not installed (python3-yaml), so {label} cannot be read for its review_gate key", file=sys.stderr)
     sys.exit(2)
+
+class RepeatedKey(Exception):
+    pass
+
+class UniqueKeys(yaml.BaseLoader):
+    """Every scalar as the string GitHub's YAML reads it; a key repeated in
+    any mapping is refused, as the gate's own YAML parser refuses it."""
+    def construct_mapping(self, node, deep=False):
+        if isinstance(node, yaml.MappingNode):
+            seen = set()
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    repeated = key in seen
+                except TypeError:
+                    continue  # unhashable: the base class refuses it below
+                if repeated:
+                    raise RepeatedKey()
+                seen.add(key)
+        return super().construct_mapping(node, deep)
+
 with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
     text = fh.read()
+why = None
 try:
-    doc = yaml.load(text, Loader=yaml.BaseLoader)
+    doc = yaml.load(text, Loader=UniqueKeys)
+except RepeatedKey:
+    why = f"{label} repeats a key, which the gate's YAML parser refuses"
 except Exception:
-    doc = False
-if doc is None:
-    print("no")
-elif not isinstance(doc, dict):
-    print("  internal error: .github/risk-paths.yml on the base branch is not a YAML mapping, so its review_gate key cannot be read", file=sys.stderr)
-    sys.exit(4)
+    why = f"{label} cannot be read as YAML"
 else:
-    value = doc.get("review_gate")
-    print("enforce" if isinstance(value, str) and value.strip() == "enforce" else "no")
+    if doc is None:
+        doc = {}  # no content at all (zero bytes, blanks, comments): no key
+    if not isinstance(doc, dict):
+        why = f"{label} is not a YAML mapping"
+    elif "review_gate" not in doc:
+        print("none")
+    elif doc["review_gate"] in ("shadow", "enforce"):
+        print(doc["review_gate"])
+    else:
+        # The value itself is never printed.
+        why = f"review_gate in {label} is neither shadow nor enforce, a value the gate refuses"
+if why:
+    print(f"  internal error: {why}, so the audit cannot tell what the gate posts", file=sys.stderr)
+    sys.exit(4)
 PY
   gate_rc=0
-  GATE_ENFORCED=$(python3 "$TMP/riskgate.py" "$TMP/risk-paths.yml") || gate_rc=$?
+  GATE_MODE=$(python3 "$TMP/riskgate.py" "$TMP/risk-paths.yml" "$RISK_LABEL") || gate_rc=$?
   case "$gate_rc" in
     0) ;;
     2 | 4) exit "$gate_rc" ;; # the script said why on stderr
@@ -286,12 +376,16 @@ PY
   esac
 fi
 GATE_BAD=0
-if [[ "$GATE_ENFORCED" == enforce ]]; then
+if [[ "$GATE_MODE" == enforce ]]; then
   GATE_PINNED=$(echo "$RULESET_DATA" | jq -r --arg ctx "$GATE_CTX" --argjson id "$GATE_INTEGRATION_ID" \
     '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]
       | select(.context == $ctx and .integration_id == $id)] | length')
   if [[ "$GATE_PINNED" == 0 ]]; then GATE_BAD=1; fi
 fi
+# Printed before the FAIL line: requiring the check is one way out; during a
+# rollback (the rule goes first, then the mode, in a later PR) it would undo
+# the rollback, so the line names the other way too.
+GATE_NOTE="  review_gate is enforce in $RISK_LABEL: require review-gate in the rules for $BRANCH, pinned to GitHub Actions ($GATE_INTEGRATION_ID), or, when rolling the gate back, set review_gate to shadow or remove it"
 
 # 2. List workflow files in target repo + the central ci-workflows reusable
 #    workflows. Cache contents in a temp dir so we don't hammer the API.
@@ -366,6 +460,7 @@ if [[ -z "$CONTEXTS" ]]; then
   echo "  no required_status_checks rule on $BRANCH"
   if [[ $GATE_BAD -eq 1 ]]; then
     echo
+    echo "$GATE_NOTE"
     echo "$GATE_FAIL"
     exit 6
   fi
@@ -457,7 +552,8 @@ dump_workflows "topcoder1/ci-workflows" "$TMP/central"
 
 # 3. For each context, parse YAML and look for a (workflow_name, job_name) match.
 #    Done in Python because shell-level YAML parsing is masochism.
-export TMP CONTEXTS_FILE STRICT GATE_CTX GATE_REUSABLE GATE_BAD GATE_FAIL
+# shellcheck disable=SC2090 # GATE_NOTE is display text, printed as it is
+export TMP CONTEXTS_FILE STRICT GATE_CTX GATE_REUSABLE GATE_BAD GATE_FAIL GATE_NOTE
 CONTEXTS_FILE="$TMP/contexts.txt"
 echo "$CONTEXTS" > "$CONTEXTS_FILE"
 
@@ -488,6 +584,7 @@ gate_ctx = os.environ["GATE_CTX"]
 gate_reusable = os.environ["GATE_REUSABLE"].lower()
 gate_bad = os.environ["GATE_BAD"] == "1"
 gate_fail = os.environ["GATE_FAIL"]
+gate_note = os.environ["GATE_NOTE"]
 
 # External-service contexts we don't fail on if not found locally.
 KNOWN_EXTERNAL = {
@@ -727,14 +824,17 @@ print()
 if fail:
     print("==> FAIL: one or more required contexts will never report on PRs.")
     if gate_bad:
+        print(gate_note)
         print(gate_fail)
     sys.exit(1)
 if warn and strict:
     print("==> FAIL (--strict): one or more contexts unverified.")
     if gate_bad:
+        print(gate_note)
         print(gate_fail)
     sys.exit(1)
 if gate_bad:
+    print(gate_note)
     print(gate_fail)
     sys.exit(6)
 print("==> OK: every required context has a pull_request-triggered producer.")
