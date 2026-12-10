@@ -47,7 +47,13 @@ on:
           caller's claude-author-automerge `risk_bypass_label` — that
           workflow's blocked-PR comment advertises this exact label as the
           one-click bypass, so a mismatch would leave the advertised
-          escape hatch dead here.
+          escape hatch dead here. It releases only when a person applied
+          it: the newest event on the PR's timeline that added or removed
+          it must be an add by an account of type User. Added by a bot or
+          app (github-actions[bot] included), or when the timeline cannot
+          be read, it releases nothing. It covers only the head it saw: the
+          add must be newer than the push of the PR's current head, so
+          after a push a person removes the label and adds it again.
         required: false
         type: string
         default: "auto-merge-approved"
@@ -110,12 +116,24 @@ jobs:
     steps:
       - name: Check if every changed file is in a safe path
         id: classify
+        # Bounds the bypass label's timeline and activity reads with the
+        # rest: a hung read fails the step, which never arms.
+        timeout-minutes: 15
         env:
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           EXTRA_GLOBS: ${{ inputs.extra_safe_globs }}
           BYPASS_LABEL: ${{ inputs.risk_bypass_label }}
+          # Where the head's pushes are logged, for the bypass label: it
+          # counts only when a person added it after the head was pushed.
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
           # For the STANDING-ARM CHECK. The author login is the one PR field
           # no PR contents can set.
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -422,9 +440,207 @@ jobs:
           # payload captured at `opened`/`synchronize` never shows it. Fail
           # CLOSED — an unreadable label list reads as no label, which matches
           # this workflow's stance everywhere else.
+          #
+          # And only a PERSON's label releases (CI security review,
+          # 2026-12-08). The label is a person's "I read it", but any account
+          # with issues or pull-requests write can apply it: the unattended
+          # builder's GitHub App (account type Bot) and any workflow token
+          # among them, so the PR's own author could release tier 2 on its
+          # own PR. The label releases only when the newest timeline event
+          # that added or removed it is an add by an account of type User.
+          # A bot or app (github-actions[bot] included), a missing actor, a
+          # label a bot re-added after a person's add, and an unreadable or
+          # unparsable timeline all release nothing. And only for the head
+          # the person saw (Codex round 1, 2026-12-08): the add must be newer
+          # than the push of the head this step classifies (classified_head),
+          # read from the head branch's activity log, and than every force
+          # push, restore or deletion of the head branch the timeline shows:
+          # server times only (Codex round 2), since a commit's own date is
+          # whatever its maker set. After a push, a person removes the label
+          # and adds it again; an unreadable or malformed push time releases
+          # nothing. Node setup and tier 3 run between this step and the arm,
+          # and a workflow token's label change starts no run, so a release
+          # is read again right before the arm (the bypass re-read step,
+          # Codex round 2). Pinned by
+          # selftest/test_automerge_bypass_label_actor.sh.
+          #
+          # Who last touched a label, from read_timeline's output (one JSON
+          # array per page, read across all pages at once): "person", "none",
+          # "not-person", or "stale". A reply that is not a list of pages of
+          # event objects is an error, never "none". Of the events that added or
+          # removed the label, named in any case (GitHub label names are
+          # case-insensitive), the newest decides: ordered by time, then by
+          # event id, then, for a same-second tie among persons only, by
+          # position. It is "person" when that event is an $ev event (labeled or
+          # unlabeled) by an account of type User, and "not-person" for anything
+          # else: a bot or app, a missing actor, the other kind of event, a
+          # missing or malformed timestamp (each must read YYYY-MM-DDTHH:MM:SSZ,
+          # as GitHub writes them), a same-second tie with a non-person that ids
+          # cannot order. With $pushed_at a time (head_pushed_at's answer; null
+          # skips this), a person's add counts only when it is newer than that
+          # push and than every force push, restore and deletion of the head
+          # branch the timeline shows, all server times; "stale" otherwise, a
+          # malformed time included. A commit's own date is set by whoever made
+          # it, so commits count for nothing here.
+          # When the label's own add or removal started this run
+          # (TRIGGER_ACTION, TRIGGER_LABEL and TRIGGER_SENDER_TYPE carry
+          # github.event.action, label.name and sender.type), the newest touch
+          # must be that kind of event by that type of account, or it is
+          # "not-person": a timeline that does not show the event that started
+          # the run yet is stale, and fails closed (Codex round 3, 2026-12-08).
+          # The same
+          # definitions are in every step of claude-author-automerge.yml that
+          # reads these labels; the selftests compare the copies.
+          # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
+          newest_label_touch='
+            if length == 0 or any(.[]; type != "array") or any(.[][]; type != "object")
+            then error("the timeline reply is not a list of pages of event objects")
+            else add end
+            | . as $events
+            | ($label | ascii_downcase) as $want
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
+            | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+                  and ((.label.name | type) == "string")
+                  and (.label.name | ascii_downcase) == $want) ] as $touches
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
+              elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+              then "not-person"
+              else ($touches | map(.created_at) | max) as $t
+                | [ $touches[] | select(.created_at == $t) ] as $tie
+                | (if ($tie | length) == 1 then $tie[0]
+                   elif all($tie[]; (.id | type) == "number") then ($tie | max_by(.id))
+                   elif all($tie[]; .actor.type == "User") then $tie[-1]
+                   else null end) as $last
+                | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
+                  then "not-person"
+                  elif $pushed_at == null then "person"
+                  else ([ $pushed_at ]
+                        + [ $events[] | select(.event == "head_ref_force_pushed"
+                              or .event == "head_ref_restored" or .event == "head_ref_deleted")
+                            | .created_at ]) as $heads
+                    | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
+                      elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
+                      then "person" else "stale" end
+                  end
+              end'
+          # One page of the PR's timeline, 100 events a page: the page as one
+          # JSON line, then "next" when GitHub's Link header names a next page
+          # and "last" when it names none. A read ends only where GitHub says
+          # the list ends (Codex round 7, 2026-12-09): a short page can have a
+          # page after it (GitHub can drop, after paging, entries the token
+          # cannot see), and a full page can be the last. A list that spans
+          # pages carries a Link header on every page, so a page after the
+          # first without one fails the read, and so do a Link header that does
+          # not parse, a next page other than this page's successor (the same
+          # timeline, 100 a page), a reply that is not a 200 with headers, and a
+          # page that is not a JSON array of timeline events, an empty body
+          # included: every entry must be an object that names its event, and a
+          # label's add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ); an empty name is no name. The programs that
+          # judge the timeline skip an entry they cannot read, so a label's
+          # newest change that they skipped would leave an older one deciding
+          # (Codex rounds 6 and 7). A label event with no actor still reads; it
+          # counts as not a person's.
+          timeline_page() { # <repo> <pr> <page>
+            local reply
+            reply=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=$3" --include) || return 1
+            printf '%s\n' "$reply" | jq -Rsr --argjson page "$3" --arg pr "$2" '
+              (split("\n") | map(sub("\r$"; ""))) as $lines
+              | ([ range($lines | length) | select($lines[.] == "") ] | first) as $end
+              | if $end == null or ($lines[0] | test("^HTTP/[0-9.]+ 200( |$)") | not)
+                then error("not a reply of 200 with headers") else . end
+              | [ $lines[1:$end][] | select(test("^link:"; "i")) | sub("^link: *"; ""; "i") ] as $link
+              | ($lines[$end + 1:] | join("\n") | fromjson) as $body
+              | if ($body | type) == "array" and all($body[]; type == "object"
+                    and (.event | type) == "string" and .event != ""
+                    and (if .event == "labeled" or .event == "unlabeled"
+                      then (.label.name | type) == "string" and .label.name != ""
+                        and (.created_at | type) == "string"
+                        and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                      else true end))
+                then . else error("not a page of timeline events") end
+              | if ($link | length) > 1 then error("more than one Link header")
+                elif ($link | length) == 0 then
+                  if $page > 1 then error("a page after the first with no Link header") else [] end
+                elif ($link[0] | test("^<[^<>]+>; *rel=\"[a-z]+\"( *, *<[^<>]+>; *rel=\"[a-z]+\")*$") | not)
+                then error("a Link header that does not parse")
+                else [ $link[0] | scan("<([^<>]+)>; *rel=\"([a-z]+)\"") | select(.[1] == "next") | .[0] ] end
+              | if length > 1 then error("more than one next page")
+                elif length == 1 and ((.[0] | test("/issues/\($pr)/timeline[?]") | not)
+                  or (.[0] | test("[?&]per_page=100(&|$)") | not)
+                  or (.[0] | test("[?&]page=\($page + 1)(&|$)") | not))
+                then error("a next page other than the page after this one")
+                else ($body | tojson), (if length == 1 then "next" else "last" end) end'
+          }
+          # The PR's timeline, one JSON array per page, page 1 on, until a page
+          # with no next page (see timeline_page). Past 30 pages, when page 30
+          # still has a next page, it reads as unreadable (fail closed), so one
+          # read costs at most 30 requests.
+          read_timeline() { # <repo> <pr>
+            local page reply
+            for page in $(seq 1 30); do
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
+                return 0
+              fi
+            done
+            echo "::warning::the PR timeline is longer than 30 pages — read as unreadable (fail closed)." >&2
+            return 1
+          }
+          # When the PR's head became its current commit, in server time: the
+          # newest entry in the head branch's activity log, which must name that
+          # commit. A commit's own dates are set by whoever made it, and the
+          # timeline places commits by them, so only the activity log says when
+          # a push happened. Three attempts, since the log can trail a push by
+          # seconds; no entry for the head, a push time that is missing, empty
+          # or not a UTC time (YYYY-MM-DDTHH:MM:SSZ, as GitHub writes them), or
+          # no answer, fails.
+          head_pushed_at() { # <head repo> <head branch> <head sha>
+            local ref body i
+            [ -n "$3" ] || return 1
+            ref=$(jq -rn --arg r "refs/heads/$2" '$r | @uri') || return 1
+            for i in 1 2 3; do
+              if body=$(gh api "repos/$1/activity?ref=${ref}&per_page=1") \
+                && printf '%s' "$body" | jq -er --arg h "$3" '
+                  if type == "array" and length == 1 and (.[0] | type) == "object"
+                    and .[0].after == $h and (.[0].timestamp | type) == "string"
+                    and (.[0].timestamp | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                  then .[0].timestamp else error("no activity entry names the head with a UTC push time") end'; then
+                return 0
+              fi
+              [ "$i" -lt 3 ] && sleep $((i * 5))
+            done
+            return 1
+          }
+          # The bypass label's verdict: "person" only when a person's add is the
+          # newest touch and is newer than the push that made the PR's head its
+          # current commit; "stale" when it is not, "push-unknown" when that push
+          # time cannot be read, else newest_label_touch's answer. Fails when the
+          # timeline does not parse.
+          bypass_verdict() { # <timeline> <label> <head repo> <head branch> <head sha>
+            local who at
+            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --argjson pushed_at null \
+              "$newest_label_touch") || return 1
+            if [ "$who" = "person" ]; then
+              if ! at=$(head_pushed_at "$3" "$4" "$5"); then
+                echo push-unknown
+                return 0
+              fi
+              who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --arg pushed_at "$at" \
+                "$newest_label_touch") || return 1
+            fi
+            printf '%s\n' "$who"
+          }
           bypass_label="${BYPASS_LABEL:-auto-merge-approved}"
           risk_tier_scan() {
-            local risk_pat_file candidates pr_labels f p
+            local risk_pat_file candidates pr_labels timeline added_by f p
             risk_pat_file=$(mktemp)
             printf '%s\n' "$risk_tier_overrides" \
               | sed -e 's/^[[:space:]]*//' -e '/^$/d' > "$risk_pat_file"
@@ -458,7 +674,16 @@ jobs:
             # and under pipefail printf's EPIPE on its next write read the
             # label as absent (the race of topcoder1/dotclaude#458).
             if grep -Fxq "$bypass_label" <<<"$pr_labels"; then
-              risk_released=1
+              timeline=$(read_timeline "$REPO" "$PR") || timeline=""
+              added_by=$(bypass_verdict "$timeline" "$bypass_label" "$HEAD_REPO" "$HEAD_REF" \
+                "$classified_head" 2>/dev/null) || added_by=""
+              if [ "$added_by" = "person" ]; then
+                risk_released=1
+              elif [ "$added_by" = "stale" ]; then
+                echo "::warning::a person added '$bypass_label' before the PR's head (${classified_head}) was pushed — an approval covers only the code it saw, so it releases nothing here. To approve this head, a person removes the label and adds it again."
+              else
+                echo "::warning::'$bypass_label' is on the PR, but the newest change to it was not a person adding it (a bot or app did, GitHub did not say who, or the timeline or the head's push time could not be read) — it releases nothing here. A person can remove the label and add it again."
+              fi
             fi
           }
 
@@ -524,6 +749,15 @@ jobs:
               echo "Dependabot PR — its arm is dependabot-auto-merge's; not checking for a standing arm."
               exit 0
             fi
+            # Marks this route BEFORE its first read (Codex round 5,
+            # 2026-12-08): the arm-state read below can hang until this step's
+            # timeout, which ends the step with no standing_arm_check and no
+            # reason, so an arm an earlier revision was given outlived checks
+            # that never ran. The revoke step counts a failure of this step
+            # once this is set. standing_arm_check still comes after the read:
+            # tier 3 runs on it, and an unarmed PR keeps the classifier off its
+            # path.
+            echo "standing_arm_route=1" >> "$GITHUB_OUTPUT"
             armed=$(gh api "repos/${REPO}/pulls/${PR}" \
               --jq 'if .auto_merge == null then "none" else "armed" end' 2>/dev/null || echo "")
             case "$armed" in
@@ -555,6 +789,23 @@ jobs:
             # workflow's legitimate auto-merge. On a diff with a non-safe
             # file, only the scoped STANDING-ARM CHECK above emits a tier-2
             # verdict.
+            #
+            # would_arm_route marks this route before tier 2 reads anything
+            # (Codex round 2). Its label, timeline and push-time reads can
+            # hang until this step's timeout, which ends the step with no
+            # all_safe and no reason, so an arm an earlier head was given
+            # would outlive a release nobody could check. The revoke step
+            # counts a failure of this step once this is set, as it does on
+            # the standing-arm route: every changed file here is safe-by-glob,
+            # so this workflow is the one that arms such a diff.
+            # Except on a Dependabot PR, which this route also carries: the
+            # standing-arm route's ownership test (Codex round 3, 2026-12-08).
+            # dependabot-auto-merge arms it on the same event, so a failure
+            # here (a crash at risk_tier_scan's mktemp, a hung read) must not
+            # revoke that arm; a positive tier-2 or tier-3 hold still does.
+            if [ "${PR_AUTHOR:-}" != "dependabot[bot]" ]; then
+              echo "would_arm_route=1" >> "$GITHUB_OUTPUT"
+            fi
             risk_tier_scan
             if [ -n "$risk_hits" ]; then
               if [ "$risk_released" = "1" ]; then
@@ -604,6 +855,10 @@ jobs:
               echo "renames_safe=1" >> "$GITHUB_OUTPUT"
             fi
 
+            # 1 when the arm rests on the bypass label (tier-2 hits a person
+            # released), else 0; written before all_safe, so an arm always
+            # has one. The bypass re-read step reads the label again on 1.
+            echo "risk_released=$risk_released" >> "$GITHUB_OUTPUT"
             echo "all_safe=1" >> "$GITHUB_OUTPUT"
             echo "All $(echo "$changed" | wc -l | tr -d ' ') changed files are in safe paths."
           fi
@@ -845,185 +1100,224 @@ jobs:
               ;;
           esac
 
-      # Computing all_safe=0 is not enough once auto-merge is already ON.
-      # GitHub PRESERVES an auto-merge request across pushes, so the
-      # sequence "PR touches only docs/foo.md (armed here) → push adds
-      # docs/legal/aup.md" leaves the arm standing: this run recomputes
-      # all_safe=0, exits, and the legal change merges the moment required
-      # checks go green. That is the very bypass the override exists to
-      # stop. Revoke explicitly. (Codex review round 5.)
-      #
-      # ONLY for the override — not for every all_safe=0. The other
-      # not-safe branches mean "defer to another workflow", and those
-      # workflows legitimately arm auto-merge; revoking there would fight
-      # them. The override is the one branch that is a positive "this must
-      # not auto-merge" verdict.
-      # `file-list-truncated` is included because a legal path can hide past
-      # the API's 3000-entry cap: the override scan then sees no hit, yet we
-      # also cannot prove the revision is clean. An arm from an earlier safe
-      # revision must not survive that. Consistent with the sibling gate —
-      # claude-author-automerge.yml also fails closed on truncation — so this
-      # does not fight a workflow that would legitimately arm.
-      # (Codex review round 10 P2.)
-      # `control-character-path` joins for the same reason: a changed name
-      # or rename source holding a control character cannot be read intact
-      # by the one-path-per-line checks, so the revision cannot be shown
-      # clean. claude-author-automerge fails closed on it too, except where
-      # the bypass label skips its path scan on a repo with no
-      # risk-paths.yml: there its arm races this revoke, as it does for
-      # `file-list-truncated` (see the classify step).
-      # `risk-tier-hold` joins the revoke set for the same reason as the
-      # override: GitHub PRESERVES an auto-merge request across pushes, so
-      # "PR touches only kb/*.spec.ts (armed here) → push adds
-      # auth/signup.spec.ts" would otherwise keep the arm and merge the
-      # auth-test change the hold exists to stop. Both are positive "this
-      # must not auto-merge" verdicts, unlike the other all_safe=0 branches
-      # which mean "defer to another workflow". Releasing the hold via the
-      # bypass label sets no reason at all, so an operator who applies the
-      # label never trips this step. (Lesson 2026-08-10, inbox_superpilot#215.)
-      # `classifier_hold` joins the revoke set for exactly the reason the two
-      # above it did: GitHub PRESERVES an auto-merge request across pushes,
-      # so "PR touches only docs/notes.md (armed here) → push adds a path the
-      # caller's risk-paths.yml gates" would otherwise keep the arm. Every
-      # hold=1 it emits is a positive "this must not auto-merge" verdict —
-      # both the classified blocked/sensitive case and its fail-closed
-      # branches, which is why that step holds rather than exiting nonzero
-      # (a failed step would SKIP this revoke and leave the arm standing).
-      # `standing-arm-risk-tier`, and a tier-3 hold on the standing-arm
-      # route, are the same verdicts on a diff with a non-safe file, where
-      # the old arm used to survive because nothing here ran at all
-      # (wxa_webcat#1716). The classify step's STANDING-ARM CHECK emits them
-      # only for a non-Dependabot PR with an arm standing — the scope that
-      # keeps them off every arm a sibling places legitimately, bar the
-      # residual it names.
-      #
-      # The last clause is the ERROR path, and it needs `always()`: the
-      # tier-3 step converts every failure mode it ANTICIPATES into hold=1,
-      # but `setup_node` failing (a node download blip) or an unanticipated
-      # error inside the step itself leaves no output at all. Both skip this
-      # step under its implicit success(), so an arm an earlier revision
-      # placed survives and merges once required checks go green — exactly
-      # the bypass the tier exists to stop (codex round 1 P1). The same goes
-      # for the classify step failing once it has set standing_arm_check:
-      # an arm may be standing, and nothing after it runs.
-      #
-      # Scoped to the two routes tier 3 runs on, which is what keeps it
-      # from fighting a sibling: with all_safe == '1' every changed file is
-      # safe-by-glob, so this workflow is the one that arms, and the
-      # standing-arm route has the scope above. The exception is
-      # renames_safe == '0' (a rename's old path is not safe-by-glob): the
-      # arm is withheld there and a sibling may hold a legitimate one, yet a
-      # tier-3 error still revokes, failing closed as on main, where such a
-      # diff read all_safe=1 and armed here. A hard failure of the
-      # `classify` step before it picks a route is deliberately NOT
-      # covered — all_safe is then unknown, the diff may carry source files,
-      # and revoking would disarm a sibling's legitimate arm on a PR this
-      # workflow never had a view on. Every new disjunct demands an explicit
-      # `== 'failure'`, so a cancelled run (concurrency cancel-in-progress is
-      # on) never trips it, and the head-ownership guard below still covers
-      # a moved head.
-      - name: Revoke auto-merge on a must-not-merge verdict or gate error
-        if: |
-          always() &&
-          (steps.classify.outputs.reason == 'unsafe-override' ||
-           steps.classify.outputs.reason == 'risk-tier-hold' ||
-           steps.classify.outputs.reason == 'standing-arm-risk-tier' ||
-           steps.classify.outputs.reason == 'file-list-truncated' ||
-           steps.classify.outputs.reason == 'control-character-path' ||
-           steps.classifier_hold.outputs.hold == '1' ||
-           ((steps.classify.outputs.all_safe == '1' ||
-             steps.classify.outputs.standing_arm_check == '1') &&
-            (steps.classify.outcome == 'failure' ||
-             steps.setup_node.outcome == 'failure' ||
-             steps.classifier_hold.outcome == 'failure')))
+      # The bypass label, read again right before the arm (Codex round 2,
+      # 2026-12-08). The classify step reads it once, and Node setup and
+      # tier 3 run between that read and the arm. In that time a person can
+      # remove the label and a workflow token add it back, and neither starts
+      # a run when the caller does not subscribe to `unlabeled` (a workflow
+      # token's label event never starts one), so the arm would rest on an
+      # approval that no longer holds. The same check as the classify step's,
+      # bound to the same head (classified_head): the label still on the PR
+      # under its exact name, the newest change to it a person's add, newer
+      # than that head's push. It runs only when the arm rests on the label
+      # (risk_released == '1') and every other gate has cleared, so no other
+      # arm pays for these reads. Anything else, a failed read included, is
+      # hold=1: the revoke step disarms a standing arm, as it does for
+      # `risk-tier-hold`, and the enable step needs hold == '0'. A failure of
+      # the step itself (its timeout included) revokes through the revoke
+      # step's error path. The enable step judges the label once more, right
+      # before its arm call (Codex rounds 3 and 4, 2026-12-08): its PAT probe,
+      # the removal of a bot's arm and its head read run after this read, and
+      # can stall; that last look ends in one fast read after its own slow
+      # reads, and a failure of the enable step revokes through the revoke
+      # step too. Pinned by selftest/test_safe_paths_standing_arm_revoke.py.
+      - name: Re-read the bypass label before the arm
+        id: bypass_recheck
+        if: >-
+          steps.classify.outputs.all_safe == '1' &&
+          steps.classify.outputs.renames_safe == '1' &&
+          steps.classify.outputs.risk_released == '1' &&
+          steps.classifier_hold.outputs.hold == '0'
+        timeout-minutes: 10
         env:
-          # Revoke as github-actions[bot], the identity every revoke in
-          # claude-author-automerge.yml uses. That workflow reads an
-          # auto_merge_disabled by any OTHER actor as a human's durable hold
-          # and never re-arms after one (its manual-hold Signal 2), so a revoke
-          # recorded as the PAT user would strand a Claude-authored PR that
-          # later clears every gate. GITHUB_TOKEN can disable an arm the PAT
-          # user placed (whois-api-llc/wxa_webcat#1715, 2026-09-30). The PAT is
-          # the fallback only, used when the arm is still on after the bot's
-          # attempts, so the step stays fail-closed; a disarm that needed it is
-          # recorded as the PAT user, the old hold, and a Claude-authored PR
-          # then waits for a human to re-arm it.
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
           GH_TOKEN: ${{ github.token }}
-          FALLBACK_TOKEN: ${{ secrets.automerge_pat }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-          # The head the classify step read before listing — what the verdict
-          # is about. Empty when that read failed, and then nothing counts as
-          # a move (never the event's SHA: a stale re-run's payload SHA would
-          # make the recovered live head look moved).
-          BOUND_HEAD: ${{ steps.classify.outputs.classified_head }}
-          # 'gate-error' is the third case: the error path below runs with
-          # neither step having emitted a reason, and "unknown" in the log
-          # would read as a bug rather than the specific condition it is.
-          CLASSIFY_REASON: ${{ steps.classify.outputs.reason || steps.classifier_hold.outputs.reason || 'gate-error' }}
+          BYPASS_LABEL: ${{ inputs.risk_bypass_label }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          # The head the classify step's release is about.
+          CLASSIFIED_HEAD: ${{ steps.classify.outputs.classified_head }}
         run: |
           set -euo pipefail
-          # Ownership guard, mirroring claude-author-automerge.yml: if the
-          # head moved since the head this run classified (BOUND_HEAD), the
-          # newer head's own run owns the decision and an unconditional
-          # revoke here could land after it validly armed a clean PR, with no
-          # event left to re-arm. Skip only on a POSITIVE head-moved read; if
-          # the read itself fails, revoke anyway (fail toward safety). A read
-          # counts only when it is a SHA: `gh api` prints an HTTP error's JSON
-          # body to stdout even with --jq (gh 2.89), and taking that body for
-          # a moved head skipped the revoke. Checked again before every
-          # disarm attempt below, because a push can land while they retry.
-          head_moved() {
-            local now
-            [ -n "${BOUND_HEAD:-}" ] || return 1
-            now=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha 2>/dev/null) || now=""
-            if [[ "$now" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && [ "$now" != "$BOUND_HEAD" ]; then
-              echo "::notice::head moved (${BOUND_HEAD} → ${now}) — the newer head's own run owns gating; stopping this revoke."
-              return 0
-            fi
+          # The classify step's definitions, copied verbatim (the selftests
+          # compare the copies); that step says what each one decides.
+          # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
+          newest_label_touch='
+            if length == 0 or any(.[]; type != "array") or any(.[][]; type != "object")
+            then error("the timeline reply is not a list of pages of event objects")
+            else add end
+            | . as $events
+            | ($label | ascii_downcase) as $want
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
+            | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+                  and ((.label.name | type) == "string")
+                  and (.label.name | ascii_downcase) == $want) ] as $touches
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
+              elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+              then "not-person"
+              else ($touches | map(.created_at) | max) as $t
+                | [ $touches[] | select(.created_at == $t) ] as $tie
+                | (if ($tie | length) == 1 then $tie[0]
+                   elif all($tie[]; (.id | type) == "number") then ($tie | max_by(.id))
+                   elif all($tie[]; .actor.type == "User") then $tie[-1]
+                   else null end) as $last
+                | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
+                  then "not-person"
+                  elif $pushed_at == null then "person"
+                  else ([ $pushed_at ]
+                        + [ $events[] | select(.event == "head_ref_force_pushed"
+                              or .event == "head_ref_restored" or .event == "head_ref_deleted")
+                            | .created_at ]) as $heads
+                    | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
+                      elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
+                      then "person" else "stale" end
+                  end
+              end'
+          # One page of the PR's timeline, 100 events a page: the page as one
+          # JSON line, then "next" when GitHub's Link header names a next page
+          # and "last" when it names none. A read ends only where GitHub says
+          # the list ends (Codex round 7, 2026-12-09): a short page can have a
+          # page after it (GitHub can drop, after paging, entries the token
+          # cannot see), and a full page can be the last. A list that spans
+          # pages carries a Link header on every page, so a page after the
+          # first without one fails the read, and so do a Link header that does
+          # not parse, a next page other than this page's successor (the same
+          # timeline, 100 a page), a reply that is not a 200 with headers, and a
+          # page that is not a JSON array of timeline events, an empty body
+          # included: every entry must be an object that names its event, and a
+          # label's add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ); an empty name is no name. The programs that
+          # judge the timeline skip an entry they cannot read, so a label's
+          # newest change that they skipped would leave an older one deciding
+          # (Codex rounds 6 and 7). A label event with no actor still reads; it
+          # counts as not a person's.
+          timeline_page() { # <repo> <pr> <page>
+            local reply
+            reply=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=$3" --include) || return 1
+            printf '%s\n' "$reply" | jq -Rsr --argjson page "$3" --arg pr "$2" '
+              (split("\n") | map(sub("\r$"; ""))) as $lines
+              | ([ range($lines | length) | select($lines[.] == "") ] | first) as $end
+              | if $end == null or ($lines[0] | test("^HTTP/[0-9.]+ 200( |$)") | not)
+                then error("not a reply of 200 with headers") else . end
+              | [ $lines[1:$end][] | select(test("^link:"; "i")) | sub("^link: *"; ""; "i") ] as $link
+              | ($lines[$end + 1:] | join("\n") | fromjson) as $body
+              | if ($body | type) == "array" and all($body[]; type == "object"
+                    and (.event | type) == "string" and .event != ""
+                    and (if .event == "labeled" or .event == "unlabeled"
+                      then (.label.name | type) == "string" and .label.name != ""
+                        and (.created_at | type) == "string"
+                        and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                      else true end))
+                then . else error("not a page of timeline events") end
+              | if ($link | length) > 1 then error("more than one Link header")
+                elif ($link | length) == 0 then
+                  if $page > 1 then error("a page after the first with no Link header") else [] end
+                elif ($link[0] | test("^<[^<>]+>; *rel=\"[a-z]+\"( *, *<[^<>]+>; *rel=\"[a-z]+\")*$") | not)
+                then error("a Link header that does not parse")
+                else [ $link[0] | scan("<([^<>]+)>; *rel=\"([a-z]+)\"") | select(.[1] == "next") | .[0] ] end
+              | if length > 1 then error("more than one next page")
+                elif length == 1 and ((.[0] | test("/issues/\($pr)/timeline[?]") | not)
+                  or (.[0] | test("[?&]per_page=100(&|$)") | not)
+                  or (.[0] | test("[?&]page=\($page + 1)(&|$)") | not))
+                then error("a next page other than the page after this one")
+                else ($body | tojson), (if length == 1 then "next" else "last" end) end'
+          }
+          # The PR's timeline, one JSON array per page, page 1 on, until a page
+          # with no next page (see timeline_page). Past 30 pages, when page 30
+          # still has a next page, it reads as unreadable (fail closed), so one
+          # read costs at most 30 requests.
+          read_timeline() { # <repo> <pr>
+            local page reply
+            for page in $(seq 1 30); do
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
+                return 0
+              fi
+            done
+            echo "::warning::the PR timeline is longer than 30 pages — read as unreadable (fail closed)." >&2
             return 1
           }
-          if head_moved; then
-            exit 0
-          fi
-          state=$(gh pr view "$PR_URL" --json autoMergeRequest \
-            --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
-          if [ "$state" = "OFF" ]; then
-            echo "Auto-merge already off — nothing to revoke."
-            exit 0
-          fi
-          echo "::warning::Diff touches a path this workflow must not auto-merge (reason=${CLASSIFY_REASON:-unknown}) while auto-merge is armed — revoking."
-          # Fail CLOSED: only a verified OFF is success. A swallowed
-          # `--disable-auto` failure or an unreadable verify both leave the
-          # PR possibly still armed, and treating that as success would let
-          # the legal change merge — exactly what this step exists to stop.
-          # UNKNOWN is not OFF. (Codex review round 6.)
-          disarm() {
-            local attempt
-            for attempt in 1 2 3; do
-              if head_moved; then
-                exit 0
+          # When the PR's head became its current commit, in server time: the
+          # newest entry in the head branch's activity log, which must name that
+          # commit. A commit's own dates are set by whoever made it, and the
+          # timeline places commits by them, so only the activity log says when
+          # a push happened. Three attempts, since the log can trail a push by
+          # seconds; no entry for the head, a push time that is missing, empty
+          # or not a UTC time (YYYY-MM-DDTHH:MM:SSZ, as GitHub writes them), or
+          # no answer, fails.
+          head_pushed_at() { # <head repo> <head branch> <head sha>
+            local ref body i
+            [ -n "$3" ] || return 1
+            ref=$(jq -rn --arg r "refs/heads/$2" '$r | @uri') || return 1
+            for i in 1 2 3; do
+              if body=$(gh api "repos/$1/activity?ref=${ref}&per_page=1") \
+                && printf '%s' "$body" | jq -er --arg h "$3" '
+                  if type == "array" and length == 1 and (.[0] | type) == "object"
+                    and .[0].after == $h and (.[0].timestamp | type) == "string"
+                    and (.[0].timestamp | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                  then .[0].timestamp else error("no activity entry names the head with a UTC push time") end'; then
+                return 0
               fi
-              gh pr merge --disable-auto "$PR_URL" 2>&1 || true
-              after=$(gh pr view "$PR_URL" --json autoMergeRequest \
-                --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
-              echo "Revoke attempt ${attempt} as $1: auto-merge state = $after"
-              [ "$after" = "OFF" ] && return 0
-              sleep 3
+              [ "$i" -lt 3 ] && sleep $((i * 5))
             done
             return 1
           }
-          after="UNKNOWN"
-          if ! disarm "github-actions[bot]" && [ -n "${FALLBACK_TOKEN:-}" ]; then
-            echo "::warning::auto-merge is still '$after' after 3 attempts as github-actions[bot] — retrying as the automerge_pat user (fail closed)."
-            export GH_TOKEN="$FALLBACK_TOKEN"
-            disarm "the automerge_pat user" || true
+          # The bypass label's verdict: "person" only when a person's add is the
+          # newest touch and is newer than the push that made the PR's head its
+          # current commit; "stale" when it is not, "push-unknown" when that push
+          # time cannot be read, else newest_label_touch's answer. Fails when the
+          # timeline does not parse.
+          bypass_verdict() { # <timeline> <label> <head repo> <head branch> <head sha>
+            local who at
+            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --argjson pushed_at null \
+              "$newest_label_touch") || return 1
+            if [ "$who" = "person" ]; then
+              if ! at=$(head_pushed_at "$3" "$4" "$5"); then
+                echo push-unknown
+                return 0
+              fi
+              who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --arg pushed_at "$at" \
+                "$newest_label_touch") || return 1
+            fi
+            printf '%s\n' "$who"
+          }
+          # Fail closed WITHOUT exiting nonzero, as tier 3 does: hold=1 both
+          # withholds the arm and triggers the revoke step.
+          hold() {
+            echo "hold=1" >> "$GITHUB_OUTPUT"
+            echo "reason=bypass-recheck" >> "$GITHUB_OUTPUT"
+            echo "::warning::$1"
+            exit 0
+          }
+          bypass_label="${BYPASS_LABEL:-auto-merge-approved}"
+          pr_labels=$(gh api "repos/${REPO}/pulls/${PR}" --jq '.labels[].name' 2>/dev/null) \
+            || hold "could not read the PR's labels again right before the arm — the '$bypass_label' release does not count (fail closed). Not arming, and revoking any standing arm."
+          # A here-string, never a pipe, as in the classify step.
+          if ! grep -Fxq "$bypass_label" <<<"$pr_labels"; then
+            hold "'$bypass_label' was removed after the classify step read it — the risk-tier hold applies again. Not arming, and revoking any standing arm."
           fi
-          if [ "$after" != "OFF" ]; then
-            echo "::error::could not VERIFY auto-merge is off (state=$after) after every revoke attempt — a change this workflow must not auto-merge may merge unreviewed. Disable auto-merge on this PR by hand."
-            exit 1
+          timeline=$(read_timeline "$REPO" "$PR") \
+            || hold "could not read the PR timeline again right before the arm (or it is longer than 30 pages, or a page was not a list of events or had a Link header it could not follow) — cannot tell who last changed '$bypass_label', so its release does not count (fail closed). Not arming, and revoking any standing arm."
+          added_by=$(bypass_verdict "$timeline" "$bypass_label" "$HEAD_REPO" "$HEAD_REF" "${CLASSIFIED_HEAD:-}") \
+            || hold "the PR timeline did not parse, or held a time that could not be read, right before the arm — the '$bypass_label' release does not count (fail closed). Not arming, and revoking any standing arm."
+          if [ "$added_by" != "person" ]; then
+            hold "'$bypass_label' no longer releases the risk-tier hold (${added_by}): since the classify step read it, a bot or app changed it, or the head's push time could not be read again. Not arming, and revoking any standing arm. A person can remove the label and add it again."
           fi
-          echo "Auto-merge verified OFF."
+          echo "hold=0" >> "$GITHUB_OUTPUT"
+          echo "'$bypass_label' still releases the risk-tier hold: a person added it after the head (${CLASSIFIED_HEAD}) was pushed."
 
       # `hold == '0'`, not `hold != '1'`. Arm only on POSITIVE evidence that
       # the classifier ran and cleared the diff: a skipped or hard-failed
@@ -1033,11 +1327,23 @@ jobs:
       # stays fail-closed if the step ever stops running. `renames_safe ==
       # '1'` on the same terms: every rename's old path must be safe-by-glob
       # as well (see the classify step), and a missing output does not arm.
+      # And the bypass label on the same terms (Codex round 2): an arm that
+      # rests on it (risk_released == '1') needs the bypass re-read's
+      # hold == '0', read right before this step; risk_released == '0' says
+      # the arm does not rest on it, and a missing value arms nothing. On
+      # risk_released == '1' this step reads the label once more, right
+      # before the arm call (Codex rounds 3 and 4, 2026-12-08; see the
+      # script), so it has a timeout like every step that reads the timeline,
+      # and its id lets the revoke step after it disarm when it fails or times
+      # out.
       - name: Enable auto-merge
+        id: enable
         if: >-
           steps.classify.outputs.all_safe == '1' &&
           steps.classify.outputs.renames_safe == '1' &&
-          steps.classifier_hold.outputs.hold == '0'
+          steps.classifier_hold.outputs.hold == '0' &&
+          (steps.classify.outputs.risk_released == '0' || steps.bypass_recheck.outputs.hold == '0')
+        timeout-minutes: 15
         env:
           # The caller's PAT, so the merge is user-attributed: GitHub then
           # deletes the head branch and push-on-main workflows run. The
@@ -1061,6 +1367,17 @@ jobs:
           # The PR's author login — the one field no PR contents can set, so
           # only Dependabot's own PRs can take the exception below.
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          # For the bypass label's last look before the arm: whether the arm
+          # rests on the label, its name, and where the head's pushes are logged.
+          RISK_RELEASED: ${{ steps.classify.outputs.risk_released }}
+          BYPASS_LABEL: ${{ inputs.risk_bypass_label }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          # The event that started this run: newest_label_touch checks the
+          # timeline against it when it added or removed the label it judges.
+          TRIGGER_ACTION: ${{ github.event.action }}
+          TRIGGER_LABEL: ${{ github.event.label.name }}
+          TRIGGER_SENDER_TYPE: ${{ github.event.sender.type }}
         run: |
           set -euo pipefail
           # Attribution gate (2026-09-18) — the same gate, for the same
@@ -1092,8 +1409,21 @@ jobs:
           # disable by any other actor as a human's durable hold, and when
           # this step stands down after the removal (a moved head, a refused
           # or failed arm), the removal is the PR's newest auto-merge event.
-          disarm_as() { # token → 0 once auto-merge reads OFF, up to 3 attempts
+          # Given a head, it reads the PR's head before every attempt, as the
+          # revoke step's ownership guard does, and on a POSITIVE read of
+          # another head stops the step without arming or disarming: the newer
+          # head's own run owns that arm (Codex round 3, 2026-12-08). The
+          # removal of a bot's arm gives none.
+          disarm_as() { # token [head] → 0 once auto-merge reads OFF, up to 3 attempts
+            local now
             for _ in 1 2 3; do
+              if [ -n "${2:-}" ]; then
+                now=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha 2>/dev/null) || now=""
+                if [[ "$now" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && [ "$now" != "$2" ]; then
+                  echo "::notice::head moved ($2 → ${now}) — the newer head's own run owns its arm; not arming, and leaving the arm alone."
+                  exit 0
+                fi
+              fi
               GH_TOKEN="$1" gh pr merge --disable-auto "$PR_URL" 2>&1 || true
               after=$(gh pr view "$PR_URL" --json autoMergeRequest \
                 --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
@@ -1220,6 +1550,349 @@ jobs:
             echo "::notice::head is '${now}' but this run classified '${HEAD_SHA}' — not arming; the current head's own run owns that decision."
             exit 0
           fi
+          # The classify step's definitions, copied verbatim (the selftests
+          # compare the copies); that step says what each one decides.
+          # shellcheck disable=SC2016  # $label, $ev, $pushed_at and the rest are jq variables, not shell
+          newest_label_touch='
+            if length == 0 or any(.[]; type != "array") or any(.[][]; type != "object")
+            then error("the timeline reply is not a list of pages of event objects")
+            else add end
+            | . as $events
+            | ($label | ascii_downcase) as $want
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+                  and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+               then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+               else null end) as $trigger
+            | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+                  and ((.label.name | type) == "string")
+                  and (.label.name | ascii_downcase) == $want) ] as $touches
+            | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
+              elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+              then "not-person"
+              else ($touches | map(.created_at) | max) as $t
+                | [ $touches[] | select(.created_at == $t) ] as $tie
+                | (if ($tie | length) == 1 then $tie[0]
+                   elif all($tie[]; (.id | type) == "number") then ($tie | max_by(.id))
+                   elif all($tie[]; .actor.type == "User") then $tie[-1]
+                   else null end) as $last
+                | if $last == null or $last.event != $ev or $last.actor.type != "User"
+                    or ($trigger != null
+                        and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
+                  then "not-person"
+                  elif $pushed_at == null then "person"
+                  else ([ $pushed_at ]
+                        + [ $events[] | select(.event == "head_ref_force_pushed"
+                              or .event == "head_ref_restored" or .event == "head_ref_deleted")
+                            | .created_at ]) as $heads
+                    | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
+                      elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
+                      then "person" else "stale" end
+                  end
+              end'
+          # One page of the PR's timeline, 100 events a page: the page as one
+          # JSON line, then "next" when GitHub's Link header names a next page
+          # and "last" when it names none. A read ends only where GitHub says
+          # the list ends (Codex round 7, 2026-12-09): a short page can have a
+          # page after it (GitHub can drop, after paging, entries the token
+          # cannot see), and a full page can be the last. A list that spans
+          # pages carries a Link header on every page, so a page after the
+          # first without one fails the read, and so do a Link header that does
+          # not parse, a next page other than this page's successor (the same
+          # timeline, 100 a page), a reply that is not a 200 with headers, and a
+          # page that is not a JSON array of timeline events, an empty body
+          # included: every entry must be an object that names its event, and a
+          # label's add or removal must name the label and carry a server time
+          # (YYYY-MM-DDTHH:MM:SSZ); an empty name is no name. The programs that
+          # judge the timeline skip an entry they cannot read, so a label's
+          # newest change that they skipped would leave an older one deciding
+          # (Codex rounds 6 and 7). A label event with no actor still reads; it
+          # counts as not a person's.
+          timeline_page() { # <repo> <pr> <page>
+            local reply
+            reply=$(gh api "repos/$1/issues/$2/timeline?per_page=100&page=$3" --include) || return 1
+            printf '%s\n' "$reply" | jq -Rsr --argjson page "$3" --arg pr "$2" '
+              (split("\n") | map(sub("\r$"; ""))) as $lines
+              | ([ range($lines | length) | select($lines[.] == "") ] | first) as $end
+              | if $end == null or ($lines[0] | test("^HTTP/[0-9.]+ 200( |$)") | not)
+                then error("not a reply of 200 with headers") else . end
+              | [ $lines[1:$end][] | select(test("^link:"; "i")) | sub("^link: *"; ""; "i") ] as $link
+              | ($lines[$end + 1:] | join("\n") | fromjson) as $body
+              | if ($body | type) == "array" and all($body[]; type == "object"
+                    and (.event | type) == "string" and .event != ""
+                    and (if .event == "labeled" or .event == "unlabeled"
+                      then (.label.name | type) == "string" and .label.name != ""
+                        and (.created_at | type) == "string"
+                        and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                      else true end))
+                then . else error("not a page of timeline events") end
+              | if ($link | length) > 1 then error("more than one Link header")
+                elif ($link | length) == 0 then
+                  if $page > 1 then error("a page after the first with no Link header") else [] end
+                elif ($link[0] | test("^<[^<>]+>; *rel=\"[a-z]+\"( *, *<[^<>]+>; *rel=\"[a-z]+\")*$") | not)
+                then error("a Link header that does not parse")
+                else [ $link[0] | scan("<([^<>]+)>; *rel=\"([a-z]+)\"") | select(.[1] == "next") | .[0] ] end
+              | if length > 1 then error("more than one next page")
+                elif length == 1 and ((.[0] | test("/issues/\($pr)/timeline[?]") | not)
+                  or (.[0] | test("[?&]per_page=100(&|$)") | not)
+                  or (.[0] | test("[?&]page=\($page + 1)(&|$)") | not))
+                then error("a next page other than the page after this one")
+                else ($body | tojson), (if length == 1 then "next" else "last" end) end'
+          }
+          # The PR's timeline, one JSON array per page, page 1 on, until a page
+          # with no next page (see timeline_page). Past 30 pages, when page 30
+          # still has a next page, it reads as unreadable (fail closed), so one
+          # read costs at most 30 requests.
+          read_timeline() { # <repo> <pr>
+            local page reply
+            for page in $(seq 1 30); do
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
+                return 0
+              fi
+            done
+            echo "::warning::the PR timeline is longer than 30 pages — read as unreadable (fail closed)." >&2
+            return 1
+          }
+          # When the PR's head became its current commit, in server time: the
+          # newest entry in the head branch's activity log, which must name that
+          # commit. A commit's own dates are set by whoever made it, and the
+          # timeline places commits by them, so only the activity log says when
+          # a push happened. Three attempts, since the log can trail a push by
+          # seconds; no entry for the head, a push time that is missing, empty
+          # or not a UTC time (YYYY-MM-DDTHH:MM:SSZ, as GitHub writes them), or
+          # no answer, fails.
+          head_pushed_at() { # <head repo> <head branch> <head sha>
+            local ref body i
+            [ -n "$3" ] || return 1
+            ref=$(jq -rn --arg r "refs/heads/$2" '$r | @uri') || return 1
+            for i in 1 2 3; do
+              if body=$(gh api "repos/$1/activity?ref=${ref}&per_page=1") \
+                && printf '%s' "$body" | jq -er --arg h "$3" '
+                  if type == "array" and length == 1 and (.[0] | type) == "object"
+                    and .[0].after == $h and (.[0].timestamp | type) == "string"
+                    and (.[0].timestamp | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                  then .[0].timestamp else error("no activity entry names the head with a UTC push time") end'; then
+                return 0
+              fi
+              [ "$i" -lt 3 ] && sleep $((i * 5))
+            done
+            return 1
+          }
+          # The bypass label's verdict: "person" only when a person's add is the
+          # newest touch and is newer than the push that made the PR's head its
+          # current commit; "stale" when it is not, "push-unknown" when that push
+          # time cannot be read, else newest_label_touch's answer. Fails when the
+          # timeline does not parse.
+          bypass_verdict() { # <timeline> <label> <head repo> <head branch> <head sha>
+            local who at
+            who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --argjson pushed_at null \
+              "$newest_label_touch") || return 1
+            if [ "$who" = "person" ]; then
+              if ! at=$(head_pushed_at "$3" "$4" "$5"); then
+                echo push-unknown
+                return 0
+              fi
+              who=$(printf '%s' "$1" | jq -rs --arg label "$2" --arg ev labeled --arg pushed_at "$at" \
+                "$newest_label_touch") || return 1
+            fi
+            printf '%s\n' "$who"
+          }
+          # The timeline's newest events, for the last read before the arm: the
+          # last page of a full read that held an entry (the anchor, read again;
+          # Codex round 5, 2026-12-08: a full read of exactly 200 events could
+          # end on an empty page 3, which anchors nothing) and the pages after
+          # it, until a page with no next page (see timeline_page), at most 3
+          # pages, each one request with no retry. A full read with no entry at
+          # all starts at page 1. A page that timeline_page would not accept
+          # fails it, and so does a third page that still has a next page. The
+          # full read takes its pages in order from page 1, so its Nth page is
+          # page N however short its pages are.
+          read_timeline_tail() { # <repo> <pr> <the full read's pages, as read_timeline printed them>
+            local first page reply
+            first=$(printf '%s\n' "$3" | jq -s '[.[] | length] | [to_entries[] | select(.value > 0) | .key + 1] | last // 1') \
+              || return 1
+            for page in $(seq "$first" "$((first + 2))"); do
+              reply=$(timeline_page "$1" "$2" "$page") || return 1
+              printf '%s\n' "${reply%$'\n'*}"
+              if [ "${reply##*$'\n'}" != next ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          # The API's clock now, as YYYY-MM-DDTHH:MM:SSZ: the Date header of a
+          # read of the rate limit, which costs no quota. Read right before a
+          # full read of the timeline, it is no later than that read's first
+          # page, so every event the read did not see carries a server time no
+          # earlier than it (see timeline_changes). Fails when the read fails,
+          # or when its reply holds no single Date header in HTTP's GMT form.
+          # shellcheck disable=SC2016  # $mm is a jq variable, not shell
+          server_time() {
+            local reply
+            reply=$(gh api --include rate_limit) || return 1
+            printf '%s\n' "$reply" | jq -Rnr '
+              [ inputs | capture("^[Dd]ate: [A-Z][a-z]{2}, (?<d>[0-9]{2}) (?<m>[A-Z][a-z]{2}) (?<y>[0-9]{4}) (?<t>[0-9]{2}:[0-9]{2}:[0-9]{2}) GMT\r?$") ]
+              | if length != 1 then error("the reply holds no single Date header") else .[0] end
+              | ({Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06",
+                  Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12"}[.m]) as $mm
+              | if $mm == null then error("the Date header names no month") else "\(.y)-\($mm)-\(.d)T\(.t)Z" end'
+          }
+          # What changed between a full read of the timeline and a later read of
+          # its newest events, given as two lists of pages (the full read's, as
+          # read_timeline printed them, then read_timeline_tail's, from the
+          # anchor on), with $read_at, server_time's answer right before the
+          # full read: the events of the second that the first does not
+          # hold, matched on their type, id, node id, commit, time, actor and
+          # label, that matter to an approval or a hold. Those are an add or
+          # removal of $hold or $bypass, named in any case (an empty name checks
+          # nothing; a label event with no name counts); with $bypass set, a
+          # force push, restore or deletion of the head branch, which can make
+          # an approval older than the head; and, unless $quiet is null, an
+          # auto_merge_disabled by an account not in $quiet (logins), a person's
+          # durable hold. The later read starts at the full read's last page
+          # that held an entry (the anchor read_timeline_tail starts at), so
+          # this also reports what could have put such an event on a page
+          # before it. Every event added since the full read began carries a
+          # server time no earlier than $read_at, so it sorts after every entry
+          # that read saw, onto the anchor or a page after it, unless that read
+          # holds a commit dated at or after $read_at: the timeline places a
+          # commit by the date its maker set, so a new event sorts before such
+          # a commit, and deletions before it make room on an earlier page
+          # while the anchor stays as it was (Codex round 6, 2026-12-08). Such a
+          # commit counts, and so does a commit date that is not a UTC time. A
+          # deletion before the anchor shows as the later read holding, of the
+          # entries the full read saw, other than exactly those of the anchor (a
+          # deletion from the anchor shows too, and fails closed with no need).
+          # A full read with no entry has no anchor, so any entry the later read
+          # finds counts. Known gap: the full read can itself miss an entry. A
+          # deletion on a page it has already read moves the next page's first
+          # entry onto that page, so no page it reads afterwards holds it, and
+          # the later read, from the anchor on, does not either; a label's
+          # newest change missed that way leaves the change before it deciding.
+          # Reading the pages from last to first, then page 1 again, would close
+          # it; a candidate for later. Prints them joined by "; ", or nothing.
+          # shellcheck disable=SC2016  # $hold, $bypass, $quiet and the rest are jq variables, not shell
+          timeline_changes='
+            def key: [.event, .id, .node_id, .sha, .created_at, .actor.login, .label.name] | tojson;
+            if length != 2 or any(.[]; type != "array" or any(.[]; type != "array"))
+            then error("expected the pages of the timeline and of its newest events") else . end
+            | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+            | if ($read_at | test($utc)) then . else error("expected $read_at as YYYY-MM-DDTHH:MM:SSZ") end
+            | (.[0] | add // []) as $old
+            | (.[0] | map(select(length > 0)) | last // [] | map(key) | sort) as $last
+            | (.[1] | add // []) as $newest
+            | (reduce $old[] as $e ({}; .[$e | key] = true)) as $seen
+            | ($hold | ascii_downcase) as $h
+            | ($bypass | ascii_downcase) as $b
+            | ([ $old[] | select(.event == "committed") | .author.date, .committer.date
+                 | select(type != "string" or (test($utc) | not) or . >= $read_at) ] | unique) as $late
+            | [ if ($late | length) > 0
+                then "a commit dated \($late[-1] | tostring), not before \($read_at), when this step began reading the timeline: an event added since can sort before it, onto a page the last read does not read again"
+                else empty end,
+                if ([ $newest[] | key | select($seen[.]) ] | sort) != $last
+                then "an entry of the timeline this step had read was deleted or moved"
+                else empty end,
+                if ($old | length) == 0 and ($newest | length) > 0
+                then "the timeline held no entry when this step read it, and now holds \($newest | length)"
+                else empty end,
+                ( $newest[] | select($seen[key] | not)
+                  | if (.event == "labeled" or .event == "unlabeled") and ($h != "" or $b != "") then
+                      if (.label.name | type) != "string" then "a label \(.event) with no name"
+                      elif ($h != "" and (.label.name | ascii_downcase) == $h)
+                        or ($b != "" and (.label.name | ascii_downcase) == $b)
+                      then "\(.label.name) \(.event) by \(.actor.login // "an account GitHub does not name")"
+                      else empty end
+                    elif $b != "" and (.event == "head_ref_force_pushed" or .event == "head_ref_restored"
+                        or .event == "head_ref_deleted")
+                    then "a \(.event) event"
+                    elif $quiet != null and .event == "auto_merge_disabled"
+                        and ((.actor.login // "") as $a | any($quiet[]; . == $a) | not)
+                    then "auto-merge turned off by \(.actor.login // "an account GitHub does not name")"
+                    else empty end ) ]
+            | unique | join("; ")'
+          # The bypass label's last look (Codex rounds 3 and 4, 2026-12-08). The
+          # re-read step read it right before this step, but the PAT probe, the
+          # removal of a bot's arm with its retries, and the head read above all
+          # run between that read and the arm, and a stall in any of them can
+          # last up to this step's timeout. A person who withdraws the approval
+          # in that time, or an app or a workflow token that removes it and adds
+          # it again, starts no run (callers subscribe to no label event), so
+          # when this arm rests on the label it is judged once more, here, as
+          # the classify step judges it: still on the PR under its exact name,
+          # the newest change to it a person's add, newer than the push of the
+          # head. Those reads are slow (the timeline with every page, then the
+          # push time with its retries, last), so the label is judged once again
+          # after them, in one fast read with no retry and no network call
+          # between it and the arm (Codex round 4): the labels must still hold
+          # it under its exact name, and the timeline's newest events (a page or
+          # two more only when that page is full) must hold no add or removal of
+          # it, and no force push, restore or deletion of the head branch, that
+          # the slow read did not; and the slow read must hold no commit dated
+          # at or after the moment it began, read from the API's clock right
+          # before it (Codex round 6, 2026-12-08): an event added since sorts
+          # before such a commit, and can land on a page the fast read does not
+          # read again (see timeline_changes). The head needs no read there:
+          # --match-head-commit binds the arm to it atomically. All of it is
+          # read under github.token, as those steps read it. Anything else, a
+          # failed read included, does not arm, and disarms any arm an earlier
+          # run placed, as the re-read step's hold does through the revoke step:
+          # github-actions[bot]'s three attempts first, then the PAT user's,
+          # only a verified OFF counting, each after a read of the head: a head
+          # that moved stands down, as in the revoke step, since its own run
+          # owns its arm (a push here also leaves this head without a push
+          # time). A step that fails or times out instead leaves that disarm to
+          # the revoke step after it. Residual: a change while the fast read is
+          # in flight, or between its answers and the arm call.
+          if [ "${RISK_RELEASED:-}" = "1" ]; then
+            bypass_label="${BYPASS_LABEL:-auto-merge-approved}"
+            added_by=unreadable
+            if pr_labels=$(GH_TOKEN="$BOT_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.labels[].name' 2>/dev/null); then
+              added_by=absent
+              # A here-string, never a pipe, as in the classify step.
+              if grep -Fxq "$bypass_label" <<<"$pr_labels"; then
+                added_by=unreadable
+                if read_at=$(GH_TOKEN="$BOT_TOKEN" server_time) \
+                  && timeline=$(GH_TOKEN="$BOT_TOKEN" read_timeline "$GITHUB_REPOSITORY" "$PR"); then
+                  added_by=$(GH_TOKEN="$BOT_TOKEN" bypass_verdict "$timeline" "$bypass_label" "$HEAD_REPO" "$HEAD_REF" "$HEAD_SHA") \
+                    || added_by=unreadable
+                fi
+              fi
+            fi
+            # The fast read, after every slow one.
+            if [ "$added_by" = "person" ]; then
+              added_by=unreadable
+              if pr_labels=$(GH_TOKEN="$BOT_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.labels[].name' 2>/dev/null) \
+                && newest=$(GH_TOKEN="$BOT_TOKEN" read_timeline_tail "$GITHUB_REPOSITORY" "$PR" "$timeline"); then
+                added_by=absent
+                if grep -Fxq "$bypass_label" <<<"$pr_labels"; then
+                  added_by=unreadable
+                  if changes=$({ printf '%s\n' "$timeline" | jq -cs .; printf '%s\n' "$newest" | jq -cs .; } \
+                    | jq -rs --arg hold "" --arg bypass "$bypass_label" --argjson quiet null \
+                      --arg read_at "$read_at" "$timeline_changes"); then
+                    added_by=person
+                    if [ -n "$changes" ]; then
+                      added_by="changed while this step read it, or may have: $changes"
+                    fi
+                  fi
+                fi
+              fi
+            fi
+            if [ "$added_by" != "person" ]; then
+              echo "::warning::'$bypass_label' no longer releases the risk-tier hold right before the arm (${added_by}: removed, last changed by a bot or app, older than the push of the head, or unreadable). Not arming, and revoking any standing arm. A person can remove the label and add it again."
+              after="UNKNOWN"
+              if ! disarm_as "$BOT_TOKEN" "$HEAD_SHA" && [ "$USING_PAT" = "1" ]; then
+                echo "::warning::auto-merge is still '$after' after 3 attempts as github-actions[bot] — retrying as the automerge_pat user (fail closed)."
+                disarm_as "$GH_TOKEN" "$HEAD_SHA" || true
+              fi
+              if [ "$after" != "OFF" ]; then
+                echo "::error::could not verify auto-merge is off (state '$after') after every attempt — an arm that rests on a withdrawn approval may merge. Disable auto-merge on this PR by hand."
+                exit 1
+              fi
+              exit 0
+            fi
+          fi
           if [ "$PR_AUTHOR" != "dependabot[bot]" ]; then
             echo "Arming as $arm_as (user credential)."
           fi
@@ -1275,3 +1948,207 @@ jobs:
               exit 1
             fi
           fi
+
+      # Computing all_safe=0 is not enough once auto-merge is already ON.
+      # GitHub PRESERVES an auto-merge request across pushes, so the
+      # sequence "PR touches only docs/foo.md (armed here) → push adds
+      # docs/legal/aup.md" leaves the arm standing: this run recomputes
+      # all_safe=0, exits, and the legal change merges the moment required
+      # checks go green. That is the very bypass the override exists to
+      # stop. Revoke explicitly. (Codex review round 5.)
+      #
+      # ONLY for the override — not for every all_safe=0. The other
+      # not-safe branches mean "defer to another workflow", and those
+      # workflows legitimately arm auto-merge; revoking there would fight
+      # them. The override is the one branch that is a positive "this must
+      # not auto-merge" verdict.
+      # `file-list-truncated` is included because a legal path can hide past
+      # the API's 3000-entry cap: the override scan then sees no hit, yet we
+      # also cannot prove the revision is clean. An arm from an earlier safe
+      # revision must not survive that. Consistent with the sibling gate —
+      # claude-author-automerge.yml also fails closed on truncation — so this
+      # does not fight a workflow that would legitimately arm.
+      # (Codex review round 10 P2.)
+      # `control-character-path` joins for the same reason: a changed name
+      # or rename source holding a control character cannot be read intact
+      # by the one-path-per-line checks, so the revision cannot be shown
+      # clean. claude-author-automerge fails closed on it too, except where
+      # the bypass label skips its path scan on a repo with no
+      # risk-paths.yml: there its arm races this revoke, as it does for
+      # `file-list-truncated` (see the classify step).
+      # `risk-tier-hold` joins the revoke set for the same reason as the
+      # override: GitHub PRESERVES an auto-merge request across pushes, so
+      # "PR touches only kb/*.spec.ts (armed here) → push adds
+      # auth/signup.spec.ts" would otherwise keep the arm and merge the
+      # auth-test change the hold exists to stop. Both are positive "this
+      # must not auto-merge" verdicts, unlike the other all_safe=0 branches
+      # which mean "defer to another workflow". Releasing the hold via the
+      # bypass label sets no reason at all, so an operator who applies the
+      # label never trips this step. (Lesson 2026-08-10, inbox_superpilot#215.)
+      # `classifier_hold` joins the revoke set for exactly the reason the two
+      # above it did: GitHub PRESERVES an auto-merge request across pushes,
+      # so "PR touches only docs/notes.md (armed here) → push adds a path the
+      # caller's risk-paths.yml gates" would otherwise keep the arm. Every
+      # hold=1 it emits is a positive "this must not auto-merge" verdict —
+      # both the classified blocked/sensitive case and its fail-closed
+      # branches, which is why that step holds rather than exiting nonzero
+      # (a failed step would SKIP this revoke and leave the arm standing).
+      # `standing-arm-risk-tier`, and a tier-3 hold on the standing-arm
+      # route, are the same verdicts on a diff with a non-safe file, where
+      # the old arm used to survive because nothing here ran at all
+      # (wxa_webcat#1716). The classify step's STANDING-ARM CHECK emits them
+      # only for a non-Dependabot PR with an arm standing — the scope that
+      # keeps them off every arm a sibling places legitimately, bar the
+      # residual it names.
+      # The bypass re-read's hold=1 is `risk-tier-hold` found right before
+      # the arm (Codex round 2): the label that released tier 2 changed, or
+      # could not be read again, after the classify step read it.
+      #
+      # The last clause is the ERROR path, and it needs `always()`: the
+      # tier-3 step converts every failure mode it ANTICIPATES into hold=1,
+      # but `setup_node` failing (a node download blip) or an unanticipated
+      # error inside the step itself leaves no output at all. Both skip this
+      # step under its implicit success(), so an arm an earlier revision
+      # placed survives and merges once required checks go green — exactly
+      # the bypass the tier exists to stop (codex round 1 P1). The same goes
+      # for the bypass re-read step failing, and for the classify step
+      # failing once it has set standing_arm_check or would_arm_route (Codex
+      # round 2): a tier-2 label, timeline or push-time read that hangs until
+      # the step's timeout leaves no verdict, an arm may be standing, and
+      # nothing after it runs. standing_arm_route marks the standing-arm route
+      # before its arm-state read (Codex round 5, 2026-12-08): a hang there
+      # left neither marker. And for the enable step failing (Codex round
+      # 4, 2026-12-08), which is why this step runs after it: its last look
+      # reads the timeline and the push time, and a read that hangs until its
+      # timeout, or any other failure there, left an arm an earlier run placed
+      # standing, since nothing ran after it. The enable step runs only when
+      # every step before it succeeded and no verdict above holds, so this
+      # step never removes an arm that step placed in the same run unless that
+      # step failed after placing it.
+      #
+      # Scoped to the two routes tier 3 runs on, which is what keeps it
+      # from fighting a sibling: with all_safe == '1', or would_arm_route
+      # == '1' before the step got that far, every changed file is
+      # safe-by-glob, so this workflow is the one that arms, and the
+      # standing-arm route has the scope above, which would_arm_route
+      # shares: the classify step never sets it on a Dependabot PR, whose
+      # arm is dependabot-auto-merge's (Codex round 3, 2026-12-08). The
+      # exception is renames_safe == '0' (a rename's old path is not
+      # safe-by-glob): the arm is withheld there and a sibling may hold a
+      # legitimate one, yet a tier-3 error still revokes, failing closed as on
+      # main, where such a diff read all_safe=1 and armed here. A hard failure
+      # of the `classify` step before it picks a route is deliberately NOT
+      # covered — all_safe is then unknown, the diff may carry source files,
+      # and revoking would disarm a sibling's legitimate arm on a PR this
+      # workflow never had a view on. Every new disjunct demands an explicit
+      # `== 'failure'`, so a cancelled run (concurrency cancel-in-progress is
+      # on) never trips it, and the head-ownership guard below still covers
+      # a moved head.
+      - name: Revoke auto-merge on a must-not-merge verdict or gate error
+        if: |
+          always() &&
+          (steps.classify.outputs.reason == 'unsafe-override' ||
+           steps.classify.outputs.reason == 'risk-tier-hold' ||
+           steps.classify.outputs.reason == 'standing-arm-risk-tier' ||
+           steps.classify.outputs.reason == 'file-list-truncated' ||
+           steps.classify.outputs.reason == 'control-character-path' ||
+           steps.classifier_hold.outputs.hold == '1' ||
+           steps.bypass_recheck.outputs.hold == '1' ||
+           ((steps.classify.outputs.all_safe == '1' ||
+             steps.classify.outputs.would_arm_route == '1' ||
+             steps.classify.outputs.standing_arm_route == '1' ||
+             steps.classify.outputs.standing_arm_check == '1') &&
+            (steps.classify.outcome == 'failure' ||
+             steps.setup_node.outcome == 'failure' ||
+             steps.classifier_hold.outcome == 'failure' ||
+             steps.bypass_recheck.outcome == 'failure' ||
+             steps.enable.outcome == 'failure')))
+        env:
+          # Revoke as github-actions[bot], the identity every revoke in
+          # claude-author-automerge.yml uses. That workflow reads an
+          # auto_merge_disabled by any OTHER actor as a human's durable hold
+          # and never re-arms after one (its manual-hold Signal 2), so a revoke
+          # recorded as the PAT user would strand a Claude-authored PR that
+          # later clears every gate. GITHUB_TOKEN can disable an arm the PAT
+          # user placed (whois-api-llc/wxa_webcat#1715, 2026-09-30). The PAT is
+          # the fallback only, used when the arm is still on after the bot's
+          # attempts, so the step stays fail-closed; a disarm that needed it is
+          # recorded as the PAT user, the old hold, and a Claude-authored PR
+          # then waits for a human to re-arm it.
+          GH_TOKEN: ${{ github.token }}
+          FALLBACK_TOKEN: ${{ secrets.automerge_pat }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR: ${{ github.event.pull_request.number }}
+          # The head the classify step read before listing — what the verdict
+          # is about. Empty when that read failed, and then nothing counts as
+          # a move (never the event's SHA: a stale re-run's payload SHA would
+          # make the recovered live head look moved).
+          BOUND_HEAD: ${{ steps.classify.outputs.classified_head }}
+          # 'gate-error' is the last case: the error path below runs with no
+          # step having emitted a reason, and "unknown" in the log would read
+          # as a bug rather than the specific condition it is.
+          # 'enable-step-error' names a failed or timed-out enable step.
+          CLASSIFY_REASON: ${{ steps.classify.outputs.reason || steps.classifier_hold.outputs.reason || steps.bypass_recheck.outputs.reason || (steps.enable.outcome == 'failure' && 'enable-step-error') || 'gate-error' }}
+        run: |
+          set -euo pipefail
+          # Ownership guard, mirroring claude-author-automerge.yml: if the
+          # head moved since the head this run classified (BOUND_HEAD), the
+          # newer head's own run owns the decision and an unconditional
+          # revoke here could land after it validly armed a clean PR, with no
+          # event left to re-arm. Skip only on a POSITIVE head-moved read; if
+          # the read itself fails, revoke anyway (fail toward safety). A read
+          # counts only when it is a SHA: `gh api` prints an HTTP error's JSON
+          # body to stdout even with --jq (gh 2.89), and taking that body for
+          # a moved head skipped the revoke. Checked again before every
+          # disarm attempt below, because a push can land while they retry.
+          head_moved() {
+            local now
+            [ -n "${BOUND_HEAD:-}" ] || return 1
+            now=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha 2>/dev/null) || now=""
+            if [[ "$now" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && [ "$now" != "$BOUND_HEAD" ]; then
+              echo "::notice::head moved (${BOUND_HEAD} → ${now}) — the newer head's own run owns gating; stopping this revoke."
+              return 0
+            fi
+            return 1
+          }
+          if head_moved; then
+            exit 0
+          fi
+          state=$(gh pr view "$PR_URL" --json autoMergeRequest \
+            --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
+          if [ "$state" = "OFF" ]; then
+            echo "Auto-merge already off — nothing to revoke."
+            exit 0
+          fi
+          echo "::warning::Diff touches a path this workflow must not auto-merge (reason=${CLASSIFY_REASON:-unknown}) while auto-merge is armed — revoking."
+          # Fail CLOSED: only a verified OFF is success. A swallowed
+          # `--disable-auto` failure or an unreadable verify both leave the
+          # PR possibly still armed, and treating that as success would let
+          # the legal change merge — exactly what this step exists to stop.
+          # UNKNOWN is not OFF. (Codex review round 6.)
+          disarm() {
+            local attempt
+            for attempt in 1 2 3; do
+              if head_moved; then
+                exit 0
+              fi
+              gh pr merge --disable-auto "$PR_URL" 2>&1 || true
+              after=$(gh pr view "$PR_URL" --json autoMergeRequest \
+                --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
+              echo "Revoke attempt ${attempt} as $1: auto-merge state = $after"
+              [ "$after" = "OFF" ] && return 0
+              sleep 3
+            done
+            return 1
+          }
+          after="UNKNOWN"
+          if ! disarm "github-actions[bot]" && [ -n "${FALLBACK_TOKEN:-}" ]; then
+            echo "::warning::auto-merge is still '$after' after 3 attempts as github-actions[bot] — retrying as the automerge_pat user (fail closed)."
+            export GH_TOKEN="$FALLBACK_TOKEN"
+            disarm "the automerge_pat user" || true
+          fi
+          if [ "$after" != "OFF" ]; then
+            echo "::error::could not VERIFY auto-merge is off (state=$after) after every revoke attempt — a change this workflow must not auto-merge may merge unreviewed. Disable auto-merge on this PR by hand."
+            exit 1
+          fi
+          echo "Auto-merge verified OFF."

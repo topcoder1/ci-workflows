@@ -262,6 +262,139 @@ arbitrary helper scripts; that's a different kind of repo.
   removal, claude-author's pre-arm stand-downs) runs as github-actions[bot],
   the PAT only after three bot attempts: claude-author's manual hold reads
   a disable by any other actor as a human's durable hold.
+- `test_automerge_bypass_label_actor.sh` — the risk bypass label
+  (`auto-merge-approved`) counts only when a person applied it, and only
+  for the head that person saw: any account with issues write can apply a
+  label, the unattended builder's GitHub App (account type Bot) included,
+  so a label the PR's own author can apply approves nothing (CI security
+  review and Codex rounds 1 to 5, 2026-12-08). Runs claude-author's extracted
+  Option A step, risk-tier revoke and arm step against a stubbed `gh`: the
+  newest timeline event that added or removed the label, read 100 events a
+  page from page to page by GitHub's Link header and at most 30 pages,
+  must be an add by an account of type User,
+  newer than the head's push (the head branch's activity log) and every
+  force push, restore and deletion of the head branch the timeline shows.
+  Only these server times count: a commit's own date is its maker's, so a
+  commit dated after the add makes no approval stale; but the arm step
+  reads the API's clock right before its full timeline read, and a commit
+  dated at or after it (2030 included) or with a date that is not a UTC
+  time arms nothing (Codex round 6): 197 such commits hide, before them,
+  an app's removal and re-add of the approval that make up for two deleted
+  comments, and one dated a second before the clock still arms. A
+  bot or app, a missing actor, a bot's re-add after a person's (in any
+  case), a same-second tie that ids cannot order, a deciding event on page
+  2, a push after the add, a timeline past 30 pages, a time that is empty
+  or not in GitHub's `YYYY-MM-DDTHH:MM:SSZ` form (the push time's, a label
+  event's, a head change's), and an unreadable or wrong-shaped label set,
+  timeline or push time, and (Codex round 6) a timeline entry that names
+  no event or a label event that names no label (since round 7, an empty
+  name too), all count as no bypass
+  (Option A still exits 0) and do not stop the revoke, and the arm step's
+  read of such an entry fails; ids order a same-second tie. When the
+  label's own add started the run, the newest change the timeline shows
+  must be that add, by that type of account: a timeline that does not show
+  it yet counts as no bypass. The arm step reads the hold and the bypass
+  again after its quiet wait, and then (Codex round 4) judges every gate
+  once more in one last read after its last slow read, with nothing slow
+  before the arm call: the PR once (base, body and labels) and the
+  timeline's newest pages. An approval a person withdraws, a hold label a
+  workflow token adds, or one it adds and an app removes, an approval an
+  app removes and adds again, or a person's disable, while the step reads
+  the base or the push time arms nothing (a comment still arms); a retarget
+  or a body edit while it reads the body stands down and disarms; a last
+  read that fails, an event on a new page that the last read follows, or a
+  timeline entry the step had read that moved or was deleted (as commits
+  dated in the future or a deleted comment move them) exits 1 without
+  arming. The last read starts at the last page the first read saw entries
+  on (Codex round 5): on exactly 200 events whose page 2 names a third
+  page that comes back empty, two comments deleted and the approval removed
+  and re-added by an app exit 1 without arming, and so does an app's
+  removal and re-add on a page 1 of 60 entries that names a page 2 its
+  entries, invisible to the token, leave empty (each with a control that
+  reads the empty page and arms); a timeline that was empty and gains an
+  entry does too. Every read ends only on a page whose Link header names
+  no next page (Codex round 7): an app's re-add past a short page counts in
+  Option A and in the arm step's full and last reads; a short 30th page, or a last
+  read's third page, that still has a next page, a page after the first
+  with no Link header, and a header that does not parse, skips a page,
+  names another PR's timeline or has another page size fail the read;
+  exactly 100 events with no Link header are one page. A
+  CONTROL
+  loosens the name match; structural pins keep the steps' timeouts, the
+  error revoke's count of a failed arm, the trigger env of every step
+  that holds `newest_label_touch` (with a negative control), and, in both
+  workflows' arm steps, no retry, sleep, paginated, push-time or full
+  timeline read between the last read and the arm call (with a positive
+  and a negative control); a drift guard keeps every copy of the shared
+  definitions (`newest_label_touch`, in the README's rollout audit too,
+  `timeline_page`, whose entry check the audit's `timeline_entries` copies,
+  `read_timeline`, `head_pushed_at`, `bypass_verdict`, `read_timeline_tail`,
+  the `timeline_changes` jq, and the hold step's human-disable jq beside the
+  arm step's) identical, with negative controls. Its siblings:
+  `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
+  held, in any case, and so does one whose run a hold-label event started
+  that the timeline does not show yet; a wrong-shaped reply, a timeline
+  past 30 pages, an auto-merge event whose time cannot be read, and since
+  Codex round 6 a person's removal at a time that cannot be read, an entry
+  that names no event (`[{}]` read as no hold before) or a label event
+  that names no label, fails closed; since round 7 a bot's removal past a
+  short page holds, and an empty label name, a short 30th page with a next
+  page, or a Link header missing after page 1 or that does not parse fails
+  closed) and
+  `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2 release, bound
+  to the head and the run's own trigger, and read by the Link header, the
+  same way);
+  `test_safe_paths_standing_arm_revoke.py` runs safe-paths' whole job, whose
+  bypass re-read step reads the label again before the enable step, which
+  reads it once more right before its arm call, ending in one fast read
+  after its slow ones (an approval withdrawn, or removed and re-added by a
+  bot, while it reads the push time arms nothing, on a 200-event timeline
+  whose comments are deleted under it too, its page 2 naming an empty page
+  3, and before a last page left empty because its entries are invisible
+  to the token; since Codex round 6 a commit
+  dated at or after the API's clock, a clock that cannot be read, or a
+  timeline entry that cannot be read arms nothing either, and since round
+  7 neither does an app's re-add past a short page, a third fast-read page
+  that still has a next page, a Link header that is missing or cannot be
+  read, or an empty label name, while a short page before the last still
+  arms, its fast read starting at the last page that held an entry; a head
+  that moves
+  during that read keeps the arm placed for it, as the revoke step leaves
+  it), and
+  whose revoke, now after the enable step, disarms a standing arm when the
+  classify step or the enable step fails or times out once it has picked
+  the docs/tests-only route, or once classify has picked the standing-arm
+  route, before its arm-state read (Codex round 5), except on a Dependabot
+  PR, whose arm is dependabot-auto-merge's;
+  `test_automerge_standing_arm_revoke.py` runs
+  claude-author's, in which every step that disarms is retried by the
+  always() error revoke when its own attempt fails.
+- `test_readme_rollout_audit.sh` — the README's rollout audit (the loop
+  that flags open armed PRs whose approval the person rule would not
+  accept), its fenced bash block extracted from the README and run against
+  a stub `gh` that applies the loop's own `--jq` filter to fixture pages of
+  open PRs, and answers timeline reads with one array as gh does (Codex
+  rounds 2, 4 and 5, 2026-12-08). The loop judges each history with the
+  workflows' own `newest_label_touch` jq (the drift guard above compares
+  the copies). A same-second tie goes to the higher numeric event id, as
+  the workflows order it, across a change in digit count too (1000 after
+  999), and one with no ids that a bot is in is flagged; a timeline page
+  that fails mid-pagination gives that PR no verdict, only an `UNREAD`
+  line, and the loop exits 1 (a partial read can miss a bot's later
+  re-add); a PR listing that fails on its second page exits 1 with no
+  verdicts; a PR that carries the label with no touch of it on its
+  timeline is flagged; every open PR is read (an armed PR after 1006
+  labeled ones still gets its line, where `gh pr list -L 1000` stopped
+  silently); every armed PR is checked whatever its labels, so one whose
+  bot-added label was removed later is flagged; and the loop reads the PR
+  list line by line, since zsh does not split an unquoted list. Before
+  judging, it applies the workflows' own entry check (`timeline_entries`,
+  its lines compared with `timeline_page`'s by the drift guard; Codex round
+  8, 2026-12-09): a person's add followed by an entry with no event name
+  (`{}`), or by a bot's removal that names no label, read as accepted, and
+  now gives that PR no verdict, an `UNREAD` line, and exit 1, as does an
+  add whose time is not a UTC time; a person's add alone is accepted and a
+  person's add then a bot's named removal is flagged (controls).
 - `test_dependabot_pat_warning.sh` — `dependabot-auto-merge.yml` still arms
   without the PAT, since Dependabot deletes its own branch and refusing would
   stall every unprovisioned caller, but never silently. A GITHUB_TOKEN arm
@@ -812,6 +945,29 @@ arbitrary helper scripts; that's a different kind of repo.
   before their first step on `docker pull postgres:16` -> `toomanyrequests`:
   Docker Hub rate-limits anonymous pulls per IP, and GitHub-hosted runners
   share egress IPs.
+- `test_workflow_run_length.py` — no run step in `.github/workflows/` that
+  holds a `${{ }}` expression makes GitHub build an expression longer than
+  20,000 characters. GitHub rewrites such a run as one expression,
+  `format('<literal>', expr0, ...)`, the run's text with every `'`, `{` and
+  `}` doubled and each expression replaced by `{N}` and passed after it, and
+  refuses one longer than 21,000 characters, and with it the whole workflow
+  file: every caller's run fails before any step starts (measured
+  2026-12-09, Codex round 8: one `${{ github.sha }}` in a run of 19,977
+  characters ran, in one of 22,109 the file was refused; plain runs of
+  55,044 and 110,066 characters ran). Several steps here are far past the
+  cap with no expression (claude-author's arm step, safe-paths' classify
+  and arm steps). The length is that expression's, built from the run's
+  parsed value (without the block scalar's indentation) and counted in
+  UTF-16 code units, as .NET counts; the limit sits 1,000 under the cap for
+  what the computation may miss. Controls: origin/main's claude-author arm
+  step at 05fd263, kept in `run_length_claude_author_arm_step_05fd263.txt`,
+  with one expression added is 20,980 characters but 21,155 in that form,
+  pinned by hand and caught; synthetic runs pin the boundary (20,000 in
+  that form pass, 20,001 fail), one quote more fails, a run of 18,000
+  characters full of quotes and braces fails, a plain run of 110,066
+  passes, and a run whose YAML text is over the limit but whose parsed
+  value is not passes; one expression added to the longest real run step's
+  YAML text is the one offender.
 - `test_concurrency_draft_split.py` — a draft-gated workflow's concurrency
   group must split by the payload's draft flag. Behind a `draft == false`
   gate a draft-payload run is a no-op, but in a group it shares with live

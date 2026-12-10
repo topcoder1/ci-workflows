@@ -197,5 +197,99 @@ resolved floating majors.
 
 - **Target repo workflow permissions:** must be "Read and write" (Settings → Actions → General). `install-pr-review.sh` auto-flips this; if you wire callers manually, flip it yourself.
 - **`gh pr merge --auto` only waits if there are required status checks.** Without a ruleset, it merges immediately. `install-pr-review.sh` creates a ruleset by default (`--no-ruleset` to skip).
+- **The approval and hold labels count only when a person sets them.** Any account that can write labels can set one, the unattended builder's GitHub App included, so `claude-author-automerge.yml` and `safe-paths-automerge.yml` read the PR's timeline when they decide, and read it again right before they arm (a label that a workflow token changes in between starts no new run): `claude-author-automerge.yml` reads the hold, and the bypass label when the arm rests on it, after its quiet wait; `safe-paths-automerge.yml` reads the bypass label after its caller-policy check and again in its arm step. Those reads are slow (every page of the timeline, the push time, retries), so each workflow then reads the PR once more, after its last slow read and with no other call before the arm call: the labels and the timeline's newest events, and in `claude-author-automerge.yml` the base branch and the description too. A hold or approval label added or removed since the slow read, a person turning auto-merge off (claude-author), a force push of the head branch when the arm rests on the approval, or a new base or description does not arm, and disarms; so does that read failing, or `safe-paths-automerge.yml`'s arm step failing or timing out. That last read takes only the timeline's newest pages, at most 3, from the last page that held an entry when the step read it all, and it fails closed when an entry it had read moves or is deleted. Every read goes from page to page by GitHub's Link header and ends only on a page that names no next page: a page of fewer than 100 entries can have pages after it, since GitHub can leave out, after paging, entries the token cannot see. The timeline places a commit by the date its maker set, so an event added while the step reads can sort before a commit dated later, onto a page the last read does not read again; so each step reads the API's clock right before it reads the whole timeline, and a timeline holding a commit dated at or after that moment, or with a date that is not a UTC time, does not arm, and disarms. Such a PR arms only once the API's clock passes that date, or by hand. One gap remains: an entry deleted from a page the step has already read moves the next page's first entry onto that page, so neither read sees that entry. Reading the pages from last to first, then page 1 again, would close it; a candidate for later. A change that lands during that last read's own round trip to the arm call is not seen either. Removing the bypass label after the arm disarms nothing, since the caller templates start no run on `unlabeled`: to withdraw an approval from an armed PR, turn auto-merge off as well (`gh pr merge --disable-auto`). The risk bypass label (`risk_bypass_label`, default `auto-merge-approved`) releases the risk tier only when the newest event that added or removed it is an add by an account of type User. A removed hold label (`hold_label`, default `manual-merge`; claude-author only) lifts the hold only when the newest such event is a person's removal. In the timeline, label names match in any case, as GitHub's do, and so does the hold label on the PR. The bypass label on the PR must carry its exact name, the safe side for a release: `Auto-Merge-Approved` releases nothing. When the label's own add or removal started the run, the newest change the timeline shows must be that event, by the same type of account; a timeline that does not show it yet counts as not set by a person, so a person who adds the hold label and removes it again before the run their add started reads the timeline stays held until the next run. A run started any other way (a push, the PR opened or marked ready) has no such event to check the timeline against, so a timeline that does not show a bot's newest change yet can still let a person's earlier add release the bypass, or a person's earlier removal lift the hold, in that run. Events in the same second are ordered by event id; a same-second tie without ids goes by the timeline's order only when every event in it is a person's, and otherwise counts as not set by a person. A label set or removed by a GitHub App, by `github-actions[bot]` or by an actor GitHub does not name counts as not set by a person: the bypass releases nothing, and the hold stays, with `automerge:hold-removed-by-bot` on the PR. To lift that hold, add the label and remove it again yourself. A timeline that cannot be read (3 failed attempts, a reply that is not a list of events, an entry that names no event, a label's add or removal that names no label or carries no server time in GitHub's `YYYY-MM-DDTHH:MM:SSZ` form, where an empty name counts as none; a page after the first with no Link header, a Link header that does not parse or whose next page is not the page after; more than 30 pages, or a last read whose third page still has a next page) releases no bypass either, but it does not hold the PR that way: the hold step, or the arm step's re-read, fails, the run goes red, and the error revoke disarms the PR. Re-run it when the API recovers. A session acting with your own token counts as you.
+- **An approval covers only the head it saw.** The bypass label counts only when the person's add is newer than the push of the PR's current head, as GitHub's "dismiss stale approvals" treats a review: after a push, a person removes the label and adds it again. Only server times count: the push time comes from the head branch's activity log, and every force push, restore or deletion of the head branch the timeline records counts too (`head_ref_force_pushed`, `head_ref_restored`, `head_ref_deleted`). A commit's own date is whatever its maker set, so it counts for nothing here: a commit dated in the future cannot make an approval stale. It stops the arm instead: an arm step does not arm while the timeline holds a commit dated at or after the API's clock (see the label bullet above). A push time the log cannot give (an older push than it keeps, a head branch in a repository the workflow's token cannot read, or a time that is not in GitHub's `YYYY-MM-DDTHH:MM:SSZ` form) counts as a push after the approval. This changes behaviour: before, an approval stayed valid across later pushes. The hold label is not bound this way: a person's removal stays valid across pushes.
+- **`safe-paths-automerge.yml` reads the timeline and the API's clock once per decision.** `claude-author-automerge.yml` retries its slow reads; safe-paths makes one attempt at each of these two, and retries only its read of the push time. A transient API error there fails closed: a person's valid approval releases nothing in that run, nothing is armed, and an arm already standing is revoked (a failed re-read of the bypass label sets `hold=1`, which runs the revoke step). Its callers start no run on label events, so no later label change runs it again: re-run the workflow by hand once the API recovers. A candidate for later: retry safe-paths' slow reads as claude-author does, keeping its last read without retries.
+- **Rolling out the person and head rules.** They apply to runs that start after the change reaches `@main`. A PR armed before then stays armed, and a run already in flight finishes on the old rules. Re-running an old run's failed jobs, or one job, keeps its first attempt's reusable-workflow SHA, so it applies the old rules again; "Re-run all jobs" resolves `@main` afresh ([GitHub's reusable-workflow reference](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations)). A push, or a label you add yourself, also starts a run on the new rules. To find open armed PRs whose approval the new rules would not accept, in one repo:
+
+  ```bash
+  R=owner/repo
+  # The workflows' own judgement of a label's history, copied from them
+  # unchanged (a selftest compares the copies).
+  newest_label_touch='
+    if length == 0 or any(.[]; type != "array") or any(.[][]; type != "object")
+    then error("the timeline reply is not a list of pages of event objects")
+    else add end
+    | . as $events
+    | ($label | ascii_downcase) as $want
+    | "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" as $utc
+    | (if ($ENV.TRIGGER_ACTION == "labeled" or $ENV.TRIGGER_ACTION == "unlabeled")
+          and (($ENV.TRIGGER_LABEL // "") | ascii_downcase) == $want
+       then {event: $ENV.TRIGGER_ACTION, type: ($ENV.TRIGGER_SENDER_TYPE // "")}
+       else null end) as $trigger
+    | [ .[] | select((.event == "labeled" or .event == "unlabeled")
+          and ((.label.name | type) == "string")
+          and (.label.name | ascii_downcase) == $want) ] as $touches
+    | if ($touches | length) == 0 then (if $trigger == null then "none" else "not-person" end)
+      elif any($touches[]; (.created_at | type) != "string" or (.created_at | test($utc) | not))
+      then "not-person"
+      else ($touches | map(.created_at) | max) as $t
+        | [ $touches[] | select(.created_at == $t) ] as $tie
+        | (if ($tie | length) == 1 then $tie[0]
+           elif all($tie[]; (.id | type) == "number") then ($tie | max_by(.id))
+           elif all($tie[]; .actor.type == "User") then $tie[-1]
+           else null end) as $last
+        | if $last == null or $last.event != $ev or $last.actor.type != "User"
+            or ($trigger != null
+                and ($last.event != $trigger.event or $last.actor.type != $trigger.type))
+          then "not-person"
+          elif $pushed_at == null then "person"
+          else ([ $pushed_at ]
+                + [ $events[] | select(.event == "head_ref_force_pushed"
+                      or .event == "head_ref_restored" or .event == "head_ref_deleted")
+                    | .created_at ]) as $heads
+            | if any($heads[]; type != "string" or (test($utc) | not)) then "stale"
+              elif ($last.created_at | fromdateiso8601) > ($heads | map(fromdateiso8601) | max)
+              then "person" else "stale" end
+          end
+      end'
+  # The workflows' own check of each timeline entry, its lines copied from
+  # their page reads (a selftest compares them): a timeline they refuse to
+  # read gets no verdict here either.
+  timeline_entries='
+    add as $body
+    | if ($body | type) == "array" and all($body[]; type == "object"
+          and (.event | type) == "string" and .event != ""
+          and (if .event == "labeled" or .event == "unlabeled"
+            then (.label.name | type) == "string" and .label.name != ""
+              and (.created_at | type) == "string"
+              and (.created_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+            else true end))
+      then . else error("not a page of timeline events") end'
+  (
+    export L=auto-merge-approved EV=labeled
+    unset TRIGGER_ACTION TRIGGER_LABEL TRIGGER_SENDER_TYPE
+    prs=$(gh api "repos/$R/pulls?state=open&per_page=100" --paginate --jq '.[] | select(.auto_merge != null)
+        | "\(.number):\(any(.labels[]; (.name | ascii_downcase) == (env.L | ascii_downcase)))"') \
+      || { echo "could not list the repo's open PRs: no verdicts" >&2; exit 1; }
+    rc=0
+    while IFS= read -r pr; do
+      [ -n "$pr" ] || continue
+      n=${pr%%:*}
+      if ! events=$(gh api "repos/$R/issues/$n/timeline?per_page=100" --paginate < /dev/null); then
+        echo "#$n UNREAD: its timeline could not be read in full, so no verdict; run the loop again" >&2
+        rc=1
+      elif ! printf '%s\n' "$events" | jq -s "$timeline_entries" > /dev/null \
+        || ! who=$(printf '%s\n' "$events" | jq -rs --arg label "$L" --arg ev "$EV" \
+          --argjson pushed_at null "$newest_label_touch"); then
+        echo "#$n UNREAD: its timeline holds an entry the workflows refuse to read, so no verdict; judge that PR by hand" >&2
+        rc=1
+      elif [ "$who" = person ]; then
+        echo "#$n accepted: the label's newest touch is a person's $EV event, at $(printf '%s\n' "$events" | jq -rs 'add
+          | map(select(.event == env.EV and ((.label.name // "") | ascii_downcase) == (env.L | ascii_downcase))
+            | .created_at) | max')"
+      elif [ "$who" != none ]; then
+        echo "#$n FLAGGED: the label's newest touch is not a person's $EV event"
+      elif [ "${pr#*:}" = true ]; then
+        echo "#$n FLAGGED: the label is on the PR, but its timeline shows no touch of it"
+      fi
+    done <<<"$prs"
+    exit "$rc"
+  )
+  ```
+
+  It reads every open PR, page by page, so no count caps the list, and a list that cannot be read in full gives no verdicts. It checks every armed PR, whatever labels it carries now, so an arm placed on a bot's approval whose label was removed later still shows. Each timeline that ever carried the label is judged by the workflows' own jq, `newest_label_touch`, copied here unchanged: of the label's adds and removals the newest decides, ordered by time, then by event id, then, for a same-second tie among persons only, by position. Only a person's add is `accepted`. Anything else is `FLAGGED`: an add by a bot or an app, a removal, an add with no actor, a same-second tie with a bot that event ids cannot order, or a label on the PR with no add or removal of it on the timeline. A PR whose timeline could not be read in full gets no verdict, only an `UNREAD` line, and the loop exits 1: a partial read can miss a bot's later re-add, so run it again. A PR whose timeline holds an entry the workflows refuse to read gets an `UNREAD` line too, and the loop exits 1: an entry with no event name, or a label add or removal with no label name or with a time not in the `YYYY-MM-DDTHH:MM:SSZ` form, found first by the workflows' own check, `timeline_entries`, its lines copied from their page reads. The workflows fail closed on such a timeline, while a judgement that skipped the entry would read a person's add followed by an unnamed removal, perhaps a bot's, as accepted; judge that PR by hand. Disarm each flagged PR with `gh pr merge -R "$R" <number> --disable-auto`; your disable is a person's, so it holds the PR until a person enables auto-merge again. An accepted add older than the PR's last push is stale under the new rules: disarm that PR too. With `L=manual-merge EV=unlabeled`, the same loop finds armed PRs whose hold a bot lifted, or that are armed while held.
+
+- **A renamed, deleted or recreated label can change the label history the timeline reports.** History matches in any case, so a rename that only changes case keeps the label's history; the bypass label on the PR must still carry its exact name, so after such a rename it releases nothing until the name is restored. A rename to another name, or a label deleted and recreated, stays a residual risk: GitHub lets an app rename or delete a label with the same `issues: write` or `pull_requests: write` that applies one, so the builder's App can, though it changes the label on every issue and PR in the repo. A repository transfer needs admin rights. Pull requests cannot be transferred.
 - **PRs that add or change the calling workflow are reviewed with the job token.** claude-code-action's App-token exchange refuses any run whose calling workflow (`pr-review.yml`) differs from the default branch's copy ("workflow validation"), and the action then exits 0 without reviewing. So `claude-review.yml` first compares the caller with the default branch's copy. When they differ (an install PR or a caller edit), or the comparison fails, it passes the action `github_token: ${{ github.token }}`, which skips the exchange: the PR gets a real review, with inline comments from `github-actions[bot]` instead of `claude[bot]`. If the action still ends without reviewing (no `conclusion` output), the job fails and posts one sticky "Not reviewed" comment, so a required `review / Claude Review` cannot pass unreviewed. Re-run it; if it fails the same way again, read the whole diff yourself before merging with admin bypass.
 - **This repo is public** — required for cross-account reusable-workflow calls (e.g. `topcoder1/ci-workflows` → `whois-api-llc/*`). The workflows contain no secrets.

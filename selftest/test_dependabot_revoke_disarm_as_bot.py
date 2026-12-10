@@ -164,6 +164,9 @@ case "$url" in
   "repos/__REPO__/issues/__PR__/labels"*)
     echo '[]' | out; exit ;;
   "repos/__REPO__/issues/__PR__/timeline"*)
+    # With --include, GitHub's reply with its headers: a list of one page
+    # carries no Link header.
+    case " $* " in *" --include "*) printf 'HTTP/2.0 200 OK\r\n\r\n' ;; esac
     out < "$d/timeline.json"; exit ;;
 esac
 echo "gh-stub: unexpected call: $*" >&2
