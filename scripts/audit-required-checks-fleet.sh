@@ -10,9 +10,10 @@
 # Each repo is filed by the validator's exit code (see its header):
 #   0      clean: no digest block, counted in the "clean" total
 #   1      FINDING: a required check will never report on PRs, but only with
-#          the validator's `==> FAIL` verdict line. Without it, exit 1 is an
-#          ERROR: bash exits 1 on an unbound variable under set -u, and Python
-#          on a SyntaxError, before any verdict exists.
+#          a `==> FAIL` verdict line other than the review gate's (below).
+#          Without one, exit 1 is an ERROR: bash exits 1 on an unbound
+#          variable under set -u, and Python on a SyntaxError, before any
+#          verdict exists.
 #   5      REQUIRED CHECKS MISSING: the repo runs the fleet's CI (a workflow
 #          calls a topcoder1/ci-workflows reusable), but no required status
 #          check applies to main, so its PRs merge ungated. Only with the
@@ -21,14 +22,21 @@
 #   6      REVIEW GATE NOT REQUIRED: the repo's base risk-paths.yml says
 #          `review_gate: enforce`, but its rules do not require `review-gate`
 #          pinned to the GitHub Actions app (15368). Only with the validator's
-#          `==> FAIL: review_gate` verdict line, as for 1 and 5. Filed as its
-#          own class and counted with the findings for the exit code (1).
+#          exact `==> FAIL: review_gate is enforce ...` verdict line, as for 1
+#          and 5. Filed as its own class, under a heading that names both
+#          ways out (require the check, or, rolling the gate back, set the
+#          mode to shadow or remove it), and counted with the findings for the
+#          exit code (1).
+#          That line beside the verdict of an exit 1 or 5 files the repo
+#          under this class as well, in the same digest block: a repo is
+#          filed under every class whose verdict line its output carries, and
+#          the run exits by the order below (MISSING and the gate: 4).
 #   other  ERROR: the audit could not check the repo (3 = GitHub API error,
 #          4 = validator crashed, 2 = usage / missing tool, anything else =
 #          unexpected exit code)
-# Findings, missing required checks, unrequired review gates and errors get differently worded digest
-# headings and stderr lines, so "the audit found something" never reads like
-# "the audit broke".
+# Findings, missing required checks, unrequired review gates and errors get
+# differently worded digest headings and stderr lines, so "the audit found
+# something" never reads like "the audit broke".
 #
 # The allowlist (scripts/required-checks-missing-allowlist.txt, or
 # --allowlist FILE) names the repos that run the fleet's CI without required
@@ -38,9 +46,13 @@
 # again, or no longer runs the fleet's CI) is a STALE ALLOWLIST ENTRY, filed
 # like a missing repo until its line is deleted: an entry left behind would
 # otherwise hide the repo's next loss of its required checks. So is one with
-# a finding, which has required checks, and the finding is filed as well. An
-# allowlisted repo's error is filed as usual. Entries for repos outside
-# --repos are ignored: each org's job audits only its own repos.
+# a finding, which has required checks, and the finding is filed as well.
+# Only a finding: a repo filed under the review gate alone keeps its entry
+# (the gate's remedy adds a rule, and the run after it judges the entry). An
+# allowlisted MISSING that carries the review gate's line is filed under the
+# gate, never counted clean. An allowlisted repo's error is filed as usual.
+# Entries for repos outside --repos are ignored: each org's job audits only
+# its own repos.
 #
 # Attaxion repos are skipped by name, the same rule as the fleet red-workflow
 # digest (topcoder1/dotclaude templates/ci-workflows/scripts/
@@ -70,8 +82,10 @@
 #                                  # beside this script
 #
 # Stdout / --out content (digest body):
-#   - One block per repo with a finding, missing required checks, a stale
-#     allowlist entry or an error, holding the validator's output
+#   - One block per repo with a finding, missing required checks, a review
+#     gate not required, a stale allowlist entry or an error, holding the
+#     validator's output; a repo filed under two classes has one block,
+#     headed by the first and naming the second on the line below
 #   - "All N repos clean. Last run: <ISO date>" if zero blocks (the workflow's
 #     digest job opens no issue when every org's first line reads so), then
 #     the skip note and the allowlisted repos, if any
@@ -176,6 +190,14 @@ done < "$ALLOWLIST"
 # Attaxion repos are out of scope for this fleet tooling (see the header).
 EXCLUDE='^(asm-|attaxion)'
 
+# The review gate's verdict line, exactly as the validator prints it. Exit 6
+# is that line alone; beside the verdict of an exit 1 or 5 it files the repo
+# under the gate too.
+GATE_LINE="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
+# Both ways out: requiring the check would undo a rollback, which removes the
+# rule first and the mode in a later PR.
+GATE_HEADING="REVIEW GATE NOT REQUIRED: it enforces the review gate, but its rules do not require review-gate pinned to GitHub Actions (15368); require it, or, when rolling the gate back, set review_gate to shadow or remove it"
+
 DIGEST=""
 TOTAL=0
 CLEAN=0
@@ -192,6 +214,14 @@ ALLOWED_REPOS=""
 ERROR_REPOS=""
 SKIPPED=""
 
+# One digest block for the repo in the loop below: its heading, a line under
+# it when the repo is filed under a second class, and the validator's output.
+add_block() { # heading[, line]
+  DIGEST="$DIGEST"$'\n'"### $repo — $1"$'\n\n'
+  if [[ -n "${2:-}" ]]; then DIGEST="$DIGEST$2"$'\n\n'; fi
+  DIGEST="$DIGEST"'```'$'\n'"$out"$'\n''```'$'\n'
+}
+
 for repo in $REPOS; do
   lname=$(printf '%s' "${repo#*/}" | tr '[:upper:]' '[:lower:]')
   if [[ "$lname" =~ $EXCLUDE ]]; then
@@ -205,16 +235,21 @@ for repo in $REPOS; do
   rc=0
   out=$("$VALIDATOR" "$repo" 2>&1) || rc=$?
   # ERROR unless proven otherwise: a code with no arm below stays an error,
-  # and exits 1 and 5 count only beside the validator's own verdict line.
+  # and exits 1, 5 and 6 count only beside the validator's own verdict line.
   kind=error
   why="unexpected exit code"
+  gate=no
+  if grep -qxF "$GATE_LINE" <<< "$out"; then gate=yes; fi
   case "$rc" in
     0)
       kind=clean
       if [[ -n "$allowed" ]]; then kind=stale; fi
       ;;
     1)
-      if grep -q '^==> FAIL' <<< "$out"; then
+      # A FAIL line other than the gate's: the gate's alone is no finding.
+      # Captured first: `grep | grep -q` can fail under pipefail on a match.
+      fails=$(grep '^==> FAIL' <<< "$out" || true)
+      if [[ -n "$fails" ]] && grep -qvxF "$GATE_LINE" <<< "$fails"; then
         kind=finding
       else
         why="no FAIL verdict in the output"
@@ -229,7 +264,7 @@ for repo in $REPOS; do
       fi
       ;;
     6)
-      if grep -q '^==> FAIL: review_gate' <<< "$out"; then
+      if [[ $gate == yes ]]; then
         kind=gate
       else
         why="no review_gate FAIL verdict in the output"
@@ -239,48 +274,63 @@ for repo in $REPOS; do
     3) why="GitHub API error" ;;
     4) why="validator crashed" ;;
   esac
+  # Filed under the gate as well: the gate's line beside the verdict of an
+  # exit 1 or 5. Never beside an error, which is filed as that alone.
+  gate_too=no
+  if [[ $gate == yes && ($kind == finding || $kind == missing || $kind == allowed) ]]; then
+    gate_too=yes
+  fi
+  if [[ $kind == gate || $gate_too == yes ]]; then
+    GATES=$((GATES + 1))
+    GATE_REPOS="${GATE_REPOS:+$GATE_REPOS, }$repo"
+  fi
+  also=""
+  if [[ $gate_too == yes ]]; then also="Also $GATE_HEADING."; fi
   case "$kind" in
     clean)
       CLEAN=$((CLEAN + 1))
       ;;
     allowed)
-      CLEAN=$((CLEAN + 1))
       ALLOWED_REPOS="${ALLOWED_REPOS:+$ALLOWED_REPOS; }$repo ($allowed)"
+      # Its missing checks are allowed; an enforced gate they do not
+      # require is not, so the repo is filed under the gate, never clean.
+      if [[ $gate_too == yes ]]; then
+        add_block "$GATE_HEADING"
+      else
+        CLEAN=$((CLEAN + 1))
+      fi
       ;;
     stale)
       CLEAN=$((CLEAN + 1))
       STALE=$((STALE + 1))
       STALE_REPOS="${STALE_REPOS:+$STALE_REPOS, }$repo"
-      DIGEST="$DIGEST"$'\n'"### $repo — STALE ALLOWLIST ENTRY: allowed to run the fleet's CI without required checks, but has them or no fleet CI now; delete its line from $ALLOWLIST_SHOWN"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
+      add_block "STALE ALLOWLIST ENTRY: allowed to run the fleet's CI without required checks, but has them or no fleet CI now; delete its line from $ALLOWLIST_SHOWN"
       ;;
-    finding | gate)
-      if [[ "$kind" == gate ]]; then
-        GATES=$((GATES + 1))
-        GATE_REPOS="${GATE_REPOS:+$GATE_REPOS, }$repo"
-        heading="REVIEW GATE NOT REQUIRED: it enforces the review gate, but its rules do not require review-gate pinned to GitHub Actions (15368)"
-      else
-        FINDINGS=$((FINDINGS + 1))
-        FINDING_REPOS="${FINDING_REPOS:+$FINDING_REPOS, }$repo"
-        heading="FINDING: a required check will never report on PRs"
-      fi
+    finding)
+      FINDINGS=$((FINDINGS + 1))
+      FINDING_REPOS="${FINDING_REPOS:+$FINDING_REPOS, }$repo"
       # A finding means required checks exist, so an entry is stale here too:
       # left in place, it would allow the repo again once the rule is deleted
-      # to clear the finding.
+      # to clear the finding. Only a finding: the gate's remedy adds a rule,
+      # and the run after it judges the entry.
       if [[ -n "$allowed" ]]; then
         STALE=$((STALE + 1))
         STALE_REPOS="${STALE_REPOS:+$STALE_REPOS, }$repo"
       fi
-      DIGEST="$DIGEST"$'\n'"### $repo — $heading"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
+      add_block "FINDING: a required check will never report on PRs" "$also"
+      ;;
+    gate)
+      add_block "$GATE_HEADING"
       ;;
     missing)
       MISSING=$((MISSING + 1))
       MISSING_REPOS="${MISSING_REPOS:+$MISSING_REPOS, }$repo"
-      DIGEST="$DIGEST"$'\n'"### $repo — REQUIRED CHECKS MISSING: it runs the fleet's CI, but no required status check applies"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
+      add_block "REQUIRED CHECKS MISSING: it runs the fleet's CI, but no required status check applies" "$also"
       ;;
     *)
       ERRORS=$((ERRORS + 1))
       ERROR_REPOS="${ERROR_REPOS:+$ERROR_REPOS, }$repo (exit $rc: $why)"
-      DIGEST="$DIGEST"$'\n'"### $repo — ERROR: not audited (exit $rc: $why)"$'\n\n```'$'\n'"$out"$'\n''```'$'\n'
+      add_block "ERROR: not audited (exit $rc: $why)"
       ;;
   esac
 done

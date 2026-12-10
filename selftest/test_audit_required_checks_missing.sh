@@ -19,6 +19,9 @@
 # scripts/required-checks-missing-allowlist.txt names the repo with a reason.
 # An entry for a repo whose required checks are not missing is a STALE
 # ALLOWLIST ENTRY, filed the same way, so an entry cannot hide a later loss.
+# (Where review_gate is enforce without the pinned check, the MISSING line is
+# followed by the review gate's lines, and the fleet files the repo under
+# both classes; test_audit_required_checks.sh's section k pins that.)
 #
 # The validator runs against a PATH-shim `gh` serving a fake GitHub from
 # $T/gh/<owner>/<repo>/: rules.json, workflows/<file>, and `fail`, which holds

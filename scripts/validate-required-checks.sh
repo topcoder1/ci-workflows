@@ -12,18 +12,23 @@
 #                                            [--strict]   # exit 1 on warnings too
 #
 # Exit codes (audit-required-checks-fleet.sh files 1 as a finding, 5 as
-# required checks missing, and every other non-zero code as an error, so keep
-# each one meaning one thing):
+# required checks missing, 6 as a review gate not required, and every other
+# non-zero code as an error, so keep each one meaning one thing; the review
+# gate's FAIL line can also print beside the verdict of a 1 or a 5, and the
+# fleet then files the repo under the gate as well):
 #   0  clean: every required context has a pull_request-triggered producer, or
 #      no required_status_checks rule applies to the branch and no workflow
-#      calls a topcoder1/ci-workflows reusable. The rules API answers 200 `[]`
-#      for a branch no rule applies to, and that is the only "no rules" it
-#      gives.
+#      calls a topcoder1/ci-workflows reusable; and review_gate is not
+#      enforce, or `review-gate` is required and pinned (see 6). The rules API
+#      answers 200 `[]` for a branch no rule applies to, and that is the only
+#      "no rules" it gives.
 #   1  FINDING: a required context will never report on PRs (with --strict,
-#      an unverified one too), always with a `==> FAIL` line. No handled path
-#      exits 1 otherwise; a bug that does (bash on an unbound variable, Python
-#      on a SyntaxError) prints no FAIL line, so the fleet wrapper also
-#      requires that line before it files a finding.
+#      an unverified one too), always with a `==> FAIL: one or more required
+#      contexts ...` line (`==> FAIL (--strict): ...` with --strict). No
+#      handled path exits 1 otherwise; a bug that does (bash on an unbound
+#      variable, Python on a SyntaxError) prints no FAIL line, so the fleet
+#      wrapper also requires a FAIL line other than the review gate's before
+#      it files a finding.
 #   2  usage error, or gh / jq / python3 missing, or PyYAML missing where it
 #      decides the verdict: a .github/risk-paths.yml is read (it always is
 #      when the branch, or else the default branch, has one), or no required
@@ -50,6 +55,8 @@
 #      nothing required: its PRs merge ungated. Always with a `==> MISSING`
 #      line, which the fleet wrapper also requires (5 is jq's runtime-error
 #      code too). A workflow the audit cannot read exits 3 here, never 0.
+#      Where review_gate is enforce, the gate's two lines (see 6) follow the
+#      MISSING line.
 #   6  REVIEW GATE NOT REQUIRED: the base branch's .github/risk-paths.yml has
 #      `review_gate: enforce` (the key's value is exactly `enforce`, after
 #      YAML drops a comment and quotes), yet the rules do not require the
@@ -59,14 +66,21 @@
 #      also requires, after a line that names the file read and the two ways
 #      out (require the pinned check, or, rolling the gate back, set the mode
 #      to shadow or remove it). A finding (1) outranks it: with both, the
-#      exit is 1 and both FAIL lines print. With no required check at all it
-#      outranks 5. The audited branch's file decides; only when it has none
-#      (404) is the default branch's read, as the gate does, and a 404 there
-#      too is a repo with no such file: no `review_gate`, nothing changes. A
-#      zero-byte file is a file with no key. A risk-paths.yml the audit
-#      cannot judge is never read as "not enforce": a GitHub API error or
-#      content that is not base64 exits 3, PyYAML missing exits 2, and
-#      everything else exit 4 lists.
+#      exit is 1 and both FAIL lines print. So does 5: with no required check
+#      at all, the caller scan runs first, and a repo that runs the fleet's
+#      CI exits 5 with the MISSING line and then the gate's (6 there hid
+#      MISSING, and requiring review-gate, its remedy, would have switched
+#      MISSING off for good, since a rule then applies). So with no required
+#      check, 6 means no workflow calls a topcoder1/ci-workflows reusable,
+#      the gate's caller included. The audited branch's file decides; only
+#      when it has none (404) is the default branch's read, as the gate does,
+#      and a 404 there too is a repo with no such file: no `review_gate`,
+#      nothing changes. Only a zero-byte file (size 0) is a file with no key.
+#      A risk-paths.yml the audit cannot judge is never read as "not
+#      enforce": a GitHub API error, content that is not base64, or no
+#      content for a size that is not 0 (GitHub sends none for a file over
+#      1 MB) exits 3, PyYAML missing exits 2, and everything else exit 4
+#      lists.
 #
 # What it checks for each context, against the audited repo's workflows as
 # the audited branch holds them (dotfiles included) and the central
@@ -495,14 +509,13 @@ dump_workflows() { # repo, out_dir[, ref]
 # install is a job that calls a topcoder1/ci-workflows reusable
 # (`uses: topcoder1/ci-workflows/.github/workflows/<file>@<ref>`, owner and
 # repo in any letter case).
+# The scan runs even when review_gate is enforce with nothing required: a
+# repo that runs the fleet's CI then exits 5, with the gate's lines too.
+# Exit 6 there hid MISSING, and its remedy, a rule for review-gate, would
+# have switched MISSING off for good, since a rule then applies. So 6 alone
+# means no workflow calls a ci-workflows reusable, and so no gate caller.
 if [[ -z "$CONTEXTS" ]]; then
   echo "  no required_status_checks rule on $BRANCH"
-  if [[ $GATE_BAD -eq 1 ]]; then
-    echo
-    echo "$GATE_NOTE"
-    echo "$GATE_FAIL"
-    exit 6
-  fi
   dump_workflows "$REPO" "$TMP/target" "$BRANCH"
   # Each workflow is read as YAML, so a call in any form GitHub reads counts
   # (a flow mapping, a quoted key, a folded value) and a `uses:` line inside a
@@ -572,12 +585,22 @@ PY
   esac
   if [[ -z "$CALLERS" ]]; then
     echo "  no workflow calls a topcoder1/ci-workflows reusable: the repo does not run the fleet's CI"
+    if [[ $GATE_BAD -eq 1 ]]; then
+      echo
+      echo "$GATE_NOTE"
+      echo "$GATE_FAIL"
+      exit 6
+    fi
     exit 0
   fi
   echo "  workflows that call a topcoder1/ci-workflows reusable: $CALLERS"
   echo "  (the rules API lists rulesets only: a check that classic branch protection requires is not seen)"
   echo
   echo "==> MISSING: this repo runs the fleet's CI, but no required status check applies to $BRANCH."
+  if [[ $GATE_BAD -eq 1 ]]; then
+    echo "$GATE_NOTE"
+    echo "$GATE_FAIL"
+  fi
   exit 5
 fi
 

@@ -2,8 +2,10 @@
 # Behavioral test for the required-checks audit's exit-code contract:
 # validate-required-checks.sh exits 1 for a FINDING and for nothing else, and
 # audit-required-checks-fleet.sh files a 1 as a finding, a 5 as REQUIRED
-# CHECKS MISSING (pinned in test_audit_required_checks_missing.sh), and every
-# other non-zero code as an error.
+# CHECKS MISSING (pinned in test_audit_required_checks_missing.sh), a 6 as
+# REVIEW GATE NOT REQUIRED (section k), and every other non-zero code as an
+# error; the review gate's FAIL line beside the verdict of a 1 or a 5 files
+# the repo under the gate as well.
 #
 # 2026-10-12, run 38234284948: every topcoder1 repo reported "script error,
 # exit 5". `gh api` prints an HTTP error's JSON body to STDOUT and exits 1; the
@@ -78,8 +80,13 @@
 #      and quotes around the value are fine), the rules must require
 #      `review-gate` with integration_id 15368, else exit 6 with the FAIL
 #      line: no rule for it, no pin, another app's id, and no required check
-#      at all each exit 6, after a line that names the file read and the
-#      rollback way out. `shadow`, no key, a commented key, a nested key, a
+#      at all where no workflow calls a ci-workflows reusable each exit 6,
+#      after a line that names the file read and the rollback way out. With
+#      no required check and such a caller, the scan runs first and the exit
+#      is 5, with the MISSING line and then the gate's lines (6 there hid
+#      MISSING, and requiring review-gate would then have switched MISSING
+#      off for good); a failure reading the workflows there exits 3, never 6.
+#      `shadow`, no key, a commented key, a nested key, a
 #      blank file, a zero-byte file and no file add nothing. A file that
 #      cannot be read is never "not enforce": a 403 or content that is not
 #      base64 exits 3; one that does not parse, is no YAML mapping, or (k8,
@@ -91,8 +98,14 @@
 #      /repos/<owner>/<repo> names it; an odd answer or a 403 there exits 3),
 #      and a branch with its own file is judged by it alone. A finding
 #      outranks 6 (exit 1, both FAIL lines). The fleet files 6 as its own
-#      class and exits 1. k10-k15 (2026-12-10): a required review-gate is
-#      credited only to a caller in the review-gate caller template's shape
+#      class, under a heading that names both ways out, and exits 1; it files
+#      a repo under every class whose verdict line it prints (MISSING and
+#      gate both: exit 4; a finding and gate both: exit 1), an exit 1 whose
+#      only FAIL line is the gate's is an ERROR, an allowlisted exit 5 with
+#      the gate's line is filed under the gate and never clean, and only a
+#      finding marks an allowlist entry stale. k10-k15 (2026-12-10): a
+#      required review-gate is credited only to a caller in the review-gate
+#      caller template's shape
 #      (gate_yml builds it from parts, so each case changes one), under
 #      review_gate: enforce. Each condition is refused with a line naming
 #      the file, the job and the condition and quoting none of the file: a
@@ -1606,9 +1619,45 @@ else
   fail "k2: e-shadow should exit 1 with the shadow line and both FAIL lines (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
+# No required check at all. The caller scan runs first: a repo that runs the
+# fleet's CI exits 5 with the MISSING line and the gate's lines. Exit 6 hid
+# MISSING there, and its remedy, a rule for review-gate, then switched
+# MISSING off for good, since a rule applied. Exit 6 alone means no workflow
+# calls a ci-workflows reusable, so no gate caller either.
 fake_repo acme/e-norequired '[]' ci.yml gate-caller.yml
 risk acme/e-norequired "review_gate: enforce"
-gate_exit6 e-norequired "no required check at all"
+run_validator acme/e-norequired
+advice_at=$(line_of "$T/v.out" "$GATE_ADVICE")
+fail_at=$(line_of "$T/v.out" "$GATE_FAIL_LINE")
+if [[ $VRC -eq 5 ]] &&
+  has "$T/v.out" "==> MISSING: this repo runs the fleet's CI, but no required status check applies to main." &&
+  has "$T/v.out" "workflows that call a topcoder1/ci-workflows reusable: gate-caller.yml" &&
+  has "$T/v.out" "$GATE_FAIL_LINE" && [[ -n "$advice_at" && -n "$fail_at" && $advice_at -lt $fail_at ]] &&
+  ! grep -q "internal error" "$T/v.err"; then
+  pass "k2: no required check at all, with a ci-workflows caller: exit 5, with the MISSING and the gate lines"
+else
+  fail "k2: e-norequired should exit 5 with the MISSING line, the advice and the gate FAIL line (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/e-nocaller '[]' ci.yml
+risk acme/e-nocaller "review_gate: enforce"
+gate_exit6 e-nocaller "no required check at all and no ci-workflows caller"
+if has "$T/v.out" "==> MISSING" || ! has "$T/v.out" "no workflow calls a topcoder1/ci-workflows reusable"; then
+  fail "k2: e-nocaller should say no workflow calls a ci-workflows reusable, and print no MISSING line"
+  show "$T/v.out"
+fi
+# The scan reads the workflows first, so a failure there exits 3, never 6.
+fake_repo acme/e-nolisting '[]' ci.yml gate-caller.yml
+risk acme/e-nolisting "review_gate: enforce"
+echo "contents/.github/workflows?ref=main 403" > "$T/gh/acme/e-nolisting/fail"
+run_validator acme/e-nolisting
+if [[ $VRC -eq 3 ]] && api_error_only && ! has "$T/v.out" "==> MISSING" &&
+  has "$T/v.err" "API error: GET /repos/acme/e-nolisting/contents/.github/workflows?ref=main failed (HTTP 403)"; then
+  pass "k2: no required check, enforce, and a 403 on the workflows listing: exit 3"
+else
+  fail "k2: e-nolisting should exit 3 on the listing's 403 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
 fake_repo acme/e-quoted "$(rules_ids test:)" ci.yml
 risk acme/e-quoted "# header
 review_gate: \"enforce\"   # comment
@@ -2277,10 +2326,13 @@ else
   show "$T/v.out" "$T/v.err"
 fi
 
-# The fleet files exit 6 as its own class, and exits 1.
+# The fleet files exit 6 as its own class, and exits 1. Its heading names
+# both ways out: requiring the check would undo a rollback, which removes
+# the rule first and the mode later.
+GATE_HEADING="REVIEW GATE NOT REQUIRED: it enforces the review gate, but its rules do not require review-gate pinned to GitHub Actions (15368); require it, or, when rolling the gate back, set review_gate to shadow or remove it"
 run_fleet "acme/gate-ok acme/e-norule"
 if [[ $FRC -eq 1 ]] &&
-  has "$T/digest.md" "### acme/e-norule — REVIEW GATE NOT REQUIRED: it enforces the review gate, but its rules do not require review-gate pinned to GitHub Actions (15368)" &&
+  has "$T/digest.md" "### acme/e-norule — $GATE_HEADING" &&
   has "$T/digest.md" "$GATE_FAIL_LINE" &&
   has "$T/digest.md" "Fleet: 2 repos audited (1 clean, 0 with findings, 0 with required checks missing, 1 with the review gate not required, 0 could not be audited)" &&
   ! has "$T/digest.md" "FINDING" && ! has "$T/digest.md" "ERROR" && ! has "$T/digest.md" "### acme/gate-ok" &&
@@ -2305,6 +2357,114 @@ if [[ $SRC -eq 3 ]] && has "$T/digest-k.md" "### acme/x — ERROR: not audited (
   pass "k7: exit 6 without the review_gate FAIL line is an ERROR"
 else
   fail "k7: exit 6 without its verdict line should be an ERROR (got $SRC)"
+  show "$T/digest-k.md" "$T/k.err"
+fi
+
+# A repo is filed under every class whose verdict line its output carries,
+# and the run exits by the fleet's order (3, then 4, then 1). A repo with no
+# required check that runs the fleet's CI and enforces the gate is MISSING
+# and gate both: exit 4, one block whose heading names both.
+run_fleet "acme/e-norequired"
+if [[ $FRC -eq 4 ]] &&
+  has "$T/digest.md" "### acme/e-norequired — REQUIRED CHECKS MISSING: it runs the fleet's CI, but no required status check applies" &&
+  has "$T/digest.md" "Also $GATE_HEADING" &&
+  has "$T/digest.md" "Fleet: 1 repos audited (0 clean, 0 with findings, 1 with required checks missing, 1 with the review gate not required, 0 could not be audited)" &&
+  has "$T/f.err" "audit-required-checks-fleet: REQUIRED CHECKS MISSING in 1 repo(s), which run the fleet's CI with no required status check: acme/e-norequired" &&
+  has "$T/f.err" "audit-required-checks-fleet: REVIEW GATE NOT REQUIRED in 1 repo(s), which enforce review_gate without a pinned required review-gate: acme/e-norequired"; then
+  pass "k7: MISSING and the gate together are filed under both classes, and the run exits 4"
+else
+  fail "k7: e-norequired should be filed as MISSING and gate both, exit 4 (got $FRC)"
+  show "$T/digest.md" "$T/f.err"
+fi
+# Against stub validators: the gate's lines beside another verdict, and the
+# allowlist. Only a finding marks an allowlist entry stale; an allowlisted
+# exit 5 that carries the gate's line is filed under the gate, never clean.
+mkdir -p "$T/stubbin7"
+cat > "$T/stubbin7/validate-required-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "==> Validating required status checks for $1 (branch: main)"
+gate() {
+  echo "  review_gate is enforce in main's .github/risk-paths.yml: require review-gate in the rules for main, pinned to GitHub Actions (15368), or, when rolling the gate back, set review_gate to shadow or remove it"
+  echo "==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
+}
+case "${1#*/}" in
+  gate5-*)
+    echo "  no required_status_checks rule on main"
+    echo "  workflows that call a topcoder1/ci-workflows reusable: review-gate.yml"
+    echo
+    echo "==> MISSING: this repo runs the fleet's CI, but no required status check applies to main."
+    gate
+    exit 5 ;;
+  gate6-*)
+    echo "  no required_status_checks rule on main"
+    echo "  no workflow calls a topcoder1/ci-workflows reusable: the repo does not run the fleet's CI"
+    echo
+    gate
+    exit 6 ;;
+  gate1-*)
+    echo "    ✗  plan-proofs / verify"
+    echo
+    echo "==> FAIL: one or more required contexts will never report on PRs."
+    gate
+    exit 1 ;;
+  only1-*)
+    gate
+    exit 1 ;;
+esac
+echo "stub: no behavior for $1" >&2
+exit 99
+STUB
+chmod +x "$T/stubbin7/validate-required-checks.sh"
+run_gate_fleet() { # repos, allowlist -> $SRC, $T/digest-k.md, $T/k.err
+  SRC=0
+  PATH="$T/stubbin7:$PATH" bash "$FLEET" --repos "$1" --allowlist "$2" --out "$T/digest-k.md" \
+    > /dev/null 2> "$T/k.err" < /dev/null || SRC=$?
+}
+printf '# no entries\n' > "$T/allow-none-k.txt"
+printf 'topcoder1/gate5-a  reason a\ntopcoder1/gate6-b  reason b\n' > "$T/allow-gate.txt"
+run_gate_fleet "topcoder1/gate5-a" "$T/allow-gate.txt"
+if [[ $SRC -eq 1 ]] &&
+  has "$T/digest-k.md" "### topcoder1/gate5-a — $GATE_HEADING" &&
+  has "$T/digest-k.md" "Fleet: 1 repos audited (0 clean, 0 with findings, 0 with required checks missing, 1 with the review gate not required, 0 could not be audited)" &&
+  has "$T/digest-k.md" "Allowed without required checks ($T/allow-gate.txt): topcoder1/gate5-a (reason a)." &&
+  ! has "$T/digest-k.md" "Stale allowlist entries" && ! has "$T/k.err" "STALE"; then
+  pass "k7: an allowlisted exit 5 with the gate's line is filed under the gate (exit 1), not clean, not stale"
+else
+  fail "k7: allowlisted gate5-a should be filed under the gate, exit 1 (got $SRC)"
+  show "$T/digest-k.md" "$T/k.err"
+fi
+run_gate_fleet "topcoder1/gate6-b" "$T/allow-gate.txt"
+if [[ $SRC -eq 1 ]] &&
+  has "$T/digest-k.md" "### topcoder1/gate6-b — $GATE_HEADING" &&
+  has "$T/digest-k.md" "Fleet: 1 repos audited (0 clean, 0 with findings, 0 with required checks missing, 1 with the review gate not required, 0 could not be audited)" &&
+  ! has "$T/digest-k.md" "Stale allowlist entries" && ! has "$T/k.err" "STALE" &&
+  ! has "$T/digest-k.md" "Allowed without required checks"; then
+  pass "k7: an allowlisted exit 6 is filed under the gate (exit 1), and its entry is not stale"
+else
+  fail "k7: allowlisted gate6-b should be filed under the gate only, exit 1 (got $SRC)"
+  show "$T/digest-k.md" "$T/k.err"
+fi
+run_gate_fleet "topcoder1/gate1-c" "$T/allow-none-k.txt"
+if [[ $SRC -eq 1 ]] &&
+  has "$T/digest-k.md" "### topcoder1/gate1-c — FINDING: a required check will never report on PRs" &&
+  has "$T/digest-k.md" "Also $GATE_HEADING" &&
+  has "$T/digest-k.md" "Fleet: 1 repos audited (0 clean, 1 with findings, 0 with required checks missing, 1 with the review gate not required, 0 could not be audited)" &&
+  has "$T/k.err" "audit-required-checks-fleet: FINDINGS in 1 repo(s), a required check that will never report on PRs: topcoder1/gate1-c" &&
+  has "$T/k.err" "audit-required-checks-fleet: REVIEW GATE NOT REQUIRED in 1 repo(s), which enforce review_gate without a pinned required review-gate: topcoder1/gate1-c"; then
+  pass "k7: an exit 1 with the gate's line too is filed under both the finding and the gate"
+else
+  fail "k7: gate1-c should be filed as a finding and under the gate (got $SRC)"
+  show "$T/digest-k.md" "$T/k.err"
+fi
+# The gate's FAIL line is no finding's verdict: an exit 1 with only that line
+# is an ERROR, as an exit 1 with no FAIL line is.
+run_gate_fleet "topcoder1/only1-d" "$T/allow-none-k.txt"
+if [[ $SRC -eq 3 ]] &&
+  has "$T/digest-k.md" "### topcoder1/only1-d — ERROR: not audited (exit 1: no FAIL verdict in the output)" &&
+  ! has "$T/digest-k.md" "— FINDING"; then
+  pass "k7: an exit 1 whose only FAIL line is the gate's is an ERROR"
+else
+  fail "k7: only1-d should be an ERROR, exit 3 (got $SRC)"
   show "$T/digest-k.md" "$T/k.err"
 fi
 
