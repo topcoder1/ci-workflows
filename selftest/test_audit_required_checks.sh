@@ -104,23 +104,20 @@
 #      only FAIL line is the gate's is an ERROR, an allowlisted exit 5 with
 #      the gate's line is filed under the gate and never clean, and only a
 #      finding marks an allowlist entry stale. k10-k15 (2026-12-10): a
-#      required review-gate is credited only to a caller in the review-gate
-#      caller template's shape
-#      (gate_yml builds it from parts, so each case changes one), under
-#      review_gate: enforce. Each condition is refused with a line naming
-#      the file, the job and the condition and quoting none of the file: a
-#      missing trigger, a branches/paths filter, types or lanes that lack
-#      one, an empty schedule, a cron GitHub refuses (each field, by name),
-#      an if: (`if: false` too), a needs:, an empty ref, no codex_classes,
-#      permissions short of the template's, a repeated key, a file that does
-#      not parse or cannot be inspected (by the error's type), YAML anchors
-#      or aliases (an alias bomb is refused at once), a wrong-case path. A
-#      different-case owner, the workflow's permissions, write-all, no types
-#      and extra triggers are credited; no permissions at all is credited
-#      with a WARN that --strict fails on. Shadow, no key, no file and a
-#      zero-byte file credit nothing. Of several callers one that conforms
-#      is enough, the one without a WARN named; a dotfile caller and a job
-#      whose id is another job's name count. An unrelated file that cannot
+#      required review-gate is credited only to a file that EQUALS the review-gate
+#      caller template but for three holes (the `uses:` ref, one `<minute> */3 * * *`
+#      schedule, a `codex_classes` of exactly blocked, sensitive and standard), under
+#      review_gate: enforce, and only as .github/workflows/review-gate.yml (the same
+#      content elsewhere is refused, naming the path). A caller that still passes
+#      codex_paths_ignore differs, naming the input. A refusal names the file and the
+#      first path that differs and what the template has there, never a value from
+#      the file. k10 holds the equality cases: extra and missing keys at every level, a
+#      `false` trigger, a cron with no date, an expression for the classes, another
+#      job, YAML 1.1 spellings (`true:`, `yes:`, merge keys, tags), anchors and
+#      aliases (an alias bomb is refused at once), read errors; reordered types,
+#      `${{secrets.X}}`, a capitalized owner, `workflow_dispatch: {}`, a quoted
+#      "on" and minute 0 or 05 are credited. Shadow, no key, no file and a zero-byte
+#      file credit nothing. An unrelated file that cannot
 #      be read is skipped, never a crash. A required `review-gate (shadow)`
 #      is its own finding, in any mode. --strict prints the gate line too.
 #      --branch release needs a conforming caller on main as well (read at
@@ -501,7 +498,13 @@ fake_repo() { # owner/repo, rules answer, workflow fixtures...
   mkdir -p "$d/workflows"
   printf '%s\n' "$2" > "$d/rules.json"
   shift 2
-  for w in "$@"; do cp "$T/wf/$w" "$d/workflows/"; done
+  for w in "$@"; do
+    # A gate caller is credited only as .github/workflows/review-gate.yml (k10).
+    case "$w" in
+      gate-caller.yml | gate-push-only.yml | g-*.yml) cp "$T/wf/$w" "$d/workflows/review-gate.yml" ;;
+      *) cp "$T/wf/$w" "$d/workflows/" ;;
+    esac
+  done
 }
 
 # The central repo every validation also reads: present, no workflows needed.
@@ -1477,10 +1480,10 @@ fi
 # ---------------------------------------------------------------------------
 # k. The review gate. Fixtures are synthetic (placeholder repos).
 # ---------------------------------------------------------------------------
-# The review-gate caller template's shape, built from parts so a case can
-# change one: gate_yml prints it, and a P_<part> set before the call (in a
-# subshell) replaces that part; "" drops it. P_JOBX adds lines to the job,
-# P_SEC replaces its `secrets:` line.
+# The review-gate caller template, built from parts so a case can change one:
+# gate_yml prints it, and a P_<part> set before the call (in a subshell)
+# replaces that part; "" drops it. P_JOBX adds lines to the job, P_SEC
+# replaces its `secrets:` line. gate_variant edits the printed file by text.
 GT_PRT='  pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]'
 GT_RUN='  workflow_run:
@@ -1489,6 +1492,9 @@ GT_RUN='  workflow_run:
 GT_SCHED="  schedule:
     - cron: '41 */3 * * *'"
 GT_TOP='permissions: {}'
+GT_CONC='concurrency:
+  group: review-gate-${{ github.event.pull_request.head.ref || github.event.workflow_run.head_branch || github.run_id }}
+  cancel-in-progress: false'
 GT_PERMS='    permissions:
       checks: write
       contents: read
@@ -1497,17 +1503,22 @@ GT_PERMS='    permissions:
       actions: read'
 GT_USES='    uses: topcoder1/ci-workflows/.github/workflows/review-gate.yml@main'
 GT_WITH='    with:
-      codex_classes: blocked,sensitive,standard
-      codex_paths_ignore: ""'
+      codex_classes: blocked,sensitive,standard'
 gate_yml() {
   # shellcheck disable=SC2016 # the ${{ }} expressions are the workflow's, written as they are
   printf '%s\n' "name: Review Gate" "on:" "${P_PRT-$GT_PRT}" "${P_RUN-$GT_RUN}" "${P_SCHED-$GT_SCHED}" \
-    "  workflow_dispatch:" "${P_TOP-$GT_TOP}" "jobs:" "${P_JOB-  gate:}" "${P_JOBX-}" "${P_PERMS-$GT_PERMS}" \
+    "  workflow_dispatch:" "${P_TOP-$GT_TOP}" "${P_CONC-$GT_CONC}" "jobs:" "${P_JOB-  gate:}" "${P_JOBX-}" "${P_PERMS-$GT_PERMS}" \
     "${P_USES-$GT_USES}" "${P_WITH-$GT_WITH}" "${P_SEC-    secrets:}" \
     '      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}' \
     '      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}'
 }
 gate_yml > "$T/wf/gate-caller.yml"
+gate_variant() { # case, old text, new text -> $T/wf/g-<case>.yml: the template with the first <old> replaced
+  python3 -I -c 'import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+assert sys.argv[2] in t, sys.argv[2]
+sys.stdout.write(t.replace(sys.argv[2], sys.argv[3], 1))' "$T/wf/gate-caller.yml" "$2" "$3" > "$T/wf/g-$1.yml"
+}
 cat > "$T/wf/gate-push-only.yml" <<'YML'
 name: Review gate
 on:
@@ -1535,9 +1546,9 @@ risk() { # owner/repo, file content -> the repo's base risk-paths.yml
 }
 GATE_FAIL_LINE="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
 
-# A required review-gate is credited only to a caller in the template's shape,
-# and only under review_gate: enforce (k10-k12 take each condition in turn).
-GATE_SHAPE="the audit credits only the shape of the review-gate caller template"
+# A required review-gate is credited only to a caller equal to the template
+# but for four holes, and only under review_gate: enforce (k10-k12).
+GATE_CREDIT="the audit credits only a file equal to templates/ci-workflows/callers/review-gate.yml, but for its three holes"
 fake_repo acme/gate-ok "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
 risk acme/gate-ok "review_gate: enforce"
 fake_repo acme/gate-nocaller "$(rules_ids test: review-gate:15368)" ci.yml
@@ -1546,16 +1557,15 @@ fake_repo acme/gate-pushonly "$(rules_ids test: review-gate:15368)" ci.yml gate-
 risk acme/gate-pushonly "review_gate: enforce"
 run_validator acme/gate-ok
 if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  review-gate" && ! has "$T/v.out" "FAIL" &&
-  has "$T/v.out" "target/gate-caller.yml (job gate calls the review-gate reusable, review_gate: enforce)" &&
-  ! has "$T/v.out" "WARN"; then
-  pass "k1: a required review-gate with a caller in the template's shape is no phantom (exit 0)"
+  has "$T/v.out" "target/review-gate.yml (equals templates/ci-workflows/callers/review-gate.yml but for its holes, review_gate: enforce)"; then
+  pass "k1: a required review-gate with a caller equal to the template is no phantom (exit 0)"
 else
   fail "k1: review-gate with a template-shaped caller should exit 0 with a ✓ (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 run_validator acme/gate-nocaller
 if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" && has "$T/v.out" "✓  test" &&
-  has "$T/v.out" "no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install the review-gate caller template" &&
+  has "$T/v.out" "no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install templates/ci-workflows/callers/review-gate.yml" &&
   ! has "$T/v.out" "$GATE_FAIL_LINE"; then
   pass "k1: enforce, pinned, no caller: a phantom (exit 1) whose line says to install the template"
 else
@@ -1564,10 +1574,10 @@ else
 fi
 run_validator acme/gate-pushonly
 if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" && has "$T/v.out" "✓  test" &&
-  has "$T/v.out" "target/gate-push-only.yml job gate calls the reusable, but the job has an \`if:\` key, which the template does not; $GATE_SHAPE"; then
-  pass "k1: a push-only caller with an if: is a phantom (exit 1), its line names the if: key"
+  has "$T/v.out" "target/review-gate.yml is not the template: name: the template has 'Review Gate'; this file has a string"; then
+  pass "k1: a push-only caller is a phantom (exit 1), its line names the first path that differs"
 else
-  fail "k1: acme/gate-pushonly should exit 1 naming the if: key (got $VRC)"
+  fail "k1: acme/gate-pushonly should exit 1 naming the first path that differs (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 
@@ -1631,7 +1641,7 @@ advice_at=$(line_of "$T/v.out" "$GATE_ADVICE")
 fail_at=$(line_of "$T/v.out" "$GATE_FAIL_LINE")
 if [[ $VRC -eq 5 ]] &&
   has "$T/v.out" "==> MISSING: this repo runs the fleet's CI, but no required status check applies to main." &&
-  has "$T/v.out" "workflows that call a topcoder1/ci-workflows reusable: gate-caller.yml" &&
+  has "$T/v.out" "workflows that call a topcoder1/ci-workflows reusable: review-gate.yml" &&
   has "$T/v.out" "$GATE_FAIL_LINE" && [[ -n "$advice_at" && -n "$fail_at" && $advice_at -lt $fail_at ]] &&
   ! grep -q "internal error" "$T/v.err"; then
   pass "k2: no required check at all, with a ci-workflows caller: exit 5, with the MISSING and the gate lines"
@@ -1811,100 +1821,299 @@ else
   show "$T/v.out" "$T/v.err"
 fi
 
-# k10. Each condition of the template's shape (2026-12-10). The audit credited
-# any job that called the reusable, in any mode, though a caller with a
-# branch filter, an if:, a missing input or a missing permission never posts
-# the check, and PRs then wait on it. Now a caller earns the credit only by
-# the template's shape, and a refusal names the file, the job and the
-# condition, never the file's text. Rules: only review-gate, pinned; mode:
-# enforce.
+# k10. A caller is credited only when it EQUALS the review-gate caller
+# template but for four holes (2026-12-10): the `uses:` ref, one
+# `<minute> */3 * * *` schedule, a `codex_classes` naming exactly blocked,
+# sensitive and standard, and a `codex_paths_ignore` equal to the
+# pull_request paths-ignore of the repo's Codex caller. One-by-one shape
+# checks left a way around each (a `false` trigger, a cron with no date, an
+# expression for the classes, another job inheriting secrets); equality has
+# none. A refusal names the file and the first path where it differs and what
+# the template has there, never a value from the file (the digest is public:
+# every case carries a canary). Rules: only review-gate, pinned; mode: enforce.
 gate_case() { # case, expected exit, label, expected text (one line of the output)
   fake_repo "acme/g-$1" "$(rules_ids review-gate:15368)" "g-$1.yml"
   risk "acme/g-$1" "review_gate: enforce"
   run_validator "acme/g-$1"
-  local mark="✗" shape="$GATE_SHAPE"
-  if [[ $2 -eq 0 ]]; then mark="✓" shape="target/g-$1.yml (job "; fi
+  local mark="✗" extra="$GATE_CREDIT"
+  if [[ $2 -eq 0 ]]; then mark="✓" extra="target/review-gate.yml (equals "; fi
   if [[ $VRC -eq $2 ]] && has "$T/v.out" "$mark  review-gate" && has "$T/v.out" "$4" &&
-    has "$T/v.out" "$shape" && no_body_bytes && ! has "$T/v.out" "$GATE_FAIL_LINE"; then
+    has "$T/v.out" "$extra" && no_body_bytes && ! has "$T/v.out" "$GATE_FAIL_LINE" && ! grep -q Traceback "$T/v.err"; then
     pass "k10: $3 (exit $2)"
   else
     fail "k10: $3 should exit $2 with '$4' (got $VRC)"
     show "$T/v.out" "$T/v.err"
   fi
 }
-refused() { # case, label, expected reason: the caller is refused (exit 1)
-  gate_case "$1" 1 "$2" "target/g-$1.yml job gate calls the reusable, but $3; $GATE_SHAPE"
+differs() { # case, label, what the line says after "is not the template: "
+  gate_case "$1" 1 "$2" "target/review-gate.yml is not the template: $3"
 }
-NOT_ALL_THREE="the workflow must fire on pull_request_target, workflow_run and schedule, and does not fire on"
-(P_PRT="" && gate_yml) > "$T/wf/g-noprt.yml"
-refused noprt "no pull_request_target" "$NOT_ALL_THREE pull_request_target"
-(P_RUN="" && gate_yml) > "$T/wf/g-norun.yml"
-refused norun "no workflow_run" "$NOT_ALL_THREE workflow_run"
-(P_SCHED="" && gate_yml) > "$T/wf/g-nosched.yml"
-refused nosched "no schedule" "$NOT_ALL_THREE schedule"
-for key in branches branches-ignore paths paths-ignore; do
-  (P_PRT="$GT_PRT
-    $key: ['PRIVATE-BODY-CANARY-filter']" && gate_yml) > "$T/wf/g-prt-$key.yml"
-  refused "prt-$key" "a pull_request_target $key filter" "on.pull_request_target has a \`$key\` key, which the template does not"
+same() { # case, label: credited
+  gate_case "$1" 0 "$2" "review_gate: enforce)"
+}
+# The three the last review found past the shape checks.
+gate_variant prt-false "  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]" "  pull_request_target: false"
+differs prt-false "pull_request_target: false" "on.pull_request_target: the template has a mapping; this file has false"
+gate_variant cron-31-feb "'41 */3 * * *'" "'0 0 31 2 *'"
+differs cron-31-feb "a cron with no date to run on" "on.schedule: the template has one entry, {cron: '<minute> */3 * * *'}, the minute 0-59; this file has a list"
+gate_variant classes-expr "codex_classes: blocked,sensitive,standard" 'codex_classes: ${{ vars.PRIVATE_BODY_CANARY_CLASSES }}'
+differs classes-expr "an expression for codex_classes" "jobs.gate.with.codex_classes: the template has blocked, sensitive and standard, comma-separated, each once, in any order; this file has a string"
+# Everything else must equal the template, at every level.
+gate_variant extra-top "permissions: {}" "permissions: {}
+env:
+  PRIVATE_BODY_CANARY: x"
+differs extra-top "an extra top-level key" "env: the template has no such key"
+{ gate_yml; printf '%s\n' "  other:" "    runs-on: ubuntu-latest" "    steps:" "      - run: echo ok"; } > "$T/wf/g-extra-job.yml"
+differs extra-job "an extra job" "jobs.other: the template has no such key"
+{ gate_yml; printf '%s\n' "  secret-job:" "    uses: org/repo/.github/workflows/x.yml@main" "    secrets: inherit"; } > "$T/wf/g-inherit.yml"
+differs inherit "another job that inherits the secrets" "jobs.secret-job: the template has no such key"
+gate_variant extra-with "codex_classes: blocked,sensitive,standard" "codex_classes: blocked,sensitive,standard
+      scripts_ref: main"
+differs extra-with "an extra with: input" "jobs.gate.with.scripts_ref: the template has no such key"
+gate_variant no-dispatch "  workflow_dispatch:
+" ""
+differs no-dispatch "no workflow_dispatch" "on.workflow_dispatch: the template has an empty mapping; this file has no such key"
+gate_variant conc-group "group: review-gate-" "group: gate-"
+differs conc-group "a changed concurrency group" "concurrency.group: the template has 'review-gate-"
+gate_variant every-4h "'41 */3 * * *'" "'41 */4 * * *'"
+differs every-4h "a schedule every four hours" "on.schedule: the template has one entry"
+gate_variant two-crons "    - cron: '41 */3 * * *'" "    - cron: '41 */3 * * *'
+    - cron: '11 */3 * * *'"
+differs two-crons "two schedule entries" "on.schedule: the template has one entry"
+gate_variant two-classes "codex_classes: blocked,sensitive,standard" "codex_classes: blocked,sensitive"
+differs two-classes "codex_classes: blocked,sensitive" "jobs.gate.with.codex_classes: the template has blocked, sensitive and standard"
+gate_variant dup-class "codex_classes: blocked,sensitive,standard" "codex_classes: blocked,sensitive,standard,blocked"
+differs dup-class "a class listed twice" "jobs.gate.with.codex_classes: the template has blocked, sensitive and standard"
+# Spellings GitHub reads alike are credited.
+gate_variant types-reordered "types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]" "types: [edited, converted_to_draft, ready_for_review, reopened, synchronize, opened]"
+same types-reordered "a reordered types list is credited"
+gate_variant expr-nospace '${{ secrets.OPENAI_API_KEY }}' '${{secrets.OPENAI_API_KEY}}'
+same expr-nospace "an expression written without spaces is credited"
+gate_variant owner-case "topcoder1/ci-workflows/" "Topcoder1/CI-Workflows/"
+same owner-case "owner and repo in another case are credited"
+gate_variant dispatch-braces "  workflow_dispatch:
+" "  workflow_dispatch: {}
+"
+same dispatch-braces "workflow_dispatch: {} is credited"
+gate_variant quoted-on "
+on:
+" '
+"on":
+'
+same quoted-on "a quoted \"on\" key is credited"
+for cron in "0 */3 * * *" "05 */3 * * *" "59 */3 * * *"; do
+  gate_variant "cron-${cron%% *}" "'41 */3 * * *'" "'$cron'"
+  same "cron-${cron%% *}" "the sweep at '$cron' is credited"
 done
-(P_PRT='  pull_request_target:
-    types: [opened, reopened]' && gate_yml) > "$T/wf/g-prt-types.yml"
-refused prt-types "pull_request_target types without synchronize" "on.pull_request_target.types lacks synchronize"
-for key in branches branches-ignore; do
-  (P_RUN="$GT_RUN
-    $key: ['PRIVATE-BODY-CANARY-filter']" && gate_yml) > "$T/wf/g-run-$key.yml"
-  refused "run-$key" "a workflow_run $key filter" "on.workflow_run has a \`$key\` key, which the template does not"
-done
-(P_RUN='  workflow_run:
-    workflows: ["PR Review"]
-    types: [completed]' && gate_yml) > "$T/wf/g-run-lanes.yml"
-refused run-lanes "workflow_run without PR Codex Review" "on.workflow_run.workflows lacks PR Codex Review"
-(P_RUN='  workflow_run:
+gate_variant classes-reordered "codex_classes: blocked,sensitive,standard" "codex_classes: standard, sensitive,blocked"
+same classes-reordered "codex_classes: standard, sensitive,blocked is credited"
+gate_variant ref-sha "review-gate.yml@main" "review-gate.yml@0123456789abcdef0123456789abcdef01234567"
+same ref-sha "any ref after the @ is credited"
+# A spelling PyYAML's default loader reads as the template's, and GitHub does not.
+gate_variant true-on "
+on:
+" "
+true:
+"
+differs true-on "true: for on" "on: the template has a mapping; this file has no such key"
+gate_variant yes-on "
+on:
+" "
+yes:
+"
+differs yes-on "yes: for on" "on: the template has a mapping; this file has no such key"
+gate_variant cap-on "
+on:
+" "
+On:
+"
+differs cap-on "On: for on" "on: the template has a mapping; this file has no such key"
+gate_variant no-false "cancel-in-progress: false" "cancel-in-progress: no"
+differs no-false "no for false" "concurrency.cancel-in-progress: the template has false; this file has a string"
+gate_variant quoted-false "cancel-in-progress: false" "cancel-in-progress: 'false'"
+differs quoted-false "'false' for false" "concurrency.cancel-in-progress: the template has false; this file has a string"
+gate_variant merge-key "    permissions:
+      checks: write
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read" "    permissions:
+      <<: {checks: write, contents: read, pull-requests: read, issues: read, actions: read}"
+differs merge-key "a merge key for the permissions" "jobs.gate.permissions.checks: the template has 'write'; this file has no such key"
+gate_variant tag "cancel-in-progress: false" "cancel-in-progress: !!bool false"
+gate_case tag 1 "a YAML tag" "target/review-gate.yml uses YAML tags or directives"
+gate_variant ref-expr "review-gate.yml@main" 'review-gate.yml@${{ github.sha }}'
+differs ref-expr "an expression for the ref" "jobs.gate.uses: the template has topcoder1/ci-workflows/.github/workflows/review-gate.yml@<ref>"
+gate_variant ref-blank "review-gate.yml@main" "review-gate.yml@'main x'"
+differs ref-blank "a blank in the ref" "jobs.gate.uses: the template has"
+gate_variant minute-60 "'41 */3 * * *'" "'60 */3 * * *'"
+differs minute-60 "minute 60" "on.schedule: the template has one entry"
+# What the shape checks judged one by one, now equality cases.
+gate_variant noprt "  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
+" ""
+differs noprt "no pull_request_target" "on.pull_request_target: the template has a mapping; this file has no such key"
+gate_variant norun '  workflow_run:
     workflows: ["PR Review", "PR Codex Review"]
-    types: [requested]' && gate_yml) > "$T/wf/g-run-types.yml"
-refused run-types "workflow_run types without completed" "on.workflow_run.types lacks completed"
-SCHED_BAD="on.schedule must be a non-empty list whose every item has a \`cron\` of five fields"
-(P_SCHED='  schedule: []' && gate_yml) > "$T/wf/g-sched-empty.yml"
-refused sched-empty "schedule: []" "$SCHED_BAD"
-(P_SCHED="  schedule:
-    - interval: 'PRIVATE-BODY-CANARY-cron'" && gate_yml) > "$T/wf/g-sched-nocron.yml"
-refused sched-nocron "a schedule item with no cron" "$SCHED_BAD"
-# Every cron field as GitHub documents it: a comma list of `*`, `*/n`, `a`,
-# `a-b` or `a-b/n` (n >= 1, a <= b), minute 0-59, hour 0-23, day of month
-# 1-31, month 1-12 or JAN-DEC, day of week 0-6 or SUN-SAT. A refusal names
-# the field, never the cron's text.
-cron_refused() { # case, cron, field ("": not five fields)
-  (P_SCHED="  schedule:
-    - cron: '$2'" && gate_yml) > "$T/wf/g-cron-$1.yml"
-  local why="it does not have five fields"
-  if [[ -n $3 ]]; then why="its $3 field is not valid"; fi
-  refused "cron-$1" "the cron '$2'" "on.schedule has a cron GitHub does not accept: $why"
-}
-cron_refused four "41 */3 * *" ""
-cron_refused daily "@daily" ""
-cron_refused nines "99 99 99 99 99" minute
-cron_refused min60 "60 * * * *" minute
-cron_refused step0 "*/0 * * * *" minute
-cron_refused backwards "5-1 * * * *" minute
-cron_refused hour24 "0 24 * * *" hour
-cron_refused dom0 "0 0 0 * *" day-of-month
-cron_refused last "0 0 L * *" day-of-month
-cron_refused any "0 0 ? * *" day-of-month
-cron_refused month13 "0 0 * 13 *" month
-cron_refused dow7 "0 0 * * 7" day-of-week
-cron_refused nth "0 0 * * 1#2" day-of-week
-cron_refused stepone "0 0 * * 1/2" day-of-week
-cron_refused canary "PRIVATE-BODY-CANARY * * * *" minute
-(P_SCHED="  schedule:
-    - cron: '0,30 1-5/2 * JAN-MAR mon-fri'" && gate_yml) > "$T/wf/g-cron-ok.yml"
-gate_case cron-ok 0 "a cron of lists, ranges, steps and names is credited" "review_gate: enforce)"
-# A YAML anchor or alias anywhere in a caller: never credited (an alias makes
-# another part of the file share an object; found from the token stream,
-# before the file is built). An unrelated workflow keeps them.
+    types: [completed]
+' ""
+differs norun "no workflow_run" "on.workflow_run: the template has a mapping; this file has no such key"
+gate_variant nosched "  schedule:
+    - cron: '41 */3 * * *'
+" ""
+differs nosched "no schedule" "on.schedule: the template has one entry"
+for key in branches branches-ignore paths paths-ignore; do
+  gate_variant "prt-$key" "types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]" "types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
+    $key: ['PRIVATE-BODY-CANARY-filter']"
+  differs "prt-$key" "a pull_request_target $key filter" "on.pull_request_target.$key: the template has no such key"
+done
+for key in branches branches-ignore; do
+  gate_variant "run-$key" "types: [completed]" "types: [completed]
+    $key: ['PRIVATE-BODY-CANARY-filter']"
+  differs "run-$key" "a workflow_run $key filter" "on.workflow_run.$key: the template has no such key"
+done
+gate_variant prt-types "types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]" "types: [opened, reopened]"
+differs prt-types "pull_request_target types without synchronize" "on.pull_request_target.types: the template has [converted_to_draft, edited, opened, ready_for_review, reopened, synchronize] (in any order); this file has a list"
+gate_variant prt-notypes "    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]" ""
+differs prt-notypes "pull_request_target with no types" "on.pull_request_target.types: the template has [converted_to_draft, edited, opened, ready_for_review, reopened, synchronize] (in any order); this file has no such key"
+gate_variant run-lanes '["PR Review", "PR Codex Review"]' '["PR Review"]'
+differs run-lanes "workflow_run without PR Codex Review" "on.workflow_run.workflows: the template has [PR Codex Review, PR Review] (in any order)"
+gate_variant run-types "types: [completed]" "types: [requested]"
+differs run-types "workflow_run types without completed" "on.workflow_run.types: the template has [completed] (in any order)"
+gate_variant sched-empty "  schedule:
+    - cron: '41 */3 * * *'" "  schedule: []"
+differs sched-empty "schedule: []" "on.schedule: the template has one entry"
+gate_variant sched-nocron "- cron: '41 */3 * * *'" "- interval: 'PRIVATE-BODY-CANARY-cron'"
+differs sched-nocron "a schedule item with no cron" "on.schedule: the template has one entry"
+gate_variant sched-tz "- cron: '41 */3 * * *'" "- cron: '41 */3 * * *'
+      timezone: UTC"
+differs sched-tz "a schedule item with a timezone" "on.schedule: the template has one entry"
+# Crons GitHub accepts or refuses, none the template's: each is refused, and
+# the line carries no cron text. (The grammar these once went through is gone.)
+for cron in "99 99 99 99 99" "60 * * * *" "0 24 * * *" "@daily" "*/0 * * * *" "0 0 L * *" "0 0 * * 7" \
+  "0,30 1-5/2 * JAN-MAR mon-fri" "*/15 * * * *" "41 */3 * * 1" "41  */3 * * *" "141 */3 * * *" "PRIVATE-BODY-CANARY * * * *"; do
+  id=$(printf '%s' "$cron" | tr -c 'A-Za-z0-9\n' '_')
+  gate_variant "cron-$id" "'41 */3 * * *'" "'$cron'"
+  differs "cron-$id" "the cron '$cron'" "on.schedule: the template has one entry"
+done
+gate_variant if-false "  gate:
+" "  gate:
+    if: false
+"
+differs if-false "if: false" "jobs.gate.if: the template has no such key"
+gate_variant if-expr "  gate:
+" "  gate:
+    if: contains(github.ref, 'PRIVATE-BODY-CANARY-if')
+"
+differs if-expr "an if: on the job" "jobs.gate.if: the template has no such key"
+gate_variant needs "  gate:
+" "  gate:
+    needs: [PRIVATE-BODY-CANARY-needs]
+"
+differs needs "a needs: on the job" "jobs.gate.needs: the template has no such key"
+for uses in someone/ci-workflows/.github/workflows/review-gate.yml@main \
+  topcoder1/ci-workflows/.github/workflows/pr-review.yml@main \
+  topcoder1/ci-workflows/.github/workflows/Review-Gate.yml@main ./.github/workflows/review-gate.yml; do
+  id=$(printf '%s' "$uses" | tr -c 'A-Za-z0-9\n' '_')
+  gate_variant "uses-$id" "topcoder1/ci-workflows/.github/workflows/review-gate.yml@main" "$uses"
+  fake_repo "acme/g-uses-$id" "$(rules_ids review-gate:15368)" "g-uses-$id.yml"
+  risk "acme/g-uses-$id" "review_gate: enforce"
+  run_validator "acme/g-uses-$id"
+  if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" &&
+    has "$T/v.out" "no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install templates/ci-workflows/callers/review-gate.yml"; then
+    pass "k10: another reusable ($uses) calls no review-gate (exit 1)"
+  else
+    fail "k10: g-uses-$id should exit 1 with no caller (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+gate_variant noref "review-gate.yml@main" "review-gate.yml@"
+differs noref "an empty ref" "jobs.gate.uses: the template has"
+gate_variant noatref "review-gate.yml@main" "review-gate.yml"
+differs noatref "no ref" "jobs.gate.uses: the template has"
+gate_variant nameonly "name: Review Gate" "name: Review gate"
+differs nameonly "another workflow name" "name: the template has 'Review Gate'; this file has a string"
+for value in "''" '"  "' "" "blocked,,sensitive,standard"; do
+  id=$(printf '%s' "$value" | tr -c 'A-Za-z0-9\n' '_')
+  gate_variant "classes-$id" "codex_classes: blocked,sensitive,standard" "codex_classes: $value"
+  differs "classes-$id" "codex_classes: $value" "jobs.gate.with.codex_classes:"
+done
+gate_variant noclasses "      codex_classes: blocked,sensitive,standard
+" ""
+differs noclasses "no codex_classes" "jobs.gate.with: the template has a mapping; this file has null"
+gate_variant checksread "checks: write" "checks: read"
+differs checksread "the job's permissions without checks: write" "jobs.gate.permissions.checks: the template has 'write'; this file has a string"
+gate_variant noactions "      actions: read" ""
+differs noactions "the job's permissions without actions" "jobs.gate.permissions.actions: the template has 'read'; this file has no such key"
+gate_variant morepermission "      actions: read" "      actions: read
+      statuses: write"
+differs morepermission "a permission the template does not grant" "jobs.gate.permissions.statuses: the template has no such key"
+gate_variant writeall "    permissions:
+      checks: write
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read" "    permissions: write-all"
+differs writeall "write-all job permissions" "jobs.gate.permissions: the template has a mapping; this file has a string"
+gate_variant wfperms "permissions: {}" "permissions:
+  checks: write"
+differs wfperms "workflow-level permissions" "permissions.checks: the template has no such key"
+gate_variant noperms "permissions: {}
+" ""
+differs noperms "no workflow permissions" "permissions: the template has an empty mapping; this file has no such key"
+gate_variant nosecrets "      OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY }}" ""
+differs nosecrets "a missing secret mapping" "jobs.gate.secrets.OPENAI_API_KEY: the template has"
+gate_variant othersecret "secrets.OPENAI_API_KEY }}" "secrets.PRIVATE_BODY_CANARY }}"
+differs othersecret "a secret mapped from another name" "jobs.gate.secrets.OPENAI_API_KEY: the template has '\${{ secrets.OPENAI_API_KEY }}'"
+# The template has no codex_paths_ignore input (the gate reads the Codex
+# caller's paths-ignore itself): a caller that still passes one differs, and
+# the line names the input, whatever its value.
+gate_variant ign-empty "codex_classes: blocked,sensitive,standard" 'codex_classes: blocked,sensitive,standard
+      codex_paths_ignore: ""'
+differs ign-empty "a caller that still passes codex_paths_ignore: empty" "jobs.gate.with.codex_paths_ignore: the template has no such key"
+gate_variant ign-lines "codex_classes: blocked,sensitive,standard" 'codex_classes: blocked,sensitive,standard
+      codex_paths_ignore: |
+        PRIVATE-BODY-CANARY-path'
+differs ign-lines "a caller that still passes codex_paths_ignore: some paths" "jobs.gate.with.codex_paths_ignore: the template has no such key"
+# The file is .github/workflows/review-gate.yml: equal content under another
+# path is not credited, and the line names the path. A copy elsewhere costs
+# nothing beside the real file.
+for other in gate-caller.yml .review-gate.yml review-gate.yaml a-gate.yml; do
+  fake_repo "acme/wp-$other" "$(rules_ids review-gate:15368)"
+  cp "$T/wf/gate-caller.yml" "$T/gh/acme/wp-$other/workflows/$other"
+  risk "acme/wp-$other" "review_gate: enforce"
+  run_validator "acme/wp-$other"
+  if [[ $VRC -eq 1 ]] && has "$T/v.out" "target/$other is not the template: .github/workflows/$other: the template is the file .github/workflows/review-gate.yml" &&
+    has "$T/v.out" "$GATE_CREDIT" && ! has "$T/v.out" "✓  review-gate"; then
+    pass "k10: the template's content at $other is not credited, naming the path (exit 1)"
+  else
+    fail "k10: acme/wp-$other should exit 1 naming .github/workflows/$other (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+fake_repo acme/wp-beside "$(rules_ids review-gate:15368)" gate-caller.yml
+cp "$T/wf/gate-caller.yml" "$T/gh/acme/wp-beside/workflows/copy.yml"
+risk acme/wp-beside "review_gate: enforce"
+run_validator acme/wp-beside
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "target/review-gate.yml (equals "; then
+  pass "k10: a copy at another path beside the real file costs nothing (exit 0)"
+else
+  fail "k10: acme/wp-beside should be credited by review-gate.yml (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# The file: a repeated key, one that does not parse, a path in the wrong
+# case. Only a file that mentions the reusable is reported.
+{ echo "name: PRIVATE-BODY-CANARY-name"; gate_yml; } > "$T/wf/g-dupkey.yml"
+gate_case dupkey 1 "a caller that repeats a key" "target/review-gate.yml repeats a key, which GitHub rejects"
+{ gate_yml; echo "PRIVATE-BODY-CANARY: [unclosed"; } > "$T/wf/g-badyaml.yml"
+gate_case badyaml 1 "a caller that does not parse" "target/review-gate.yml is not valid YAML"
+# YAML anchors and aliases anywhere in a caller (found from the token stream,
+# before the file is built, so an alias bomb costs nothing); an unrelated
+# workflow keeps them.
 (P_SEC="    secrets: &gate_secrets" && gate_yml && printf '%s\n' "  other:" "    runs-on: ubuntu-latest" \
   "    env: *gate_secrets" "    steps:" "      - run: echo ok") > "$T/wf/g-alias.yml"
-gate_case alias 1 "a caller whose secrets are aliased into another job" \
-  "target/g-alias.yml uses YAML anchors or aliases, which the template does not; $GATE_SHAPE"
+gate_case alias 1 "a caller whose secrets are aliased into another job" "target/review-gate.yml uses YAML anchors or aliases"
 {
   gate_yml
   echo "env:"
@@ -1915,8 +2124,7 @@ gate_case alias 1 "a caller whose secrets are aliased into another job" \
   done
 } > "$T/wf/g-bomb.yml"
 bomb_started=$SECONDS
-gate_case bomb 1 "a caller with an alias bomb, refused at once" \
-  "target/g-bomb.yml uses YAML anchors or aliases, which the template does not; $GATE_SHAPE"
+gate_case bomb 1 "a caller with an alias bomb, refused at once" "target/review-gate.yml uses YAML anchors or aliases"
 if [[ $((SECONDS - bomb_started)) -lt 60 ]]; then
   pass "k10: the alias bomb took $((SECONDS - bomb_started)) s (under 60)"
 else
@@ -1962,90 +2170,21 @@ for odd in odd-name odd-jobs odd-key; do
   fi
 done
 { gate_yml; printf '%s\n' "? [PRIVATE-BODY-CANARY-key, b]" ": c"; } > "$T/wf/g-cplxkey.yml"
-gate_case cplxkey 1 "a caller with a complex key" "target/g-cplxkey.yml is not valid YAML; $GATE_SHAPE"
-(P_PRT="" && P_RUN="" && P_SCHED="" && gate_yml | sed -e 's/^on:$/on: [[pull_request_target], workflow_run, schedule]/' \
-  -e '/^  workflow_dispatch:$/d') > "$T/wf/g-onlist.yml"
-gate_case onlist 1 "a caller whose triggers cannot be inspected" \
-  "target/g-onlist.yml could not be read (TypeError); $GATE_SHAPE"
-(P_JOBX="    if: contains(github.ref, 'PRIVATE-BODY-CANARY-if')" && gate_yml) > "$T/wf/g-if.yml"
-refused if "an if: on the job" "the job has an \`if:\` key, which the template does not"
-(P_JOBX="    if: false" && gate_yml) > "$T/wf/g-iffalse.yml"
-refused iffalse "if: false, read as the key it is" "the job has an \`if:\` key, which the template does not"
-(P_JOBX="    needs: [PRIVATE-BODY-CANARY-needs]" && gate_yml) > "$T/wf/g-needs.yml"
-refused needs "a needs: on the job" "the job has a \`needs:\` key, which the template does not"
-(P_USES="    uses: topcoder1/ci-workflows/.github/workflows/review-gate.yml@" && gate_yml) > "$T/wf/g-noref.yml"
-refused noref "an empty ref" "its \`uses:\` has no ref after the @"
-NO_CLASSES="it passes no non-empty \`with: codex_classes\`"
-(P_WITH='    with:
-      codex_paths_ignore: ""' && gate_yml) > "$T/wf/g-noclasses.yml"
-refused noclasses "no codex_classes" "$NO_CLASSES"
-(P_WITH='    with:
-      codex_classes: ""' && gate_yml) > "$T/wf/g-emptyclasses.yml"
-refused emptyclasses "an empty codex_classes" "$NO_CLASSES"
-PERMS_BAD="\`permissions:\` must grant checks: write and read on contents, pull-requests, issues and actions, or the reusable fails at startup"
-(P_PERMS='    permissions:
-      checks: read
-      contents: read
-      pull-requests: read
-      issues: read
-      actions: read' && gate_yml) > "$T/wf/g-checksread.yml"
-refused checksread "the job's permissions without checks: write" "the job's $PERMS_BAD"
-(P_PERMS='    permissions:
-      checks: write
-      contents: read
-      pull-requests: read
-      issues: read' && gate_yml) > "$T/wf/g-noactions.yml"
-refused noactions "the job's permissions without actions" "the job's $PERMS_BAD"
-(P_PERMS="" && gate_yml) > "$T/wf/g-wfperms.yml"
-refused wfperms "no job permissions, the workflow's permissions: {}" "the workflow's $PERMS_BAD"
-# The file itself: GitHub rejects a workflow that repeats a key or does not
-# parse; only one that mentions the reusable is reported.
-{ echo "name: PRIVATE-BODY-CANARY-name"; gate_yml; } > "$T/wf/g-dupkey.yml"
-gate_case dupkey 1 "a caller that repeats a key" "target/g-dupkey.yml repeats a key, which GitHub rejects; $GATE_SHAPE"
-{ gate_yml; echo "PRIVATE-BODY-CANARY: [unclosed"; } > "$T/wf/g-badyaml.yml"
-gate_case badyaml 1 "a caller that does not parse" "target/g-badyaml.yml is not valid YAML; $GATE_SHAPE"
-# The path is compared exactly: GitHub finds no Review-Gate.yml.
-(P_USES="    uses: topcoder1/ci-workflows/.github/workflows/Review-Gate.yml@main" && gate_yml) > "$T/wf/g-pathcase.yml"
-fake_repo acme/g-pathcase "$(rules_ids review-gate:15368)" g-pathcase.yml
-risk acme/g-pathcase "review_gate: enforce"
-run_validator acme/g-pathcase
-if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" &&
-  has "$T/v.out" "no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install the review-gate caller template"; then
-  pass "k10: a wrong-case path calls no reusable (exit 1)"
+gate_case cplxkey 1 "a caller with a complex key" "target/review-gate.yml could not be read (TypeError)"
+# The path is compared exactly: GitHub finds no Review-Gate.yml. (Covered by
+# the another-reusable loop above, whose uses-Review_Gate case is the same.)
+# A file that is not UTF-8 text, and one that is only a would-be caller.
+printf '\xff\xfe name: x\n# topcoder1/ci-workflows/.github/workflows/review-gate.yml\n' > "$T/wf/g-binary.yml"
+gate_case binary 1 "a caller that is not UTF-8 text" "target/review-gate.yml is not UTF-8 text"
+# The embedded expected document is the template: the test's copy of the
+# template (gate_yml, whose parts the cases above edit one at a time) is
+# credited with nothing filled in but the holes, and the credited file's
+# line names it.
+run_validator acme/gate-ok
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "target/review-gate.yml (equals templates/ci-workflows/callers/review-gate.yml but for its holes"; then
+  pass "k10: the template itself is credited (exit 0)"
 else
-  fail "k10: g-pathcase should exit 1 with no caller (got $VRC)"
-  show "$T/v.out" "$T/v.err"
-fi
-# Credited: owner and repo in any case (GitHub reads them so), the workflow's
-# permissions when the job sets none, write-all, a trigger with no types, and
-# triggers the template does not have beside its three.
-(P_USES="    uses: Topcoder1/CI-Workflows/.github/workflows/review-gate.yml@main" && gate_yml) > "$T/wf/g-ownercase.yml"
-gate_case ownercase 0 "owner and repo in another case are credited" "review_gate: enforce)"
-(P_PERMS="" && P_TOP="permissions:
-  checks: write
-  contents: read
-  pull-requests: read
-  issues: read
-  actions: read" && gate_yml) > "$T/wf/g-wfgrant.yml"
-gate_case wfgrant 0 "the workflow's permissions, when the job sets none, are credited" "review_gate: enforce)"
-(P_PERMS="    permissions: write-all" && gate_yml) > "$T/wf/g-writeall.yml"
-gate_case writeall 0 "write-all is credited" "review_gate: enforce)"
-(P_PRT="  pull_request_target:" && P_RUN="  workflow_run:
-    workflows: [PR Review, PR Codex Review]" && gate_yml) > "$T/wf/g-notypes.yml"
-gate_case notypes 0 "triggers with no types are credited" "review_gate: enforce)"
-(P_PRT="  pull_request:
-$GT_PRT" && gate_yml) > "$T/wf/g-moretriggers.yml"
-gate_case moretriggers 0 "another trigger beside the three is credited" "review_gate: enforce)"
-# No permissions at either level: credited with a WARN (the repo's default
-# token permissions decide), which --strict fails on.
-(P_PERMS="" && P_TOP="" && gate_yml) > "$T/wf/g-noperms.yml"
-WARN_PERMS="WARN: neither the job nor the workflow sets \`permissions:\`; the repo's default token permissions decide whether it can start"
-gate_case noperms 0 "no permissions at either level: credited with a WARN" "$WARN_PERMS"
-run_validator acme/g-noperms --strict
-if [[ $VRC -eq 1 ]] && has "$T/v.out" "$WARN_PERMS" && has "$T/v.out" "==> FAIL (--strict): one or more contexts unverified."; then
-  pass "k10: --strict fails on that WARN (exit 1)"
-else
-  fail "k10: g-noperms --strict should exit 1 (got $VRC)"
+  fail "k10: acme/gate-ok should be credited (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 
@@ -2075,42 +2214,15 @@ else
   show "$T/v.out" "$T/v.err"
 fi
 
-# k12. Which callers count: any one that conforms, the one with no WARN named
-# first; a dotfile; and a job whose id is another job's name (the old index,
-# keyed by both, lost such a caller).
-fake_repo acme/gc-two "$(rules_ids review-gate:15368)"
-risk acme/gc-two "review_gate: enforce"
-cp "$T/wf/g-noperms.yml" "$T/gh/acme/gc-two/workflows/a-gate.yml"
-cp "$T/wf/gate-caller.yml" "$T/gh/acme/gc-two/workflows/b-gate.yml"
-run_validator acme/gc-two
-if [[ $VRC -eq 0 ]] && has "$T/v.out" "target/b-gate.yml (job gate calls the review-gate reusable" && ! has "$T/v.out" "WARN"; then
-  pass "k12: of two conforming callers, the one with no WARN is named (exit 0)"
-else
-  fail "k12: gc-two should credit b-gate.yml with no WARN (got $VRC)"
-  show "$T/v.out" "$T/v.err"
-fi
-fake_repo acme/gc-refusedfirst "$(rules_ids review-gate:15368)" g-if.yml gate-caller.yml
-risk acme/gc-refusedfirst "review_gate: enforce"
-run_validator acme/gc-refusedfirst
-if [[ $VRC -eq 0 ]] && has "$T/v.out" "target/gate-caller.yml (job gate calls the review-gate reusable"; then
-  pass "k12: a refused caller beside a conforming one costs nothing (exit 0)"
-else
-  fail "k12: gc-refusedfirst should credit gate-caller.yml (got $VRC)"
-  show "$T/v.out" "$T/v.err"
-fi
-fake_repo acme/gc-dotfile "$(rules_ids review-gate:15368)"
-risk acme/gc-dotfile "review_gate: enforce"
-cp "$T/wf/gate-caller.yml" "$T/gh/acme/gc-dotfile/workflows/.review-gate.yml"
-run_validator acme/gc-dotfile
-if [[ $VRC -eq 0 ]] && has "$T/v.out" "target/.review-gate.yml (job gate calls the review-gate reusable"; then
-  pass "k12: a dotfile caller, .review-gate.yml, is credited"
-else
-  fail "k12: gc-dotfile should credit .review-gate.yml (got $VRC)"
-  show "$T/v.out" "$T/v.err"
-fi
+# k12. Which callers count: only review-gate.yml (k10 covers the path); and a job whose id is another job's name (the old index, keyed by
+# both, lost such a caller).
 (P_JOB="  a:" && P_JOBX="    name: b" && gate_yml && printf '%s\n' "  b:" "    name: a" "    runs-on: ubuntu-latest" "    steps:" "      - run: echo ok") \
   > "$T/wf/g-swap.yml"
-gate_case swap 0 "a caller job a named b, beside a job b named a, is credited" "target/g-swap.yml (job a calls the review-gate reusable"
+differs swap "a caller job a named b, beside a job b named a, is refused: no job gate" "jobs.gate: the template has a mapping; this file has no such key"
+gate_variant job-id "  gate:
+" "  review:
+"
+differs job-id "a caller job under another id" "jobs.gate: the template has a mapping; this file has no such key"
 
 # k13. Requiring review-gate (shadow) is always a finding, in any mode.
 fake_repo acme/shadow-ctx "$(rules_ids "review-gate (shadow):15368")" gate-caller.yml
@@ -2153,18 +2265,18 @@ gate_branch() { # case, where the caller is ("release", "main" or "both")
   on_release "$r" "$(rules_ids review-gate:15368)"
   risk "$r" "review_gate: enforce"
   case "$2" in
-    release) cp "$T/wf/gate-caller.yml" "$T/gh/$r/refs/release/workflows/" ;;
-    main) cp "$T/wf/gate-caller.yml" "$T/gh/$r/workflows/" ;;
+    release) cp "$T/wf/gate-caller.yml" "$T/gh/$r/refs/release/workflows/review-gate.yml" ;;
+    main) cp "$T/wf/gate-caller.yml" "$T/gh/$r/workflows/review-gate.yml" ;;
     both)
-      cp "$T/wf/gate-caller.yml" "$T/gh/$r/refs/release/workflows/"
-      cp "$T/wf/gate-caller.yml" "$T/gh/$r/workflows/" ;;
+      cp "$T/wf/gate-caller.yml" "$T/gh/$r/refs/release/workflows/review-gate.yml"
+      cp "$T/wf/gate-caller.yml" "$T/gh/$r/workflows/review-gate.yml" ;;
   esac
   : > "$T/gh/calls.log"
   run_validator "$r" --branch release
 }
 gate_branch onrelease release
 if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" &&
-  has "$T/v.out" "release is not the default branch, and workflow_run and schedule run the default branch's copy (main): main has no caller: no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install the review-gate caller template there" &&
+  has "$T/v.out" "release is not the default branch, and workflow_run and schedule run the default branch's copy (main): main has no caller: no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install templates/ci-workflows/callers/review-gate.yml there" &&
   grep -qxF "api /repos/acme/gb-onrelease/contents/.github/workflows?ref=main" "$T/gh/calls.log"; then
   pass "k15: --branch release, a caller only on release: not credited, the line names main (exit 1)"
 else
@@ -2173,31 +2285,31 @@ else
 fi
 gate_branch onmain main
 if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" &&
-  has "$T/v.out" "no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install the review-gate caller template"; then
+  has "$T/v.out" "no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install templates/ci-workflows/callers/review-gate.yml"; then
   pass "k15: --branch release, a caller only on main: not credited (exit 1)"
 else
   fail "k15: gb-onmain should exit 1 (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 gate_branch both both
-if [[ $VRC -eq 0 ]] && has "$T/v.out" "target/gate-caller.yml (job gate calls the review-gate reusable, review_gate: enforce)" &&
-  has "$T/v.out" "default/gate-caller.yml also conforms (workflow_run and schedule run the default branch's copy)"; then
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "target/review-gate.yml (equals templates/ci-workflows/callers/review-gate.yml but for its holes, review_gate: enforce)" &&
+  has "$T/v.out" "default/review-gate.yml too (workflow_run and schedule run the default branch's copy)"; then
   pass "k15: --branch release, a caller on both: credited (exit 0)"
 else
   fail "k15: gb-both should exit 0 (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 # main's copy refused: the line names main's file.
-fake_repo acme/gb-mainbad '[]' ci.yml g-if.yml
+fake_repo acme/gb-mainbad '[]' ci.yml g-if-expr.yml
 on_release acme/gb-mainbad "$(rules_ids review-gate:15368)"
 risk acme/gb-mainbad "review_gate: enforce"
-cp "$T/wf/gate-caller.yml" "$T/gh/acme/gb-mainbad/refs/release/workflows/"
+cp "$T/wf/gate-caller.yml" "$T/gh/acme/gb-mainbad/refs/release/workflows/review-gate.yml"
 run_validator acme/gb-mainbad --branch release
 if [[ $VRC -eq 1 ]] &&
-  has "$T/v.out" "release is not the default branch, and workflow_run and schedule run the default branch's copy (main): default/g-if.yml job gate calls the reusable, but the job has an \`if:\` key"; then
+  has "$T/v.out" "release is not the default branch, and workflow_run and schedule run the default branch's copy (main): default/review-gate.yml is not the template: jobs.gate.if: the template has no such key"; then
   pass "k15: --branch release, main's copy refused: not credited, the line names main's file"
 else
-  fail "k15: gb-mainbad should exit 1 naming default/g-if.yml (got $VRC)"
+  fail "k15: gb-mainbad should exit 1 naming default/review-gate.yml (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 # release's own file (enforce) decides over main's (shadow).
