@@ -178,8 +178,8 @@ case "$path" in
     fi ;;
   contents/.github/risk-paths.yml)
     [ -f "$cdir/risk-paths.yml" ] || fail_with 404
-    jq -n --arg c "$(base64 < "$cdir/risk-paths.yml")" \
-      '{type: "file", name: "risk-paths.yml", encoding: "base64", content: $c}' ;;
+    jq -n --arg c "$(base64 < "$cdir/risk-paths.yml")" --argjson s "$(wc -c < "$cdir/risk-paths.yml" | tr -d ' ')" \
+      '{type: "file", name: "risk-paths.yml", size: $s, encoding: "base64", content: $c}' ;;
   contents/.github/workflows)
     [ -d "$cdir/workflows" ] || fail_with 404
     (cd "$cdir/workflows" && ls -A) | jq -R . | jq -s 'map({name: ., type: "file"})' ;;

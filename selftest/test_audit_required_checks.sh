@@ -418,8 +418,8 @@ case "$path" in
       respond < "$cdir/answers/risk-paths.yml"
     else
       [ -f "$cdir/risk-paths.yml" ] || fail_with 404
-      jq -n --arg c "$(base64 < "$cdir/risk-paths.yml")" \
-        '{type: "file", name: "risk-paths.yml", encoding: "base64", content: $c}' | respond
+      jq -n --arg c "$(base64 < "$cdir/risk-paths.yml")" --argjson s "$(wc -c < "$cdir/risk-paths.yml" | tr -d ' ')" \
+        '{type: "file", name: "risk-paths.yml", size: $s, encoding: "base64", content: $c}' | respond
     fi ;;
   contents/.github/workflows)
     [ -d "$cdir/workflows" ] || fail_with 404
@@ -2244,6 +2244,26 @@ else
   fail "k5: u-noyaml should exit 2 naming PyYAML (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
+# Only a file whose size is 0 reads as present with no key. GitHub answers a
+# file over 1 MB with `encoding: none` and no content (checked 2026-12-10
+# against a public repo: a 12 MB file; a zero-byte one answers size 0,
+# base64, ""), and empty content for a size that is not 0, or none at all,
+# cannot be read either: each exits 3, never "no key".
+for shape in 'big:{"type":"file","name":"risk-paths.yml","size":2000000,"encoding":"none","content":""}' \
+  'sized:{"type":"file","name":"risk-paths.yml","size":7,"encoding":"base64","content":""}' \
+  'nosize:{"type":"file","name":"risk-paths.yml","encoding":"base64","content":""}'; do
+  name="${shape%%:*}"
+  fake_repo "acme/u-$name" "$(rules_ids test:)" ci.yml
+  answer "acme/u-$name" risk-paths.yml "${shape#*:}"
+  run_validator "acme/u-$name"
+  if [[ $VRC -eq 3 ]] && api_error_only &&
+    has "$T/v.err" "API error: GET /repos/acme/u-$name/contents/.github/risk-paths.yml?ref=main answered no content for a file whose size is not 0"; then
+    pass "k5: a risk-paths.yml answered with no content but no size of 0 ($name) exits 3"
+  else
+    fail "k5: u-$name should exit 3, a file whose content did not come back (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
 
 # A finding outranks 6; both FAIL lines print.
 fake_repo acme/both "$(rules_ids test: "plan-proofs / verify:")" ci.yml

@@ -332,9 +332,20 @@ else
   fi
 fi
 if [[ $RISK_FOUND -eq 1 ]]; then
-  # Whole base64 content, or exit 3, as for a workflow file. A zero-byte file
-  # answers "", which decodes to a file with no key.
-  if ! content=$(jq -er 'select(type == "object" and .encoding == "base64" and (.content | type) == "string" and (.content | gsub("\\s"; "") | test("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"))) | .content' 2>/dev/null <<< "$API_BODY") ||
+  # The answer is read whole, as JSON, so its size can be seen. Only a file
+  # whose size is 0 answers empty content and reads as a file with no key.
+  # GitHub answers a file over 1 MB with `encoding: none` and no content, and
+  # empty content for a size that is not 0, or none, cannot be read either:
+  # each is an API failure (exit 3), never "no key". Any other file must
+  # answer its whole content in base64, or exit 3, as for a workflow file.
+  if jq -e 'type == "object" and .size == 0 and ((.content // "") | type) == "string"
+      and ((.content // "") | gsub("\\s"; "")) == ""' >/dev/null 2>&1 <<< "$API_BODY"; then
+    : > "$TMP/risk-paths.yml"
+  elif jq -e 'type == "object" and ((.content // "") | type) == "string"
+      and ((.content // "") | gsub("\\s"; "")) == ""' >/dev/null 2>&1 <<< "$API_BODY"; then
+    echo "  API error: GET $RISK_ENDPOINT answered no content for a file whose size is not 0 (a file over 1 MB comes back without it)" >&2
+    exit 3
+  elif ! content=$(jq -er 'select(type == "object" and .encoding == "base64" and (.content | type) == "string" and (.content | gsub("\\s"; "") | test("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"))) | .content' 2>/dev/null <<< "$API_BODY") ||
     ! printf '%s\n' "$content" | base64 -d > "$TMP/risk-paths.yml" 2>/dev/null; then
     echo "  API error: GET $RISK_ENDPOINT did not answer base64 file content" >&2
     exit 3
