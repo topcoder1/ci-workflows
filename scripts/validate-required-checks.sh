@@ -93,7 +93,7 @@
 #   - the context `review-gate` has no job of that name: the reusable
 #     topcoder1/ci-workflows/.github/workflows/review-gate.yml posts it. It is
 #     credited only for a workflow that EQUALS the review-gate caller template
-#     (templates/ci-workflows/callers/review-gate.yml) but for three holes with
+#     (the review-gate caller template) but for three holes with
 #     closed domains, else the line names the file and the first path where it
 #     differs and what the template has there (never a value from the file).
 #     The risk-paths.yml read (see exit 6) has `review_gate` exactly `enforce`
@@ -106,9 +106,8 @@
 #     reusable's `@` (any non-empty ref with no blanks; owner and repo in any
 #     case, the path exactly); `on.schedule`, exactly one `<minute> */3 * * *`
 #     (minute 0-59); `codex_classes`, a literal naming exactly blocked,
-#     sensitive and standard. The template has no `codex_paths_ignore` input
-#     (the gate reads the Codex caller's paths-ignore itself), so a caller
-#     that passes one is refused, naming the input. The file must be
+#     sensitive and standard. The template has no `codex_paths_ignore` input,
+#     so a caller that passes one is refused, naming the input. The file must be
 #     .github/workflows/review-gate.yml: the same content under another path
 #     is refused, naming the path. Event lists `types` and `workflow_run.workflows`
 #     compare as sets; everything else exactly, with no key extra or missing.
@@ -644,7 +643,7 @@ cat > "$TMP/gatetemplate.py" <<'GATE_TEMPLATE_PY'
 # what a refusal prints (see gt_describe), because this digest is public.
 #
 # A workflow is credited only when, read as GitHub reads YAML, it EQUALS
-# templates/ci-workflows/callers/review-gate.yml but for three holes, each
+# the review-gate caller template but for three holes, each
 # with a closed domain (no `${{` in any of them):
 #   jobs.gate.uses     topcoder1/ci-workflows/.github/workflows/review-gate.yml
 #                      (owner and repo in any ASCII case, the path exactly),
@@ -874,8 +873,26 @@ def _gt_hole(hole, have):
     return None if ok else hole.what
 
 
+# Keys the template once had or the installer once wrote, safe to name when a
+# file passes them: they are fixed strings of ours, not text of the file.
+GT_RETIRED_KEYS = ("codex_paths_ignore",)
+
+
 def _gt_key(key):
     return key if isinstance(key, str) else gt_describe(key, False)
+
+
+def _gt_extra(path, key):
+    """The refusal for a key the template does not have. Only a template key
+    is ever named: any other key of the audited file is "an extra key" (under
+    `jobs`, "an extra job"), at every level, since a name could carry another
+    repo's job or secret names, a workflow command, a mention or markdown
+    into a public digest and the log."""
+    if isinstance(key, str) and key in GT_RETIRED_KEYS:
+        return "%s: the template has no such key" % ".".join(_gt_key(p) for p in path + (key,))
+    what = "job" if path == ("jobs",) else "key"
+    return "%s: this file has an extra %s, which the template does not have" % (
+        ".".join(_gt_key(p) for p in path) or "the document", what)
 
 
 def _gt_diff(want, have, path):
@@ -895,7 +912,7 @@ def _gt_diff(want, have, path):
                 return found
         for key in have:
             if key not in want:
-                return "%s: the template has no such key" % ".".join(_gt_key(p) for p in path + (key,))
+                return _gt_extra(path, key)
         return None
     if isinstance(want, list) and isinstance(have, list) and len(want) == len(have):
         for index, (a, b) in enumerate(zip(want, have)):
@@ -1108,7 +1125,7 @@ def job_excluded_from_prs(if_expr):
 # reusable topcoder1/ci-workflows/.github/workflows/review-gate.yml, so no job
 # carries that name. Rather than emulate GitHub's workflow semantics (branch
 # globs, `if:` expressions, `needs`, permissions, cron dates), a workflow earns
-# the credit only by EQUALLING the review-gate caller template but for four
+# the credit only by EQUALLING the review-gate caller template but for three
 # holes with closed domains: the comparison is the block in $TMP/gatetemplate.py
 # (written above, loaded when a caller is first judged). A refusal names the
 # file and the first path where it differs and what the template has there,
@@ -1118,7 +1135,7 @@ risk_found = os.environ["RISK_FOUND"] == "1"
 risk_label = os.environ["RISK_LABEL"]
 branch = os.environ["BRANCH"]
 default_branch = os.environ["DEFAULT_BRANCH"]
-GATE_CALLER_FILE = "templates/ci-workflows/callers/review-gate.yml"
+GATE_CALLER_FILE = "the review-gate caller template"
 GATE_CREDIT = f"the audit credits only a file equal to {GATE_CALLER_FILE}, but for its three holes"
 NO_GATE_CALLER = f"no job calls {gate_reusable}"
 SHADOW_CTX = gate_ctx + " (shadow)"
@@ -1154,7 +1171,11 @@ def gate_callers(sub):
     g = gt()
     credited, refused = [], []
     for f in workflow_files(sub):
+        # The file's name reaches the output only if it is plain: a name is
+        # the audited repo's text (a newline and `::` make a workflow command,
+        # `@x` a mention).
         name = os.path.basename(f)
+        shown = name if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) else "(a file with an unusual name)"
         try:
             with open(f, "rb") as fh:
                 mentions = g.GT_MENTION.encode() in fh.read().lower()
@@ -1164,20 +1185,20 @@ def gate_callers(sub):
             doc = g.gt_load(workflow_text(f))
         except g.GtUnreadable as exc:
             if mentions:
-                refused.append((name, str(exc)))
+                refused.append((shown, str(exc)))
             continue
         try:
             if not g.gt_calls_reusable(doc):
                 continue
-            why = g.gt_difference(doc, ".github/workflows/" + name)
+            why = g.gt_difference(doc, ".github/workflows/" + shown)
         except Exception as exc:
             if mentions:
-                refused.append((name, "could not be read (%s)" % type(exc).__name__))
+                refused.append((shown, "could not be read (%s)" % type(exc).__name__))
             continue
         if why is None:
-            credited.append(name)
+            credited.append(shown)
         else:
-            refused.append((name, "is not the template: " + why))
+            refused.append((shown, "is not the template: " + why))
     return credited, refused
 
 def gate_refusal(label, name, why):
