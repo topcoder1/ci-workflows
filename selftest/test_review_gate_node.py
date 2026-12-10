@@ -38,6 +38,7 @@ def test_review_gate_node_tests_pass():
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",  # node writes UTF-8 whatever the locale; test names hold “ and —
         timeout=300,
     )
     output = f"node --test exited {proc.returncode}\n--- stdout\n{proc.stdout}\n--- stderr\n{proc.stderr}"

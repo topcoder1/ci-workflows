@@ -74,8 +74,9 @@ function laneResult(lane, over) {
   };
 }
 
-function claudeReviewed(claimed = 0, found = []) {
-  return { state: 'done', runId: 901, runAttempt: 1, result: laneResult('claude', { claimed_count: claimed }), found };
+function claudeReviewed(claimed = 0, found = [], head = B) {
+  const result = laneResult('claude', { claimed_count: claimed, head_sha: head });
+  return { state: 'done', runId: 901, runAttempt: 1, result, found };
 }
 
 function codexReviewed(verdict = 'No regressions found.\nVERDICT: CLEAN', runId = 902, runAttempt = 1) {
@@ -478,11 +479,28 @@ test('codexFindings makes one finding per item, then per regression finding', ()
     codexFinding({
       id: 'codex:902.1:r0',
       prio: null,
-      where: '',
+      where: 'src/b.py:2',
       text: 'regression: src/b.py:2 - drops the header',
       first_head: B,
     }),
   ]);
+});
+
+test('a regression finding takes its place from the path it opens with', () => {
+  const parsed = parseCodexItems(
+    [
+      'regression: src/b.py:2 - drops the header',
+      'regression: `src/c.py:3-5` - drops the footer',
+      'regression: (/home/runner/work/example/example/src/d.py:4), drops the body',
+      'regression: startup is 3 seconds slower',
+      'regression: Dockerfile:12 - pins nothing',
+      'regression: src/e.py - no line given',
+    ].join('\n')
+  );
+  assert.deepEqual(
+    codexFindings(parsed, 'codex:902.1', B).map((f) => f.where),
+    ['src/b.py:2', 'src/c.py:3-5', '/home/runner/work/example/example/src/d.py:4', '', 'Dockerfile:12', '']
+  );
 });
 
 test('codexFindings makes a lone VERDICT: REGRESSION one blocking finding: the verdict line, then the review', () => {
@@ -533,6 +551,11 @@ test('writeLedger and readLedger round-trip a ledger behind the marker', () => {
   const text = writeLedger(l);
   assert.ok(text.startsWith('<!-- review-gate-ledger v1 -->\n```json\n'), text);
   assert.deepEqual(readLedger(`A summary first.\n\n${text}`), l);
+});
+
+test('readLedger reads a ledger whose lines end in CRLF', () => {
+  const l = ledger([finding({ text: 'First line.\nSecond line.' })]);
+  assert.deepEqual(readLedger(writeLedger(l).replace(/\n/g, '\r\n')), l);
 });
 
 test('readLedger returns null without the marker and throws on a marker followed by bad JSON', () => {
@@ -643,6 +666,17 @@ test('a missing run, invalid or not_fixed never closes a finding', () => {
   assert.deepEqual(applyRecheck(finding(), [], B), finding({ rechecks: 1, last_rechecked_head: B }));
 });
 
+test('applyRecheck reads only the first two runs', () => {
+  assert.deepEqual(
+    applyRecheck(finding(), [run('fixed'), run('not_fixed'), run('fixed')], B),
+    finding({ split: true, rechecks: 1, last_rechecked_head: B })
+  );
+  assert.deepEqual(
+    applyRecheck(finding(), [run('fixed', 'a'), run('obsolete', 'b'), run('disputed')], B),
+    finding({ state: 'closed', closed_head: B, evidence: 'a | b', rechecks: 1, last_rechecked_head: B })
+  );
+});
+
 test('the fifth re-check that leaves a finding open caps it; one that closes it closes it', () => {
   const fourth = finding({ rechecks: 4, last_rechecked_head: A });
   assert.deepEqual(
@@ -679,6 +713,28 @@ test('reopenDropped reopens a finding closed at a non-ancestor and keeps one clo
   assert.deepEqual(out, ledger([kept, finding({ id: 'claude:2', rechecks: 3, last_rechecked_head: C })]));
   assert.deepEqual(asked, [A, C]);
   assert.equal(isDue(out.findings[1], B), true);
+});
+
+test('reopenDropped reopens a closed finding with no closing commit, without asking about it', () => {
+  const noHead = finding({ state: 'closed', closed_head: null, evidence: 'ok', rechecks: 1, last_rechecked_head: A });
+  const asked = [];
+  const out = reopenDropped(ledger([noHead]), (sha) => {
+    asked.push(sha);
+    return true;
+  });
+  assert.deepEqual(out, ledger([finding({ rechecks: 1, last_rechecked_head: A })]));
+  assert.deepEqual(asked, []);
+});
+
+test('a finding closed at its fifth re-check, then dropped by a force-push, comes back capped', () => {
+  const closedAtFifth = finding({ state: 'closed', closed_head: C, evidence: 'ok', rechecks: 5, last_rechecked_head: C });
+  const out = reopenDropped(ledger([closedAtFifth]), () => false);
+  assert.deepEqual(out, ledger([finding({ state: 'capped', rechecks: 5, last_rechecked_head: C })]));
+  assert.equal(isDue(out.findings[0], B), false);
+  assert.deepEqual(verdict(decide(input({ ledger: out }))), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: 1 finding(s) disputed or re-checked 5 times',
+  });
 });
 
 // ---------------------------------------------------------------- decide: one test per rule
@@ -808,6 +864,20 @@ test('rule 4: a re-check result that is not one counts as failed', () => {
   });
 });
 
+test('rule 4: a re-check result whose runs are not two runs with a status counts as failed, costing nothing', () => {
+  const due = finding();
+  const malformed = [null, [], [run('fixed')], [run('fixed'), null], [run('fixed'), { evidence: 'no status' }], [{ status: 3 }, run('fixed')]];
+  for (const runs of malformed) {
+    const out = decide(input({ ledger: ledger([due]), rechecks: { claude: recheck('claude', B, [{ id: 'claude:101', runs }]) } }));
+    assert.deepEqual(
+      verdict(out),
+      { conclusion: 'failure', title: 'lane error: Claude re-check failed; the next gate run retries' },
+      JSON.stringify(runs)
+    );
+    assert.deepEqual(out.ledger.findings, [due]);
+  }
+});
+
 test('rule 4: due earlier findings wait for their re-check, oldest first', () => {
   const c1 = finding({ id: 'claude:1' });
   const x1 = codexFinding({ first_head: null });
@@ -886,6 +956,26 @@ test('rule 6: a done Codex lane without its run id or attempt, or with another r
   }
 });
 
+test('rule 6: a lane result for another head, pull request or lane is a lane error', () => {
+  const laneError = (lane) => ({ conclusion: 'failure', title: `lane error: ${lane} left no readable result; re-run it` });
+  const claudeWith = (over) => ({ ...claudeReviewed(), result: laneResult('claude', { claimed_count: 0, ...over }) });
+  const codexWith = (over) => ({
+    ...codexReviewed(),
+    result: laneResult('codex', { verdict_text: 'VERDICT: CLEAN', run_id: 902, run_attempt: 1, ...over }),
+  });
+  const judged = (claude, codex) => decide(input({ lanes: { claude, codex } }));
+  assert.deepEqual(verdict(judged(claudeReviewed(), codexWith({ head_sha: A }))), laneError('Codex'));
+  assert.deepEqual(verdict(judged(claudeWith({ pr: 8 }), codexReviewed())), laneError('Claude'));
+  assert.deepEqual(verdict(judged(claudeReviewed(), codexWith({ lane: 'claude' }))), laneError('Codex'));
+  assert.deepEqual(verdict(judged(claudeWith({ schema: 2 }), codexReviewed())), laneError('Claude'));
+  // a skip of another head is no skip of this one, on an always-review path too
+  const oldSkip = { ...skipped('claude', 'docs_only'), result: laneResult('claude', { outcome: 'skipped', skip_reason: 'docs_only', head_sha: A }) };
+  assert.deepEqual(verdict(decide(input({ alwaysReviewHit: ['src/auth/login.py'], lanes: { claude: oldSkip, codex: codexReviewed() } }))), laneError('Claude'));
+  // a Codex review of another head records no findings
+  const old = judged(claudeReviewed(), codexWith({ head_sha: A, verdict_text: '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42' }));
+  assert.deepEqual(old.ledger.findings, []);
+});
+
 test('Codex finding ids carry the run and its attempt', () => {
   const p1 = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42';
   const out = decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(p1, 903, 2) } }));
@@ -908,8 +998,23 @@ test('a re-run attempt of a Codex review records its own findings, never skipped
 });
 
 test('rule 7: Claude claiming more findings than were found is a lane error', () => {
-  const out = decide(input({ lanes: { claude: claudeReviewed(3, ['claude:1', 'claude:1']), codex: codexReviewed() } }));
+  const posted = [finding({ id: 'claude:1', first_head: B })];
+  const out = decide(input({ posted, lanes: { claude: claudeReviewed(3, ['claude:1', 'claude:1']), codex: codexReviewed() } }));
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Claude claimed 3 findings, found 1' });
+});
+
+test('rule 7: only found ids recorded as Claude findings count', () => {
+  const posted = [finding({ id: 'claude:1', first_head: B })];
+  const codex = codexReviewed('- [P1] Stop retrying on a 4xx reply — src/app.py:40-42');
+  const out = decide(input({ posted, lanes: { claude: claudeReviewed(2, ['claude:1', 'claude:5', 'codex:902.1:0']), codex } }));
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Claude claimed 2 findings, found 1' });
+  const nonePosted = decide(input({ lanes: { claude: claudeReviewed(1, ['claude:5']), codex: codexReviewed() } }));
+  assert.deepEqual(verdict(nonePosted), { conclusion: 'failure', title: 'lane error: Claude claimed 1 findings, found 0' });
+});
+
+test('rule 6 comes before rule 7: an unreadable lane is named before a short Claude count', () => {
+  const out = decide(input({ lanes: { claude: claudeReviewed(2, []), codex: codexReviewed('') } }));
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Codex left no readable result; re-run it' });
 });
 
 test('rule 8: a skip that is not allowed is a lane error', () => {
@@ -935,6 +1040,13 @@ test('rule 8: a bot_pr skip on a dependency-bot PR passes, and the open findings
     })
   );
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
+test('rule 8 comes before rules 9 and 10: a refused skip with findings open is a lane error', () => {
+  const open = finding({ first_head: B });
+  const capped = finding({ id: 'claude:2', state: 'capped', rechecks: 5, last_rechecked_head: B });
+  const out = decide(input({ ledger: ledger([open, capped]), lanes: { claude: skipped('claude', 'cost_gate_small'), codex: codexReviewed() } }));
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Claude skipped (cost_gate_small)' });
 });
 
 test('rule 9: a disputed or capped finding needs Jonathan', () => {
@@ -1057,7 +1169,7 @@ test('decide adds posted findings, then the current Codex verdict, keeping recor
         text: 'Rename the helper — src/u.py:1-1',
         first_head: B,
       }),
-      codexFinding({ id: 'codex:903.1:r0', prio: null, where: '', text: 'regression: src/b.py:2 - drops the header', first_head: B }),
+      codexFinding({ id: 'codex:903.1:r0', prio: null, where: 'src/b.py:2', text: 'regression: src/b.py:2 - drops the header', first_head: B }),
     ],
   });
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 4' });
@@ -1078,6 +1190,19 @@ test('decide makes a lone VERDICT: REGRESSION on the current head an open findin
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
   // the summary row shows the verdict line
   assert.ok(out.summary.includes('| open | Codex | — |  | VERDICT: REGRESSION |  |'), out.summary);
+});
+
+test('decide refuses a posted finding it cannot record, rather than return a ledger it cannot read back', () => {
+  assert.throws(() => decide(input({ posted: [{ lane: 'claude', text: 'x', first_head: B }] })), /has a bad id/);
+  assert.throws(() => decide(input({ posted: [finding({ lane: 'other' })] })), /has a bad lane/);
+  assert.throws(() => decide(input({ posted: [finding({ prio: 7 })] })), /has a bad prio/);
+  assert.throws(() => decide(input({ posted: [finding({ text: 42 })] })), /has a bad text/);
+  assert.throws(() => decide(input({ posted: [finding({ first_head: 7 })] })), /has a bad first_head/);
+  // the caller stamps updated_at after decide, so a ledger not stamped yet is no problem
+  assert.deepEqual(verdict(decide(input({ ledger: ledger([], { updated_at: null }) }))), {
+    conclusion: 'success',
+    title: `clean: both reviews cleared ${B.slice(0, 7)}`,
+  });
 });
 
 test("a recorded finding missing from this run's comments stays open", () => {
@@ -1102,12 +1227,12 @@ test('Codex no longer expected with a Codex finding open: due at each new head, 
     })
   );
   assert.deepEqual(verdict(split), { conclusion: 'failure', title: 'open findings: 1 (re-check split)' });
-  const atC = decide(input({ ...base, headSha: C, ledger: split.ledger }));
+  const baseAtC = { ...base, headSha: C, lanes: { claude: claudeReviewed(0, [], C), codex: { state: 'none' } } };
+  const atC = decide(input({ ...baseAtC, ledger: split.ledger }));
   assert.deepEqual(verdict(atC), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
   const closed = decide(
     input({
-      ...base,
-      headSha: C,
+      ...baseAtC,
       ledger: split.ledger,
       rechecks: {
         codex: recheck('codex', C, [{ id: 'codex:902.1:0', runs: [run('fixed', 'returns on 4xx'), run('fixed', 'returns on 4xx')] }]),
