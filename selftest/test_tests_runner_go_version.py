@@ -12,8 +12,10 @@ toolchain go1.26.10, the pin for GO-2026-6809) on 2026-10-23. No repo called
 this reusable with Go then, so here nothing had gone wrong yet.
 
 The release is now resolved in the Go job itself, by a step just before
-setup-go. In `detect`, a failure would skip run-go, and a skipped required
-check passes. The rules: install the newer of the toolchain pin and the `go`
+setup-go. In `detect`, a failure skipped run-go at the time, and a skipped
+required check passes (a failed `detect` now fails run-go instead:
+test_tests_runner_detect_fail_closed.py).
+The rules: install the newer of the toolchain pin and the `go`
 line, compared in Go's order (1.27rc2 < 1.27.0); read both without a `//`
 comment or a CR; hand a release candidate to setup-go as SemVer's 1.27.0-rc.2,
 the only spelling it matches; fail on a toolchain line naming no Go release
@@ -238,9 +240,9 @@ def test_only_a_toolchain_directive_moves_the_version():
 
 
 def test_the_go_job_installs_what_it_resolved():
-    """Resolved after checkout and before setup-go, inside run-go: a failure
-    in `detect` would skip this job, and a skipped required check passes. The
-    step sees the caller's inputs the harness above feeds it."""
+    """Resolved after checkout and before setup-go, inside run-go, the job
+    that installs it. The step sees the caller's inputs the harness above
+    feeds it."""
     steps = _go_steps()
     uses = [str(s.get("uses", "")) for s in steps]
     checkout = [i for i, u in enumerate(uses) if u.startswith("actions/checkout@")]

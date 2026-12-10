@@ -396,6 +396,17 @@ if [ "$1" = "api" ] && [ "$2" = "user" ]; then
 fi
 if [ "$1" = "api" ]; then
   case "$*" in
+    # claude-author's label re-check before the arm: STUB_LABELS (default
+    # none), STUB_TIMELINE (default empty) and STUB_ACTIVITY, the head
+    # branch's activity log (default empty: read only for an arm that rests
+    # on the bypass label).
+    # The API's clock, read right before each arm step's full timeline read.
+    "api --include rate_limit")
+      printf 'HTTP/2.0 200 OK\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n{"resources":{}}\n' ;;
+    *"/labels?"*) printf '%s\n' "${STUB_LABELS:-}" ;;
+    # One page, with GitHub's headers: a list of one page has no Link header.
+    *"/timeline?"*) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' "${STUB_TIMELINE:-[]}" ;;
+    *"/activity?"*) printf '%s\n' "${STUB_ACTIVITY:-[]}" ;;
     *"--jq .base.ref"*) printf '%s\n' "${STUB_BASE:-main}" ;;
     *"--jq .head.sha"*)
       # The first head read answers STUB_HEAD (default: the event's head);
@@ -431,14 +442,16 @@ fi
 exit 0
 STUB
 # claude-author's arm step re-reads the PR body with curl, never gh (gh's JSON
-# sanitizer rewrites control characters; selftest/test_automerge_body_rebind.sh).
-# It gets an empty body; GATE_BODY_SHA is empty in every case here, so nothing
-# is compared.
+# sanitizer rewrites control characters; selftest/test_automerge_body_rebind.sh),
+# and reads the PR once more with curl right before the arm (its base, body and
+# labels). It gets an empty body, and the base and labels the gh stub serves;
+# GATE_BODY_SHA is empty in every case here, so no body is compared.
 cat > "$T/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 cat > /dev/null # the token header, piped in on stdin
 echo "curl $*" >> "$GH_LOG"
-echo '{"body":""}'
+jq -cn --arg r "${STUB_BASE:-main}" --arg l "${STUB_LABELS:-}" \
+  '{body: "", base: {ref: $r}, labels: [$l | splits("\n") | select(length > 0) | {name: .}]}'
 STUB
 printf '#!/usr/bin/env bash\necho "sleep $*" >> "${GH_LOG:-/dev/null}"\nexit 0\n' > "$T/bin/sleep"
 chmod +x "$T/bin/gh" "$T/bin/curl" "$T/bin/sleep"
@@ -471,7 +484,8 @@ run_step() { # script, using_pat, author → $T/out.log, $T/gh.log, $T/ghout, $T
       DEFAULT_BRANCH=main OPTIN_LABEL=auto-merge-nonmain \
       CLASSIFIED_HEAD="${CASE_CLASSIFIED_HEAD-$HEAD}" TIER3_HEAD="${CASE_TIER3_HEAD-$HEAD}" \
       CLASSIFIER_HEAD="${CASE_CLASSIFIER_HEAD-$HEAD}" RISK_HEAD="${CASE_RISK_HEAD-$HEAD}" \
-      USING_PAT="$2" PR_AUTHOR="$3"
+      USING_PAT="$2" PR_AUTHOR="$3" \
+      HOLD_LABEL=manual-merge RISK_BYPASS_LABEL=auto-merge-approved HEAD_REPO=stub/repo HEAD_REF=claude/x
     bash "$1" ) > "$T/out.log" 2>&1 || rc=$?
   echo "rc=$rc" >> "$T/out.log"
 }
@@ -707,9 +721,14 @@ done
 
 # 2j: nothing listed — no risk-paths.yml (no classifier head) and the bypass
 # label skipped the risk-tier step (RISKY empty) ⇒ the bound arm, as before.
-export CASE_CLASSIFIER_HEAD="" CASE_RISK_HEAD="" CASE_RISKY="" CASE_BYPASS_LABEL=1
+# The arm rests on that label, so the step reads it again first: a person
+# added it at 09:00, after the head's 08:00 push.
+export CASE_CLASSIFIER_HEAD="" CASE_RISK_HEAD="" CASE_RISKY="" CASE_BYPASS_LABEL=1 \
+  STUB_LABELS=auto-merge-approved \
+  STUB_TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"actor":{"login":"topcoder1","type":"User"},"created_at":"2026-12-01T09:00:00Z","id":1}]' \
+  STUB_ACTIVITY="[{\"after\":\"$HEAD\",\"timestamp\":\"2026-12-01T08:00:00Z\",\"activity_type\":\"push\"}]"
 run_step "$T/ca.sh" 1 "topcoder1"
-unset CASE_CLASSIFIER_HEAD CASE_RISK_HEAD CASE_RISKY CASE_BYPASS_LABEL
+unset CASE_CLASSIFIER_HEAD CASE_RISK_HEAD CASE_RISKY CASE_BYPASS_LABEL STUB_LABELS STUB_TIMELINE STUB_ACTIVITY
 if has "$T/gh.log" "gh pr merge --auto --squash --match-head-commit $HEAD https://github.com/stub/repo/pull/42" \
    && has "$T/ghout" "armed=1" && has "$T/out.log" "rc=0"; then
   pass "2j: claude-author, no step listed (no policy, bypass label) ⇒ arms, head-bound"
