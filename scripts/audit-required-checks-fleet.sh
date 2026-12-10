@@ -214,6 +214,15 @@ ALLOWED_REPOS=""
 ERROR_REPOS=""
 SKIPPED=""
 
+# Retries inside the validator stop at this time: past it a server error is an
+# API error (exit 3) with no wait, so the whole run finishes inside the job's
+# timeout and writes its digest. AUDIT_RETRY_WINDOW (seconds, default 600)
+# after the start, unless the caller already set AUDIT_DEADLINE.
+if [[ -z "${AUDIT_DEADLINE:-}" ]]; then
+  AUDIT_DEADLINE=$(( $(date +%s) + ${AUDIT_RETRY_WINDOW:-600} ))
+fi
+export AUDIT_DEADLINE
+
 # One digest block for the repo in the loop below: its heading, a line under
 # it when the repo is filed under a second class, and the validator's output.
 add_block() { # heading[, line]

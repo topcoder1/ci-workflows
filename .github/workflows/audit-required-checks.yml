@@ -59,6 +59,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The validator needs PyYAML (the workflows it judges) and node (the
+      # review gate's own YAML reader, scripts/review-gate-mode.mjs). Neither
+      # is declared by the runner image: install PyYAML pinned into a venv
+      # (ubuntu-24.04's python3 is externally managed, PEP 668, so a bare
+      # `pip install` fails) and fail the job here, loudly, if either is
+      # missing, rather than file every repo as an ERROR.
+      - name: Install audit dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/audit-venv"
+          "$RUNNER_TEMP/audit-venv/bin/pip" install --quiet "PyYAML==6.0.3"
+          echo "$RUNNER_TEMP/audit-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/audit-venv/bin/python3" -c 'import yaml; print("PyYAML", yaml.__version__)'
+          command -v node >/dev/null || { echo "node is required by scripts/review-gate-mode.mjs" >&2; exit 1; }
+          node --version
+
       - name: Run fleet audit (topcoder1)
         env:
           # FLEET_AUDIT_PAT_TOPCODER1 must be set on this repo's secrets.
@@ -82,6 +98,8 @@ jobs:
           cp scripts/validate-required-checks.sh "$RUNNER_TEMP/bin/"
           chmod +x "$RUNNER_TEMP/bin/validate-required-checks.sh"
           export PATH="$RUNNER_TEMP/bin:$PATH"
+          # The validator, copied alone onto PATH, finds its helpers here.
+          export REVIEW_GATE_MODE_HELPER="$PWD/scripts/review-gate-mode.mjs"
 
           bash scripts/audit-required-checks-fleet.sh \
             --repos "$REPOS" \
@@ -100,6 +118,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The validator needs PyYAML (the workflows it judges) and node (the
+      # review gate's own YAML reader, scripts/review-gate-mode.mjs). Neither
+      # is declared by the runner image: install PyYAML pinned into a venv
+      # (ubuntu-24.04's python3 is externally managed, PEP 668, so a bare
+      # `pip install` fails) and fail the job here, loudly, if either is
+      # missing, rather than file every repo as an ERROR.
+      - name: Install audit dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/audit-venv"
+          "$RUNNER_TEMP/audit-venv/bin/pip" install --quiet "PyYAML==6.0.3"
+          echo "$RUNNER_TEMP/audit-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/audit-venv/bin/python3" -c 'import yaml; print("PyYAML", yaml.__version__)'
+          command -v node >/dev/null || { echo "node is required by scripts/review-gate-mode.mjs" >&2; exit 1; }
+          node --version
+
       - name: Run fleet audit (whois-api-llc)
         env:
           GH_TOKEN: ${{ secrets.FLEET_AUDIT_PAT_WHOIS_API_LLC || secrets.GITHUB_TOKEN }}
@@ -117,6 +151,8 @@ jobs:
           cp scripts/validate-required-checks.sh "$RUNNER_TEMP/bin/"
           chmod +x "$RUNNER_TEMP/bin/validate-required-checks.sh"
           export PATH="$RUNNER_TEMP/bin:$PATH"
+          # The validator, copied alone onto PATH, finds its helpers here.
+          export REVIEW_GATE_MODE_HELPER="$PWD/scripts/review-gate-mode.mjs"
 
           bash scripts/audit-required-checks-fleet.sh \
             --repos "$REPOS" \

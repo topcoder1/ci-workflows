@@ -544,18 +544,27 @@ arbitrary helper scripts; that's a different kind of repo.
   check the caller scan runs first, so a repo that runs the fleet's CI exits
   5 with both verdicts, where exit 6 had hidden MISSING and its remedy
   would have switched MISSING off. A risk file the audit cannot judge is
-  never "not enforce": a 403, content that is not base64 or no content for
-  a size that is not 0 exits 3; a parse failure, a repeated key or a
-  `review_gate` that is not exactly `shadow` or `enforce` exits 4; PyYAML
-  missing exits 2; none of the file is printed. A required `review-gate` is
-  credited only under enforce, to a workflow in the shape of the
-  review-gate caller template, each file read raw: a missing trigger, a
-  branch or path filter, a cron GitHub refuses (each field checked), `if:`
-  (`if: false` too), `needs:`, an empty ref, a wrong-case path, no
-  `codex_classes`, short permissions, a repeated key, a YAML anchor or
-  alias, or a file that fails to parse or inspect is each refused by file,
-  job and condition, quoting nothing; a non-default branch needs such a
-  caller on the default branch too. A required `review-gate (shadow)` is its
+  never "not enforce": a 403, content that is not base64, `encoding` other
+  than base64, or no content for a size that is not 0 exits 3; a YAML error, a
+  repeated key (`1` and `0x1` too), a carriage return that is not part of a
+  line break or a `review_gate` that is not exactly `shadow` or `enforce`
+  exits 4; node missing exits 2; none of the file is printed. The file is
+  read by `scripts/review-gate-mode.mjs`, with the gate's own parser, so the
+  audit, the gate and classify.mjs read it alike. A required `review-gate`
+  is credited only under enforce, to a file that equals the review-gate
+  caller template but for three holes (the `uses:` ref, one
+  `<minute> */3 * * *` schedule, a `codex_classes` of blocked, sensitive and
+  standard) and is `.github/workflows/review-gate.yml`: any other difference
+  (an extra or missing key at any level, a `false` trigger, a cron with no
+  date, an expression for the classes, another job, a `codex_paths_ignore`
+  input, YAML 1.1 spellings, anchors, aliases, a repeated key, a file that
+  fails to parse) is refused naming the file and the first path that differs
+  and what the template has there, never the file's values or any key it has
+  that the template does not ("an extra key"); a non-default branch needs
+  such a caller on the default branch too. A workflow PyYAML cannot load but
+  YAML 1.2 can is a producer; one no loader reads, beside a required check
+  with no producer, is an error (exit 4) naming it. Retries are bounded by a
+  budget per run and a deadline the fleet sets. A required `review-gate (shadow)` is its
   own finding. Through the fleet, MISSING and the gate exit 4, a finding and
   the gate exit 1, an exit 1 whose only FAIL line is the gate's is an
   ERROR, and only a finding marks an allowlist entry stale. And the audited

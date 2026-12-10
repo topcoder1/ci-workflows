@@ -154,6 +154,9 @@
 set -euo pipefail
 
 VALIDATOR="$PWD/scripts/validate-required-checks.sh"
+# The validator copied alone onto a PATH (the workflow, the fleet cases) finds
+# its risk-file reader here.
+export REVIEW_GATE_MODE_HELPER="$PWD/scripts/review-gate-mode.mjs"
 FLEET="$PWD/scripts/audit-required-checks-fleet.sh"
 WORKFLOW=.github/workflows/audit-required-checks.yml
 failed=0
@@ -1547,7 +1550,8 @@ risk() { # owner/repo, file content -> the repo's base risk-paths.yml
 GATE_FAIL_LINE="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
 
 # A required review-gate is credited only to a caller equal to the template
-# but for four holes, and only under review_gate: enforce (k10-k12).
+# but for three holes, only as .github/workflows/review-gate.yml, and only
+# under review_gate: enforce (k10-k12).
 GATE_CREDIT="the audit credits only a file equal to the review-gate caller template, but for its three holes"
 fake_repo acme/gate-ok "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
 risk acme/gate-ok "review_gate: enforce"
@@ -1822,10 +1826,11 @@ else
 fi
 
 # k10. A caller is credited only when it EQUALS the review-gate caller
-# template but for four holes (2026-12-10): the `uses:` ref, one
-# `<minute> */3 * * *` schedule, a `codex_classes` naming exactly blocked,
-# sensitive and standard, and a `codex_paths_ignore` equal to the
-# pull_request paths-ignore of the repo's Codex caller. One-by-one shape
+# template but for three holes (2026-12-10): the `uses:` ref, one
+# `<minute> */3 * * *` schedule, and a `codex_classes` naming exactly blocked,
+# sensitive and standard. The template has no `codex_paths_ignore` input, and
+# the file must be .github/workflows/review-gate.yml (a copy elsewhere is
+# refused, naming the path, a name printed only when plain). One-by-one shape
 # checks left a way around each (a `false` trigger, a cron with no date, an
 # expression for the classes, another job inheriting secrets); equality has
 # none. A refusal names the file and the first path where it differs and what
@@ -2106,8 +2111,7 @@ gate_variant nosecrets "      OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY }}" ""
 differs nosecrets "a missing secret mapping" "jobs.gate.secrets.OPENAI_API_KEY: the template has"
 gate_variant othersecret "secrets.OPENAI_API_KEY }}" "secrets.PRIVATE_BODY_CANARY }}"
 differs othersecret "a secret mapped from another name" "jobs.gate.secrets.OPENAI_API_KEY: the template has '\${{ secrets.OPENAI_API_KEY }}'"
-# The template has no codex_paths_ignore input (the gate reads the Codex
-# caller's paths-ignore itself): a caller that still passes one differs, and
+# The template has no codex_paths_ignore input: a caller that still passes one differs, and
 # the line names the input, whatever its value.
 gate_variant ign-empty "codex_classes: blocked,sensitive,standard" 'codex_classes: blocked,sensitive,standard
       codex_paths_ignore: ""'
@@ -2411,10 +2415,10 @@ fake_repo acme/u-list "$(rules_ids test:)" ci.yml
 risk acme/u-list "- review_gate
 - enforce"
 run_validator acme/u-list
-if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: main's .github/risk-paths.yml is not a YAML mapping"; then
-  pass "k5: a risk-paths.yml that is no mapping exits 4"
+if [[ $VRC -eq 0 ]] && ! grep -q "internal error" "$T/v.err"; then
+  pass "k5: a risk-paths.yml that is no mapping has no key, as the gate reads it (exit 0)"
 else
-  fail "k5: a non-mapping risk-paths.yml should exit 4 (got $VRC)"
+  fail "k5: a non-mapping risk-paths.yml is a file with no key (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 # A valid file is read quietly too: nothing in it reaches the output.
@@ -2429,18 +2433,33 @@ else
   fail "k5: u-quiet should exit 6 printing no canary (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
-# Without PyYAML a risk file cannot be read for its key: exit 2, never "no
-# key". A yaml.py that raises ImportError, first on PYTHONPATH, hides it.
+# The risk file is read by node with the gate's own parser: without node (or
+# its helper) a risk file cannot be read for its key: exit 2, never "no key".
+fake_repo acme/u-nonode "$(rules_ids test:)" ci.yml
+risk acme/u-nonode "review_gate: enforce"
+VRC=0
+PATH="$T/bin:$PATH" GH_FAKE="$T/gh" REVIEW_GATE_MODE_HELPER="$T/no-such-helper.mjs" bash "$VALIDATOR" acme/u-nonode \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 2 ]] && has "$T/v.err" "node and no-such-helper.mjs are required to read main's .github/risk-paths.yml" &&
+  ! grep -qE "==> (FAIL|OK|MISSING)" "$T/v.out"; then
+  pass "k5: a risk file with node or its helper missing exits 2"
+else
+  fail "k5: u-nonode should exit 2 naming node (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# Without PyYAML a required review-gate cannot be judged (its caller is read
+# with it): exit 2. A yaml.py that raises ImportError, first on PYTHONPATH,
+# hides it.
 mkdir -p "$T/noyaml"
 echo 'raise ImportError("PyYAML hidden by the selftest")' > "$T/noyaml/yaml.py"
-fake_repo acme/u-noyaml "$(rules_ids test:)" ci.yml
+fake_repo acme/u-noyaml "$(rules_ids review-gate:15368)" ci.yml
 risk acme/u-noyaml "review_gate: enforce"
 VRC=0
 PATH="$T/bin:$PATH" GH_FAKE="$T/gh" PYTHONPATH="$T/noyaml" bash "$VALIDATOR" acme/u-noyaml \
   > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
 if [[ $VRC -eq 2 ]] && has "$T/v.err" "PyYAML is not installed (python3-yaml)" &&
   ! grep -qE "==> (FAIL|OK|MISSING)" "$T/v.out"; then
-  pass "k5: a risk file with PyYAML missing exits 2"
+  pass "k5: a required review-gate with PyYAML missing exits 2"
 else
   fail "k5: u-noyaml should exit 2 naming PyYAML (got $VRC)"
   show "$T/v.out" "$T/v.err"
@@ -2457,14 +2476,55 @@ for shape in 'big:{"type":"file","name":"risk-paths.yml","size":2000000,"encodin
   fake_repo "acme/u-$name" "$(rules_ids test:)" ci.yml
   answer "acme/u-$name" risk-paths.yml "${shape#*:}"
   run_validator "acme/u-$name"
+  # The gate needs `encoding: base64` and a string content, else the content
+  # did not come back; a base64 answer with no content for a size that is not 0 says so.
+  want="did not answer base64 file content"
+  if [[ $name != big ]]; then want="answered no content for a file whose size is not 0"; fi
   if [[ $VRC -eq 3 ]] && api_error_only &&
-    has "$T/v.err" "API error: GET /repos/acme/u-$name/contents/.github/risk-paths.yml?ref=main answered no content for a file whose size is not 0"; then
+    has "$T/v.err" "API error: GET /repos/acme/u-$name/contents/.github/risk-paths.yml?ref=main $want"; then
     pass "k5: a risk-paths.yml answered with no content but no size of 0 ($name) exits 3"
   else
     fail "k5: u-$name should exit 3, a file whose content did not come back (got $VRC)"
     show "$T/v.out" "$T/v.err"
   fi
 done
+
+# size 0 with neither encoding nor content (a submodule answer) is no empty
+# file: the gate refuses it, so exit 3.
+fake_repo acme/u-submodule "$(rules_ids test:)" ci.yml
+answer acme/u-submodule risk-paths.yml '{"type":"submodule","name":"risk-paths.yml","size":0}'
+run_validator acme/u-submodule
+if [[ $VRC -eq 3 ]] && api_error_only && has "$T/v.err" "did not answer base64 file content"; then
+  pass "k5: a submodule answer (size 0, no content) exits 3, never an empty file"
+else
+  fail "k5: u-submodule should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# The gate's own reader decides the mode (one parser for the audit, the gate
+# and classify.mjs): what PyYAML read another way is read as the gate reads it.
+enc() { printf '%b' "$1" | base64 | tr -d '\n'; }
+risk_exact() { # case, risk file content (printf %b), expected exit, expected text on stdout or stderr
+  fake_repo "acme/x-$1" "$(rules_ids test:)" ci.yml
+  answer "acme/x-$1" risk-paths.yml "{\"type\":\"file\",\"name\":\"risk-paths.yml\",\"size\":9,\"encoding\":\"base64\",\"content\":\"$(enc "$2")\"}"
+  run_validator "acme/x-$1"
+  if [[ $VRC -eq $3 ]] && { has "$T/v.out" "$4" || has "$T/v.err" "$4"; } && ! grep -q "Traceback" "$T/v.err"; then
+    pass "k5: $1: exit $3 ($4)"
+  else
+    fail "k5: x-$1 should exit $3 with '$4' (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+risk_exact yaml11-merge '%YAML 1.1\n---\n<<: {review_gate: enforce}\n' 6 "review_gate is enforce in main's .github/risk-paths.yml"
+risk_exact key-one-hex 'review_gate: shadow\n1: a\n0x1: b\n' 4 "repeats a key"
+risk_exact lone-cr '# comment\rreview_gate: enforce\n' 4 "has a carriage return that is not part of a line break, which the gate refuses"
+risk_exact u0085 '# comment\xc2\x85review_gate: enforce\n' 0 "==> OK"
+risk_exact crlf 'review_gate: enforce\r\nother: 1\r\n' 6 "review_gate is enforce in main's .github/risk-paths.yml"
+risk_exact canary-cr 'PRIVATE-BODY-CANARY\rx: 1\n' 4 "carriage return"
+if ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
+  pass "k5: the file's text does not reach the output"
+else
+  fail "k5: canary printed"
+fi
 
 # A finding outranks 6; both FAIL lines print.
 fake_repo acme/both "$(rules_ids test: "plan-proofs / verify:")" ci.yml
@@ -2771,6 +2831,111 @@ else
   show "$T/gh/calls.log" "$T/gh/sleep.log"
 fi
 
+# l6. A workflow PyYAML cannot load but GitHub can is a producer: the YAML 1.2
+# loader reads `name: 2026-02-30` (a timestamp that is no date). One that no
+# loader reads adds no job, and when a required check then has no producer the
+# audit cannot tell: an error (exit 4) naming the file, never MISSING or a
+# finding. A file name is named only when plain.
+printf '%s\n' "name: 2026-02-30" "on: [pull_request]" "jobs:" "  test:" "    runs-on: ubuntu-latest" "    steps:" "      - run: echo ok" > "$T/wf/only-baddate.yml"
+fake_repo topcoder1/onlybaddate "$(rules_json test)" only-baddate.yml
+run_validator topcoder1/onlybaddate
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  test" && ! grep -q "Traceback" "$T/v.err"; then
+  pass "l6: a workflow whose name is a date no calendar has is the producer of test (exit 0)"
+else
+  fail "l6: only-baddate.yml should produce test (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+printf '%s\n' "name: Broken" "name: Again" "on: [pull_request]" "jobs:" "  test:" "    runs-on: ubuntu-latest" "    steps:" "      - run: PRIVATE-BODY-CANARY" > "$T/wf/broken.yml"
+fake_repo topcoder1/unreadable "$(rules_json test)" broken.yml
+run_validator topcoder1/unreadable
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: broken.yml could not be loaded as YAML, so the audit cannot tell whether every required check has a producer" &&
+  ! grep -qE "==> (FAIL|OK|MISSING)|✗" "$T/v.out" && no_body_bytes; then
+  pass "l6: a producer-less check beside a workflow no loader reads is an error naming it (exit 4)"
+else
+  fail "l6: topcoder1/unreadable should exit 4 naming broken.yml (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/unreadable-ok "$(rules_json test)" ci.yml broken.yml
+run_validator topcoder1/unreadable-ok
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  test"; then
+  pass "l6: an unreadable workflow beside a real producer costs nothing (exit 0)"
+else
+  fail "l6: unreadable-ok should exit 0 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/unreadable-name "$(rules_json test)"
+cp "$T/wf/broken.yml" "$T/gh/topcoder1/unreadable-name/workflows/@someone-[x](http:__e).yml"
+run_validator topcoder1/unreadable-name
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: (a file with an unusual name) could not be loaded as YAML" && ! grep -qF someone "$T/v.out" "$T/v.err"; then
+  pass "l6: a file name with a mention and markdown is not printed (exit 4)"
+else
+  fail "l6: unreadable-name should print no text of the name (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# l7. Retries are bounded: a budget per run (AUDIT_RETRY_BUDGET, default 6)
+# and a deadline (AUDIT_DEADLINE, epoch seconds) past which a server error is
+# an API error with no wait, so the fleet job finishes inside its timeout.
+fake_repo topcoder1/budget "$(rules_json test)" ci.yml
+printf '%s\n' "rules/branches/main 502 2" "contents/.github/workflows?ref=main 502 2" > "$T/gh/topcoder1/budget/fail"
+: > "$T/gh/sleep.log"
+VRC=0
+AUDIT_RETRY_BUDGET=3 PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/budget > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 3 && "$(cat "$T/gh/sleep.log")" == $'5\n10\n5' ]] &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/budget/contents/.github/workflows?ref=main failed (HTTP 502)"; then
+  pass "l7: a budget of 3 retries is spent across calls, then the next server error exits 3 without waiting"
+else
+  fail "l7: the budget should stop the second call after one wait (got $VRC, sleeps '$(tr '\n' ' ' < "$T/gh/sleep.log")')"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/deadline "$(rules_json test)" ci.yml
+echo "rules/branches/main 502 2" > "$T/gh/topcoder1/deadline/fail"
+: > "$T/gh/sleep.log"
+VRC=0
+AUDIT_DEADLINE=1 PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/deadline > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 3 && ! -s "$T/gh/sleep.log" ]] && has "$T/v.err" "API error: GET /repos/topcoder1/deadline/rules/branches/main failed (HTTP 502)"; then
+  pass "l7: past the deadline a server error exits 3 at once, with no wait"
+else
+  fail "l7: a past deadline should exit 3 with no sleep (got $VRC, sleeps '$(tr '\n' ' ' < "$T/gh/sleep.log")')"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/deadline-far "$(rules_json test)" ci.yml
+echo "rules/branches/main 502 2" > "$T/gh/topcoder1/deadline-far/fail"
+: > "$T/gh/sleep.log"
+VRC=0
+AUDIT_DEADLINE=$(( $(date +%s) + 3600 )) PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/deadline-far > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 0 && "$(cat "$T/gh/sleep.log")" == $'5\n10' ]]; then
+  pass "l7: a deadline an hour away changes nothing (exit 0 after the two waits)"
+else
+  fail "l7: a far deadline should still retry (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# The fleet script sets the deadline for every validator it runs (a stub
+# validator records what it was given).
+mkdir -p "$T/stubbin8"
+cat > "$T/stubbin8/validate-required-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "==> Validating required status checks for $1 (branch: main)"
+echo "${AUDIT_DEADLINE:-unset}" > "$STUB_DEADLINE_OUT"
+exit 0
+STUB
+chmod +x "$T/stubbin8/validate-required-checks.sh"
+now=$(date +%s)
+STUB_DEADLINE_OUT="$T/deadline8.txt" PATH="$T/stubbin8:$PATH" AUDIT_RETRY_WINDOW=120 \
+  bash "$FLEET" --repos "acme/one" --out "$T/fleet8.md" < /dev/null > /dev/null 2>&1 || true
+fleet_dl=$(cat "$T/deadline8.txt" 2> /dev/null || echo unset)
+if [[ $fleet_dl =~ ^[0-9]+$ && $fleet_dl -ge $((now + 100)) && $fleet_dl -le $((now + 140)) ]]; then
+  pass "l7: the fleet script gives the validator a deadline AUDIT_RETRY_WINDOW seconds out"
+else
+  fail "l7: the fleet deadline should be about now+120 (got '$fleet_dl', now $now)"
+fi
+STUB_DEADLINE_OUT="$T/deadline8b.txt" PATH="$T/stubbin8:$PATH" AUDIT_DEADLINE=12345 \
+  bash "$FLEET" --repos "acme/one" --out "$T/fleet8b.md" < /dev/null > /dev/null 2>&1 || true
+if [[ "$(cat "$T/deadline8b.txt" 2> /dev/null)" == 12345 ]]; then
+  pass "l7: a deadline the caller already set is kept"
+else
+  fail "l7: AUDIT_DEADLINE set by the caller should reach the validator unchanged"
+fi
 
 echo
 if [[ $failed -ne 0 ]]; then
