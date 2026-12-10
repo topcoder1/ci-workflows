@@ -26,7 +26,7 @@ const SUMMARY_ROWS = 50;
 
 const LANES = ['claude', 'codex'];
 const LANE_NAME = { claude: 'Claude', codex: 'Codex' };
-// The skips each lane may report (ruling R10); any other skip is a lane error.
+// The skips each lane may report; any other skip is a lane error.
 const SKIP_REASONS = { claude: ['docs_only', 'bot_pr'], codex: ['cost_gate_small', 'cost_gate_docs_tests'] };
 
 // A Codex item as the dotclaude merge guard reads one (hooks/guard_merge_findings.py,
@@ -43,23 +43,40 @@ const EMPTY_BUCKET =
 // Codex's review format ends an item's title with its place: `<title> — <path>:<lines>`.
 const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 
-// The regression rule (rulings R14, R14a, R14b, R14c), one rule with the dotclaude merge
-// guard, which reads findings through dotclaude's detector (bb-unaddressed-findings.sh);
-// both repos pin the same corpus. Per line: strip leading block markers as the
-// detector's _BLOCK_PREFIX does, split on `;`, and in each part, after its leading
-// whitespace, rewrite the marker as the detector's _MARKER_CANON does. A part that then
-// starts with `regression:` is a finding unless its description says there is none.
+// The regression rule, one rule with the dotclaude merge guard, which reads findings
+// through dotclaude's detector (bb-unaddressed-findings.sh); both repos pin the same
+// corpus. Per line: strip the leading block markers as the detector's _BLOCK_PREFIX
+// does, then split on `;`. In each part: trim the leading whitespace, strip the block
+// markers again (a `;` part may open with a bullet), and rewrite the marker as the
+// detector's _MARKER_CANON does. A part that then starts with `regression:` is a finding
+// unless its description says there is none (saysNone).
 //
 // Block markers, in any combination, each with or without blanks after it: `>`, `|`,
 // `#`, `•`, `–`, `—`, `-`, `*`, `+`, a `[ ]`/`[x]`/`[X]` checkbox, `N.`/`N)`.
 const BLOCK_PREFIX = /^[ \t]*(?:(?:[>|#•–—]|[-*+]|\[[ xX]\]|[0-9]{1,9}[.)])[ \t]*)*/;
 // The marker: wrapping before the word (`*` `_` `` ` `` `"` `'` `(` `[` `<` and the four
-// smart quotes), emphasis before its colon, and blanks and wrapping after it.
+// smart quotes), emphasis before its colon, and blanks and wrapping after it. It takes
+// every blank and wrapper after the colon, so the description it leaves opens with
+// neither: the rule's strip of the description's leading wrappers has nothing left to do.
 const MARKER_CANON = /^[*_`"'(\[<“”‘’]*regression[*_`]*:(?:[ \t]|[*_`"'(\[<“”‘’])*/i;
-// No finding when the description's first token, its wrapping trimmed, is one of these.
+// A description that says there is none opens with one of these phrases, or its first
+// token is a none-word (saysNone). Every phrase holds a blank, so no path opens with one:
+// a bare `none` or `nothing` is the token test's.
+const PARTICIPLES = ['found', 'identified', 'detected', 'noted', 'observed', 'introduced'];
+const NONE_PHRASES = [
+  ...['none', 'nothing'].flatMap((word) => PARTICIPLES.map((p) => `${word} ${p}`)),
+  ...['no regression', 'no regressions', 'no new regression', 'no new regressions'].flatMap((stem) => [
+    stem,
+    ...PARTICIPLES.map((p) => `${stem} ${p}`),
+  ]),
+  'nothing new',
+  'nothing to report',
+  'not applicable',
+];
 const NONE_WORDS = new Set(['none', 'nothing', 'n/a', 'na', 'no']);
-const DESCRIPTION_OPENING = /^[\s`*_"'(\[<“”‘’]+/;
-const TOKEN_CLOSING = /[`*_"'.,:;!)\]>”’]+$/;
+// The characters trimmed off the end of the first token before it is compared.
+const TOKEN_CLOSING = new Set('`*_"\'.,:;!)]>”’');
+const STARTS_WORD = /^[\p{L}\p{N}]/u;
 const VERDICT_REGRESSION = /verdict:\s*regression/i;
 
 // Codex's output read into items ([P0]-[P3]), regression findings and the verdict.
@@ -83,12 +100,10 @@ export function parseCodexItems(text) {
   const seenLines = new Set();
   for (const line of body.split('\n')) {
     for (const piece of line.replace(BLOCK_PREFIX, '').split(';')) {
-      const part = piece.replace(/^\s+/, '').replace(MARKER_CANON, 'regression: ').trimEnd();
-      if (!part.startsWith('regression:')) continue;
-      const described = part.slice('regression:'.length).replace(DESCRIPTION_OPENING, '');
-      const token = described.split(/\s+/)[0].replace(TOKEN_CLOSING, '').toLowerCase();
+      const part = piece.trimStart().replace(BLOCK_PREFIX, '').replace(MARKER_CANON, 'regression: ').trimEnd();
+      if (!part.startsWith('regression:') || saysNone(part.slice('regression:'.length))) continue;
       const words = part.split(/\s+/).join(' ');
-      if (!described || NONE_WORDS.has(token) || seenLines.has(words)) continue;
+      if (seenLines.has(words)) continue;
       seenLines.add(words);
       regression.push(part);
     }
@@ -101,6 +116,31 @@ export function parseCodexItems(text) {
     verdict_regression: verdict !== null && !blocks,
     verdict_line: verdict ? lineAround(body, verdict.index, verdict[0].length) : '',
   };
+}
+
+// A regression finding's description says there is none: it is empty; or, lowercased
+// with its runs of whitespace made one blank, it opens with a none-phrase followed by
+// nothing or by something that is no letter or digit (`no regressions.`, `nothing new
+// — docs only`); or its first token, its closing characters trimmed, is a none-word, and
+// the trim took something (`**none**`), nothing follows it, or what follows opens with no
+// letter or digit (`none, the change is additive`). So `none of the callers handle a
+// timeout`, `no regression tests exercise src/a.py:3` and the paths `none_handler.py:12`
+// and `no_helpers/util.py:7` are findings.
+function saysNone(description) {
+  const words = description.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return true;
+  const low = words.join(' ');
+  const endsClean = (phrase) => !STARTS_WORD.test(low.slice(phrase.length).trimStart());
+  if (NONE_PHRASES.some((phrase) => low.startsWith(phrase) && endsClean(phrase))) return true;
+  const token = trimClosing(words[0]);
+  return NONE_WORDS.has(token) && (token.length < words[0].length || words.length === 1 || !STARTS_WORD.test(words[1]));
+}
+
+// `token` without its closing characters, trimmed from the end in one pass.
+function trimClosing(token) {
+  let end = token.length;
+  while (end > 0 && TOKEN_CLOSING.has(token[end - 1])) end -= 1;
+  return token.slice(0, end);
 }
 
 function lineAround(body, start, length) {
@@ -116,13 +156,18 @@ export function codexBlocking(parsed) {
 
 // One open finding per item (id `<prefix>:<index>`; [P3] non-blocking), then one per
 // regression finding (`<prefix>:r<index>`), then one for a lone VERDICT: REGRESSION
-// (`<prefix>:v`). The prefix is `codex:<run id>` or `codex:c<comment id>`.
-export function codexFindings(parsed, prefix, firstHead) {
+// (`<prefix>:v`). The prefix is `codex:<run id>.<run attempt>` or `codex:c<comment id>`.
+// `review` is the text `parsed` was read from (the comment's body, or the lane's
+// verdict_text): a lone verdict's finding is its verdict line, then the review, so the
+// summary still shows the verdict and the re-check gets the review's reasoning.
+export function codexFindings(parsed, prefix, firstHead, review = '') {
   const make = (id, prio, where, text) => newFinding({ id, lane: 'codex', prio, where, text, first_head: firstHead });
   const findings = parsed.items.map((item, i) => make(`${prefix}:${i}`, item.prio, item.where, item.raw));
   parsed.regression.forEach((line, i) => findings.push(make(`${prefix}:r${i}`, null, '', line)));
   if (parsed.verdict_regression) {
-    findings.push(make(`${prefix}:v`, null, '', parsed.verdict_line || 'VERDICT: REGRESSION'));
+    const verdictLine = parsed.verdict_line || 'VERDICT: REGRESSION';
+    const reasoning = String(review ?? '').replace(/\r\n?/g, '\n').trim();
+    findings.push(make(`${prefix}:v`, null, '', reasoning ? `${verdictLine}\n\n${reasoning}` : verdictLine));
   }
   return findings;
 }
@@ -294,15 +339,26 @@ export function reopenDropped(l, descends) {
   };
 }
 
-// A done lane's result the gate can read (ruling R8): a skip, whose reason rule 8
-// judges, or a review carrying Claude's count of findings or Codex's verdict.
-function readableResult(lane, result) {
+// A done lane's result the gate can read: a skip, whose reason rule 8 judges, or a
+// review carrying Claude's count of findings or Codex's verdict. A Codex lane must name
+// its run and attempt, which its finding ids carry, and its result must be theirs.
+function readableResult(lane, laneState) {
+  const result = laneState.result;
   if (!result || typeof result !== 'object') return false;
+  if (lane === 'codex') {
+    const { runId, runAttempt } = laneState;
+    if (!isRunNumber(runId) || !isRunNumber(runAttempt)) return false;
+    if (result.run_id !== runId || result.run_attempt !== runAttempt) return false;
+  }
   if (result.outcome === 'skipped') return true;
   if (result.outcome !== 'reviewed') return false;
   return lane === 'claude'
     ? Number.isInteger(result.claimed_count) && result.claimed_count >= 0
     : typeof result.verdict_text === 'string' && result.verdict_text.trim() !== '';
+}
+
+function isRunNumber(n) {
+  return Number.isInteger(n) && n > 0;
 }
 
 function readableRecheck(result, lane, pr) {
@@ -330,9 +386,10 @@ export function decide(input) {
   };
   for (const f of input.posted) record(newFinding(f));
   const codex = input.lanes.codex;
-  if (codex?.state === 'done' && readableResult('codex', codex.result) && codex.result.outcome === 'reviewed') {
-    const parsed = parseCodexItems(codex.result.verdict_text);
-    for (const f of codexFindings(parsed, `codex:${codex.runId}`, head)) record(f);
+  if (codex?.state === 'done' && readableResult('codex', codex) && codex.result.outcome === 'reviewed') {
+    const review = codex.result.verdict_text;
+    const prefix = `codex:${codex.runId}.${codex.runAttempt}`;
+    for (const f of codexFindings(parseCodexItems(review), prefix, head, review)) record(f);
   }
   const recheckFailed = new Set();
   for (const lane of LANES) {
@@ -365,7 +422,39 @@ function judge(input, findings, recheckFailed) {
   if (input.callerFilesChanged.length > 0) {
     return result('failure', `needs Jonathan: changes review workflow files (${input.callerFilesChanged.join(', ')})`);
   }
-  if (input.depBotOnly) return result('success', 'skipped by design: dependency bot');
+  // Rule 3: a dependency-bot PR passes at once, so a clean one doesn't wait on lanes that
+  // get no secrets; on an always-review path, or with a finding open, it goes on.
+  const blocking = findings.filter((f) => f.blocking === true);
+  const hits = input.alwaysReviewHit;
+  if (input.depBotOnly && hits.length === 0 && blocking.every((f) => f.state === 'closed')) {
+    return result('success', 'skipped by design: dependency bot');
+  }
+
+  const lanes = input.lanes;
+  const expected = { claude: true, codex: input.codexExpected.expected === true };
+  const state = (lane) => lanes[lane]?.state ?? 'none';
+  const readable = (lane) => state(lane) === 'done' && readableResult(lane, lanes[lane]);
+  const outcome = (lane) => (readable(lane) ? lanes[lane].result.outcome : null);
+  const reason = (lane) => lanes[lane].result.skip_reason;
+  // A skip a lane may report: one in its list, `bot_pr` only on a dependency-bot PR.
+  const allowedSkip = (lane) =>
+    SKIP_REASONS[lane].includes(reason(lane)) && (reason(lane) !== 'bot_pr' || input.depBotOnly);
+  // Why each lane skips this PR by design, or null: Claude's `docs_only`, or `bot_pr` on a
+  // dependency-bot PR; Codex not expected (its caller doesn't review the PR's class, or
+  // ignores every path) and not reviewing this head, or Codex's cost gate.
+  const laneSkip = (lane) => (outcome(lane) === 'skipped' && allowedSkip(lane) ? reason(lane) : null);
+  const byDesign = {
+    claude: laneSkip('claude'),
+    codex: !expected.codex && outcome('codex') !== 'reviewed' ? named(input.codexExpected.reason) : laneSkip('codex'),
+  };
+  // Rule 3b: a skip by design passes only when no changed path is always-review. Decided
+  // at once, never pending: a Codex that isn't expected never runs, so waiting for it would
+  // wait forever.
+  const skipping = LANES.find((lane) => byDesign[lane] !== null);
+  if (hits.length > 0 && skipping) {
+    const why = `${LANE_NAME[skipping]} skips this pull request (${byDesign[skipping]})`;
+    return result('failure', `needs Jonathan: ${why} but ${hits[0]} is always-review`);
+  }
 
   const due = {};
   for (const lane of LANES) due[lane] = findings.filter((f) => f.lane === lane && isDue(f, head));
@@ -376,37 +465,24 @@ function judge(input, findings, recheckFailed) {
   const dueCount = due.claude.length + due.codex.length;
   if (dueCount > 0) return result(null, `waiting: re-check of ${dueCount} earlier finding(s)`, due);
 
-  const lanes = input.lanes;
-  const expected = { claude: true, codex: input.codexExpected.expected === true };
-  const state = (lane) => lanes[lane]?.state ?? 'none';
   const waiting = LANES.find((lane) => expected[lane] && ['none', 'running'].includes(state(lane)));
   if (waiting) return result(null, `waiting: ${LANE_NAME[waiting]} review`);
   // Past rule 5, an expected lane that isn't done is in `error` (or a state the gate
   // doesn't know); a done lane, expected or not, must have left a readable result.
-  const unreadable = LANES.find((lane) =>
-    state(lane) === 'done' ? !readableResult(lane, lanes[lane].result) : expected[lane]
-  );
+  const unreadable = LANES.find((lane) => (state(lane) === 'done' ? outcome(lane) === null : expected[lane]));
   if (unreadable) return result('failure', `lane error: ${LANE_NAME[unreadable]} left no readable result; re-run it`);
 
   const claude = lanes.claude;
-  if (state('claude') === 'done' && claude.result.outcome === 'reviewed') {
+  if (outcome('claude') === 'reviewed') {
     const found = new Set(claude.found ?? []).size;
     if (found < claude.result.claimed_count) {
       return result('failure', `lane error: Claude claimed ${claude.result.claimed_count} findings, found ${found}`);
     }
   }
 
-  const skips = LANES.filter((lane) => state(lane) === 'done' && lanes[lane].result.outcome === 'skipped');
-  const reason = (lane) => lanes[lane].result.skip_reason;
-  const refused = skips.find(
-    (lane) =>
-      input.alwaysReviewHit.length > 0 ||
-      !SKIP_REASONS[lane].includes(reason(lane)) ||
-      (lane === 'claude' && reason(lane) === 'bot_pr' && !input.depBotOnly)
-  );
-  if (refused) return result('failure', `lane error: ${LANE_NAME[refused]} skipped (${reason(refused) || 'no reason'})`);
+  const refused = LANES.find((lane) => outcome(lane) === 'skipped' && !allowedSkip(lane));
+  if (refused) return result('failure', `lane error: ${LANE_NAME[refused]} skipped (${named(reason(refused))})`);
 
-  const blocking = findings.filter((f) => f.blocking === true);
   const needsYou = blocking.filter((f) => f.state === 'capped' || (f.state === 'open' && f.disputed)).length;
   if (needsYou > 0) {
     return result('failure', `needs Jonathan: ${needsYou} finding(s) disputed or re-checked ${RECHECK_CAP} times`);
@@ -416,12 +492,14 @@ function judge(input, findings, recheckFailed) {
     return result('failure', `open findings: ${open.length}${open.some((f) => f.split) ? ' (re-check split)' : ''}`);
   }
 
-  const byDesign = [];
-  if (skips.includes('claude')) byDesign.push(`Claude: ${reason('claude')}`);
-  if (!expected.codex) byDesign.push(`Codex: ${input.codexExpected.reason}`);
-  else if (skips.includes('codex')) byDesign.push(`Codex: ${reason('codex')}`);
-  if (byDesign.length > 0) return result('success', `skipped by design: ${byDesign.join('; ')}`);
+  const skips = LANES.filter((lane) => byDesign[lane] !== null).map((lane) => `${LANE_NAME[lane]}: ${byDesign[lane]}`);
+  if (skips.length > 0) return result('success', `skipped by design: ${skips.join('; ')}`);
   return result('success', `clean: both reviews cleared ${head.slice(0, 7)}`);
+}
+
+// A reason as a title shows it: 'no reason' when there is none.
+function named(reason) {
+  return typeof reason === 'string' && reason !== '' ? reason : 'no reason';
 }
 
 // The title, then a table of findings: blocking ones still open first, then advisory

@@ -45,7 +45,7 @@ function finding(over = {}) {
 
 function codexFinding(over = {}) {
   return finding({
-    id: 'codex:902:0',
+    id: 'codex:902.1:0',
     lane: 'codex',
     prio: 1,
     where: 'src/app.py:40-42',
@@ -75,17 +75,23 @@ function laneResult(lane, over) {
 }
 
 function claudeReviewed(claimed = 0, found = []) {
-  return { state: 'done', runId: 901, result: laneResult('claude', { claimed_count: claimed }), found };
+  return { state: 'done', runId: 901, runAttempt: 1, result: laneResult('claude', { claimed_count: claimed }), found };
 }
 
-function codexReviewed(verdict = 'No regressions found.\nVERDICT: CLEAN', runId = 902) {
-  return { state: 'done', runId, result: laneResult('codex', { verdict_text: verdict, run_id: runId }) };
+function codexReviewed(verdict = 'No regressions found.\nVERDICT: CLEAN', runId = 902, runAttempt = 1) {
+  return {
+    state: 'done',
+    runId,
+    runAttempt,
+    result: laneResult('codex', { verdict_text: verdict, run_id: runId, run_attempt: runAttempt }),
+  };
 }
 
 function skipped(lane, reason) {
   return {
     state: 'done',
     runId: lane === 'claude' ? 901 : 902,
+    runAttempt: 1,
     result: laneResult(lane, { outcome: 'skipped', skip_reason: reason }),
     found: [],
   };
@@ -233,8 +239,9 @@ test('a review the lane printed twice gives each item and regression finding onc
   assert.equal(codexBlocking(parsed), 2);
 });
 
-// The regression rule's corpus (Global Constraints; rulings R14-R14c), shared with the
-// dotclaude merge guard.
+// The regression rule's corpus, shared with the dotclaude merge guard: every line the
+// rule lists (Global Constraints of the review-gate plan), with its count, then the lines
+// the guard's own corpus adds, which must read the same here.
 const COUNTED = [
   ['regression: src/app.py:12 - drops the retry', 1],
   ['- regression: src/app.py:12 - drops the retry', 1],
@@ -243,6 +250,8 @@ const COUNTED = [
   ['regression: Dockerfile:12 - pins nothing', 1],
   ['regression: src/a.py:1 - one; regression: src/b.py:2 - two', 2],
   ['regression: none; **regression:** src/b.py:2 - two', 1],
+  ['regression: none; - regression: src/auth.py:7 - drops authentication', 1],
+  ['regression: src/a.py:1 - one; > regression: src/b.py:2 - two', 2],
   ['regression: na/foo.py:3 - a path that opens like a none-word', 1],
   ['regression: no_helpers/util.py:7 - another', 1],
   ['regression: startup is 3 seconds slower', 1],
@@ -251,6 +260,36 @@ const COUNTED = [
   ['"regression: src/app.py:12 - drops the retry"', 1],
   ['(regression: src/app.py:12 - drops the retry)', 1],
   ['“regression: src/app.py:12 - drops the retry”', 1],
+  ['regression: no longer checks the token', 1],
+  ['regression: none of the callers handle a timeout', 1],
+  ['regression: nothing retries the failed upload', 1],
+  ['regression: no regression tests exercise the timeout path in src/upload.py:12', 1],
+  ['regression: none found in this diff', 1],
+  ['regression: not applicable to callers of src/a.py:3', 1],
+  ['regression: none_handler.py:12 - drops the retry', 1],
+  ['regression: none.py:3 - one', 1],
+  ['regression: none/foo.py:3 - one', 1],
+  ['regression: nothing.go:12 - one', 1],
+  ['regression: nothing_to_do/x.py:3 - one', 1],
+  ['regression: none-provider/index.ts:3 - one', 1],
+];
+const COUNTED_BY_THE_GUARD_TOO = [
+  ['regression: no_helpers/x.py:3 - a path that opens like a none-word', 1],
+  ['+regression: src/app.py:12 - drops the retry', 1],
+  ['1.regression: src/app.py:12 - drops the retry', 1],
+  ['– regression: src/app.py:12 - drops the retry', 1],
+  ['— regression: src/app.py:12 - drops the retry', 1],
+  ['`regression`: src/app.py:12 - drops the retry', 1],
+  ['_regression:_ src/app.py:12 - drops the retry', 1],
+  ['> 1. [ ] **Regression**: src/app.py:12 - drops the retry', 1],
+  ['| `regression:` src/app.py:12 - drops the retry |', 1],
+  ['## __regression__: src/app.py:12 - drops the retry', 1],
+  ['*regression:* src/app.py:12 - drops the retry', 1],
+  ['- [x] REGRESSION: src/app.py:12 - drops the retry', 1],
+  ['regression: no regressions in this change', 1],
+  ['regression: nothing new in the retry path', 1],
+  // A no-break space is whitespace: the part loses it, then its bullet.
+  ['regression: none; - regression: src/b.py:2 - two', 1],
 ];
 const NOT_COUNTED = [
   'regression: none',
@@ -262,12 +301,33 @@ const NOT_COUNTED = [
   'regression: (none)',
   'no regressions found',
   'regression: n/a',
+  'regression: none — the change is additive',
+  'regression: none, the change is additive',
+  'regression: no regressions found',
+  'regression: nothing to report',
+  'regression: None identified.',
+  'regression: not applicable',
+  'regression: none; - regression: none',
+  'regression: none; - fine',
+  'regression: no regressions.',
+  'regression: No new regressions found.',
+  'regression: nothing new — docs only',
+  'regression: Nothing identified',
   'VERDICT: CLEAN',
   'No regression: the change is additive',
 ];
+const NOT_COUNTED_BY_THE_GUARD_EITHER = [
+  '-regression: none',
+  'regression:',
+  'regression: no regression detected',
+  'regression: none found.',
+  'regression: **no regressions found**',
+];
 
-for (const [line, count] of COUNTED) {
-  test(`regression corpus, counted ${count}: ${line}`, () => {
+const shown = (line) => line.replace(/ /g, '<no-break space>');
+
+for (const [line, count] of [...COUNTED, ...COUNTED_BY_THE_GUARD_TOO]) {
+  test(`regression corpus, counted ${count}: ${shown(line)}`, () => {
     const parsed = parseCodexItems(line);
     assert.equal(parsed.regression.length, count);
     assert.equal(parsed.verdict_regression, false);
@@ -286,14 +346,47 @@ test('regression corpus, counted 1: a lone VERDICT: REGRESSION', () => {
   assert.equal(codexBlocking(parsed), 1);
 });
 
-for (const line of NOT_COUNTED) {
-  test(`regression corpus, not counted: ${line}`, () => {
+for (const line of [...NOT_COUNTED, ...NOT_COUNTED_BY_THE_GUARD_EITHER]) {
+  test(`regression corpus, not counted: ${shown(line)}`, () => {
     const parsed = parseCodexItems(line);
     assert.deepEqual(parsed.regression, []);
     assert.equal(parsed.verdict_regression, false);
     assert.equal(codexBlocking(parsed), 0);
   });
 }
+
+test('the corpus reads the same inside a Codex review comment', () => {
+  const comment = (line) => `### Codex review\n\nReview comment:\n\n${line}\n`;
+  for (const [line, count] of [...COUNTED, ...COUNTED_BY_THE_GUARD_TOO]) {
+    assert.equal(parseCodexItems(comment(line)).regression.length, count, line);
+  }
+  for (const line of [...NOT_COUNTED, ...NOT_COUNTED_BY_THE_GUARD_EITHER]) {
+    assert.equal(codexBlocking(parseCodexItems(comment(line))), 0, line);
+  }
+});
+
+test('a none-word or none-phrase is none only when what follows it does not go on as words', () => {
+  const count = (line) => parseCodexItems(line).regression.length;
+  // a none-word token: its closing characters trimmed, alone, or before no letter or digit
+  assert.equal(count('regression: NONE'), 0);
+  assert.equal(count('regression: N/A.'), 0);
+  assert.equal(count('regression: na'), 0);
+  assert.equal(count('regression: no'), 0);
+  assert.equal(count('regression: none (the change is additive)'), 0);
+  assert.equal(count('regression: none: the change is additive'), 0);
+  assert.equal(count('regression: none.but the cache leaks'), 1); // one token, `none.but`
+  assert.equal(count('regression: none 2 callers break'), 1);
+  assert.equal(count('regression: none ünicode callers break'), 1);
+  // a none-phrase: alone, or before something that is no letter or digit
+  assert.equal(count('regression: none detected!'), 0);
+  assert.equal(count('regression: no new regression introduced (docs only)'), 0);
+  assert.equal(count('regression:   no    regressions   found'), 0);
+  assert.equal(count('regression: none detected in the parser, but the cache leaks'), 1);
+  assert.equal(count('regression: nothing to report yet in src/a.py:3'), 1);
+  // the token rule skips leading whitespace, so a no-break space after the colon changes nothing
+  assert.equal(count('regression: none'), 0);
+  assert.equal(count('regression: no longer checks the token'), 1);
+});
 
 test('a regression finding is the part as written, its marker rewritten', () => {
   assert.deepEqual(parseCodexItems('**regression:** src/app.py:12 - drops the retry').regression, [
@@ -309,6 +402,21 @@ test('a regression finding is the part as written, its marker rewritten', () => 
   assert.deepEqual(parseCodexItems('regression: none; **regression:** src/b.py:2 - two').regression, [
     'regression: src/b.py:2 - two',
   ]);
+  assert.deepEqual(parseCodexItems('regression: none; - regression: src/auth.py:7 - drops authentication').regression, [
+    'regression: src/auth.py:7 - drops authentication',
+  ]);
+  assert.deepEqual(parseCodexItems('regression: src/a.py:1 - one;\u00a0> 2. regression: src/b.py:2 - two').regression, [
+    'regression: src/a.py:1 - one',
+    'regression: src/b.py:2 - two',
+  ]);
+});
+
+test('the regression rule stays linear on a long run of closing characters', () => {
+  const start = performance.now();
+  const parsed = parseCodexItems(`regression: ${'.'.repeat(200000)}x`);
+  const ms = performance.now() - start;
+  assert.equal(parsed.regression.length, 1);
+  assert.ok(ms < 1000, `took ${Math.round(ms)} ms`);
 });
 
 test('leading block markers in any combination come off before the marker', () => {
@@ -357,10 +465,10 @@ test('codexFindings makes one finding per item, then per regression finding', ()
       'regression: src/b.py:2 - drops the header',
     ].join('\n')
   );
-  assert.deepEqual(codexFindings(parsed, 'codex:902', B), [
+  assert.deepEqual(codexFindings(parsed, 'codex:902.1', B), [
     codexFinding({ first_head: B }),
     codexFinding({
-      id: 'codex:902:1',
+      id: 'codex:902.1:1',
       prio: 3,
       blocking: false,
       where: 'src/util.py:3-3',
@@ -368,7 +476,7 @@ test('codexFindings makes one finding per item, then per regression finding', ()
       first_head: B,
     }),
     codexFinding({
-      id: 'codex:902:r0',
+      id: 'codex:902.1:r0',
       prio: null,
       where: '',
       text: 'regression: src/b.py:2 - drops the header',
@@ -377,21 +485,36 @@ test('codexFindings makes one finding per item, then per regression finding', ()
   ]);
 });
 
-test('codexFindings makes a lone VERDICT: REGRESSION one blocking finding', () => {
-  const parsed = parseCodexItems('The cache key ignores the tenant.\n\nVERDICT: REGRESSION');
-  assert.deepEqual(codexFindings(parsed, 'codex:c55', null), [
-    codexFinding({ id: 'codex:c55:v', prio: null, where: '', text: 'VERDICT: REGRESSION', first_head: null }),
+test('codexFindings makes a lone VERDICT: REGRESSION one blocking finding: the verdict line, then the review', () => {
+  const body = '### Codex review\r\n\r\nThe cache key ignores the tenant.\r\n\r\nVERDICT: REGRESSION\r\n';
+  const parsed = parseCodexItems(body);
+  assert.deepEqual(codexFindings(parsed, 'codex:c55', null, body), [
+    codexFinding({
+      id: 'codex:c55:v',
+      prio: null,
+      where: '',
+      text: 'VERDICT: REGRESSION\n\n### Codex review\n\nThe cache key ignores the tenant.\n\nVERDICT: REGRESSION',
+      first_head: null,
+    }),
   ]);
+  // no review given: the verdict line alone
+  assert.equal(codexFindings(parsed, 'codex:c55', null)[0].text, 'VERDICT: REGRESSION');
+  // the verdict line first, so the cut keeps it
+  const long = `${'The cache key ignores the tenant. '.repeat(60)}\nVERDICT: REGRESSION`;
+  const [f] = codexFindings(parseCodexItems(long), 'codex:902.1', B, long);
+  assert.equal(f.text.length, 1500);
+  assert.ok(f.text.startsWith('VERDICT: REGRESSION\n\nThe cache key ignores the tenant. The cache'), f.text.slice(0, 80));
+  assert.ok(f.text.endsWith('…'));
 });
 
 test('a finding text is cut to 1500 characters', () => {
   const long = 'x'.repeat(2000);
-  const [f] = codexFindings(parseCodexItems(`- [P1] ${long}`), 'codex:902', B);
+  const [f] = codexFindings(parseCodexItems(`- [P1] ${long}`), 'codex:902.1', B);
   assert.equal(f.text.length, 1500);
   assert.equal(f.text, `${'x'.repeat(1499)}…`);
   // 1000 emoji are 2000 UTF-16 units: the cut counts `length` and never splits a pair.
   const wide = '\u{1F600}'.repeat(1000);
-  const [g] = codexFindings(parseCodexItems(`- [P1] ${wide}`), 'codex:902', B);
+  const [g] = codexFindings(parseCodexItems(`- [P1] ${wide}`), 'codex:902.1', B);
   assert.equal(g.text, `${'\u{1F600}'.repeat(749)}…`);
   assert.equal(g.text.length, 1499);
 });
@@ -585,9 +708,86 @@ test('rule 2: a PR that changes review workflow files needs Jonathan', () => {
   });
 });
 
-test('rule 3: a dependency-bot PR is skipped by design', () => {
-  const out = decide(input({ depBotOnly: true, lanes: { claude: skipped('claude', 'bot_pr'), codex: { state: 'none' } } }));
+test('rule 3: a dependency-bot PR with no always-review path and nothing open is skipped by design', () => {
+  const lanes = { claude: skipped('claude', 'bot_pr'), codex: { state: 'none' } };
+  const out = decide(input({ depBotOnly: true, lanes }));
   assert.deepEqual(verdict(out), { conclusion: 'success', title: 'skipped by design: dependency bot' });
+  // a closed finding and an advisory [P3] are not open
+  const closed = finding({ state: 'closed', closed_head: A, evidence: 'ok', rechecks: 1, last_rechecked_head: A });
+  const p3 = codexFinding({ id: 'codex:902.1:1', prio: 3, blocking: false, first_head: A });
+  assert.deepEqual(verdict(decide(input({ depBotOnly: true, lanes, ledger: ledger([closed, p3]) }))), {
+    conclusion: 'success',
+    title: 'skipped by design: dependency bot',
+  });
+});
+
+test('rule 3: a dependency-bot PR on an always-review path or with a finding open goes on to the other rules', () => {
+  const bot = (over) =>
+    verdict(decide(input({ depBotOnly: true, lanes: { claude: skipped('claude', 'bot_pr'), codex: { state: 'none' } }, ...over })));
+  assert.deepEqual(bot({ alwaysReviewHit: ['src/auth/login.py'] }), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: Claude skips this pull request (bot_pr) but src/auth/login.py is always-review',
+  });
+  assert.deepEqual(bot({ ledger: ledger([finding()]) }), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
+  const capped = finding({ state: 'capped', rechecks: 5, last_rechecked_head: A });
+  assert.deepEqual(bot({ ledger: ledger([capped]), lanes: { claude: skipped('claude', 'bot_pr'), codex: codexReviewed() } }), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: 1 finding(s) disputed or re-checked 5 times',
+  });
+});
+
+test('rule 3b: a lane that skips by design while a changed path is always-review needs Jonathan, at once', () => {
+  const hit = { alwaysReviewHit: ['src/auth/login.py', 'src/auth/token.py'] };
+  const needs = (lane, reason) => ({
+    conclusion: 'failure',
+    title: `needs Jonathan: ${lane} skips this pull request (${reason}) but src/auth/login.py is always-review`,
+  });
+  const classSkip = { expected: false, reason: 'class trivial is not reviewed by Codex' };
+  // Codex not expected (its caller skips the class or ignores every path): decided at once,
+  // never pending, while Claude still runs or an earlier finding waits for its re-check
+  const claudeRunning = decide(input({ ...hit, codexExpected: classSkip, lanes: { claude: { state: 'running' }, codex: { state: 'none' } } }));
+  assert.deepEqual(verdict(claudeRunning), needs('Codex', 'class trivial is not reviewed by Codex'));
+  const recheckDue = decide(
+    input({ ...hit, codexExpected: classSkip, ledger: ledger([finding()]), lanes: { claude: claudeReviewed(), codex: { state: 'none' } } })
+  );
+  assert.deepEqual(verdict(recheckDue), needs('Codex', 'class trivial is not reviewed by Codex'));
+  assert.deepEqual(recheckDue.due, NO_DUE);
+  const ignored = { expected: false, reason: 'every path is ignored by Codex' };
+  assert.deepEqual(
+    verdict(decide(input({ ...hit, codexExpected: ignored, lanes: { claude: claudeReviewed(), codex: { state: 'none' } } }))),
+    needs('Codex', 'every path is ignored by Codex')
+  );
+  const noReason = { expected: false };
+  assert.deepEqual(
+    verdict(decide(input({ ...hit, codexExpected: noReason, lanes: { claude: claudeReviewed(), codex: { state: 'error' } } }))),
+    needs('Codex', 'no reason')
+  );
+  // a skip the lane reports, the dependency-bot one included
+  assert.deepEqual(verdict(decide(input({ ...hit, lanes: { claude: skipped('claude', 'docs_only'), codex: { state: 'running' } } }))), needs('Claude', 'docs_only'));
+  assert.deepEqual(verdict(decide(input({ ...hit, lanes: { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_small') } }))), needs('Codex', 'cost_gate_small'));
+  assert.deepEqual(
+    verdict(decide(input({ ...hit, lanes: { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_docs_tests') } }))),
+    needs('Codex', 'cost_gate_docs_tests')
+  );
+  assert.deepEqual(
+    verdict(decide(input({ ...hit, depBotOnly: true, lanes: { claude: skipped('claude', 'bot_pr'), codex: { state: 'running' } } }))),
+    needs('Claude', 'bot_pr')
+  );
+  // shadow mode names it
+  assert.deepEqual(verdict(decide(input({ ...hit, mode: 'shadow', lanes: { claude: skipped('claude', 'docs_only'), codex: codexReviewed() } }))), {
+    conclusion: 'success',
+    title: 'shadow, would be failure: needs Jonathan: Claude skips this pull request (docs_only) but src/auth/login.py is always-review',
+  });
+});
+
+test('rule 3b: a lane that reviewed this head did not skip it, expected or not', () => {
+  const hit = { alwaysReviewHit: ['src/auth/login.py'] };
+  const notExpected = { expected: false, reason: 'class trivial is not reviewed by Codex' };
+  assert.deepEqual(verdict(decide(input({ ...hit, codexExpected: notExpected }))), {
+    conclusion: 'success',
+    title: 'clean: both reviews cleared bbbbbbb',
+  });
+  assert.deepEqual(verdict(decide(input({ ...hit }))), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' });
 });
 
 test('rule 4: a due finding whose lane re-check failed is a lane error', () => {
@@ -666,6 +866,47 @@ test('rule 6: an expected lane error or an unreadable lane result is a lane erro
   );
 });
 
+test('rule 6: a done Codex lane without its run id or attempt, or with another run\'s result, is a lane error', () => {
+  const laneError = { conclusion: 'failure', title: 'lane error: Codex left no readable result; re-run it' };
+  const p1 = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42';
+  const reviewed = codexReviewed(p1, 902, 1);
+  const cases = [
+    { ...reviewed, runId: undefined },
+    { ...reviewed, runAttempt: undefined },
+    { ...reviewed, runAttempt: 0 },
+    { ...reviewed, runId: '902' },
+    { ...reviewed, runAttempt: 2 }, // the result is attempt 1's
+    { ...reviewed, runId: 903 }, // the result is run 902's
+    { ...skipped('codex', 'cost_gate_small'), runAttempt: undefined },
+  ];
+  for (const codex of cases) {
+    const out = decide(input({ lanes: { claude: claudeReviewed(), codex } }));
+    assert.deepEqual(verdict(out), laneError, JSON.stringify(codex));
+    assert.deepEqual(out.ledger.findings, []);
+  }
+});
+
+test('Codex finding ids carry the run and its attempt', () => {
+  const p1 = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42';
+  const out = decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(p1, 903, 2) } }));
+  assert.deepEqual(out.ledger.findings, [codexFinding({ id: 'codex:903.2:0', first_head: B })]);
+});
+
+test('a re-run attempt of a Codex review records its own findings, never skipped as already recorded', () => {
+  const firstAttempt = codexFinding({
+    id: 'codex:903.1:0',
+    prio: 3,
+    blocking: false,
+    where: '',
+    text: 'Rename the helper',
+    first_head: B,
+  });
+  const p1 = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42';
+  const out = decide(input({ ledger: ledger([firstAttempt]), lanes: { claude: claudeReviewed(), codex: codexReviewed(p1, 903, 2) } }));
+  assert.deepEqual(out.ledger.findings, [firstAttempt, codexFinding({ id: 'codex:903.2:0', first_head: B })]);
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
 test('rule 7: Claude claiming more findings than were found is a lane error', () => {
   const out = decide(input({ lanes: { claude: claudeReviewed(3, ['claude:1', 'claude:1']), codex: codexReviewed() } }));
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Claude claimed 3 findings, found 1' });
@@ -674,18 +915,26 @@ test('rule 7: Claude claiming more findings than were found is a lane error', ()
 test('rule 8: a skip that is not allowed is a lane error', () => {
   const title = (text) => ({ conclusion: 'failure', title: `lane error: ${text}` });
   const lanes = (claude, codex, over = {}) => verdict(decide(input({ lanes: { claude, codex }, ...over })));
-  assert.deepEqual(
-    lanes(skipped('claude', 'docs_only'), codexReviewed(), { alwaysReviewHit: ['src/auth/login.py'] }),
-    title('Claude skipped (docs_only)')
-  );
-  assert.deepEqual(
-    lanes(claudeReviewed(), skipped('codex', 'cost_gate_small'), { alwaysReviewHit: ['src/auth/login.py'] }),
-    title('Codex skipped (cost_gate_small)')
-  );
   assert.deepEqual(lanes(skipped('claude', 'bot_pr'), codexReviewed()), title('Claude skipped (bot_pr)'));
   assert.deepEqual(lanes(skipped('claude', 'cost_gate_small'), codexReviewed()), title('Claude skipped (cost_gate_small)'));
   assert.deepEqual(lanes(claudeReviewed(), skipped('codex', 'docs_only')), title('Codex skipped (docs_only)'));
   assert.deepEqual(lanes(claudeReviewed(), skipped('codex', null)), title('Codex skipped (no reason)'));
+  // a skip outside its lane's list is no skip by design: a lane error on an always-review path too
+  assert.deepEqual(
+    lanes(skipped('claude', 'cost_gate_small'), codexReviewed(), { alwaysReviewHit: ['src/auth/login.py'] }),
+    title('Claude skipped (cost_gate_small)')
+  );
+});
+
+test('rule 8: a bot_pr skip on a dependency-bot PR passes, and the open findings still count', () => {
+  const out = decide(
+    input({
+      depBotOnly: true,
+      ledger: ledger([finding({ first_head: B })]),
+      lanes: { claude: skipped('claude', 'bot_pr'), codex: codexReviewed() },
+    })
+  );
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
 });
 
 test('rule 9: a disputed or capped finding needs Jonathan', () => {
@@ -738,6 +987,18 @@ test('rule 11: an allowed skip passes, skipped by design, with its reason', () =
   );
 });
 
+test('rule 11: a Codex that was not expected but reviewed this head passes clean', () => {
+  const notExpected = { expected: false, reason: 'class trivial is not reviewed by Codex' };
+  assert.deepEqual(verdict(decide(input({ codexExpected: notExpected }))), {
+    conclusion: 'success',
+    title: 'clean: both reviews cleared bbbbbbb',
+  });
+  assert.deepEqual(
+    verdict(decide(input({ codexExpected: { expected: false }, lanes: { claude: claudeReviewed(), codex: { state: 'none' } } }))),
+    { conclusion: 'success', title: 'skipped by design: Codex: no reason' }
+  );
+});
+
 test('shadow mode passes and names the result it would have had', () => {
   const shadow = (over) => verdict(decide(input({ mode: 'shadow', ...over })));
   assert.deepEqual(shadow({ draft: true }), { conclusion: 'success', title: 'shadow, would be pending: waiting: draft' });
@@ -782,33 +1043,41 @@ test('decide adds posted findings, then the current Codex verdict, keeping recor
       recorded,
       finding({ id: 'claude:202', first_head: B, text: 'Second finding.' }),
       codexFinding({
-        id: 'codex:903:0',
+        id: 'codex:903.1:0',
         prio: 2,
         where: 'src/a.py:5-6',
         text: 'Add a test for the empty input — src/a.py:5-6',
         first_head: B,
       }),
       codexFinding({
-        id: 'codex:903:1',
+        id: 'codex:903.1:1',
         prio: 3,
         blocking: false,
         where: 'src/u.py:1-1',
         text: 'Rename the helper — src/u.py:1-1',
         first_head: B,
       }),
-      codexFinding({ id: 'codex:903:r0', prio: null, where: '', text: 'regression: src/b.py:2 - drops the header', first_head: B }),
+      codexFinding({ id: 'codex:903.1:r0', prio: null, where: '', text: 'regression: src/b.py:2 - drops the header', first_head: B }),
     ],
   });
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 4' });
   assert.deepEqual(given, before);
 });
 
-test('decide makes a lone VERDICT: REGRESSION on the current head an open finding', () => {
+test('decide makes a lone VERDICT: REGRESSION on the current head an open finding carrying the review', () => {
   const out = decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed('Some prose.\nVERDICT: REGRESSION', 904) } }));
   assert.deepEqual(out.ledger.findings, [
-    codexFinding({ id: 'codex:904:v', prio: null, where: '', text: 'VERDICT: REGRESSION', first_head: B }),
+    codexFinding({
+      id: 'codex:904.1:v',
+      prio: null,
+      where: '',
+      text: 'VERDICT: REGRESSION\n\nSome prose.\nVERDICT: REGRESSION',
+      first_head: B,
+    }),
   ]);
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+  // the summary row shows the verdict line
+  assert.ok(out.summary.includes('| open | Codex | — |  | VERDICT: REGRESSION |  |'), out.summary);
 });
 
 test("a recorded finding missing from this run's comments stays open", () => {
@@ -829,7 +1098,7 @@ test('Codex no longer expected with a Codex finding open: due at each new head, 
     input({
       ...base,
       ledger: first.ledger,
-      rechecks: { codex: recheck('codex', B, [{ id: 'codex:902:0', runs: [run('fixed'), run('not_fixed')] }]) },
+      rechecks: { codex: recheck('codex', B, [{ id: 'codex:902.1:0', runs: [run('fixed'), run('not_fixed')] }]) },
     })
   );
   assert.deepEqual(verdict(split), { conclusion: 'failure', title: 'open findings: 1 (re-check split)' });
@@ -841,7 +1110,7 @@ test('Codex no longer expected with a Codex finding open: due at each new head, 
       headSha: C,
       ledger: split.ledger,
       rechecks: {
-        codex: recheck('codex', C, [{ id: 'codex:902:0', runs: [run('fixed', 'returns on 4xx'), run('fixed', 'returns on 4xx')] }]),
+        codex: recheck('codex', C, [{ id: 'codex:902.1:0', runs: [run('fixed', 'returns on 4xx'), run('fixed', 'returns on 4xx')] }]),
       },
     })
   );
@@ -891,7 +1160,7 @@ test('a re-check result for another head, lane or finding changes nothing', () =
 test('the summary lists every finding: open, advisory P3 and closed with its commit and evidence', () => {
   const l = ledger([
     finding({ id: 'claude:303', state: 'closed', closed_head: B, evidence: 'returns on a 4xx reply', rechecks: 1, last_rechecked_head: B }),
-    codexFinding({ id: 'codex:902:1', prio: 3, blocking: false, where: 'src/u.py:1-1', text: 'Rename the helper | <b>now</b>', first_head: B }),
+    codexFinding({ id: 'codex:902.1:1', prio: 3, blocking: false, where: 'src/u.py:1-1', text: 'Rename the helper | <b>now</b>', first_head: B }),
     finding({ id: 'claude:101', first_head: B, text: 'First line.\nSecond line.' }),
     codexFinding({ rechecks: 2, split: true, last_rechecked_head: B }),
   ]);
