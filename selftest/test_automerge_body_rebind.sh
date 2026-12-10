@@ -93,9 +93,11 @@ fi
 pass "extracted the gate step and the arm step"
 
 # ---------------------------------------------------------------------------
-# The local API server. It serves GET /repos/stub/repo/pulls/42 from the
-# files in $API: `live_body` (absent ⇒ null), `status` (an HTTP status to
-# fail with), `token` (the only credential it accepts). Bodies are encoded as
+# The local API server. It serves GET /repos/stub/repo/pulls/42 (base main,
+# no labels) from the files in $API: `live_body` (absent ⇒ null), `status`
+# (an HTTP status to fail with), `token` (the only credential it accepts).
+# The arm step reads it twice, the body re-read and its last read before the
+# arm, the same answer both times. Bodies are encoded as
 # GitHub's encoder does: C0 controls escaped, C1 and DEL raw UTF-8. Every
 # request is logged to requests.log with its auth verdict and User-Agent.
 # ---------------------------------------------------------------------------
@@ -136,6 +138,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "number": 42,
                 "body": None if body is None else body.decode("utf-8"),
                 "base": {"ref": "main"},
+                "labels": [],
             }
         data = json.dumps(doc, ensure_ascii=False).encode("utf-8")
         if status == 200 and read("empty_reply") is not None:
@@ -208,6 +211,17 @@ case "${1:-} ${2:-}" in
   "api user")
     echo '{"login":"pat-user","type":"User"}' | jq -r "$filter"
     exit ;;
+  # The API's clock, read right before the arm step's full timeline read.
+  "api --include")
+    printf 'HTTP/2.0 200 OK\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n{"resources":{}}\n'
+    exit ;;
+  # The label re-check before the arm: no labels, an empty timeline (one
+  # page, with GitHub's headers: a list of one page has no Link header).
+  "api /repos/stub/repo/issues/42/labels"*)
+    exit 0 ;;
+  "api repos/stub/repo/issues/42/timeline"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]\n'
+    exit ;;
   "api repos/stub/repo/pulls/42")
     case "$filter" in
       *.body*)
@@ -275,7 +289,8 @@ run_arm() {
       HEAD_SHA="$EVENT_HEAD" METHOD=squash REASON="branch=claude/x" RISKY=0 \
       BYPASS_LABEL=0 BYPASS_CODEX=0 USING_PAT=1 PR_AUTHOR=topcoder1 \
       GATE_BASE_REF=main GATE_BODY_SHA="$sha" DEFAULT_BRANCH=main OPTIN_LABEL=auto-merge-nonmain \
-      CLASSIFIER_HEAD="$EVENT_HEAD" RISK_HEAD="$EVENT_HEAD"
+      CLASSIFIER_HEAD="$EVENT_HEAD" RISK_HEAD="$EVENT_HEAD" \
+      HOLD_LABEL=manual-merge RISK_BYPASS_LABEL=auto-merge-approved HEAD_REPO=stub/repo HEAD_REF=claude/x
     bash "$1"
   ) > "$T/out" 2>&1 < /dev/null || rc=$?
   echo "rc=$rc" >> "$T/out"
