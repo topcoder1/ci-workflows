@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "lane": "claude",
+  "repo": "example/app",
+  "pr": 7,
+  "head_sha": "HEAD_SHA",
+  "run_id": 901,
+  "run_attempt": 1,
+  "outcome": "reviewed",
+  "skip_reason": null,
+  "model": "claude-sonnet-4-6",
+  "claimed_count": 0
+}

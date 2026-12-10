@@ -1,0 +1,10 @@
+# Synthetic rules for selftest/test_review_gate_io.mjs.
+blocked:
+  - '.github/workflows/**'
+sensitive:
+  - 'src/auth/**'
+trivial:
+  - 'docs/**'
+always_review:
+  - 'src/auth/**'
+  - 'config/**'

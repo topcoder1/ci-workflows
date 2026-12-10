@@ -1,0 +1,980 @@
+// review-gate.mjs: the gate's GitHub reads and writes, each test through a fake `gh`
+// that serves one synthetic pull request (or two) from an in-memory GitHub.
+//
+// Run: node --test selftest/test_review_gate_io.mjs
+// (selftest/test_review_gate_node.py runs it under pytest.)
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { alwaysReviewHits, main, makeGh } from '../.github/scripts/review-gate.mjs';
+import { LEDGER_MARKER, readLedger, writeLedger } from '../.github/scripts/review-gate-core.mjs';
+
+const REPO = 'example/app';
+const A = 'a'.repeat(40);
+const B = 'b'.repeat(40);
+const C = 'c'.repeat(40);
+const D = 'd'.repeat(40);
+const F = 'f'.repeat(40);
+const SCRIPTS_SHA = '1234abc' + '0'.repeat(33);
+const RUN_URL = 'https://github.com/example/app/actions/runs/990';
+const NOW = '2026-12-10T18:00:00.000Z';
+const CONFIG = {
+  gate_workflow: '.github/workflows/review-gate.yml',
+  claude_workflow: '.github/workflows/pr-review.yml',
+  codex_workflow: '.github/workflows/pr-codex-review.yml',
+  codex_classes: ['blocked', 'sensitive', 'standard'],
+  codex_paths_ignore: ['docs/**'],
+};
+const SCRIPTS = fileURLToPath(new URL('../.github/scripts/', import.meta.url));
+
+function fixture(name, vars = {}) {
+  let text = readFileSync(new URL(`./fixtures/review-gate/${name}`, import.meta.url), 'utf8');
+  for (const [key, value] of Object.entries(vars)) text = text.replaceAll(key, value);
+  return text;
+}
+
+// --- the in-memory GitHub --------------------------------------------------------------
+
+function pr(number, head, over = {}) {
+  return {
+    number,
+    state: 'open',
+    draft: false,
+    head: { sha: head, ref: `feature-${number}` },
+    base: { ref: 'main' },
+    user: { login: 'someone' },
+    ...over,
+  };
+}
+
+function commit(sha, over = {}) {
+  return { sha, author: { login: 'someone' }, committer: { login: 'someone' }, commit: { verification: { verified: false } }, ...over };
+}
+
+const LANE_RUN = {
+  claude: { id: 901, name: 'PR Review', path: '.github/workflows/pr-review.yml' },
+  codex: { id: 902, name: 'PR Codex Review', path: '.github/workflows/pr-codex-review.yml' },
+};
+
+function laneRun(lane, head, over = {}) {
+  return {
+    ...LANE_RUN[lane],
+    event: 'pull_request',
+    head_sha: head,
+    status: 'completed',
+    conclusion: 'success',
+    run_attempt: 1,
+    created_at: '2026-12-10T17:00:00Z',
+    run_started_at: '2026-12-10T17:00:00Z',
+    updated_at: '2026-12-10T17:10:00Z',
+    ...over,
+  };
+}
+
+function laneResult(lane, head, over = {}) {
+  return { ...JSON.parse(fixture(`lane-result-${lane}.json`, { HEAD_SHA: head })), ...over };
+}
+
+function checkRun(id, name, sha, text, over = {}) {
+  return {
+    id,
+    name,
+    head_sha: sha,
+    app: { id: 15368 },
+    status: 'completed',
+    conclusion: 'failure',
+    output: { title: 'earlier result', summary: 'earlier result', text },
+    ...over,
+  };
+}
+
+function finding(id, over = {}) {
+  return {
+    id,
+    lane: id.startsWith('codex') ? 'codex' : 'claude',
+    prio: null,
+    blocking: true,
+    where: 'src/app.py:12',
+    text: 'The retry loop never stops on a 4xx reply.',
+    first_head: A,
+    state: 'open',
+    rechecks: 0,
+    last_rechecked_head: null,
+    split: false,
+    disputed: false,
+    closed_head: null,
+    evidence: null,
+    ...over,
+  };
+}
+
+function ledgerText(findings, updatedAt = '2026-12-10T17:00:00.000Z', number = 7) {
+  return writeLedger({ v: 1, pr: number, updated_at: updatedAt, findings });
+}
+
+function comment(id, login, body, over = {}) {
+  return { id, user: { login }, body, created_at: '2026-12-10T17:05:00Z', ...over };
+}
+
+function reviewComment(id, over = {}) {
+  return {
+    id,
+    user: { login: 'claude[bot]' },
+    body: 'The timeout is read but never applied.',
+    path: 'src/app.py',
+    line: 30,
+    original_line: 30,
+    start_line: null,
+    original_start_line: null,
+    commit_id: B,
+    original_commit_id: B,
+    in_reply_to_id: undefined,
+    created_at: '2026-12-10T17:05:00Z',
+    ...over,
+  };
+}
+
+// One open PR (#7) at head B, changing src/app.py, under enforce rules.
+function world(over = {}) {
+  return {
+    defaultBranch: 'main',
+    prs: { 7: pr(7, B) },
+    open: [7],
+    rules: { main: fixture('risk-paths-enforce.yml') },
+    files: {},
+    commits: {},
+    forcePushed: {},
+    checkRuns: {},
+    runs: {},
+    artifacts: {},
+    issueComments: {},
+    reviewComments: {},
+    compare: {},
+    commitPulls: {},
+    fail: [],
+    onList: null,
+    ...over,
+  };
+}
+
+// Both lanes reviewed head B and found nothing.
+function cleanWorld(over = {}) {
+  const w = world(over);
+  w.runs[B] = [laneRun('claude', B), laneRun('codex', B)];
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B);
+  w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B);
+  return w;
+}
+
+function fakeGh(w) {
+  const calls = [];
+  const listed = new Map();
+  let nextId = 7000;
+  const pages = (value) => JSON.stringify([value]);
+  const notFound = (what) => Object.assign(new Error(`gh: Not Found (HTTP 404): ${what}`), { status: 404 });
+  const gh = (args, opts = {}) => {
+    calls.push({ args: [...args], body: opts.body === undefined ? undefined : structuredClone(opts.body) });
+    const line = args.join(' ');
+    for (const re of w.fail) if (re.test(line)) throw Object.assign(new Error(`gh: Bad Gateway (HTTP 502): ${line}`), { status: 502 });
+    if (args[0] === 'run' && args[1] === 'download') {
+      const name = args[args.indexOf('-n') + 1];
+      const content = w.artifacts[`${args[2]}/${name}`];
+      if (content === undefined) throw new Error(`no artifact matches ${name}`);
+      writeFileSync(join(args[args.indexOf('-D') + 1], 'lane-result.json'), typeof content === 'string' ? content : JSON.stringify(content));
+      return '';
+    }
+    assert.equal(args[0], 'api', `fake gh: unexpected call ${line}`);
+    const method = args.includes('-X') ? args[args.indexOf('-X') + 1] : 'GET';
+    const endpoint = args.find((a) => a.startsWith('repos/') || a === 'graphql');
+    let m;
+    if (endpoint === 'graphql') {
+      const number = Number(args.find((a) => a.startsWith('number=')).slice('number='.length));
+      const nodes = (w.forcePushed[number] ?? []).map((oid) => ({ beforeCommit: { oid } }));
+      return pages({ data: { repository: { pullRequest: { timelineItems: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+    }
+    const path = endpoint.slice(`repos/${REPO}`.length);
+    if (method === 'POST' && path === '/check-runs') {
+      const run = { id: nextId++, name: opts.body.name, head_sha: opts.body.head_sha, app: { id: 15368 }, ...opts.body };
+      (w.checkRuns[opts.body.head_sha] ??= []).push(run);
+      return JSON.stringify(run);
+    }
+    if (method === 'PATCH' && (m = path.match(/^\/check-runs\/(\d+)$/))) {
+      const run = Object.values(w.checkRuns).flat().find((r) => r.id === Number(m[1]));
+      if (!run) throw notFound(path);
+      Object.assign(run, opts.body);
+      return JSON.stringify(run);
+    }
+    assert.equal(method, 'GET', `fake gh: unexpected call ${line}`);
+    if (path === '') return JSON.stringify({ default_branch: w.defaultBranch });
+    if (path === '/contents/.github/risk-paths.yml') {
+      const ref = args[args.indexOf('-f') + 1].slice('ref='.length);
+      if (w.rules[ref] === undefined) throw notFound(path);
+      return JSON.stringify({ type: 'file', encoding: 'base64', content: Buffer.from(w.rules[ref]).toString('base64') });
+    }
+    if (path === '/pulls?state=open&per_page=100') return JSON.stringify(w.open.map((n) => w.prs[n]));
+    if ((m = path.match(/^\/commits\/([0-9a-f]{40})\/pulls\?per_page=100$/))) {
+      return JSON.stringify((w.commitPulls[m[1]] ?? []).map((number) => ({ number })));
+    }
+    if ((m = path.match(/^\/pulls\/(\d+)$/))) {
+      if (!w.prs[m[1]]) throw notFound(path);
+      return JSON.stringify(w.prs[m[1]]);
+    }
+    if ((m = path.match(/^\/pulls\/(\d+)\/files\?per_page=100$/))) {
+      return pages(w.files[m[1]] ?? [{ filename: 'src/app.py', status: 'modified' }]);
+    }
+    if ((m = path.match(/^\/pulls\/(\d+)\/commits\?per_page=100$/))) {
+      return pages(w.commits[m[1]] ?? [commit(w.prs[m[1]].head.sha)]);
+    }
+    if ((m = path.match(/^\/issues\/(\d+)\/comments\?per_page=100$/))) return pages(w.issueComments[m[1]] ?? []);
+    if ((m = path.match(/^\/pulls\/(\d+)\/comments\?per_page=100$/))) return pages(w.reviewComments[m[1]] ?? []);
+    if ((m = path.match(/^\/commits\/([0-9a-f]{40})\/check-runs\?filter=all&app_id=15368&per_page=100$/))) {
+      const count = (listed.get(m[1]) ?? 0) + 1;
+      listed.set(m[1], count);
+      w.onList?.(m[1], count);
+      const runs = w.checkRuns[m[1]] ?? [];
+      return pages({ total_count: runs.length, check_runs: runs });
+    }
+    if ((m = path.match(/^\/actions\/runs\?head_sha=([0-9a-f]{40})&event=pull_request&per_page=100$/))) {
+      const runs = w.runs[m[1]] ?? [];
+      return pages({ total_count: runs.length, workflow_runs: runs });
+    }
+    if ((m = path.match(/^\/actions\/runs\/(\d+)\/artifacts\?name=([\w-]+)&per_page=100$/))) {
+      const there = w.artifacts[`${m[1]}/${m[2]}`] !== undefined;
+      return JSON.stringify({ total_count: there ? 1 : 0, artifacts: there ? [{ id: Number(m[1]) * 10, name: m[2], expired: false }] : [] });
+    }
+    if ((m = path.match(/^\/actions\/runs\/(\d+)$/))) {
+      const run = Object.values(w.runs).flat().find((r) => r.id === Number(m[1]));
+      if (!run) throw notFound(path);
+      return JSON.stringify(run);
+    }
+    if ((m = path.match(/^\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/))) {
+      const status = w.compare[`${m[1]}...${m[2]}`];
+      if (status === undefined) throw notFound(path);
+      assert.deepEqual(args.slice(-2), ['--jq', '.status']);
+      return `${status}\n`;
+    }
+    throw new Error(`fake gh: unexpected call ${line}`);
+  };
+  return { gh, calls };
+}
+
+// --- running the gate -------------------------------------------------------------------
+
+const syncEvent = (before, after, number = 7) => JSON.parse(fixture('event-synchronize.json', { BEFORE_SHA: before, AFTER_SHA: after }).replaceAll('"number": 7', `"number": ${number}`));
+const runEvent = (run, numbers = [7]) => ({ action: 'completed', workflow_run: { ...run, pull_requests: numbers.map((number) => ({ number })) }, repository: { full_name: REPO, default_branch: 'main' } });
+const sweepEvent = () => ({ schedule: '41 */3 * * *', repository: { full_name: REPO, default_branch: 'main' } });
+
+function scratch() {
+  return mkdtempSync(join(tmpdir(), 'review-gate-io-'));
+}
+
+function gate(w, { event = syncEvent(A, B), config = CONFIG, dueOut, rechecks } = {}) {
+  const { gh, calls } = fakeGh(w);
+  const eventPath = join(scratch(), 'event.json');
+  writeFileSync(eventPath, JSON.stringify(event));
+  const argv = ['gate', '--repo', REPO, '--event', eventPath, '--run-url', RUN_URL, '--scripts-sha', SCRIPTS_SHA, '--config', JSON.stringify(config)];
+  if (dueOut) argv.push('--due-out', dueOut);
+  if (rechecks) argv.push('--rechecks', rechecks);
+  const out = [];
+  const err = [];
+  const code = main(argv, { gh, now: () => NOW, stdout: (s) => out.push(s), stderr: (s) => err.push(s), tmpRoot: scratch() });
+  return { code, calls, stdout: out.join(''), stderr: err.join('') };
+}
+
+// The check-run writes, in order.
+function writes(r) {
+  return r.calls
+    .filter((c) => c.args[0] === 'api' && c.args[1] === '-X' && ['POST', 'PATCH'].includes(c.args[2]))
+    .map((c) => ({ method: c.args[2], id: Number(c.args[3].match(/check-runs\/(\d+)$/)?.[1] ?? NaN), body: c.body }));
+}
+
+function onlyWrite(r) {
+  const all = writes(r);
+  assert.equal(all.length, 1, `one check-run write, got ${JSON.stringify(all.map((x) => [x.method, x.body?.output?.title]))}\n${r.stderr}`);
+  return all[0];
+}
+
+const verdict = (body) => ({ status: body.status, conclusion: body.conclusion ?? null, title: body.output.title });
+const pending = (title) => ({ status: 'in_progress', conclusion: null, title });
+const done = (conclusion, title) => ({ status: 'completed', conclusion, title });
+const ids = (body) => readLedger(body.output.text).findings.map((f) => f.id);
+const entry = (body, id) => readLedger(body.output.text).findings.find((f) => f.id === id);
+const touched = (r, what) => r.calls.some((c) => c.args.some((a) => a.includes(what)));
+
+// --- the brief's cases (a)-(p) ----------------------------------------------------------
+
+test('(a) a lane that finished on an older head while the PR moved on leaves the new head pending', () => {
+  const w = world();
+  w.runs[A] = [laneRun('claude', A), laneRun('codex', A)];
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', A);
+  w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', A);
+  const r = gate(w, { event: runEvent(laneRun('codex', A)) });
+  const write = onlyWrite(r);
+  assert.equal(write.method, 'POST');
+  assert.equal(write.body.head_sha, B);
+  assert.equal(write.body.name, 'review-gate');
+  assert.deepEqual(verdict(write.body), pending('waiting: Claude review'));
+  assert.equal(r.code, 0);
+  // A workflow_run event that lists no pull request finds them by its head commit.
+  const lookup = world({ commitPulls: { [A]: [7] } });
+  lookup.runs[A] = w.runs[A];
+  const found = gate(lookup, { event: runEvent(laneRun('codex', A), []) });
+  assert.equal(onlyWrite(found).body.head_sha, B);
+  assert.ok(touched(found, `commits/${A}/pulls`));
+});
+
+test('(b) a push carries the ledger of the head before it onto the new head, pending', () => {
+  const w = world();
+  w.checkRuns[A] = [checkRun(301, 'review-gate', A, ledgerText([finding('claude:11')]))];
+  const r = gate(w, { event: syncEvent(A, B) });
+  const write = onlyWrite(r);
+  assert.equal(write.method, 'POST');
+  assert.equal(write.body.head_sha, B);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  const ledger = readLedger(write.body.output.text);
+  assert.deepEqual(ledger.findings.map((f) => [f.id, f.state]), [['claude:11', 'open']]);
+  assert.equal(ledger.updated_at, NOW);
+  assert.equal(ledger.pr, 7);
+  // the head before the push was enough: no walk over the PR's commits or force-pushes
+  assert.ok(!touched(r, 'pulls/7/commits'));
+  assert.ok(!r.calls.some((c) => c.args.includes('graphql')));
+});
+
+test('(c) with no check on the head before the push, the ledger is merged from the commits and a force-pushed-away head', () => {
+  const w = world({ prs: { 7: pr(7, C) } });
+  w.commits[7] = [commit(D), commit(C)];
+  w.forcePushed[7] = [F];
+  w.checkRuns[D] = [checkRun(311, 'review-gate', D, ledgerText([finding('claude:21', { first_head: D })]))];
+  w.checkRuns[F] = [checkRun(312, 'review-gate (shadow)', F, ledgerText([finding('codex:c41:0', { prio: 1, first_head: null })]))];
+  // another PR's ledger on the same commit is not this PR's
+  w.checkRuns[D].push(checkRun(313, 'review-gate', D, ledgerText([finding('claude:99')], '2026-12-10T17:00:00.000Z', 8)));
+  const r = gate(w, { event: syncEvent(A, C) });
+  const write = onlyWrite(r);
+  assert.equal(write.body.head_sha, C);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 2 earlier finding(s)'));
+  assert.deepEqual(ids(write.body).sort(), ['claude:21', 'codex:c41:0']);
+});
+
+test('(d) a risk-paths.yml that does not parse fails `review-gate` with a config error', () => {
+  const title = "config error: .github/risk-paths.yml on main doesn't parse";
+  const w = world({ rules: { main: fixture('risk-paths-broken.yml') } });
+  const r = gate(w);
+  const write = onlyWrite(r);
+  assert.equal(write.body.name, 'review-gate');
+  assert.deepEqual(verdict(write.body), done('failure', title));
+  assert.ok(write.body.output.summary.endsWith('gate scripts: 1234abc'));
+  // the base branch has no file: the default branch's is read, and named
+  const release = world({ prs: { 7: pr(7, B, { base: { ref: 'release-1' } }) }, rules: { main: fixture('risk-paths-broken.yml') } });
+  assert.deepEqual(verdict(onlyWrite(gate(release)).body), done('failure', title));
+  // an existing shadow check is not where a config error goes: the mode is unknown
+  const shadowed = world({ rules: { main: fixture('risk-paths-broken.yml') } });
+  shadowed.checkRuns[B] = [checkRun(321, 'review-gate (shadow)', B, ledgerText([]))];
+  const post = onlyWrite(gate(shadowed));
+  assert.equal(post.method, 'POST');
+  assert.equal(post.body.name, 'review-gate');
+});
+
+test('a review_gate value other than shadow or enforce fails `review-gate`, naming the value and the two allowed', () => {
+  const values = [
+    ['review_gate:', 'null'],
+    ['review_gate: Enforce', '"Enforce"'],
+    ['review_gate: on', '"on"'],
+    ['review_gate: [enforce]', '["enforce"]'],
+  ];
+  for (const [line, shown] of values) {
+    const rules = fixture('risk-paths-shadow.yml').replace('review_gate: shadow', line);
+    const w = world({ rules: { main: rules } });
+    w.checkRuns[B] = [checkRun(331, 'review-gate (shadow)', B, ledgerText([]))];
+    const r = gate(w);
+    const write = onlyWrite(r);
+    assert.equal(write.method, 'POST', line);
+    assert.equal(write.body.name, 'review-gate', line);
+    assert.deepEqual(
+      verdict(write.body),
+      done('failure', `config error: .github/risk-paths.yml on main: review_gate must be shadow or enforce, got ${shown}`),
+      line
+    );
+  }
+});
+
+test('(e) with no review_gate key, no rules file or a closed PR, the gate makes no check-runs call', () => {
+  const cases = {
+    'no key': world({ rules: { main: fixture('risk-paths-no-key.yml') } }),
+    'no file on the base or the default branch': world({ rules: {} }),
+    'a closed PR': world({ prs: { 7: pr(7, B, { state: 'closed' }) } }),
+  };
+  for (const [name, w] of Object.entries(cases)) {
+    const r = gate(w);
+    assert.equal(r.code, 0, name);
+    assert.ok(!touched(r, 'check-runs'), name);
+    assert.deepEqual(writes(r), [], name);
+  }
+});
+
+test('(f) a lane run with the right name but another path is ignored', () => {
+  const w = cleanWorld();
+  w.runs[B][0] = laneRun('claude', B, { path: '.github/workflows/other-review.yml' });
+  const r = gate(w, { event: runEvent(w.runs[B][0]) });
+  assert.deepEqual(verdict(onlyWrite(r).body), pending('waiting: Claude review'));
+  assert.ok(!touched(r, 'runs/901/artifacts'));
+  assert.ok(!r.calls.some((c) => c.args[0] === 'run' && c.args[2] === '901'));
+});
+
+test('(g) every check run with the mode\'s name is patched; with none, one is posted', () => {
+  const w = cleanWorld();
+  w.checkRuns[B] = [
+    checkRun(501, 'review-gate', B, ledgerText([])),
+    checkRun(502, 'review-gate', B, ledgerText([])),
+    checkRun(503, 'review-gate (shadow)', B, ledgerText([])),
+    checkRun(504, 'build', B, 'no ledger'),
+    checkRun(505, 'review-gate', B, 'another app', { app: { id: 999 } }),
+  ];
+  const r = gate(w);
+  const all = writes(r);
+  assert.deepEqual(all.map((x) => [x.method, x.id]), [['PATCH', 501], ['PATCH', 502]]);
+  for (const x of all) {
+    assert.deepEqual(verdict(x.body), done('success', 'clean: both reviews cleared bbbbbbb'));
+    assert.equal(x.body.details_url, RUN_URL);
+  }
+  const fresh = gate(cleanWorld());
+  const post = onlyWrite(fresh);
+  assert.equal(post.method, 'POST');
+  assert.equal(post.body.name, 'review-gate');
+  assert.equal(post.body.head_sha, B);
+  assert.equal(post.body.details_url, RUN_URL);
+  // shadow mode writes only the shadow name, always success
+  const shadow = cleanWorld({ rules: { main: fixture('risk-paths-shadow.yml') } });
+  shadow.checkRuns[B] = [checkRun(511, 'review-gate', B, ledgerText([])), checkRun(512, 'review-gate (shadow)', B, ledgerText([]))];
+  const s = writes(gate(shadow));
+  assert.deepEqual(s.map((x) => [x.method, x.id]), [['PATCH', 512]]);
+  assert.deepEqual(verdict(s[0].body), done('success', 'shadow, would be success: clean: both reviews cleared bbbbbbb'));
+});
+
+test('(h) a ledger over 65,535 characters fails with "needs Jonathan: ledger too large" and keeps the old ledger', () => {
+  const w = cleanWorld();
+  w.reviewComments[7] = Array.from({ length: 50 }, (_, i) =>
+    reviewComment(600 + i, { body: `Finding ${i}: ${'the handler drops the error. '.repeat(50)}`, original_commit_id: A, commit_id: A })
+  );
+  const old = ledgerText([finding('claude:11')]);
+  w.checkRuns[B] = [checkRun(601, 'review-gate', B, old)];
+  const r = gate(w);
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), done('failure', 'needs Jonathan: ledger too large'));
+  assert.equal(write.body.output.text, old);
+  // with no check run to keep, the new one carries no ledger rather than a cut one
+  const bare = cleanWorld();
+  bare.reviewComments[7] = w.reviewComments[7];
+  const post = onlyWrite(gate(bare));
+  assert.equal(post.method, 'POST');
+  assert.deepEqual(verdict(post.body), done('failure', 'needs Jonathan: ledger too large'));
+  assert.equal(post.body.output.text, undefined);
+});
+
+test("(i) a lost-findings comment's items count toward what Claude found", () => {
+  const w = cleanWorld();
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 2 });
+  w.issueComments[7] = [comment(71, 'github-actions[bot]', fixture('lost-findings.md', { RUN_ID: '901' }))];
+  const write = onlyWrite(gate(w));
+  assert.deepEqual(verdict(write.body), done('failure', 'open findings: 2'));
+  assert.deepEqual(
+    readLedger(write.body.output.text).findings.map((f) => [f.id, f.lane, f.where, f.first_head, f.blocking]),
+    [
+      ['claude:71:0', 'claude', 'src/app.py:12', B, true],
+      ['claude:71:1', 'claude', 'src/app.py:30-34', B, true],
+    ]
+  );
+  // a lost-findings comment with no item is itself one finding, so it is never dropped
+  const bare = cleanWorld();
+  bare.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 2 });
+  const heading = '### Claude Review flagged 2 issue(s) inline, but 0 inline comments were posted';
+  const nothing = `<!-- claude-review:lost-findings run=901 -->\n${heading}\n\nNothing beyond the summary was recoverable.\n`;
+  bare.issueComments[7] = [comment(73, 'github-actions[bot]', nothing)];
+  const lost = onlyWrite(gate(bare));
+  assert.deepEqual(verdict(lost.body), done('failure', 'lane error: Claude claimed 2 findings, found 1'));
+  assert.deepEqual(
+    readLedger(lost.body.output.text).findings.map((f) => [f.id, f.where, f.text, f.first_head, f.blocking]),
+    [['claude:73:0', '', `${heading}\n\nNothing beyond the summary was recoverable.`, B, true]]
+  );
+  // the same comment from an earlier run on this head counts as findings, not as this run's
+  const other = cleanWorld();
+  other.runs[B].push(laneRun('claude', B, { id: 777, created_at: '2026-12-10T16:00:00Z' }));
+  other.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 2 });
+  other.issueComments[7] = [comment(72, 'github-actions[bot]', fixture('lost-findings.md', { RUN_ID: '777' }))];
+  assert.deepEqual(verdict(onlyWrite(gate(other)).body), done('failure', 'lane error: Claude claimed 2 findings, found 0'));
+});
+
+test("(j) an unmarked Codex [P1] comment on a PR with no ledger stays open, so a clean review alone doesn't pass it", () => {
+  const w = cleanWorld();
+  w.issueComments[7] = [comment(81, 'github-actions[bot]', fixture('codex-review-p1.md'))];
+  const dueOut = scratch();
+  const r = gate(w, { dueOut });
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.deepEqual(
+    readLedger(write.body.output.text).findings.map((f) => [f.id, f.prio, f.state, f.first_head, f.blocking]),
+    [
+      ['codex:c81:0', 1, 'open', null, true],
+      ['codex:c81:1', 3, 'open', null, false],
+    ]
+  );
+  const due = JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8'));
+  assert.deepEqual(due.map((d) => [d.pr, d.head_sha, d.findings.map((f) => f.id)]), [[7, B, ['codex:c81:0']]]);
+  assert.match(r.stdout, /^recheck_codex=true$/m);
+});
+
+test('only the full marker, as the last line of a Codex review comment by github-actions[bot], marks it', () => {
+  const body = fixture('codex-review-p1.md');
+  const w = cleanWorld();
+  w.issueComments[7] = [
+    comment(82, 'github-actions[bot]', `${body}\n<!-- review-gate run=802 head=${A} -->`), // no attempt
+    comment(83, 'github-actions[bot]', `${body}\n<!-- review-gate run=802 attempt=1 head=${A} -->\nmore text`), // not last
+    comment(84, 'someone', `${body}\n<!-- review-gate run=803 attempt=1 head=${A} -->`), // not the lane
+    comment(85, 'github-actions[bot]', body.replace('### Codex review', '### Codex review provenance')), // a variant
+    comment(86, 'github-actions[bot]', `${body}\n<!-- review-gate run=802 attempt=1 head=${A} -->\n`),
+  ];
+  const write = onlyWrite(gate(w));
+  assert.deepEqual(ids(write.body), ['codex:c82:0', 'codex:c82:1', 'codex:c83:0', 'codex:c83:1', 'codex:802.1:0', 'codex:802.1:1']);
+  assert.equal(entry(write.body, 'codex:802.1:0').first_head, A);
+  assert.equal(entry(write.body, 'codex:c82:0').first_head, null);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 3 earlier finding(s)'));
+});
+
+test('(k) the summary ends with the gate scripts commit', () => {
+  const write = onlyWrite(gate(cleanWorld()));
+  assert.ok(write.body.output.summary.endsWith('\n\ngate scripts: 1234abc'), write.body.output.summary);
+  assert.ok(write.body.output.summary.startsWith('clean: both reviews cleared bbbbbbb\n'));
+});
+
+test('(l) a Codex comment posted for head A after head B was pushed is an open finding on B', () => {
+  const w = cleanWorld();
+  w.issueComments[7] = [
+    comment(91, 'github-actions[bot]', `${fixture('codex-review-p1.md')}\n<!-- review-gate run=802 attempt=1 head=${A} -->`, {
+      created_at: '2026-12-10T17:30:00Z',
+    }),
+  ];
+  const write = onlyWrite(gate(w));
+  assert.equal(write.body.head_sha ?? B, B);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  const f = entry(write.body, 'codex:802.1:0');
+  assert.deepEqual([f.state, f.first_head, f.blocking], ['open', A, true]);
+});
+
+test('(m) a finding closed at a force-pushed-away commit reopens and is due', () => {
+  const closed = finding('claude:31', { state: 'closed', rechecks: 1, last_rechecked_head: F, closed_head: F, evidence: 'fixed upstream' });
+  const w = cleanWorld();
+  w.checkRuns[B] = [checkRun(701, 'review-gate', B, ledgerText([closed]))];
+  w.compare[`${F}...${B}`] = 'diverged';
+  const dueOut = scratch();
+  const write = onlyWrite(gate(w, { dueOut }));
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  const f = entry(write.body, 'claude:31');
+  assert.deepEqual([f.state, f.closed_head, f.evidence, f.rechecks], ['open', null, null, 1]);
+  const due = JSON.parse(readFileSync(join(dueOut, 'due-claude.json'), 'utf8'));
+  assert.deepEqual(due.map((d) => d.findings.map((x) => x.id)), [['claude:31']]);
+  // control: closed at a commit the head descends from, it stays closed
+  const kept = cleanWorld();
+  kept.checkRuns[B] = [checkRun(702, 'review-gate', B, ledgerText([closed]))];
+  kept.compare[`${F}...${B}`] = 'ahead';
+  const ok = onlyWrite(gate(kept));
+  assert.deepEqual(verdict(ok.body), done('success', 'clean: both reviews cleared bbbbbbb'));
+  assert.equal(entry(ok.body, 'claude:31').state, 'closed');
+  // closed at the head itself: identical, no compare call needed
+  const here = cleanWorld();
+  here.checkRuns[B] = [checkRun(703, 'review-gate', B, ledgerText([{ ...closed, closed_head: B, last_rechecked_head: B }]))];
+  const same = gate(here);
+  assert.deepEqual(verdict(onlyWrite(same).body), done('success', 'clean: both reviews cleared bbbbbbb'));
+  // a compare that fails counts as not descending
+  const lost = cleanWorld();
+  lost.checkRuns[B] = [checkRun(704, 'review-gate', B, ledgerText([closed]))];
+  assert.deepEqual(verdict(onlyWrite(gate(lost)).body), pending('waiting: re-check of 1 earlier finding(s)'));
+});
+
+test('(n) a marked Codex comment and its run\'s artifact give the same ids', () => {
+  const body = fixture('codex-review-p1.md');
+  const review = body
+    .split('\n')
+    .filter((line) => !line.startsWith('### ') && !line.startsWith('<sub>'))
+    .join('\n')
+    .trim();
+  const w = cleanWorld();
+  w.runs[B][1] = laneRun('codex', B, { run_attempt: 2 });
+  w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B, { run_attempt: 2, verdict_text: review });
+  w.issueComments[7] = [comment(95, 'github-actions[bot]', `${body}\n<!-- review-gate run=902 attempt=2 head=${B} -->`)];
+  const write = onlyWrite(gate(w));
+  assert.deepEqual(ids(write.body), ['codex:902.2:0', 'codex:902.2:1']);
+  assert.deepEqual(verdict(write.body), done('failure', 'open findings: 1'));
+});
+
+test('(o) an artifact from an earlier attempt of the run, or otherwise not this run\'s, is a lane error', () => {
+  const title = done('failure', 'lane error: Codex left no readable result; re-run it');
+  const variants = {
+    'an earlier attempt': { run_attempt: 1 },
+    'another head': { head_sha: A },
+    'another PR': { pr: 8 },
+    'another run': { run_id: 999 },
+    'a string PR number': { pr: '7' },
+    'another schema': { schema: 2 },
+    'another lane': { lane: 'claude' },
+    'an error outcome': { outcome: 'error' },
+  };
+  for (const [name, over] of Object.entries(variants)) {
+    const w = cleanWorld();
+    w.runs[B][1] = laneRun('codex', B, { run_attempt: 2 });
+    w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B, { run_attempt: 2, ...over });
+    assert.deepEqual(verdict(onlyWrite(gate(w)).body), title, name);
+  }
+  // Claude's too: the core checks no run or attempt on a Claude result, so the gate must
+  const stale = cleanWorld();
+  stale.runs[B][0] = laneRun('claude', B, { run_attempt: 2 });
+  stale.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { run_attempt: 1 });
+  assert.deepEqual(
+    verdict(onlyWrite(gate(stale)).body),
+    done('failure', 'lane error: Claude left no readable result; re-run it'),
+    "an earlier attempt's Claude result"
+  );
+  const broken = cleanWorld();
+  broken.artifacts['902/review-gate-lane-codex'] = '{"schema": 1, "lane":';
+  assert.deepEqual(verdict(onlyWrite(gate(broken)).body), title, 'unreadable JSON');
+  const missing = cleanWorld();
+  delete missing.artifacts['902/review-gate-lane-codex'];
+  assert.deepEqual(verdict(onlyWrite(gate(missing)).body), title, 'no artifact');
+  const failed = cleanWorld();
+  failed.runs[B][1] = laneRun('codex', B, { conclusion: 'failure' });
+  assert.deepEqual(verdict(onlyWrite(gate(failed)).body), title, 'a failed run');
+  const running = cleanWorld();
+  running.runs[B][1] = laneRun('codex', B, { status: 'in_progress', conclusion: null });
+  assert.deepEqual(verdict(onlyWrite(gate(running)).body), pending('waiting: Codex review'), 'a running lane');
+});
+
+test('(p) --due-out writes at most 20 findings per lane across the run\'s PRs', () => {
+  const w = world({ prs: { 7: pr(7, B), 8: pr(8, C) }, open: [7, 8] });
+  const many = (offset) => Array.from({ length: 15 }, (_, i) => finding(`claude:${offset + i}`));
+  w.checkRuns[B] = [checkRun(801, 'review-gate', B, ledgerText(many(100)))];
+  w.checkRuns[C] = [checkRun(802, 'review-gate', C, ledgerText(many(200), '2026-12-10T17:00:00.000Z', 8))];
+  const dueOut = scratch();
+  const r = gate(w, { event: sweepEvent(), dueOut });
+  assert.equal(r.code, 0, r.stderr);
+  const claude = JSON.parse(readFileSync(join(dueOut, 'due-claude.json'), 'utf8'));
+  assert.deepEqual(claude.map((d) => [d.pr, d.head_sha, d.findings.length]), [[7, B, 15], [8, C, 5]]);
+  assert.deepEqual(claude[1].findings.map((f) => f.id), ['claude:200', 'claude:201', 'claude:202', 'claude:203', 'claude:204']);
+  assert.deepEqual(JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8')), []);
+  assert.equal(r.stdout, 'recheck_claude=true\nrecheck_codex=false\n');
+  assert.deepEqual(writes(r).map((x) => [x.method, x.id, x.body.output.title]), [
+    ['PATCH', 801, 'waiting: re-check of 15 earlier finding(s)'],
+    ['PATCH', 802, 'waiting: re-check of 15 earlier finding(s)'],
+  ]);
+});
+
+// --- the rest of the contract -----------------------------------------------------------
+
+test('a title with a long path list is cut to 255 characters; the summary keeps it whole', () => {
+  const long = (name) => `.github/workflows/${'very-long-directory-name/'.repeat(6)}${name}.yml`;
+  const config = { ...CONFIG, gate_workflow: long('gate'), claude_workflow: long('claude'), codex_workflow: long('codex') };
+  const w = world();
+  w.files[7] = [
+    { filename: config.gate_workflow, status: 'modified' },
+    { filename: config.codex_workflow, status: 'renamed', previous_filename: config.claude_workflow },
+  ];
+  const write = onlyWrite(gate(w, { config }));
+  const full = `needs Jonathan: changes review workflow files (${config.gate_workflow}, ${config.claude_workflow}, ${config.codex_workflow})`;
+  assert.ok(full.length > 255);
+  const { title, summary } = write.body.output;
+  assert.ok(Buffer.byteLength(title) <= 255, `${Buffer.byteLength(title)} bytes`);
+  assert.ok(title.endsWith('…'));
+  assert.ok(full.startsWith(title.slice(0, -1)));
+  assert.equal(summary.split('\n')[0], full);
+  assert.equal(write.body.conclusion, 'failure');
+});
+
+test('a summary over 65,535 characters is cut and still ends with the scripts commit', () => {
+  const w = cleanWorld();
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { outcome: 'skipped', skip_reason: 'é'.repeat(40000) });
+  const { title, summary } = onlyWrite(gate(w)).body.output;
+  assert.ok(title.startsWith('lane error: Claude skipped (éé'));
+  assert.ok(Buffer.byteLength(title) <= 255);
+  assert.ok(Buffer.byteLength(summary) <= 65535, `${Buffer.byteLength(summary)} bytes`);
+  assert.ok(summary.endsWith('…\n\ngate scripts: 1234abc'));
+});
+
+test('Claude found: its own run\'s comments on this head, from its start to two minutes past its end', () => {
+  const claimingOne = (comments, ledger = []) => {
+    const w = cleanWorld();
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
+    w.reviewComments[7] = comments;
+    if (ledger.length > 0) w.checkRuns[B] = [checkRun(861, 'review-gate', B, ledgerText(ledger))];
+    return onlyWrite(gate(w)).body;
+  };
+  const cases = [
+    ['2026-12-10T17:05:00Z', 'open findings: 1'],
+    ['2026-12-10T17:11:30Z', 'open findings: 1'],
+    ['2026-12-10T16:59:00Z', 'lane error: Claude claimed 1 findings, found 0'],
+    ['2026-12-10T17:12:30Z', 'lane error: Claude claimed 1 findings, found 0'],
+  ];
+  for (const [at, title] of cases) {
+    const body = claimingOne([
+      reviewComment(41, { created_at: at }),
+      reviewComment(42, { created_at: at, in_reply_to_id: 41, body: 'A reply is not a finding.' }),
+    ]);
+    assert.equal(body.output.title, title, at);
+    assert.deepEqual(ids(body), ['claude:41']);
+    assert.equal(entry(body, 'claude:41').where, 'src/app.py:30');
+  }
+  // a comment made on another head is not this run's, even inside the window (here one
+  // already re-checked at this head, so it isn't due again)
+  const elsewhere = claimingOne(
+    [reviewComment(43, { original_commit_id: A, commit_id: A })],
+    [finding('claude:43', { where: 'src/app.py:30', last_rechecked_head: B, rechecks: 1 })]
+  );
+  assert.equal(elsewhere.output.title, 'lane error: Claude claimed 1 findings, found 0');
+  // a range comment names its first and last line
+  const range = claimingOne([reviewComment(44, { original_start_line: 28, start_line: 28 })]);
+  assert.equal(entry(range, 'claude:44').where, 'src/app.py:28-30');
+});
+
+test('a newer ledger posted at the head while the gate ran is folded in before posting', () => {
+  const w = cleanWorld();
+  w.checkRuns[B] = [checkRun(811, 'review-gate', B, ledgerText([]))];
+  w.onList = (sha, count) => {
+    if (sha === B && count === 2) w.checkRuns[B].push(checkRun(812, 'review-gate', B, ledgerText([finding('claude:55')], '2026-12-10T17:30:00.000Z')));
+  };
+  const all = writes(gate(w));
+  assert.deepEqual(all.map((x) => [x.method, x.id]), [['PATCH', 811], ['PATCH', 812]]);
+  for (const x of all) {
+    assert.deepEqual(verdict(x.body), pending('waiting: re-check of 1 earlier finding(s)'));
+    assert.deepEqual(ids(x.body), ['claude:55']);
+  }
+});
+
+test('a ledger that keeps changing under the gate is held pending after three tries', () => {
+  const w = cleanWorld();
+  const newer = (count) => ledgerText([finding(`claude:${count}`)], `2026-12-10T17:3${count}:00.000Z`);
+  w.checkRuns[B] = [checkRun(821, 'review-gate', B, ledgerText([]))];
+  w.onList = (sha, count) => {
+    if (sha === B && count >= 2) w.checkRuns[B][0].output = { ...w.checkRuns[B][0].output, text: newer(count) };
+  };
+  const r = gate(w);
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), pending('waiting: the ledger changed while the gate ran; the next gate run retries'));
+  // the first listing and three re-reads; the hold keeps the ledger the last one showed
+  assert.equal(r.calls.filter((c) => c.args.some((a) => a.includes(`commits/${B}/check-runs`))).length, 4);
+  assert.equal(write.body.output.text, newer(4));
+  assert.equal(r.code, 1);
+});
+
+test('a re-check result applies only to its own PR; a failed or doubled one fails the lane', () => {
+  const setup = (files) => {
+    const w = cleanWorld();
+    w.checkRuns[B] = [checkRun(831, 'review-gate', B, ledgerText([finding('claude:61')]))];
+    const dir = scratch();
+    for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+    return { w, dir };
+  };
+  const run = (status, evidence) => ({ status, remedy_asked: 'stop retrying', evidence });
+  const result = (number, status) => ({
+    schema: 1,
+    pr: number,
+    lane: 'claude',
+    head_sha: B,
+    results: [{ id: 'claude:61', runs: [run(status, 'the loop now stops'), run(status, 'retry ends on 4xx')] }],
+  });
+  const ok = setup({ 'recheck-claude.json': JSON.stringify([result(8, 'not_fixed'), result(7, 'fixed')]) });
+  const write = onlyWrite(gate(ok.w, { rechecks: ok.dir }));
+  assert.deepEqual(verdict(write.body), done('success', 'clean: both reviews cleared bbbbbbb'));
+  const f = entry(write.body, 'claude:61');
+  assert.deepEqual([f.state, f.closed_head, f.evidence], ['closed', B, 'the loop now stops | retry ends on 4xx']);
+  const failedTitle = done('failure', 'lane error: Claude re-check failed; the next gate run retries');
+  const marker = setup({ 'recheck-claude.failed': '' });
+  assert.deepEqual(verdict(onlyWrite(gate(marker.w, { rechecks: marker.dir })).body), failedTitle);
+  const doubled = setup({ 'recheck-claude.json': JSON.stringify([result(7, 'fixed'), result(7, 'fixed')]) });
+  assert.deepEqual(verdict(onlyWrite(gate(doubled.w, { rechecks: doubled.dir })).body), failedTitle);
+  const garbled = setup({ 'recheck-claude.json': '{"pr": 7' });
+  assert.deepEqual(verdict(onlyWrite(gate(garbled.w, { rechecks: garbled.dir })).body), failedTitle);
+});
+
+test('a dependency-bot PR passes at once only when every commit is the bot\'s own', () => {
+  const bot = (sha, over = {}) =>
+    commit(sha, { author: { login: 'dependabot[bot]' }, committer: { login: 'web-flow' }, commit: { verification: { verified: true } }, ...over });
+  const cases = [
+    ['all verified bot commits', [bot(B)], done('success', 'skipped by design: dependency bot')],
+    ['a renovate committer', [bot(B, { committer: { login: 'renovate[bot]' } })], done('success', 'skipped by design: dependency bot')],
+    ['an unverified commit', [bot(A), bot(B, { commit: { verification: { verified: false } } })], pending('waiting: Claude review')],
+    ['a person committing', [bot(B, { committer: { login: 'someone' } })], pending('waiting: Claude review')],
+    ['an unmapped author', [bot(B, { author: null })], pending('waiting: Claude review')],
+    ['no commits listed', [], pending('waiting: Claude review')],
+  ];
+  for (const [name, commits, expected] of cases) {
+    const w = world({ prs: { 7: pr(7, B, { user: { login: 'dependabot[bot]' } }) } });
+    w.commits[7] = commits;
+    assert.deepEqual(verdict(onlyWrite(gate(w)).body), expected, name);
+  }
+  const person = world();
+  person.commits[7] = [bot(B)];
+  assert.deepEqual(verdict(onlyWrite(gate(person)).body), pending('waiting: Claude review'), 'opened by a person');
+});
+
+test('Codex is expected only for its classes, outside its paths-ignore, and never on a draft', () => {
+  const claudeOnly = (files, config = CONFIG, over = {}) => {
+    const w = world(over);
+    w.files[7] = files.map((filename) => ({ filename, status: 'modified' }));
+    w.runs[B] = [laneRun('claude', B)];
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B);
+    return verdict(onlyWrite(gate(w, { config })).body);
+  };
+  assert.deepEqual(claudeOnly(['docs/guide.md']), done('success', 'skipped by design: Codex: not run for class trivial'));
+  assert.deepEqual(claudeOnly(['src/app.py']), pending('waiting: Codex review'));
+  const ignoring = { ...CONFIG, codex_paths_ignore: ['src/**', '!src/lib/**'] };
+  assert.deepEqual(claudeOnly(['src/app.py'], ignoring), done('success', 'skipped by design: Codex: paths-ignore covers every changed path'));
+  assert.deepEqual(claudeOnly(['src/app.py', 'src/lib/util.py'], ignoring), pending('waiting: Codex review'));
+  assert.deepEqual(claudeOnly(['src/app.py'], CONFIG, { prs: { 7: pr(7, B, { draft: true }) } }), pending('waiting: draft'));
+  // a skip by design never passes an always-review path
+  assert.deepEqual(
+    claudeOnly(['config/.env.local'], { ...CONFIG, codex_classes: [] }),
+    done('failure', 'needs Jonathan: Codex skips this pull request (not run for class standard) but config/.env.local is always-review')
+  );
+});
+
+test('always_review hits match codex-gate.mjs, dotfiles included, on three paths', () => {
+  const rulesText = fixture('risk-paths-enforce.yml');
+  const rules = { always_review: ['src/auth/**', 'config/**'] };
+  const paths = ['config/.env.local', 'src/auth/login.py', 'src/app.py'];
+  assert.deepEqual(paths.map((p) => alwaysReviewHits(rules, [p]).length > 0), [true, true, false]);
+  const dir = scratch();
+  mkdirSync(join(dir, '.github'));
+  writeFileSync(join(dir, '.github', 'risk-paths.yml'), rulesText);
+  for (const p of paths) {
+    const out = execFileSync(process.execPath, [join(SCRIPTS, 'codex-gate.mjs')], {
+      cwd: dir,
+      env: { ...process.env, CHANGED_FILES: p, CHANGED_FILES_FILE: '', DIFF_LINES: '0', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '' },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    assert.equal(out.includes('should_run=true'), alwaysReviewHits(rules, [p]).length > 0, p);
+  }
+});
+
+test('a changed path with a control character, or 3000 changed files, fails closed', () => {
+  const control = world();
+  control.files[7] = [{ filename: 'src/a\nb.py', status: 'added' }];
+  assert.deepEqual(verdict(onlyWrite(gate(control)).body), done('failure', 'needs Jonathan: a changed path holds a control character'));
+  const source = world();
+  source.files[7] = [{ filename: 'src/b.py', status: 'renamed', previous_filename: 'src/a\tb.py' }];
+  assert.deepEqual(verdict(onlyWrite(gate(source)).body), done('failure', 'needs Jonathan: a changed path holds a control character'));
+  const big = world();
+  big.files[7] = Array.from({ length: 3000 }, (_, i) => ({ filename: `src/f${i}.py`, status: 'added' }));
+  assert.deepEqual(
+    verdict(onlyWrite(gate(big)).body),
+    done('failure', 'needs Jonathan: the pull request changes 3000 or more files, more than GitHub lists')
+  );
+});
+
+test('a read that fails once the checks are known holds the check pending and keeps its ledger', () => {
+  const w = cleanWorld({ fail: [/issues\/7\/comments/] });
+  const old = ledgerText([finding('claude:11')]);
+  w.checkRuns[B] = [checkRun(841, 'review-gate', B, old)];
+  const r = gate(w);
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.equal(write.body.output.text, old);
+  assert.equal(r.code, 1);
+  // before the checks are known, nothing is written
+  const early = cleanWorld({ fail: [/check-runs/] });
+  const e = gate(early);
+  assert.deepEqual(writes(e), []);
+  assert.equal(e.code, 1);
+});
+
+test('a ledger that does not read fails with "needs Jonathan: ledger unreadable" and is left as it was', () => {
+  const w = cleanWorld();
+  const bad = `${LEDGER_MARKER}\n\`\`\`json\n{"v": 1, "pr": 7,\n\`\`\`\n`;
+  w.checkRuns[B] = [checkRun(851, 'review-gate', B, bad)];
+  const write = onlyWrite(gate(w));
+  assert.deepEqual(verdict(write.body), done('failure', 'needs Jonathan: ledger unreadable'));
+  assert.equal(write.body.output.text, bad);
+});
+
+test('--due-out writes both files and both lines even when the event or the PR list cannot be read', () => {
+  const none = 'recheck_claude=false\nrecheck_codex=false\n';
+  const dueFiles = (dir) => ['due-claude.json', 'due-codex.json'].map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')));
+
+  const dueOut = scratch();
+  const out = [];
+  const argv = ['gate', '--repo', REPO, '--event', join(scratch(), 'missing.json'), '--run-url', RUN_URL, '--scripts-sha', SCRIPTS_SHA];
+  const code = main([...argv, '--config', JSON.stringify(CONFIG), '--due-out', dueOut], {
+    gh: () => assert.fail('no GitHub call without an event'),
+    stdout: (s) => out.push(s),
+    stderr: () => {},
+  });
+  assert.equal(code, 1);
+  assert.equal(out.join(''), none);
+  assert.deepEqual(dueFiles(dueOut), [[], []]);
+
+  const sweep = scratch();
+  const r = gate(cleanWorld({ fail: [/pulls\?state=open/] }), { event: sweepEvent(), dueOut: sweep });
+  assert.equal(r.code, 1);
+  assert.equal(r.stdout, none);
+  assert.deepEqual(dueFiles(sweep), [[], []]);
+  assert.deepEqual(writes(r), []);
+});
+
+test('a bad command line exits 2 before any GitHub call', () => {
+  const eventPath = join(scratch(), 'event.json');
+  writeFileSync(eventPath, JSON.stringify(syncEvent(A, B)));
+  const good = ['--repo', REPO, '--event', eventPath, '--run-url', RUN_URL, '--scripts-sha', SCRIPTS_SHA, '--config', JSON.stringify(CONFIG)];
+  const without = (flag) => good.filter((_, i) => good[i] !== flag && good[i - 1] !== flag);
+  const replaced = (flag, value) => good.map((x, i) => (good[i - 1] === flag ? value : x));
+  const cases = {
+    'another command': ['check', ...good],
+    'no --config': ['gate', ...without('--config')],
+    'an unknown flag': ['gate', ...good, '--mode', 'enforce'],
+    'a flag twice': ['gate', ...good, '--repo', REPO],
+    'a config missing a key': ['gate', ...replaced('--config', JSON.stringify({ ...CONFIG, codex_classes: undefined }))],
+    'a config that is not JSON': ['gate', ...replaced('--config', '{gate_workflow:')],
+    'a run URL that is not one': ['gate', ...replaced('--run-url', 'runs/990')],
+    'a scripts commit that is not one': ['gate', ...replaced('--scripts-sha', 'main')],
+  };
+  for (const [name, argv] of Object.entries(cases)) {
+    const calls = [];
+    const err = [];
+    const code = main(argv, { gh: (args) => calls.push(args), stderr: (s) => err.push(s), stdout: () => {} });
+    assert.equal(code, 2, name);
+    assert.deepEqual(calls, [], name);
+    assert.match(err.join(''), /usage: review-gate\.mjs gate/, name);
+  }
+});
+
+test('the real gh is retried three times, 5 s then 10 s apart, with stdin ignored; a 404 is not retried', () => {
+  const calls = [];
+  const sleeps = [];
+  const flaky = (failures, stderr = 'gh: Bad Gateway (HTTP 502)') => (cmd, args, opts) => {
+    calls.push({ cmd, args, opts, input: args.includes('--input') ? readFileSync(args[args.indexOf('--input') + 1], 'utf8') : null });
+    if (calls.length <= failures) throw Object.assign(new Error('gh failed'), { stderr });
+    return 'ok';
+  };
+  const gh = (run) => makeGh({ run, sleep: (ms) => sleeps.push(ms), tmpRoot: scratch() });
+  assert.equal(gh(flaky(2))(['api', 'repos/example/app']), 'ok');
+  assert.equal(calls.length, 3);
+  assert.deepEqual(sleeps, [5000, 10000]);
+  assert.equal(calls[0].cmd, 'gh');
+  assert.equal(calls[0].opts.stdio[0], 'ignore');
+  calls.length = 0;
+  sleeps.length = 0;
+  assert.throws(() => gh(flaky(3))(['api', 'repos/example/app']), /HTTP 502/);
+  assert.equal(calls.length, 3);
+  calls.length = 0;
+  sleeps.length = 0;
+  assert.throws(() => gh(flaky(1, 'gh: Not Found (HTTP 404)'))(['api', 'repos/example/app']), (e) => e.status === 404);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sleeps, []);
+  calls.length = 0;
+  gh(flaky(0))(['api', '-X', 'POST', 'repos/example/app/check-runs'], { body: { name: 'review-gate' } });
+  assert.deepEqual(calls[0].args.slice(0, 4), ['api', '-X', 'POST', 'repos/example/app/check-runs']);
+  assert.equal(calls[0].args[4], '--input');
+  assert.deepEqual(JSON.parse(calls[0].input), { name: 'review-gate' });
+  assert.equal(existsSync(calls[0].args[5]), false, 'the body file is removed');
+});

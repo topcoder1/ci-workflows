@@ -459,7 +459,11 @@ function judge(input, findings, recheckFailed) {
   }
 
   const lanes = input.lanes;
-  const expected = { claude: true, codex: input.codexExpected.expected === true };
+  // Whether Codex is expected must be a boolean. Anything else is rule 6's lane error
+  // below, and until then Codex is neither waited for nor skipped by design: read as
+  // "not expected", a missing value would pass the PR without waiting for Codex.
+  const codexKnown = typeof input.codexExpected?.expected === 'boolean';
+  const expected = { claude: true, codex: input.codexExpected?.expected === true };
   const state = (lane) => lanes[lane]?.state ?? 'none';
   const readable = (lane) => state(lane) === 'done' && readableResult(lane, lanes[lane], head, pr);
   const outcome = (lane) => (readable(lane) ? lanes[lane].result.outcome : null);
@@ -473,7 +477,10 @@ function judge(input, findings, recheckFailed) {
   const laneSkip = (lane) => (outcome(lane) === 'skipped' && allowedSkip(lane) ? reason(lane) : null);
   const byDesign = {
     claude: laneSkip('claude'),
-    codex: !expected.codex && outcome('codex') !== 'reviewed' ? named(input.codexExpected.reason) : laneSkip('codex'),
+    codex:
+      codexKnown && !expected.codex && outcome('codex') !== 'reviewed'
+        ? named(input.codexExpected.reason)
+        : laneSkip('codex'),
   };
   // Rule 3b: a skip by design passes only when no changed path is always-review. Decided
   // at once, never pending: a Codex that isn't expected never runs, so waiting for it would
@@ -495,6 +502,7 @@ function judge(input, findings, recheckFailed) {
 
   const waiting = LANES.find((lane) => expected[lane] && ['none', 'running'].includes(state(lane)));
   if (waiting) return result(null, `waiting: ${LANE_NAME[waiting]} review`);
+  if (!codexKnown) return result('failure', 'lane error: Codex expectation unreadable');
   // Past rule 5, an expected lane that isn't done is in `error` (or a state the gate
   // doesn't know); a done lane, expected or not, must have left a readable result.
   const unreadable = LANES.find((lane) => (state(lane) === 'done' ? outcome(lane) === null : expected[lane]));

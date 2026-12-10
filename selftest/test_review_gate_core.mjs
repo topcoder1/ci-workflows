@@ -1017,6 +1017,42 @@ test('rule 6 comes before rule 7: an unreadable lane is named before a short Cla
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Codex left no readable result; re-run it' });
 });
 
+test('rule 6: a Codex expectation that is not a boolean is a lane error, never a pass without Codex', () => {
+  const unreadable = { conclusion: 'failure', title: 'lane error: Codex expectation unreadable' };
+  const unknowns = [
+    { reason: 'class standard is reviewed by Codex' }, // no expected at all
+    { expected: 'true', reason: 'class standard is reviewed by Codex' },
+    { expected: 1, reason: 'class standard is reviewed by Codex' },
+    { expected: null, reason: 'class standard is reviewed by Codex' },
+    undefined, // no codexExpected at all
+  ];
+  for (const codexExpected of unknowns) {
+    const shown = JSON.stringify(codexExpected) ?? 'undefined';
+    // both lanes reviewed this head clean
+    assert.deepEqual(verdict(decide(input({ codexExpected }))), unreadable, shown);
+    // Codex not started or still running: not waited for as if expected, nor passed as not expected
+    for (const codex of [{ state: 'none' }, { state: 'running' }]) {
+      assert.deepEqual(verdict(decide(input({ codexExpected, lanes: { claude: claudeReviewed(), codex } }))), unreadable, shown);
+    }
+    // on an always-review path it is the same lane error, not a skip by design
+    const hit = { alwaysReviewHit: ['src/auth/login.py'], codexExpected, lanes: { claude: claudeReviewed(), codex: { state: 'none' } } };
+    assert.deepEqual(verdict(decide(input(hit))), unreadable, shown);
+    assert.deepEqual(verdict(decide(input({ ...hit, mode: 'shadow' }))), {
+      conclusion: 'success',
+      title: 'shadow, would be failure: lane error: Codex expectation unreadable',
+    });
+  }
+  // the rules before rule 6 still come first: a draft waits, and a due re-check waits
+  assert.deepEqual(verdict(decide(input({ draft: true, codexExpected: {} }))), { conclusion: null, title: 'waiting: draft' });
+  const due = decide(input({ codexExpected: {}, ledger: ledger([finding()]) }));
+  assert.deepEqual(verdict(due), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
+  // a boolean on either side still reads as before
+  assert.deepEqual(verdict(decide(input({ codexExpected: { expected: true, reason: 'class standard is reviewed by Codex' } }))), {
+    conclusion: 'success',
+    title: 'clean: both reviews cleared bbbbbbb',
+  });
+});
+
 test('rule 8: a skip that is not allowed is a lane error', () => {
   const title = (text) => ({ conclusion: 'failure', title: `lane error: ${text}` });
   const lanes = (claude, codex, over = {}) => verdict(decide(input({ lanes: { claude, codex }, ...over })));

@@ -1,0 +1,5 @@
+# Synthetic rules that do not parse: the flow list never closes.
+review_gate: enforce
+sensitive: ['src/auth/**'
+always_review:
+  - 'config/**'

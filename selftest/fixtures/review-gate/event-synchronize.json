@@ -1,0 +1,8 @@
+{
+  "action": "synchronize",
+  "number": 7,
+  "before": "BEFORE_SHA",
+  "after": "AFTER_SHA",
+  "pull_request": { "number": 7, "head": { "sha": "AFTER_SHA", "ref": "feature" }, "base": { "ref": "main" } },
+  "repository": { "full_name": "example/app", "default_branch": "main" }
+}
