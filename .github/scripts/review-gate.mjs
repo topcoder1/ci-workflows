@@ -5,9 +5,11 @@
 //   node review-gate.mjs gate --repo <owner/repo> --event <event JSON path> --run-url <url>
 //     --scripts-sha <sha> --config <json> [--due-out <dir>] [--rechecks <dir>]
 //
-// --config: {gate_workflow, claude_workflow, codex_workflow, codex_classes: string[],
-//   codex_paths_ignore: string[]}; the three workflows as repo paths
-//   (`.github/workflows/pr-review.yml`), compared with a run's `path`, never its name.
+// --config: {gate_workflow, claude_workflow, codex_workflow, codex_classes: string[]}; the
+//   three workflows as repo paths (`.github/workflows/pr-review.yml`), compared with a run's
+//   `path`, never its name; codex_classes, the classes the Codex caller reviews, each one of
+//   classify.mjs's. The Codex caller's path filter is read from codex_workflow itself, on
+//   the PR's base branch.
 // --event: the event payload, told apart by its shape: a `workflow_run` key → the run's
 //   PRs (else the PRs of its head commit); a `pull_request` key (pull_request_target) →
 //   that PR; anything else (schedule, workflow_dispatch) → every open PR, at most 100.
@@ -21,8 +23,10 @@
 // Off by default: with no `review_gate:` key in the base branch's .github/risk-paths.yml,
 // the gate makes no check-runs call. Fail closed: a read that fails once the head's gate
 // checks are known holds the check pending, keeping every ledger it carries, and nothing
-// unreadable passes. Exit 1 when a PR could not be computed and posted; the next gate run
-// retries.
+// unreadable passes. A check run holding another PR's ledger is never written, and two open
+// PRs on one head commit both fail: their checks can't be told apart. A ledger another gate
+// run posts meanwhile sends the PR back to fresh reads. Exit 1 when a PR could not be
+// computed and posted; the next gate run retries.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,7 +34,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { minimatch, parseDocument } from './classifier-deps.mjs';
+import { isAlias, isMap, isScalar, isSeq, minimatch, parseDocument } from './classifier-deps.mjs';
 import {
   codexFindings,
   decide,
@@ -71,12 +75,15 @@ const CODEX_HEADER = '### Codex review';
 const CODEX_MARKER = /<!-- review-gate run=([1-9]\d*) attempt=([1-9]\d*) head=([0-9a-f]{40}) -->$/;
 const LOST_MARKER = '<!-- claude-review:lost-findings';
 const LOST_RUN = /^<!-- claude-review:lost-findings run=([1-9]\d*|\?) -->/;
-const LOST_ITEM = /^- (`[^`\n]+`[ \t]+-[ \t]+\S.*)$/gm;
+const LOST_SECTION = '#### Findings recovered';
+const LOST_ITEM = /^- (`[^`]+`[ \t]+-(?:[ \t].*)?)$/;
 // A Claude run found the comments it made on its head from its start to 2 minutes past its end.
 const FOUND_GRACE_MS = 2 * 60 * 1000;
 const FRESH = '1970-01-01T00:00:00.000Z';
-// Tries at posting when another gate run updates the ledger meanwhile.
+// Tries at gating a PR when another gate run posts a ledger meanwhile.
 const TRIES = 3;
+const AGAIN = Symbol('again');
+const READ_FAILED = 'waiting: a GitHub read failed; the next gate run retries';
 const SHA = /^[0-9a-f]{40}$/;
 const FORCE_PUSHES = `query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -95,6 +102,8 @@ const FLAGS = ['repo', 'event', 'run-url', 'scripts-sha', 'config', 'due-out', '
 
 // A ledger that doesn't read: "needs Jonathan", never a fresh start.
 class Unreadable extends Error {}
+// A lane's output the gate can't read: a lane error, posted with no new ledger.
+class LaneError extends Error {}
 
 export function main(argv, deps = {}) {
   const stderr = deps.stderr ?? ((text) => process.stderr.write(text));
@@ -115,6 +124,7 @@ export function main(argv, deps = {}) {
       out: deps.stdout ?? ((text) => process.stdout.write(text)),
       tmpRoot,
       rules: new Map(),
+      codexFilters: new Map(),
       runHeads: new Map(),
     });
   } catch (e) {
@@ -146,14 +156,18 @@ function parseArgs(argv) {
     // reported below
   }
   const workflows = ['gate_workflow', 'claude_workflow', 'codex_workflow'];
-  const lists = ['codex_classes', 'codex_paths_ignore'];
   const valid =
     !!config &&
     typeof config === 'object' &&
     workflows.every((k) => typeof config[k] === 'string' && config[k] !== '') &&
-    lists.every((k) => Array.isArray(config[k]) && config[k].every((x) => typeof x === 'string'));
-  if (!valid)
-    throw new Error(`--config must be {${workflows.join(', ')}, ${lists.map((k) => `${k}: string[]`).join(', ')}}`);
+    Array.isArray(config.codex_classes) &&
+    config.codex_classes.every((x) => typeof x === 'string');
+  if (!valid) throw new Error(`--config must be {${workflows.join(', ')}, codex_classes: string[]}`);
+  // A class misspelt here would pass that class without waiting for Codex.
+  const unknown = config.codex_classes.filter((c) => !CLASSES.includes(c));
+  if (unknown.length > 0) {
+    throw new Error(`--config codex_classes holds ${JSON.stringify(unknown)}; the classes are ${CLASSES.join(', ')}`);
+  }
   return {
     repo: flags.repo,
     eventPath: flags.event,
@@ -256,24 +270,54 @@ function pullRequests(ctx) {
   return api(ctx, `repos/${ctx.repo}/pulls?state=open&per_page=100`).map((p) => p.number);
 }
 
-// One PR, re-read and gated at its current head. Until the head's gate checks are
-// known nothing is written; from then on every outcome is posted.
+// One PR, re-read and gated at its current head. Until the head's gate checks are first
+// known nothing is written; from then on every outcome is posted. When another gate run
+// posts a ledger meanwhile, the PR is gated again from fresh reads, three tries at most.
 function gatePullRequest(ctx, number) {
+  let s = null;
+  for (let attempt = 1; attempt <= TRIES; attempt += 1) {
+    let next;
+    try {
+      next = pullRequestState(ctx, number, s);
+    } catch (e) {
+      if (s === null) throw e;
+      return hold(s, READ_FAILED, e);
+    }
+    if (next === null) return { ok: true };
+    s = next;
+    const out = gateHead(s);
+    if (out !== AGAIN) return out;
+  }
+  return hold(s, 'waiting: the ledger changed while the gate ran; the next gate run retries');
+}
+
+// The PR, its base branch's rules and its head's gate checks, for one try; null when the
+// PR isn't gated. A try on the head the last try listed again starts from that listing.
+function pullRequestState(ctx, number, last) {
   const pr = api(ctx, `repos/${ctx.repo}/pulls/${number}`);
   if (pr.state !== 'open') {
     ctx.log(`PR #${number} is ${pr.state}: not gated`);
-    return { ok: true };
+    return null;
   }
   const head = pr.head?.sha;
   if (!SHA.test(head ?? '')) throw new Error('the PR names no head commit');
   const rules = rulesFor(ctx, pr.base?.ref);
   if (rules.kind === 'off') {
     ctx.log(`PR #${number}: no review_gate key in ${RULES_PATH}: the gate is off`);
-    return { ok: true };
+    return null;
   }
   // A config error is the enforce name's: the mode it would name is unknown.
   const mode = rules.mode ?? 'enforce';
-  const s = { ctx, pr, number, head, rules, mode, name: CHECK_NAME[mode], headRuns: gateRuns(ctx, head) };
+  const headRuns = last?.head === head ? last.headRuns : gateRuns(ctx, head);
+  return { ctx, pr, number, head, rules, mode, name: CHECK_NAME[mode], headRuns };
+}
+
+// One try at the head: the ledger to start from, whether another open PR shares the head,
+// the GateInput and the result; then the head's gate checks once more. AGAIN when they show
+// this PR's ledger newer than the start, or another PR's ledger that wasn't there: the try
+// read stale state.
+function gateHead(s) {
+  const { ctx, rules } = s;
   if (rules.kind === 'broken') {
     return finish(
       s,
@@ -283,54 +327,73 @@ function gatePullRequest(ctx, number) {
   }
   if (rules.kind === 'bad mode') {
     const got = JSON.stringify(rules.value);
-    return finish(
-      s,
-      own(
-        s,
-        'failure',
-        `config error: ${RULES_PATH} on ${rules.ref}: review_gate must be shadow or enforce, got ${got}`
-      ),
-      true
-    );
+    const title = `config error: ${RULES_PATH} on ${rules.ref}: review_gate must be shadow or enforce, got ${got}`;
+    return finish(s, own(s, 'failure', title), true);
   }
-  return gateHead(s);
-}
-
-function gateHead(s) {
-  const { ctx } = s;
   const unreadable = (e) => finish(s, own(s, 'failure', 'needs Jonathan: ledger unreadable', e.message), true);
-  const readFailed = 'waiting: a GitHub read failed; the next gate run retries';
   let start;
+  let others;
   let input;
   try {
     start = startingLedger(s);
+    others = otherPrs(s.headRuns, s.number);
+    const open = openOnHead(s, others);
+    if (open.length > 1) {
+      // The ledger it started from goes on unchanged; an empty one too, so that a check run
+      // this posts names its PR to the other PR's gate.
+      s.carried = writeLedger(start);
+      const title = `needs Jonathan: ${open.length} open pull requests share this commit; the gate can't judge them apart`;
+      const detail = `Pull requests ${open.map((n) => `#${n}`).join(', ')} all have head ${s.head}.`;
+      return finish(s, own(s, 'failure', title, detail), true);
+    }
     input = gateInput(s);
   } catch (e) {
-    return e instanceof Unreadable ? unreadable(e) : hold(s, readFailed, e);
+    if (e instanceof Unreadable) return unreadable(e);
+    if (e instanceof LaneError) return finish(s, own(s, 'failure', e.message, e.cause?.message ?? ''), true);
+    return hold(s, READ_FAILED, e);
   }
   if (input.result) return finish(s, input.result, true);
   const checked = new Map();
   s.descends = (sha) => descends(s, checked, sha);
-  for (let attempt = 1; attempt <= TRIES; attempt += 1) {
-    let computed;
-    try {
-      computed = compute(s, input, start);
-    } catch (e) {
-      return hold(s, 'waiting: the gate could not compute a result; see its run', e);
-    }
-    // Before posting, the head's gate checks again: a newer ledger posted meanwhile (by a
-    // sweep or another event) is folded in, never overwritten.
-    let newer;
-    try {
-      s.headRuns = gateRuns(ctx, s.head);
-      newer = ledgersOn(s.headRuns, s.number).filter((l) => stamp(l) > stamp(start));
-    } catch (e) {
-      return e instanceof Unreadable ? unreadable(e) : hold(s, readFailed, e);
-    }
-    if (newer.length === 0) return finish(s, computed.result, computed.keep, computed.due);
-    start = mergeLedgers([start, ...newer]);
+  let computed;
+  try {
+    computed = compute(s, input, start);
+  } catch (e) {
+    return hold(s, 'waiting: the gate could not compute a result; see its run', e);
   }
-  return hold(s, 'waiting: the ledger changed while the gate ran; the next gate run retries');
+  // Before posting, the head's gate checks once more: a ledger another gate run posted
+  // meanwhile (a sweep, another event, another PR's gate) means this try's reads are stale.
+  try {
+    s.headRuns = gateRuns(ctx, s.head);
+    const stale = ledgersIn(s.headRuns).some((l) =>
+      l.pr === s.number ? stamp(l) > stamp(start) : !others.includes(l.pr)
+    );
+    if (stale) return AGAIN;
+  } catch (e) {
+    return e instanceof Unreadable ? unreadable(e) : hold(s, READ_FAILED, e);
+  }
+  return finish(s, computed.result, computed.keep, computed.due);
+}
+
+// The open PRs whose head is this commit, this one included: those GitHub lists for the
+// commit, and another PR a gate check on it holds a ledger for, read again when GitHub
+// didn't list it.
+function openOnHead(s, others) {
+  const { ctx, number, head } = s;
+  const atHead = (p) => p?.state === 'open' && p.head?.sha === head && Number.isInteger(p.number);
+  const listing = api(ctx, `repos/${ctx.repo}/commits/${head}/pulls?per_page=100`);
+  const open = new Set([number, ...listing.filter(atHead).map((p) => p.number)]);
+  const seen = new Set(listing.map((p) => p?.number));
+  for (const other of others.filter((n) => !seen.has(n))) {
+    let p = null;
+    try {
+      p = api(ctx, `repos/${ctx.repo}/pulls/${other}`);
+    } catch (e) {
+      if (e.status !== 404) throw e;
+    }
+    if (atHead(p)) open.add(other);
+  }
+  return [...open].sort((x, y) => x - y);
 }
 
 function compute(s, input, start) {
@@ -408,7 +471,17 @@ function readRules(ctx, ref) {
   if (file?.encoding !== 'base64' || typeof file.content !== 'string')
     throw new Error(`${RULES_PATH} on ${ref} came without its content`);
   const raw = Buffer.from(file.content, 'base64');
-  const doc = parseDocument(raw.toString('utf8'));
+  const text = raw.toString('utf8');
+  // As classify.mjs refuses it: yaml 2 reads a carriage return outside a CRLF line ending
+  // as text, where other readers break the line, so the file means different rules to
+  // each. The message quotes none of the file.
+  if (/\r(?!\n)/.test(text)) {
+    const message =
+      `${RULES_PATH} on ${ref} holds a carriage return outside a CRLF line ending, which this ` +
+      'parser reads as text and other readers as a line break. Save it with LF or CRLF line endings.';
+    return { kind: 'broken', ref, message };
+  }
+  const doc = parseDocument(text);
   if (doc.errors.length > 0) return { kind: 'broken', ref, message: doc.errors[0].message };
   let data;
   try {
@@ -463,26 +536,86 @@ function classify(ctx, rules, paths) {
   }
 }
 
-// Codex runs for the classes its caller reviews, unless paths-ignore covers every
-// changed path; never on a draft.
+// Codex runs for the classes its caller reviews, never on a draft, and only when the
+// caller's path filter on the base branch lets the changed paths through, as GitHub applies
+// it: paths-ignore skips the run when it covers every path, paths when it matches none.
 function codexExpected(ctx, pr, cls, paths) {
   if (pr.draft === true) return { expected: false, reason: 'draft' };
   if (!ctx.config.codex_classes.includes(cls)) return { expected: false, reason: `not run for class ${cls}` };
-  if (paths.length > 0 && paths.every((p) => ignoredByCodex(p, ctx.config.codex_paths_ignore))) {
-    return { expected: false, reason: 'paths-ignore covers every changed path' };
+  const filter = codexFilter(ctx, pr.base.ref);
+  if (filter !== null && paths.length > 0) {
+    const hit = (p) => inFilter(p, filter.patterns);
+    if (filter.key === 'paths-ignore' && paths.every(hit)) {
+      return { expected: false, reason: 'paths-ignore covers every changed path' };
+    }
+    if (filter.key === 'paths' && !paths.some(hit)) return { expected: false, reason: 'paths matches no changed path' };
   }
   return { expected: true, reason: `runs for class ${cls}` };
 }
 
-// As GitHub reads paths-ignore: the last pattern matching a path decides, a `!` pattern
-// taking it back.
-function ignoredByCodex(path, patterns) {
-  let ignored = false;
+// As GitHub reads a path filter: the last pattern matching a path decides, a `!` pattern
+// taking it back; matched as codex-gate.mjs matches (minimatch, `dot: true`).
+function inFilter(path, patterns) {
+  let hit = false;
   for (const p of patterns) {
     const negated = p.startsWith('!');
-    if (minimatch(path, negated ? p.slice(1) : p, { dot: true })) ignored = !negated;
+    if (minimatch(path, negated ? p.slice(1) : p, { dot: true })) hit = !negated;
   }
-  return ignored;
+  return hit;
+}
+
+// The Codex caller's pull_request path filter on a branch, read once per run:
+// {key: 'paths-ignore' | 'paths', patterns}, or null for none.
+function codexFilter(ctx, ref) {
+  if (!ctx.codexFilters.has(ref)) ctx.codexFilters.set(ref, readCodexFilter(ctx, ref));
+  return ctx.codexFilters.get(ref);
+}
+
+// A caller that is missing, unreadable or unparseable, or isn't plain on the way to its
+// filter (a carriage return outside a CRLF line ending, as in readRules; an anchor, an alias
+// or a merge key; both filters, which GitHub refuses; an empty list; a pattern that isn't a
+// string or holds an expression), counts as no filter: Codex is then expected as its
+// classes say.
+function readCodexFilter(ctx, ref) {
+  const path = ctx.config.codex_workflow;
+  const none = (why) => {
+    ctx.log(`${path} on ${ref}: ${why}; Codex is expected as its classes say`);
+    return null;
+  };
+  let doc;
+  try {
+    const file = JSON.parse(ctx.gh(['api', '-X', 'GET', `repos/${ctx.repo}/contents/${path}`, '-f', `ref=${ref}`]));
+    if (file?.encoding !== 'base64' || typeof file.content !== 'string') return none('no content came back');
+    const text = Buffer.from(file.content, 'base64').toString('utf8');
+    if (/\r(?!\n)/.test(text)) return none('a carriage return outside a CRLF line ending');
+    doc = parseDocument(text);
+  } catch (e) {
+    return none(e.status === 404 ? 'missing' : `unread: ${e.message}`);
+  }
+  if (doc.errors.length > 0) return none(`unparseable: ${doc.errors[0].message}`);
+  const plain = (n) => !isAlias(n) && !n?.anchor;
+  const plainMap = (n) => plain(n) && n.items.every((p) => isScalar(p.key) && plain(p.key) && p.key.value !== '<<');
+  const field = (map, key) => map.items.find((p) => p.key.value === key)?.value;
+  const notPlain = 'an anchor, alias or merge key on the way to its path filter';
+  if (!isMap(doc.contents)) return none('not a workflow');
+  if (!plainMap(doc.contents)) return none(notPlain);
+  const on = field(doc.contents, 'on');
+  if (!plain(on)) return none(notPlain);
+  if (!isMap(on)) return null;
+  if (!plainMap(on)) return none(notPlain);
+  const trigger = field(on, 'pull_request');
+  if (!plain(trigger)) return none(notPlain);
+  if (!isMap(trigger)) return null;
+  if (!plainMap(trigger)) return none(notPlain);
+  const keys = ['paths-ignore', 'paths'].filter((k) => trigger.items.some((p) => p.key.value === k));
+  if (keys.length === 0) return null;
+  if (keys.length > 1) return none('both paths and paths-ignore');
+  const list = field(trigger, keys[0]);
+  const pattern = (n) => isScalar(n) && plain(n) && typeof n.value === 'string' && !n.value.includes('${{');
+  if (!isSeq(list) || !plain(list) || list.items.length === 0 || !list.items.every(pattern)) {
+    return none(`${keys[0]} is not a plain list of patterns`);
+  }
+  return { key: keys[0], patterns: list.items.map((n) => n.value) };
 }
 
 // The Claude lane's bot_check test: opened by a dependency bot, and every commit authored
@@ -623,9 +756,10 @@ function place(c) {
   return Number.isInteger(start) && start !== end ? `${c.path}:${start}-${end}` : `${c.path}:${end}`;
 }
 
-// The items of a lost-findings comment, each once (an item's first line, in the guard
-// step's "- `path:lines` - body" form), from the head its run reviewed; with no item,
-// the comment itself is one finding.
+// The items of a lost-findings comment, read only from its "Findings recovered" section (to
+// the next `####` heading), each once (an item's first line, in the guard step's
+// "- `path:lines` - body" form, the body possibly empty), from the head its run reviewed;
+// with no item, the comment itself is one finding.
 function lostFindings(s, c, body, run) {
   const firstHead = run && run !== '?' ? runHead(s.ctx, run) : null;
   const make = (i, where, text) => ({
@@ -636,18 +770,29 @@ function lostFindings(s, c, body, run) {
     text,
     first_head: firstHead,
   });
-  const items = [...new Set([...body.matchAll(LOST_ITEM)].map((m) => m[1].split(/\s+/).filter(Boolean).join(' ')))];
+  const lines = body.split('\n');
+  const from = lines.findIndex((line) => line.startsWith(LOST_SECTION));
+  const to = lines.findIndex((line, i) => i > from && line.startsWith('####'));
+  const section = from < 0 ? [] : lines.slice(from + 1, to < 0 ? undefined : to);
+  const found = section.map((line) => line.match(LOST_ITEM)?.[1]).filter((text) => text !== undefined);
+  const items = [...new Set(found.map((text) => text.split(/\s+/).filter(Boolean).join(' ')))];
   if (items.length === 0) return [make(0, '', body.split('\n').slice(1).join('\n').trim() || 'lost findings')];
   return items.map((text, i) => make(i, text.match(/^`([^`]+)`/)[1], text));
 }
 
+// The head the run that posted a lost-findings comment reviewed; null for a run that is gone
+// (404). Any other failure, after the three tries, is a lane error: a null head would stay
+// in the ledger for good.
 function runHead(ctx, id) {
   if (!ctx.runHeads.has(id)) {
     let head = null;
     try {
       head = api(ctx, `repos/${ctx.repo}/actions/runs/${id}`).head_sha ?? null;
-    } catch {
-      head = null;
+    } catch (e) {
+      if (e.status !== 404) {
+        const title = `lane error: Claude run ${id}, which posted lost findings, could not be read; the next gate run retries`;
+        throw new LaneError(title, { cause: e });
+      }
     }
     ctx.runHeads.set(id, SHA.test(head ?? '') ? head : null);
   }
@@ -682,7 +827,8 @@ function gateRuns(ctx, sha) {
     .filter((r) => r?.app?.id === ACTIONS_APP && GATE_NAMES.includes(r.name));
 }
 
-function ledgersOn(runs, number) {
+// The ledgers the check runs hold, every PR's; one that doesn't read is "needs Jonathan".
+function ledgersIn(runs) {
   const ledgers = [];
   for (const run of runs) {
     let l;
@@ -691,9 +837,28 @@ function ledgersOn(runs, number) {
     } catch (e) {
       throw new Unreadable(`check run ${run.id}: ${e.message}`);
     }
-    if (l !== null && l.pr === number) ledgers.push(l);
+    if (l !== null) ledgers.push(l);
   }
   return ledgers;
+}
+
+function ledgersOn(runs, number) {
+  return ledgersIn(runs).filter((l) => l.pr === number);
+}
+
+// The other PRs whose ledgers the check runs hold.
+function otherPrs(runs, number) {
+  return [...new Set(ledgersIn(runs).map((l) => l.pr))].filter((n) => n !== number);
+}
+
+// Whether a check run holds another PR's ledger; text that doesn't read is nobody's.
+function heldByAnother(run, number) {
+  try {
+    const l = readLedger(run.output?.text);
+    return l !== null && l.pr !== number;
+  } catch {
+    return false;
+  }
 }
 
 // The ledger to start from: the head's own; else the head's before a push; else every
@@ -789,10 +954,19 @@ function hold(s, title, error) {
   return { ...finish(s, own(s, null, title, error?.message ?? ''), true), ok: false };
 }
 
-// Every check run with the mode's name on the head is updated; with none, one is created.
-// `keep`: no new ledger, so each run keeps its own text and a new run carries the one read.
+// Every check run with the mode's name on the head is updated, but never one holding
+// another PR's ledger; with none, one is created. `keep`: no new ledger, so each run keeps
+// its own text, listed again just before (another gate run may have posted a newer one),
+// and a new run carries the one this run read.
 function finish(s, result, keep, due) {
   const { ctx } = s;
+  if (keep) {
+    try {
+      s.headRuns = gateRuns(ctx, s.head);
+    } catch (e) {
+      ctx.log(`PR #${s.number}: the head's gate checks could not be listed again: ${e.message}`);
+    }
+  }
   const tail = `\n\ngate scripts: ${ctx.scriptsSha.slice(0, 7)}`;
   const output = {
     title: cut(result.title, TITLE_LIMIT),
@@ -801,7 +975,7 @@ function finish(s, result, keep, due) {
   const state =
     result.conclusion === null ? { status: 'in_progress' } : { status: 'completed', conclusion: result.conclusion };
   const withText = (text) => (typeof text === 'string' && bytes(text) <= OUTPUT_LIMIT ? { ...output, text } : output);
-  const mine = s.headRuns.filter((r) => r.name === s.name);
+  const mine = s.headRuns.filter((r) => r.name === s.name && !heldByAnother(r, s.number));
   if (mine.length === 0) {
     const body = {
       name: s.name,
