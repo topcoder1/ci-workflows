@@ -84,6 +84,14 @@
 #      is not base64 exits 3, one that is no YAML mapping exits 4. A finding
 #      outranks 6 (exit 1, both FAIL lines). The fleet files 6 as its own
 #      class and exits 1.
+#   l  the audited branch, every file, retries (2026-12-10): every contents
+#      call for the audited repo carries ?ref=<branch> (the root listing
+#      too), the central repo's none; --branch release credits a producer
+#      only release has and never one only the default branch has, and a
+#      failure on release's listing exits 3; a dotfile workflow is indexed; a
+#      workflow the safe loader rejects costs nothing but itself; a 5xx or no
+#      response is tried 3 times, 5 s then 10 s apart (a `sleep` shim logs
+#      the waits), and a 4xx once
 # Negative controls (the shim reproduces each old failure, run verbatim):
 #   n1 the old rules fetch + filter dies with jq exit 5 on case a's 401
 #   n4 the old rules fetch reads case a's no-response failure as "no branch
@@ -125,11 +133,18 @@ has() { grep -qF -- "$2" "$1"; } # file, literal
 show() { cat -- "$@" 2>/dev/null || true; }
 
 # ---------------------------------------------------------------------------
-# The shim. One fake repo per directory; `fail` holds "<rest> <status>" lines
-# (<rest> is the endpoint after /repos/<owner>/<repo>/ in the request gh
-# sends, query string included), `listing.json`, when present, replaces the
-# generated directory listing, and `answers/<file>` replaces a workflow file's
-# contents answer. With a `branch-rules/` directory, each branch's rules are
+# The shim. One fake repo per directory; `fail` holds "<rest> <status>
+# [<times>]" lines (<rest> is the endpoint after /repos/<owner>/<repo>/ in the
+# request gh sends, query string included, or `.` for /repos/<owner>/<repo>
+# itself; with <times>, only the first <times> such requests fail),
+# `listing.json`, when present, replaces the generated directory listing, and
+# `answers/<file>` replaces a workflow file's contents answer. The contents
+# fixtures (workflows/, risk-paths.yml, listing.json, answers/) are the
+# default branch's, `main` unless `default_branch` names another; another
+# ref's are under refs/<ref>/, and a contents request for a ref with no
+# fixture is refused (exit 96), as a request with no ref reads the default
+# branch, as GitHub does. /repos/<owner>/<repo> answers the default branch,
+# or `repo.json` when present. With a `branch-rules/` directory, each branch's rules are
 # in branch-rules/<branch>/rules.json and any other branch has none;
 # `pages_apart` prints a --paginate rules answer as an array per page; and
 # `rule-pages/<n>.json` holds GitHub's body for page <n> of the rules answer,
@@ -137,6 +152,8 @@ show() { cat -- "$@" 2>/dev/null || true; }
 # with. Every call is logged. Like gh, it applies a --jq filter itself, and a filter that fails
 # prints part of the response in its error (measured 2026-10-16, gh 2.97.0:
 # `expected an object but got: array ([{"_links":{"git":"https: ...])`).
+# A `sleep` shim beside it logs each wait to sleep.log and returns at once,
+# so the validator's retries cost no time here.
 #
 # It reads an endpoint the way gh 2.97.0 and GitHub did, measured 2026-10-16
 # on topcoder1/dotclaude and against a local server, and 2026-10-17 on this
@@ -189,7 +206,10 @@ ep="${ep#repos/}"
 owner="${ep%%/*}"
 ep="${ep#*/}"
 repo="${ep%%/*}"
-rest="${ep#*/}"
+case "$ep" in
+  */*) rest="${ep#*/}" ;;
+  *) rest="" ;; # /repos/<owner>/<repo> itself
+esac
 dir="$GH_FAKE/$owner/$repo"
 filter=""
 paginate=no
@@ -201,7 +221,7 @@ for a in "$@"; do
 done
 pct_decode() { printf '%b' "${1//%/\\x}"; }
 path=$(pct_decode "${rest%%\?*}")
-per_page="" page=1 bad_query=no
+per_page="" page=1 bad_query=no ref=""
 case "$rest" in
   *\?*) query="${rest#*\?}" ;;
   *) query="" ;;
@@ -219,6 +239,7 @@ while [ -n "$query" ]; do
   case "$param" in
     per_page=*) per_page=$(pct_decode "${param#*=}") ;;
     page=*) page=$(pct_decode "${param#*=}") ;;
+    ref=*) ref=$(pct_decode "${param#*=}") ;;
   esac
 done
 if [ -z "$per_page" ]; then
@@ -249,6 +270,9 @@ fail_with() { # status -> gh's stdout and stderr for that failure, rc=1
     404)
       echo '{"message":"Not Found","documentation_url":"https://docs.github.com/rest/repos/contents#get-repository-content","status":"404"}'
       echo "gh: Not Found (HTTP 404)" >&2 ;;
+    500 | 502 | 503)
+      echo '{"message":"Server Error"}'
+      echo "gh: Server Error (HTTP $1)" >&2 ;;
     none)
       echo "error connecting to api.github.com" >&2 ;;
     *)
@@ -258,11 +282,36 @@ fail_with() { # status -> gh's stdout and stderr for that failure, rc=1
   exit 1
 }
 if [ -f "$dir/fail" ]; then
-  while read -r f_rest f_status; do
-    if [ "$rest" = "$f_rest" ]; then fail_with "$f_status"; fi
+  n=0
+  while read -r f_rest f_status f_times; do
+    n=$((n + 1))
+    if [ "${rest:-.}" = "$f_rest" ]; then
+      if [ -n "$f_times" ]; then
+        done_times=0
+        if [ -f "$dir/.failed-$n" ]; then done_times=$(cat "$dir/.failed-$n"); fi
+        if [ "$done_times" -ge "$f_times" ]; then continue; fi
+        echo $((done_times + 1)) > "$dir/.failed-$n"
+      fi
+      fail_with "$f_status"
+    fi
   done < "$dir/fail"
 fi
 [ -d "$dir" ] || fail_with 404
+default_branch=main
+if [ -f "$dir/default_branch" ]; then default_branch=$(cat "$dir/default_branch"); fi
+# The contents fixture for the ref asked: the default branch's for no ref or
+# its name, refs/<ref>/ for another, and none at all is refused.
+cdir="$dir"
+case "$path" in
+  contents | contents/*)
+    if [ -n "$ref" ] && [ "$ref" != "$default_branch" ]; then
+      if [ ! -d "$dir/refs/$ref" ]; then
+        echo "shim: no contents fixture for ref $ref in $owner/$repo" >&2
+        exit 96
+      fi
+      cdir="$dir/refs/$ref"
+    fi ;;
+esac
 serve_rules() { # rules file -> the rules answer, paged
   local n from total body more
   if [ -d "$dir/rule-pages" ]; then
@@ -316,6 +365,13 @@ serve_rules() { # rules file -> the rules answer, paged
   fi
 }
 case "$path" in
+  "")
+    if [ -f "$dir/repo.json" ]; then
+      respond < "$dir/repo.json"
+    else
+      jq -n --arg o "$owner" --arg r "$repo" --arg d "$default_branch" \
+        '{name: $r, full_name: ($o + "/" + $r), default_branch: $d}' | respond
+    fi ;;
   rules/branches/*)
     if [ "$bad_query" = yes ]; then fail_with 400; fi
     branch="${path#rules/branches/}"
@@ -329,26 +385,26 @@ case "$path" in
   contents)
     echo '[{"name":"README.md","type":"file"}]' | respond ;;
   contents/.github/risk-paths.yml)
-    if [ -f "$dir/answers/risk-paths.yml" ]; then
-      respond < "$dir/answers/risk-paths.yml"
+    if [ -f "$cdir/answers/risk-paths.yml" ]; then
+      respond < "$cdir/answers/risk-paths.yml"
     else
-      [ -f "$dir/risk-paths.yml" ] || fail_with 404
-      jq -n --arg c "$(base64 < "$dir/risk-paths.yml")" \
+      [ -f "$cdir/risk-paths.yml" ] || fail_with 404
+      jq -n --arg c "$(base64 < "$cdir/risk-paths.yml")" \
         '{type: "file", name: "risk-paths.yml", encoding: "base64", content: $c}' | respond
     fi ;;
   contents/.github/workflows)
-    [ -d "$dir/workflows" ] || fail_with 404
-    if [ -f "$dir/listing.json" ]; then
-      respond < "$dir/listing.json"
+    [ -d "$cdir/workflows" ] || fail_with 404
+    if [ -f "$cdir/listing.json" ]; then
+      respond < "$cdir/listing.json"
     else
-      (cd "$dir/workflows" && ls) | jq -R . | jq -s 'map({name: ., type: "file"})' | respond
+      (cd "$cdir/workflows" && ls -A) | jq -R . | jq -s 'map({name: ., type: "file"})' | respond
     fi ;;
   contents/.github/workflows/*)
     name="${path#contents/.github/workflows/}"
-    if [ -f "$dir/answers/$name" ]; then
-      respond < "$dir/answers/$name"
+    if [ -f "$cdir/answers/$name" ]; then
+      respond < "$cdir/answers/$name"
     else
-      f="$dir/workflows/$name"
+      f="$cdir/workflows/$name"
       [ -f "$f" ] || fail_with 404
       jq -n --arg n "$name" --arg c "$(base64 < "$f")" \
         '{type: "file", name: $n, encoding: "base64", content: $c}' | respond
@@ -359,6 +415,12 @@ case "$path" in
 esac
 STUB
 chmod +x "$T/bin/gh"
+cat > "$T/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${GH_FAKE:-}" ]; then printf '%s\n' "$*" >> "$GH_FAKE/sleep.log"; fi
+exit 0
+STUB
+chmod +x "$T/bin/sleep"
 
 # Workflow fixtures.
 mkdir -p "$T/wf"
@@ -415,10 +477,13 @@ fake_repo topcoder1/norules '[]' ci.yml
 # error must name the endpoint and the status, never echo the response.
 fake_repo topcoder1/oddrules '{"message":"not a list","leak":"PRIVATE-BODY-CANARY-rules"}' ci.yml
 fake_repo topcoder1/oddrules2 '["PRIVATE-BODY-CANARY-rules2"]' ci.yml
+# The validator reads the audited repo's contents at the branch (?ref=main);
+# the negative controls below replay the old fetches, which sent no ref, so
+# each failure answers both requests.
 fake_repo topcoder1/nolisting "$(rules_json test)" ci.yml
-echo "contents/.github/workflows 403" > "$T/gh/topcoder1/nolisting/fail"
+printf '%s\n' "contents/.github/workflows?ref=main 403" "contents/.github/workflows 403" > "$T/gh/topcoder1/nolisting/fail"
 fake_repo topcoder1/nofile "$(rules_json test)" ci.yml
-echo "contents/.github/workflows/ci.yml 404" > "$T/gh/topcoder1/nofile/fail"
+printf '%s\n' "contents/.github/workflows/ci.yml?ref=main 404" "contents/.github/workflows/ci.yml 404" > "$T/gh/topcoder1/nofile/fail"
 fake_repo topcoder1/oddlisting "$(rules_json test)" ci.yml
 echo '{"name":"workflows","type":"file","content":"PRIVATE-BODY-CANARY-listing"}' > "$T/gh/topcoder1/oddlisting/listing.json"
 fake_repo topcoder1/emptylisting "$(rules_json test)" ci.yml
@@ -427,7 +492,7 @@ fake_repo topcoder1/noworkflows "$(rules_json test)"
 rmdir "$T/gh/topcoder1/noworkflows/workflows"
 fake_repo topcoder1/nocontents "$(rules_json test)"
 rmdir "$T/gh/topcoder1/nocontents/workflows"
-echo "contents 404" > "$T/gh/topcoder1/nocontents/fail"
+echo "contents?ref=main 404" > "$T/gh/topcoder1/nocontents/fail"
 answer() { # owner/repo, workflow file, contents answer
   mkdir -p "$T/gh/$1/answers"
   printf '%s\n' "$3" > "$T/gh/$1/answers/$2"
@@ -537,7 +602,7 @@ done
 # ---------------------------------------------------------------------------
 run_validator topcoder1/nolisting
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nolisting/contents/.github/workflows failed (HTTP 403)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nolisting/contents/.github/workflows?ref=main failed (HTTP 403)" &&
   has "$T/v.err" "gh: Resource not accessible by personal access token (HTTP 403)" &&
   ! has "$T/v.out" "==> FAIL" && api_error_only; then
   pass "b: a 403 listing the workflows exits 3, not a finding"
@@ -548,7 +613,7 @@ fi
 
 run_validator topcoder1/nofile
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nofile/contents/.github/workflows/ci.yml failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nofile/contents/.github/workflows/ci.yml?ref=main failed (HTTP 404)" &&
   ! has "$T/v.out" "==> FAIL" && api_error_only; then
   pass "b: a 404 reading one workflow exits 3, not a finding"
 else
@@ -561,7 +626,7 @@ fi
 for r in oddlisting emptylisting; do
   run_validator "topcoder1/$r"
   if [[ $VRC -eq 3 ]] &&
-    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows did not answer a directory listing" &&
+    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows?ref=main did not answer a directory listing" &&
     api_error_only && no_body_bytes; then
     pass "b: a listing that is not a directory listing ($r) exits 3 and echoes none of it"
   else
@@ -577,7 +642,7 @@ done
 for r in notbase64 badpadding shortb64 notafile bigfile; do
   run_validator "topcoder1/$r"
   if [[ $VRC -eq 3 ]] &&
-    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows/ci.yml did not answer base64 file content" &&
+    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows/ci.yml?ref=main did not answer base64 file content" &&
     api_error_only && no_body_bytes; then
     pass "b: a workflow file answer that is not base64 content ($r) exits 3 and echoes none of it"
   else
@@ -611,7 +676,7 @@ else
 fi
 run_validator topcoder1/nocontents
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nocontents/contents failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nocontents/contents?ref=main failed (HTTP 404)" &&
   api_error_only; then
   pass "b: a 404 listing with an unreadable root exits 3, never a finding"
 else
@@ -1013,11 +1078,12 @@ done
 
 # Only the named branch has rules. Unencoded, `#` cut it to `release` and
 # GitHub decoded %41 to `A`: branches with no rules, which read as a clean
-# pass.
+# pass. Its workflows are read at the same branch, so each has them too.
 fake_repo topcoder1/branches '[]' ci.yml
 for branch in "release#2" "rel%41se"; do
-  mkdir -p "$T/gh/topcoder1/branches/branch-rules/$branch"
+  mkdir -p "$T/gh/topcoder1/branches/branch-rules/$branch" "$T/gh/topcoder1/branches/refs/$branch/workflows"
   rules_json test "plan-proofs / verify" > "$T/gh/topcoder1/branches/branch-rules/$branch/rules.json"
+  cp "$T/wf/ci.yml" "$T/gh/topcoder1/branches/refs/$branch/workflows/"
 done
 for branch in "release#2" "rel%41se"; do
   run_validator topcoder1/branches --branch "$branch"
@@ -1035,14 +1101,14 @@ done
 # list, for a branch whose `/` is sent as it is.
 fake_repo topcoder1/sent "$(rules_json test)"
 cp "$T/wf/ci.yml" "$T/gh/topcoder1/sent/workflows/ci#2.yml"
-echo "contents/.github/workflows/ci%232.yml 404" > "$T/gh/topcoder1/sent/fail"
+echo "contents/.github/workflows/ci%232.yml?ref=main 404" > "$T/gh/topcoder1/sent/fail"
 run_validator topcoder1/sent
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/sent/contents/.github/workflows/ci%232.yml failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/sent/contents/.github/workflows/ci%232.yml?ref=main failed (HTTP 404)" &&
   api_error_only; then
   pass "i: a failed read of 'ci#2.yml' names its endpoint as sent"
 else
-  fail "i: the 404 on 'ci#2.yml' should name .../ci%232.yml (got $VRC)"
+  fail "i: the 404 on 'ci#2.yml' should name .../ci%232.yml?ref=main (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 fake_repo topcoder1/sent2 "$(rules_json test)"
@@ -1050,11 +1116,11 @@ cp "$T/wf/ci.yml" "$T/gh/topcoder1/sent2/workflows/ci#2.yml"
 answer topcoder1/sent2 "ci#2.yml" '{"type":"file","name":"ci#2.yml","encoding":"base64","content":"PRIVATE-BODY-CANARY not base64!"}'
 run_validator topcoder1/sent2
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/sent2/contents/.github/workflows/ci%232.yml did not answer base64 file content" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/sent2/contents/.github/workflows/ci%232.yml?ref=main did not answer base64 file content" &&
   api_error_only && no_body_bytes; then
   pass "i: a 'ci#2.yml' answer that is not base64 content names its endpoint as sent"
 else
-  fail "i: the bad answer for 'ci#2.yml' should name .../ci%232.yml (got $VRC)"
+  fail "i: the bad answer for 'ci#2.yml' should name .../ci%232.yml?ref=main (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 fake_repo topcoder1/sent3 '[]' ci.yml
@@ -1592,6 +1658,157 @@ if [[ $SRC -eq 3 ]] && has "$T/digest-k.md" "### acme/x — ERROR: not audited (
 else
   fail "k7: exit 6 without its verdict line should be an ERROR (got $SRC)"
   show "$T/digest-k.md" "$T/k.err"
+fi
+
+# ---------------------------------------------------------------------------
+# l. The audited branch's workflows, every workflow file, and retries
+#    (2026-12-10). The audited repo's workflows were read at its default
+#    branch whatever --branch named, so one branch's rules were judged
+#    against another branch's producers; a dotfile workflow was downloaded
+#    but never indexed; one workflow PyYAML's safe loader rejects crashed the
+#    whole repo's audit (exit 4); and one transient 5xx or lost response
+#    filed the repo as an ERROR for the week.
+# ---------------------------------------------------------------------------
+# Every contents call for the audited repo names the branch; the central
+# repo's are read at its default branch.
+: > "$T/gh/calls.log"
+run_validator topcoder1/clean-a
+noref=$(grep -E '^api /repos/topcoder1/clean-a/contents' "$T/gh/calls.log" | grep -vF '?ref=main' || true)
+if [[ $VRC -eq 0 && -z "$noref" ]] &&
+  grep -qxF "api /repos/topcoder1/clean-a/contents/.github/workflows?ref=main" "$T/gh/calls.log" &&
+  grep -qxF "api /repos/topcoder1/clean-a/contents/.github/workflows/ci.yml?ref=main" "$T/gh/calls.log" &&
+  grep -qxF "api /repos/topcoder1/ci-workflows/contents/.github/workflows" "$T/gh/calls.log"; then
+  pass "l1: the audited repo's workflows are read at the branch (?ref=main), the central repo's at its default"
+else
+  fail "l1: every contents call for the audited repo should carry ?ref=main, and the central listing none (got $VRC)"
+  show "$T/gh/calls.log"
+fi
+# No .github/workflows on the branch: the root listing that proves the token
+# reads contents is asked at the same branch.
+: > "$T/gh/calls.log"
+run_validator topcoder1/noworkflows
+if [[ $VRC -eq 1 ]] && grep -qxF "api /repos/topcoder1/noworkflows/contents?ref=main" "$T/gh/calls.log"; then
+  pass "l1: with no workflows directory, the root listing is read at the branch too"
+else
+  fail "l1: the root listing should be asked with ?ref=main (got $VRC)"
+  show "$T/gh/calls.log"
+fi
+
+# release requires `test`, and only one branch has its producer.
+for where in release main; do
+  r="topcoder1/producer-on-$where"
+  fake_repo "$r" '[]'
+  mkdir -p "$T/gh/$r/branch-rules/release" "$T/gh/$r/refs/release/workflows"
+  rules_json test > "$T/gh/$r/branch-rules/release/rules.json"
+  if [[ $where == release ]]; then
+    cp "$T/wf/ci.yml" "$T/gh/$r/refs/release/workflows/"
+  else
+    cp "$T/wf/ci.yml" "$T/gh/$r/workflows/"
+  fi
+done
+run_validator topcoder1/producer-on-release --branch release
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  test" && has "$T/v.out" "target/ci.yml (direct match"; then
+  pass "l2: --branch release credits a producer only release has"
+else
+  fail "l2: release's own ci.yml should produce its test, exit 0 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+run_validator topcoder1/producer-on-main --branch release
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  test"; then
+  pass "l2: --branch release never credits a producer only the default branch has"
+else
+  fail "l2: main's ci.yml must not produce release's test, exit 1 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# A failure on the branch's own listing still exits 3.
+fake_repo topcoder1/relfail '[]'
+mkdir -p "$T/gh/topcoder1/relfail/branch-rules/release" "$T/gh/topcoder1/relfail/refs/release/workflows"
+rules_json test > "$T/gh/topcoder1/relfail/branch-rules/release/rules.json"
+cp "$T/wf/ci.yml" "$T/gh/topcoder1/relfail/refs/release/workflows/"
+cp "$T/wf/ci.yml" "$T/gh/topcoder1/relfail/workflows/"
+echo "contents/.github/workflows?ref=release 403" > "$T/gh/topcoder1/relfail/fail"
+run_validator topcoder1/relfail --branch release
+if [[ $VRC -eq 3 ]] &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/relfail/contents/.github/workflows?ref=release failed (HTTP 403)" &&
+  api_error_only; then
+  pass "l2: a 403 on release's own listing exits 3"
+else
+  fail "l2: the 403 on ?ref=release should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# A dotfile workflow is a workflow: GitHub runs a .yml in .github/workflows
+# whatever its name.
+fake_repo topcoder1/dotfile "$(rules_json test)"
+cp "$T/wf/ci.yml" "$T/gh/topcoder1/dotfile/workflows/.ci.yml"
+run_validator topcoder1/dotfile
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  test" && has "$T/v.out" "target/.ci.yml (direct match"; then
+  pass "l3: a required check produced only by .ci.yml, a dotfile, is credited"
+else
+  fail "l3: .ci.yml should produce test, exit 0 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# A workflow the safe loader rejects (YAML 1.1 types `2026-02-30` as a date
+# and refuses it; GitHub reads it as a string) beside the real producer.
+printf 'name: 2026-02-30\non: [pull_request]\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n' \
+  > "$T/wf/baddate.yml"
+fake_repo topcoder1/baddate "$(rules_json test)" ci.yml baddate.yml
+run_validator topcoder1/baddate
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  test" && ! grep -q "Traceback" "$T/v.err"; then
+  pass "l4: a workflow the safe loader rejects costs nothing but itself (exit 0)"
+else
+  fail "l4: baddate.yml beside ci.yml should exit 0 without a traceback (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# Retries: a server error (5xx) or no response is tried 3 times, 5 s then
+# 10 s apart; a 4xx answers the same again and is never retried.
+calls_to() { grep -cxF -- "$1" "$T/gh/calls.log" || true; }
+fake_repo topcoder1/flaky "$(rules_json test)" ci.yml
+echo "rules/branches/main 502 2" > "$T/gh/topcoder1/flaky/fail"
+: > "$T/gh/calls.log"
+: > "$T/gh/sleep.log"
+run_validator topcoder1/flaky
+if [[ $VRC -eq 0 && $(calls_to "api /repos/topcoder1/flaky/rules/branches/main --paginate") -eq 3 ]] &&
+  [[ "$(cat "$T/gh/sleep.log")" == $'5\n10' ]] && has "$T/v.out" "✓  test" &&
+  has "$T/v.err" "API retry: GET /repos/topcoder1/flaky/rules/branches/main failed (HTTP 502)"; then
+  pass "l5: a rules call that answers 502 twice is tried a third time, 5 s and 10 s apart, and passes"
+else
+  fail "l5: two 502s then an answer should exit 0 after 3 calls (got $VRC, $(calls_to "api /repos/topcoder1/flaky/rules/branches/main --paginate") calls, sleeps '$(tr '\n' ' ' < "$T/gh/sleep.log")')"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/down "$(rules_json test)" ci.yml
+echo "contents/.github/workflows/ci.yml?ref=main 503" > "$T/gh/topcoder1/down/fail"
+: > "$T/gh/calls.log"
+run_validator topcoder1/down
+if [[ $VRC -eq 3 && $(calls_to "api /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=main") -eq 3 ]] &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=main failed (HTTP 503)" &&
+  api_error_only; then
+  pass "l5: a file read that answers 503 three times exits 3, failing closed after the third try"
+else
+  fail "l5: three 503s should exit 3 after 3 calls (got $VRC, $(calls_to "api /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=main") calls)"
+  show "$T/v.out" "$T/v.err"
+fi
+: > "$T/gh/calls.log"
+run_validator topcoder1/offline
+if [[ $VRC -eq 3 && $(calls_to "api /repos/topcoder1/offline/rules/branches/main --paginate") -eq 3 ]]; then
+  pass "l5: a rules call with no response is tried 3 times, then exits 3"
+else
+  fail "l5: no response should be tried 3 times (got $VRC, $(calls_to "api /repos/topcoder1/offline/rules/branches/main --paginate") calls)"
+fi
+: > "$T/gh/calls.log"
+: > "$T/gh/sleep.log"
+run_validator topcoder1/nofile
+run_nofile=$VRC
+run_validator topcoder1/nolisting
+if [[ $run_nofile -eq 3 && $VRC -eq 3 && ! -s "$T/gh/sleep.log" ]] &&
+  [[ $(calls_to "api /repos/topcoder1/nofile/contents/.github/workflows/ci.yml?ref=main") -eq 1 ]] &&
+  [[ $(calls_to "api /repos/topcoder1/nolisting/contents/.github/workflows?ref=main") -eq 1 ]]; then
+  pass "l5: a 404 and a 403 are asked once, never retried"
+else
+  fail "l5: a 4xx should be one call with no wait (got $run_nofile and $VRC)"
+  show "$T/gh/calls.log" "$T/gh/sleep.log"
 fi
 
 

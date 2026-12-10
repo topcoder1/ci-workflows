@@ -56,7 +56,11 @@
 #   v9 values YAML 1.1 types and GitHub's YAML does not: a date PyYAML's
 #      safe loader rejects (`name: 2026-02-30`) beside a flow-mapping
 #      caller still counts, and `!!int <text>` is never printed, neither by
-#      the scan nor by the required-context check (the digest is public)
+#      the scan nor by the required-context check (the digest is public),
+#      which skips that file and still credits another's producer
+#   v10 the scan reads the audited branch's workflows: --branch release
+#      with the caller only on release exits 5, with it only on the default
+#      branch exits 0
 #   w1 through the fleet wrapper: exit 4, its own heading and count, and the
 #      workflow's digest step opens the issue
 #   w2 an allowlisted repo => exit 0, named with its reason under the
@@ -95,9 +99,15 @@ show() { cat -- "$@" 2>/dev/null || true; }
 
 # ---------------------------------------------------------------------------
 # The shim: one fake repo per directory. rules.json is the rules answer, with
-# or without --paginate (one page); workflows/ is .github/workflows, absent
-# when the repo has none; root.json, when present, replaces the root listing;
-# `fail` scripts a failure per endpoint. Every call is logged.
+# or without --paginate (one page), for any branch; workflows/ is
+# .github/workflows, absent when the repo has none; root.json, when present,
+# replaces the root listing; `fail` scripts a failure per endpoint ("<rest>
+# <status>", <rest> being the endpoint after /repos/<owner>/<repo>/, query
+# included). Those contents are the default branch's (`main`); another ref's
+# are under refs/<ref>/, and a contents request for a ref with no fixture is
+# refused (exit 96), as a request with no ref reads the default branch.
+# /repos/<owner>/<repo> answers its default branch. Every call is logged, and
+# a `sleep` shim logs each wait and returns at once.
 # ---------------------------------------------------------------------------
 mkdir -p "$T/bin" "$T/gh"
 cat > "$T/bin/gh" <<'STUB'
@@ -113,7 +123,10 @@ ep="${ep#repos/}"
 owner="${ep%%/*}"
 ep="${ep#*/}"
 repo="${ep%%/*}"
-rest="${ep#*/}"
+case "$ep" in
+  */*) rest="${ep#*/}" ;;
+  *) rest="" ;; # /repos/<owner>/<repo> itself
+esac
 dir="$GH_FAKE/$owner/$repo"
 fail_with() { # status -> gh's stdout and stderr for that failure, rc=1
   case "$1" in
@@ -131,29 +144,47 @@ fail_with() { # status -> gh's stdout and stderr for that failure, rc=1
 }
 if [ -f "$dir/fail" ]; then
   while read -r f_rest f_status; do
-    if [ "$rest" = "$f_rest" ]; then fail_with "$f_status"; fi
+    if [ "${rest:-.}" = "$f_rest" ]; then fail_with "$f_status"; fi
   done < "$dir/fail"
 fi
 [ -d "$dir" ] || fail_with 404
-path=$(printf '%b' "${rest//%/\\x}")
+decode() { printf '%b' "${1//%/\\x}"; }
+path=$(decode "${rest%%\?*}")
+ref=""
+case "$rest" in
+  *\?ref=*) ref=$(decode "${rest#*\?ref=}") ;;
+esac
+cdir="$dir"
 case "$path" in
+  contents | contents/*)
+    if [ -n "$ref" ] && [ "$ref" != main ]; then
+      if [ ! -d "$dir/refs/$ref" ]; then
+        echo "shim: no contents fixture for ref $ref in $owner/$repo" >&2
+        exit 96
+      fi
+      cdir="$dir/refs/$ref"
+    fi ;;
+esac
+case "$path" in
+  "")
+    jq -n --arg o "$owner" --arg r "$repo" '{name: $r, full_name: ($o + "/" + $r), default_branch: "main"}' ;;
   rules/branches/*)
     cat "$dir/rules.json" ;;
   contents)
-    if [ -f "$dir/root.json" ]; then
-      cat "$dir/root.json"
+    if [ -f "$cdir/root.json" ]; then
+      cat "$cdir/root.json"
     else
       echo '[{"name":"README.md","type":"file"}]'
     fi ;;
-  contents/.github/risk-paths.yml*)
-    [ -f "$dir/risk-paths.yml" ] || fail_with 404
-    jq -n --arg c "$(base64 < "$dir/risk-paths.yml")" \
+  contents/.github/risk-paths.yml)
+    [ -f "$cdir/risk-paths.yml" ] || fail_with 404
+    jq -n --arg c "$(base64 < "$cdir/risk-paths.yml")" \
       '{type: "file", name: "risk-paths.yml", encoding: "base64", content: $c}' ;;
   contents/.github/workflows)
-    [ -d "$dir/workflows" ] || fail_with 404
-    (cd "$dir/workflows" && ls -A) | jq -R . | jq -s 'map({name: ., type: "file"})' ;;
+    [ -d "$cdir/workflows" ] || fail_with 404
+    (cd "$cdir/workflows" && ls -A) | jq -R . | jq -s 'map({name: ., type: "file"})' ;;
   contents/.github/workflows/*)
-    f="$dir/workflows/${path#contents/.github/workflows/}"
+    f="$cdir/workflows/${path#contents/.github/workflows/}"
     [ -f "$f" ] || fail_with 404
     jq -n --arg n "${f##*/}" --arg c "$(base64 < "$f")" \
       '{type: "file", name: $n, encoding: "base64", content: $c}' ;;
@@ -163,6 +194,12 @@ case "$path" in
 esac
 STUB
 chmod +x "$T/bin/gh"
+cat > "$T/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${GH_FAKE:-}" ]; then printf '%s\n' "$*" >> "$GH_FAKE/sleep.log"; fi
+exit 0
+STUB
+chmod +x "$T/bin/sleep"
 
 # ---------------------------------------------------------------------------
 # Workflow fixtures.
@@ -314,12 +351,12 @@ fake_repo topcoder1/plainci '[]' ci.yml not-callers.yml
 fake_repo topcoder1/noworkflows '[]'
 rmdir "$T/gh/topcoder1/noworkflows/workflows"
 fake_repo topcoder1/nolisting '[]' pr-review.yml
-echo "contents/.github/workflows 403" > "$T/gh/topcoder1/nolisting/fail"
+echo "contents/.github/workflows?ref=main 403" > "$T/gh/topcoder1/nolisting/fail"
 fake_repo topcoder1/nofile '[]' ci.yml pr-review.yml
-echo "contents/.github/workflows/pr-review.yml 404" > "$T/gh/topcoder1/nofile/fail"
+echo "contents/.github/workflows/pr-review.yml?ref=main 404" > "$T/gh/topcoder1/nofile/fail"
 fake_repo topcoder1/nocontents '[]'
 rmdir "$T/gh/topcoder1/nocontents/workflows"
-echo "contents 404" > "$T/gh/topcoder1/nocontents/fail"
+echo "contents?ref=main 404" > "$T/gh/topcoder1/nocontents/fail"
 fake_repo topcoder1/variants '[]' ci.yml not-callers.yml quoted-dq.yml quoted-sq.yml \
   mixed-case.yml pinned.yaml .hidden.yml flow.yml quoted-key.yml folded.yml
 fake_repo topcoder1/brokenyaml '[]' ci.yml broken.yml
@@ -430,7 +467,7 @@ fi
 api_error_only() { ! grep -qE '✗|✓|==> (FAIL|OK|MISSING)|internal error|does not run the fleet' "$T/v.out" "$T/v.err"; }
 run_validator topcoder1/nolisting
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nolisting/contents/.github/workflows failed (HTTP 403)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nolisting/contents/.github/workflows?ref=main failed (HTTP 403)" &&
   api_error_only; then
   pass "v5: no rule and a 403 listing the workflows exits 3"
 else
@@ -439,7 +476,7 @@ else
 fi
 run_validator topcoder1/nofile
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nofile/contents/.github/workflows/pr-review.yml failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nofile/contents/.github/workflows/pr-review.yml?ref=main failed (HTTP 404)" &&
   api_error_only; then
   pass "v5: no rule and a 404 reading the caller itself exits 3"
 else
@@ -448,7 +485,7 @@ else
 fi
 run_validator topcoder1/nocontents
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nocontents/contents failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nocontents/contents?ref=main failed (HTTP 404)" &&
   api_error_only; then
   pass "v5: no rule, a 404 listing and an unreadable root exits 3"
 else
@@ -461,7 +498,7 @@ fi
 for r in oddroot emptyroot blankroot; do
   run_validator "topcoder1/$r"
   if [[ $VRC -eq 3 ]] &&
-    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents did not answer a directory listing" &&
+    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents?ref=main did not answer a directory listing" &&
     api_error_only && ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
     pass "v5: no rule, a 404 listing and a root answer that is no listing ($r) exits 3"
   else
@@ -603,12 +640,44 @@ else
   fail "v9: badscalar should exit 5 naming scalar.yml, with no canary (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
+# The required-context check skips such a file, which costs nothing but its
+# own jobs (it crashed the whole audit, exit 4, until 2026-12-10): ci.yml
+# still produces `test`.
 run_validator topcoder1/badscalarctx
-if [[ $VRC -ne 0 && $VRC -ne 1 ]] && ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
-  pass "v9: the required-context check prints none of such a value either (exit $VRC)"
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  test" && ! grep -q "Traceback" "$T/v.err" &&
+  ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
+  pass "v9: the required-context check skips such a file and prints none of its value (exit 0)"
 else
-  fail "v9: badscalarctx should neither pass nor find, nor print the canary (got $VRC)"
+  fail "v9: badscalarctx should exit 0 through ci.yml, printing no canary (got $VRC)"
   grep -n "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err" || true
+  show "$T/v.out" "$T/v.err"
+fi
+
+# v10. The MISSING scan reads the audited branch's workflows (2026-12-10):
+# they were read at the default branch whatever --branch named. No rule
+# applies to release in either repo; only one branch has the caller.
+fake_repo topcoder1/caller-on-release '[]' ci.yml
+mkdir -p "$T/gh/topcoder1/caller-on-release/refs/release/workflows"
+cp "$T/wf/pr-review.yml" "$T/gh/topcoder1/caller-on-release/refs/release/workflows/"
+fake_repo topcoder1/caller-on-main '[]' pr-review.yml
+mkdir -p "$T/gh/topcoder1/caller-on-main/refs/release/workflows"
+cp "$T/wf/ci.yml" "$T/gh/topcoder1/caller-on-main/refs/release/workflows/"
+: > "$T/gh/calls.log"
+run_validator topcoder1/caller-on-release --branch release
+if [[ $VRC -eq 5 && "$(callers_line)" == "pr-review.yml" ]] &&
+  has "$T/v.out" "==> MISSING: this repo runs the fleet's CI, but no required status check applies to release." &&
+  grep -qxF "api /repos/topcoder1/caller-on-release/contents/.github/workflows?ref=release" "$T/gh/calls.log"; then
+  pass "v10: --branch release with the caller only on release exits 5, read at ?ref=release"
+else
+  fail "v10: caller-on-release should exit 5 naming pr-review.yml (got $VRC, callers '$(callers_line)')"
+  show "$T/v.out" "$T/v.err"
+fi
+run_validator topcoder1/caller-on-main --branch release
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "no workflow calls a topcoder1/ci-workflows reusable"; then
+  pass "v10: --branch release with the caller only on the default branch exits 0"
+else
+  fail "v10: caller-on-main should exit 0 for release (got $VRC, callers '$(callers_line)')"
+  show "$T/v.out" "$T/v.err"
 fi
 
 # ---------------------------------------------------------------------------

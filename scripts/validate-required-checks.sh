@@ -27,14 +27,15 @@
 #   2  usage error, or gh / jq / python3 missing, or PyYAML missing where it
 #      decides the verdict (no required check applies, and no workflow's
 #      `uses:` lines show a caller).
-#   3  GitHub API error: a call failed (401, 403, 404, 5xx, no response) or
-#      answered something that is not the JSON it should be. stderr names the
-#      endpoint, the HTTP status and gh's message, and never the response:
-#      the fleet digest is posted in a public repo. A 404 is not "no rules":
-#      a private repo answers 404 to a token that cannot see it. The one 404
-#      that is not an error: .github/workflows itself, when the repo's root
-#      listing is readable and is a listing. The directory is then absent, and
-#      the repo is audited with no workflows of its own.
+#   3  GitHub API error: a call failed (401, 403, 404; a 5xx or no response
+#      on each of 3 tries) or answered something that is not the JSON it
+#      should be. stderr names the endpoint, the HTTP status and gh's
+#      message, and never the response: the fleet digest is posted in a
+#      public repo. A 404 is not "no rules": a private repo answers 404 to a
+#      token that cannot see it. The one 404 that is not an error:
+#      .github/workflows itself, when the repo's root listing (at the same
+#      branch) is readable and is a listing. The directory is then absent,
+#      and the repo is audited with no workflows of its own.
 #   4  internal error: the validator itself failed (an uncaught Python
 #      exception, or a command that failed unexpectedly), or could not read
 #      a workflow that might hold the only call to a ci-workflows reusable.
@@ -57,7 +58,9 @@
 #      not parse as a YAML mapping exits 4, and no PyYAML exits 2. A 404 is a
 #      repo with no such file: no `review_gate`, nothing changes.
 #
-# What it checks for each context:
+# What it checks for each context, against the audited repo's workflows as
+# the audited branch holds them (dotfiles included) and the central
+# ci-workflows repo's at its default branch:
 #   - finds the workflow whose top-level `name:` matches the prefix before " / "
 #     (or any workflow if the context has no slash)
 #   - finds a job inside it whose `name:` matches the part after " / " (or the
@@ -138,6 +141,11 @@ trap 'rm -rf "$TMP"' EXIT
 # --allow-404 a 404 returns 1 instead, for the caller to settle. Call it as a
 # plain command, never inside $(...): its exit would end only that subshell.
 #
+# A server error (5xx) or no response at all is tried 3 times, 5 s and then
+# 10 s apart, as this repo's workflows retry gh; one blip would otherwise
+# file the repo as an ERROR for the week. A 4xx answers the same again and is
+# never retried. After the third try the call fails closed, as above.
+#
 # Error output names the endpoint and the status, never the response, which
 # can hold a private repo's content and would land in the public digest. So
 # no call here passes --jq: when gh's filter fails, gh's own error quotes part
@@ -145,17 +153,27 @@ trap 'rm -rf "$TMP"' EXIT
 # `expected an object but got: array ([{"_links":{"git":"https: ...])`).
 API_BODY=""
 api_get() { # [--allow-404] <endpoint> [extra gh api args...]
-  local allow_404="" endpoint status
+  local allow_404="" endpoint status try
   if [[ "$1" == --allow-404 ]]; then
     allow_404=1
     shift
   fi
   endpoint="$1"
   shift
-  if API_BODY=$(gh api "$endpoint" "$@" 2> "$TMP/gh.err"); then
-    return 0
-  fi
-  status=$(grep -oE 'HTTP [0-9]{3}' "$TMP/gh.err" | tail -n 1 || true)
+  for try in 1 2 3; do
+    if API_BODY=$(gh api "$endpoint" "$@" 2> "$TMP/gh.err"); then
+      return 0
+    fi
+    status=$(grep -oE 'HTTP [0-9]{3}' "$TMP/gh.err" | tail -n 1 || true)
+    case "$status" in
+      "" | "HTTP 5"[0-9][0-9]) ;;
+      *) break ;;
+    esac
+    if [[ $try -lt 3 ]]; then
+      echo "  API retry: GET $endpoint failed (${status:-no HTTP status}); trying again in $((try * 5)) s" >&2
+      sleep $((try * 5))
+    fi
+  done
   if [[ -n "$allow_404" && "$status" == "HTTP 404" ]]; then
     return 1
   fi
@@ -279,39 +297,49 @@ fi
 #    workflows. Cache contents in a temp dir so we don't hammer the API.
 #    Any failure exits 3: a workflow the audit could not read must never
 #    count as a workflow that does not exist.
-dump_workflows() {
+#    The audited repo's workflows are read at the audited branch (a third
+#    argument, the ref), as GitHub runs that branch's copy for its PRs: read
+#    at the default branch, one branch's rules were judged against another
+#    branch's producers. The central repo's are read at its default branch.
+dump_workflows() { # repo, out_dir[, ref]
   local repo="$1"
   local out_dir="$2"
   mkdir -p "$out_dir"
-  local names f content endpoint
-  if ! api_get --allow-404 "/repos/$repo/contents/.github/workflows"; then
+  local names f content endpoint q="" at=""
+  if [[ -n "${3:-}" ]]; then
+    q="?ref=$(uri "$3")"
+    at=" on $3"
+  fi
+  endpoint="/repos/$repo/contents/.github/workflows$q"
+  if ! api_get --allow-404 "$endpoint"; then
     # 404: no workflows directory, which is a state to audit (its required
     # checks have no producer here). But a private repo also answers 404 to a
     # token that cannot read its contents, and the rules call above proves
     # only that the token sees the repo. So the directory counts as absent
-    # only if the root listing is readable; api_get exits 3 if it is not. And
-    # only if it answers a listing: an empty answer, `{}` or `[]` proves
-    # nothing, and a repo with no workflows and no required checks is clean.
-    api_get "/repos/$repo/contents"
+    # only if the root listing, at the same ref, is readable; api_get exits 3
+    # if it is not. And only if it answers a listing: an empty answer, `{}`
+    # or `[]` proves nothing, and a repo with no workflows and no required
+    # checks is clean.
+    api_get "/repos/$repo/contents$q"
     if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "object")' >/dev/null 2>&1 <<< "$API_BODY"; then
-      echo "  API error: GET /repos/$repo/contents did not answer a directory listing" >&2
+      echo "  API error: GET /repos/$repo/contents$q did not answer a directory listing" >&2
       exit 3
     fi
-    echo "  $repo has no .github/workflows directory"
+    echo "  $repo has no .github/workflows directory$at"
     return 0
   fi
   # An array of entries, or exit 3: `.[]` over `{}` yields nothing, which
   # would read as an empty directory and so as a missing producer.
   if ! jq -e 'type == "array" and all(.[]; type == "object")' >/dev/null 2>&1 <<< "$API_BODY" ||
     ! names=$(jq -r '.[] | select(.name | endswith(".yml") or endswith(".yaml")) | .name' 2>/dev/null <<< "$API_BODY"); then
-    echo "  API error: GET /repos/$repo/contents/.github/workflows did not answer a directory listing" >&2
+    echo "  API error: GET $endpoint did not answer a directory listing" >&2
     exit 3
   fi
   # A here-string, not a pipe: the loop runs in this shell, so exit 3 ends
   # the script.
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
-    endpoint="/repos/$repo/contents/.github/workflows/$(uri "$f")"
+    endpoint="/repos/$repo/contents/.github/workflows/$(uri "$f")$q"
     api_get "$endpoint"
     # Base64 file content, or exit 3. A directory under that name, a file
     # over 1 MB (`encoding: none`, no inline content) and malformed base64
@@ -341,7 +369,7 @@ if [[ -z "$CONTEXTS" ]]; then
     echo "$GATE_FAIL"
     exit 6
   fi
-  dump_workflows "$REPO" "$TMP/target"
+  dump_workflows "$REPO" "$TMP/target" "$BRANCH"
   # Each workflow is read as YAML, so a call in any form GitHub reads counts
   # (a flow mapping, a quoted key, a folded value) and a `uses:` line inside a
   # run script does not. PyYAML's BaseLoader reads every value as a string,
@@ -424,7 +452,7 @@ echo "  found $CTX_COUNT required context(s):"
 echo "$CONTEXTS" | sed 's/^/    - /'
 echo
 
-dump_workflows "$REPO" "$TMP/target"
+dump_workflows "$REPO" "$TMP/target" "$BRANCH"
 dump_workflows "topcoder1/ci-workflows" "$TMP/central"
 
 # 3. For each context, parse YAML and look for a (workflow_name, job_name) match.
@@ -435,7 +463,7 @@ echo "$CONTEXTS" > "$CONTEXTS_FILE"
 
 EXIT=0
 python3 - <<'PY' && RC=$? || RC=$?
-import os, sys, glob, re, traceback
+import os, sys, re, traceback
 
 # An uncaught exception exits 1, the code that means FINDING, so the fleet
 # audit would file a crash as a phantom check. Exit 4 (internal error) instead.
@@ -474,9 +502,10 @@ def parse_workflow(path):
             doc = yaml.safe_load(txt) or {}
         # Any error, not only YAMLError: `!!int <text>` raises ValueError,
         # whose message quotes the text into the traceback and so into the
-        # public digest.
+        # public digest. Such a file adds no job, and costs nothing else: one
+        # value too few here crashed the whole repo's audit (exit 4).
         except Exception:
-            return None, {}, set()
+            return None, {}, set(), set()
         wname = doc.get('name', os.path.basename(path).rsplit('.', 1)[0])
         on = doc.get('on') or doc.get(True) or {}  # PyYAML quirk: `on:` can parse to True
         if isinstance(on, str):
@@ -547,11 +576,19 @@ def parse_workflow(path):
         job_ids.add(jm.group(1))
     return wname, jobs, job_ids, on_keys
 
+def workflow_files(sub):
+    """The workflow files dumped under $TMP/<sub>, sorted by name. Dotfiles
+    too: GitHub runs a .yml in .github/workflows whatever its name, and a
+    glob for *.yml skips them."""
+    d = os.path.join(tmp, sub)
+    if not os.path.isdir(d):
+        return []
+    return [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith((".yml", ".yaml"))]
+
 # Index every workflow we have access to.
 index = []  # list of (workflow_name, jobs_dict, job_ids_set, on_keys, source_label, file)
 for src in ("target", "central"):
-    for f in sorted(glob.glob(os.path.join(tmp, src, "*.yml")) +
-                    glob.glob(os.path.join(tmp, src, "*.yaml"))):
+    for f in workflow_files(src):
         wname, jobs, job_ids, on_keys = parse_workflow(f)
         index.append((wname, jobs, job_ids, on_keys, src, os.path.basename(f)))
 
