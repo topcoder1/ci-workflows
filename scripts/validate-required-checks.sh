@@ -76,10 +76,33 @@
 #   - finds a job inside it whose `name:` matches the part after " / " (or the
 #     whole context if no slash)
 #   - confirms that workflow's `on:` block includes `pull_request`
-#   - the context `review-gate` is also produced by any workflow in the repo
-#     with a job that calls topcoder1/ci-workflows/.github/workflows/
-#     review-gate.yml (the gate posts the check itself, so no job of that name
-#     exists); the caller's triggers do not matter
+#   - the context `review-gate` has no job of that name: the reusable
+#     topcoder1/ci-workflows/.github/workflows/review-gate.yml posts it. It is
+#     credited only for a workflow that matches the shape of the review-gate
+#     caller template, else the line names the file, the job and the
+#     condition that differs (never the file's text). The risk-paths.yml read
+#     (see exit 6) has `review_gate` exactly `enforce` (shadow posts
+#     `review-gate (shadow)`, no key or no file posts nothing). The workflow
+#     file repeats no key, parses, has no YAML anchor or alias, and raises no
+#     error while it is read (any error refuses a would-be caller, naming the
+#     error's type, and skips an unrelated file); `on:` has
+#     pull_request_target (no branches, branches-ignore, paths or
+#     paths-ignore; types, if given, include opened, synchronize and
+#     reopened), workflow_run (workflows include PR Review and PR Codex
+#     Review; types, if given, include completed; no branches or
+#     branches-ignore) and schedule (a non-empty list of crons GitHub
+#     accepts: every field a comma list of `*`, `*/n`, `a`, `a-b` or `a-b/n`
+#     in range, month and weekday names allowed); a job calls the reusable
+#     (owner and repo in any case, the path in exact case, a non-empty ref)
+#     with no `if:` and no `needs:` and a non-empty `with: codex_classes`;
+#     and the job's permissions, else the workflow's, grant checks: write and
+#     read on contents, pull-requests, issues and actions (set at neither
+#     level: credited with a WARN, which --strict fails on). On a branch that
+#     is not the default one, the default branch needs such a caller too:
+#     workflow_run and schedule run its copy. Of several callers, one that
+#     conforms is enough, and one without a WARN is named first
+#   - the context `review-gate (shadow)` is always a finding: the gate posts
+#     it only while review_gate is shadow, and stops at enforce
 #
 # Limitations (v1):
 #   - Reports `unverified` (warning, not error) for contexts that look like
@@ -87,6 +110,11 @@
 #     may live outside this repo. Use --strict to fail on warnings too.
 #   - Caller workflows (`uses: org/repo/.github/workflows/foo.yml@ref`) are
 #     resolved via gh API into the central ci-workflows repo when possible.
+#   - The review-gate caller's ref is not resolved: a ref that names no
+#     review-gate.yml in topcoder1/ci-workflows still counts. The template
+#     pins @main, and resolving it would cost a call per caller.
+#   - A check that classic branch protection requires is not seen: the rules
+#     API lists rulesets only.
 
 set -Eeuo pipefail
 # A command that fails unexpectedly would otherwise end the script with its own
@@ -284,7 +312,7 @@ CONTEXTS=$(echo "$RULESET_DATA" | jq -r \
 # file's content nor PyYAML's message is printed: the digest is public.
 GATE_CTX="review-gate"
 GATE_INTEGRATION_ID=15368
-GATE_REUSABLE="topcoder1/ci-workflows/.github/workflows/review-gate.yml@"
+GATE_REUSABLE="topcoder1/ci-workflows/.github/workflows/review-gate.yml"
 GATE_FAIL="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
 GATE_MODE=none # none (no key, or no file), shadow or enforce
 RISK_LABEL="$BRANCH's .github/risk-paths.yml"
@@ -549,11 +577,22 @@ echo
 
 dump_workflows "$REPO" "$TMP/target" "$BRANCH"
 dump_workflows "topcoder1/ci-workflows" "$TMP/central"
+# A required review-gate on a branch that is not the default one needs a
+# conforming caller on the default branch too: workflow_run and schedule run
+# the default branch's copy of a workflow. Read only when it can decide: under
+# any other mode the gate posts no review-gate, whatever the callers.
+if [[ "$GATE_MODE" == enforce ]] && grep -qxF "$GATE_CTX" <<< "$CONTEXTS"; then
+  default_branch
+  if [[ "$DEFAULT_BRANCH" != "$BRANCH" ]]; then
+    dump_workflows "$REPO" "$TMP/default" "$DEFAULT_BRANCH"
+  fi
+fi
 
 # 3. For each context, parse YAML and look for a (workflow_name, job_name) match.
 #    Done in Python because shell-level YAML parsing is masochism.
-# shellcheck disable=SC2090 # GATE_NOTE is display text, printed as it is
-export TMP CONTEXTS_FILE STRICT GATE_CTX GATE_REUSABLE GATE_BAD GATE_FAIL GATE_NOTE
+# shellcheck disable=SC2090 # GATE_NOTE and RISK_LABEL are display text, printed as they are
+export TMP CONTEXTS_FILE STRICT GATE_CTX GATE_REUSABLE GATE_BAD GATE_FAIL GATE_NOTE \
+  GATE_MODE RISK_FOUND RISK_LABEL BRANCH DEFAULT_BRANCH
 CONTEXTS_FILE="$TMP/contexts.txt"
 echo "$CONTEXTS" > "$CONTEXTS_FILE"
 
@@ -581,7 +620,7 @@ contexts = [l.strip() for l in open(os.environ["CONTEXTS_FILE"]) if l.strip()]
 strict = os.environ.get("STRICT") == "1"
 tmp = os.environ["TMP"]
 gate_ctx = os.environ["GATE_CTX"]
-gate_reusable = os.environ["GATE_REUSABLE"].lower()
+gate_reusable = os.environ["GATE_REUSABLE"]
 gate_bad = os.environ["GATE_BAD"] == "1"
 gate_fail = os.environ["GATE_FAIL"]
 gate_note = os.environ["GATE_NOTE"]
@@ -592,17 +631,23 @@ KNOWN_EXTERNAL = {
 }
 
 def parse_workflow(path):
-    """Return (workflow_name, jobs_by_name, on_keys) — robust enough for our needs."""
-    txt = open(path).read()
+    """Return (workflow_name, jobs_by_name, job_ids, on_keys) — robust enough
+    for our needs. Any error while reading or inspecting the file, not only a
+    YAMLError, skips it: it adds no job and costs nothing else. GitHub rejects
+    such a workflow, and each of these crashed the whole repo's audit (exit 4)
+    until 2026-12-10: a list for a job's name or for `jobs:`, a document that
+    is no mapping. No message is printed: `!!int <text>` raises a ValueError
+    that quotes the text, and the digest is public."""
+    try:
+        return _parse_workflow(path)
+    except Exception:
+        return None, {}, set(), set()
+
+def _parse_workflow(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        txt = fh.read()
     if yaml:
-        try:
-            doc = yaml.safe_load(txt) or {}
-        # Any error, not only YAMLError: `!!int <text>` raises ValueError,
-        # whose message quotes the text into the traceback and so into the
-        # public digest. Such a file adds no job, and costs nothing else: one
-        # value too few here crashed the whole repo's audit (exit 4).
-        except Exception:
-            return None, {}, set(), set()
+        doc = yaml.safe_load(txt) or {}
         wname = doc.get('name', os.path.basename(path).rsplit('.', 1)[0])
         on = doc.get('on') or doc.get(True) or {}  # PyYAML quirk: `on:` can parse to True
         if isinstance(on, str):
@@ -726,23 +771,314 @@ def job_excluded_from_prs(if_expr):
         return True, "if: requires github.ref == 'refs/heads/...' (PRs use refs/pull/N/merge)"
     return False, ""
 
+# The review gate posts `review-gate` itself, through the Checks API from the
+# reusable topcoder1/ci-workflows/.github/workflows/review-gate.yml, so no job
+# carries that name. Rather than emulate GitHub's workflow semantics (branch
+# globs, `if:` expressions, `needs`), a caller earns the credit only by the
+# shape of the review-gate caller template, and every refusal says so. Each
+# condition maps to a way the check never appears: the run fails at startup
+# (a missing input or permission), the event never fires (a filter, a
+# missing trigger, a cron GitHub refuses), or the job is skipped (`if:`,
+# `needs:`). A refusal names the file, the job and the condition, never the
+# file's text: the digest is public.
+gate_mode = os.environ["GATE_MODE"]
+risk_found = os.environ["RISK_FOUND"] == "1"
+risk_label = os.environ["RISK_LABEL"]
+branch = os.environ["BRANCH"]
+default_branch = os.environ["DEFAULT_BRANCH"]
+GATE_SHAPE = "the audit credits only the shape of the review-gate caller template"
+GATE_READ = ("contents", "pull-requests", "issues", "actions")
+GATE_OWNER_REPO, _, GATE_PATH = gate_reusable.partition("/.github/")
+MENTIONS_GATE = "ci-workflows/.github/workflows/review-gate.yml"
+NO_GATE_CALLER = f"no job calls {gate_reusable}"
+SHADOW_CTX = gate_ctx + " (shadow)"
+
+if yaml is not None:
+    class RepeatedKey(yaml.YAMLError):
+        pass
+
+    class UniqueKeys(yaml.BaseLoader):
+        """Every scalar as the string GitHub's YAML reads it (the safe loader
+        turns `on` into True and `if: false` into False); a key repeated in
+        any mapping is refused, as GitHub refuses such a workflow."""
+        def construct_mapping(self, node, deep=False):
+            if isinstance(node, yaml.MappingNode):
+                seen = set()
+                for key_node, _ in node.value:
+                    key = self.construct_object(key_node, deep=True)
+                    try:
+                        repeated = key in seen
+                    except TypeError:
+                        continue  # unhashable: the base class refuses it below
+                    if repeated:
+                        raise RepeatedKey("a key repeats")
+                    seen.add(key)
+            return super().construct_mapping(node, deep)
+
+def gate_reusable_ref(uses):
+    """The ref after the @ when `uses` names the reusable (owner and repo in
+    any case, as GitHub reads them; the path in exact case), else None."""
+    if not isinstance(uses, str) or '@' not in uses:
+        return None
+    target, _, ref = uses.strip().partition('@')
+    owner_repo, _, path = target.partition('/.github/')
+    if owner_repo.lower() != GATE_OWNER_REPO or path != GATE_PATH:
+        return None
+    return ref.strip()
+
+def gate_job_problem(doc, job):
+    """Why this job (whose `uses:` names the reusable) does not make it post
+    `review-gate`, or None; ("warn", text) when it does but its permissions
+    are the repo's default."""
+    if not gate_reusable_ref(job.get('uses')):
+        return "its `uses:` has no ref after the @"
+    if 'if' in job:
+        return "the job has an `if:` key, which the template does not"
+    if 'needs' in job:
+        return "the job has a `needs:` key, which the template does not"
+    inputs = job.get('with')
+    classes = inputs.get('codex_classes') if isinstance(inputs, dict) else None
+    if not isinstance(classes, str) or not classes.strip():
+        return "it passes no non-empty `with: codex_classes`"
+    has_job_perms = 'permissions' in job
+    if not has_job_perms and 'permissions' not in doc:
+        return ("warn", "neither the job nor the workflow sets `permissions:`; the repo's default token permissions decide whether it can start")
+    perms = job['permissions'] if has_job_perms else doc['permissions']
+    if perms == 'write-all':
+        return None
+    if not (isinstance(perms, dict) and perms.get('checks') == 'write'
+            and all(perms.get(k) in ('read', 'write') for k in GATE_READ)):
+        where = "the job's" if has_job_perms else "the workflow's"
+        return (f"{where} `permissions:` must grant checks: write and read on contents, "
+                "pull-requests, issues and actions, or the reusable fails at startup")
+    return None
+
+CRON_FIELDS = (("minute", 0, 59, {}), ("hour", 0, 23, {}), ("day-of-month", 1, 31, {}),
+               ("month", 1, 12, {m: i + 1 for i, m in enumerate(
+                   "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split())}),
+               ("day-of-week", 0, 6, {d: i for i, d in enumerate("SUN MON TUE WED THU FRI SAT".split())}))
+CRON_ITEM = re.compile(r"(\*|[0-9A-Za-z]+(?:-[0-9A-Za-z]+)?)(?:/([0-9]+))?")
+
+def cron_problem(cron):
+    """None when `cron` is POSIX cron as GitHub documents it: five fields,
+    each a comma list of `*`, `*/n`, `a`, `a-b` or `a-b/n` (n >= 1, a <= b),
+    in range, month and weekday names in any case (so `@daily`, `L`, `?`, `#`
+    and a weekday of 7 are refused). Else what is wrong, naming the field,
+    never its text."""
+    fields = cron.split()
+    if len(fields) != 5:
+        return "it does not have five fields"
+    for text, (name, lo, hi, names) in zip(fields, CRON_FIELDS):
+        def value(tok):
+            if re.fullmatch(r"[0-9]+", tok):
+                v = int(tok)
+            elif tok.upper() in names:
+                v = names[tok.upper()]
+            else:
+                return None
+            return v if lo <= v <= hi else None
+        for item in text.split(","):
+            m = CRON_ITEM.fullmatch(item)
+            ok = m is not None
+            if ok:
+                base, step = m.group(1), m.group(2)
+                if step is not None and int(step) < 1:
+                    ok = False
+                elif base == "*":
+                    pass
+                elif "-" in base:
+                    a, b = (value(t) for t in base.split("-"))
+                    ok = a is not None and b is not None and a <= b
+                else:
+                    ok = step is None and value(base) is not None
+            if not ok:
+                return f"its {name} field is not valid"
+    return None
+
+def gate_trigger_problem(doc):
+    """Why the workflow's triggers differ from the template's, or None: it
+    fires on pull_request_target (no branches, branches-ignore, paths or
+    paths-ignore; types, if given, include opened, synchronize and reopened),
+    on workflow_run (it names both review lanes; types, if given, include
+    completed; no branches or branches-ignore) and on schedule (a non-empty
+    list, every item with a cron GitHub accepts: the sweep is the only event
+    that reaches a PR opened with GITHUB_TOKEN). Other triggers may be there
+    too."""
+    on = doc['on'] if 'on' in doc else doc.get(True)
+    keys = set(on) if isinstance(on, (dict, list)) else ({on} if isinstance(on, str) else set())
+    missing = [e for e in ("pull_request_target", "workflow_run", "schedule") if e not in keys]
+    if missing:
+        return ("the workflow must fire on pull_request_target, workflow_run and schedule, and does not fire on "
+                + " or ".join(missing))
+    on = on if isinstance(on, dict) else {}
+    def listed(cfg, key):
+        v = cfg.get(key) if isinstance(cfg, dict) else None
+        if v in (None, ''):
+            return None
+        return [str(x) for x in v] if isinstance(v, list) else [str(v)]
+    prt = on.get('pull_request_target')
+    if isinstance(prt, dict):
+        for key in ("branches", "branches-ignore", "paths", "paths-ignore"):
+            if key in prt:
+                return f"on.pull_request_target has a `{key}` key, which the template does not"
+    types = listed(prt, 'types')
+    if types is not None:
+        lacking = [t for t in ("opened", "synchronize", "reopened") if t not in types]
+        if lacking:
+            return "on.pull_request_target.types lacks " + ", ".join(lacking)
+    run = on.get('workflow_run')
+    if isinstance(run, dict):
+        for key in ("branches", "branches-ignore"):
+            if key in run:
+                return f"on.workflow_run has a `{key}` key, which the template does not"
+    lanes = listed(run, 'workflows') or []
+    lacking = [n for n in ("PR Review", "PR Codex Review") if n not in lanes]
+    if lacking:
+        return "on.workflow_run.workflows lacks " + ", ".join(lacking)
+    types = listed(run, 'types')
+    if types is not None and "completed" not in types:
+        return "on.workflow_run.types lacks completed"
+    sched = on.get('schedule')
+    if (not isinstance(sched, list) or not sched
+            or not all(isinstance(i, dict) and isinstance(i.get('cron'), str) for i in sched)):
+        return "on.schedule must be a non-empty list whose every item has a `cron` of five fields"
+    for item in sched:
+        bad = cron_problem(item['cron'])
+        if bad:
+            return f"on.schedule has a cron GitHub does not accept: {bad}"
+    return None
+
+def gate_callers(sub):
+    """([(file, job, note)] that conform, [(file, job, why)] that call the
+    reusable and do not), from the workflows dumped under $TMP/<sub>, each
+    read raw (never through `index`, whose jobs merge ids with names, so one
+    job's id can hide another's name). Any error while reading or inspecting
+    a file skips an unrelated one and gives a would-be caller (one whose text
+    names the reusable) no credit, naming the error's type, never its
+    message. A file with a YAML anchor or alias is never credited: an alias
+    makes two parts of the file one object, and the template has none. They
+    are found from the token stream, before anything is built."""
+    conforming, problems = [], []
+    for f in workflow_files(sub):
+        name = os.path.basename(f)
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except Exception:
+            continue
+        mentions = MENTIONS_GATE in text.lower()
+        try:
+            if any(isinstance(t, (yaml.AnchorToken, yaml.AliasToken))
+                   for t in yaml.scan(text, Loader=yaml.BaseLoader)):
+                if mentions:
+                    problems.append((name, None, "uses YAML anchors or aliases, which the template does not"))
+                continue
+            doc = yaml.load(text, Loader=UniqueKeys)
+            found = []
+            if isinstance(doc, dict) and isinstance(doc.get('jobs') or {}, dict):
+                for jid, job in (doc.get('jobs') or {}).items():
+                    if not isinstance(job, dict) or gate_reusable_ref(job.get('uses')) is None:
+                        continue
+                    why = gate_job_problem(doc, job)
+                    note = None
+                    if isinstance(why, tuple):
+                        note, why = why[1], None
+                    if why is None:
+                        why = gate_trigger_problem(doc)
+                    found.append((jid, note, why))
+        except Exception as exc:
+            if mentions:
+                if isinstance(exc, RepeatedKey):
+                    why = "repeats a key, which GitHub rejects"
+                elif isinstance(exc, yaml.YAMLError):
+                    why = "is not valid YAML"
+                else:
+                    why = f"could not be read ({type(exc).__name__})"
+                problems.append((name, None, why))
+            continue
+        for jid, note, why in found:
+            if why is None:
+                conforming.append((name, jid, note))
+            else:
+                problems.append((name, jid, why))
+    return conforming, problems
+
+def gate_problem_line(label, name, jid, why):
+    who = f"{label}/{name}" + (f" job {jid} calls the reusable, but" if jid is not None else "")
+    return f"{who} {why}; {GATE_SHAPE}"
+
+def gate_verdict():
+    """(verdict line, produced, warned) for a required `review-gate`. All of
+    these must hold, else no credit and a line naming what failed: the
+    risk-paths.yml read (the audited branch's, or the default branch's when
+    it has none) has review_gate exactly `enforce`, and a workflow file
+    matches the template's shape, on the default branch too when the audited
+    branch is another."""
+    bad = f"    ✗  {gate_ctx}\n        "
+    if gate_mode != "enforce":
+        if not risk_found:
+            where = branch if default_branch in ("", branch) else f"{branch} or {default_branch}"
+            what = f"review_gate: .github/risk-paths.yml does not exist on {where} (not enforced)"
+        elif gate_mode == "shadow":
+            what = f"review_gate in {risk_label} is shadow"
+        else:
+            what = f"review_gate in {risk_label} is not set (no review_gate key; not enforced)"
+        return (bad + f"{what}: the gate posts no `review-gate` check,"
+                "\n        so nothing can report it. Set `review_gate: enforce`, or un-require the check"
+                "\n        (rollback order: the rule first, then the mode).", False, False)
+    if yaml is None:
+        # Unreachable while a risk file needs PyYAML to say enforce; kept so
+        # the regex fallback can never judge a caller.
+        print("  PyYAML is not installed (python3-yaml), so the callers of a required review-gate cannot be judged",
+              file=sys.stderr)
+        sys.exit(2)
+    conforming, problems = gate_callers("target")
+    if not conforming:
+        if not problems:
+            return (bad + f"{NO_GATE_CALLER}; install the review-gate caller template"
+                    "\n        (never name a job review-gate)", False, False)
+        return (bad + gate_problem_line("target", *problems[0]), False, False)
+    # A caller without a warning beats an earlier one with one.
+    chosen = next((c for c in conforming if c[2] is None), conforming[0])
+    default_chosen = None
+    if os.path.isdir(os.path.join(tmp, "default")):
+        # workflow_run and schedule run the default branch's copy.
+        default_conforming, default_problems = gate_callers("default")
+        if not default_conforming:
+            lead = (f"{branch} is not the default branch, and workflow_run and schedule run the default "
+                    f"branch's copy ({default_branch}): ")
+            if not default_problems:
+                return (bad + lead + f"{default_branch} has no caller: {NO_GATE_CALLER}; install the "
+                        "review-gate caller template there", False, False)
+            return (bad + lead + gate_problem_line("default", *default_problems[0]), False, False)
+        default_chosen = next((c for c in default_conforming if c[2] is None), default_conforming[0])
+    name, jid, note = chosen
+    line = f"    ✓  {gate_ctx}\n        target/{name} (job {jid} calls the review-gate reusable, review_gate: enforce)"
+    notes = [n for n in (note, default_chosen[2] if default_chosen else None) if n]
+    if default_chosen:
+        line += f"\n        default/{default_chosen[0]} also conforms (workflow_run and schedule run the default branch's copy)"
+    for n in notes:
+        line += f"\n        WARN: {n}"
+    return line, True, bool(notes)
+
 verdict_lines = []
 fail = False
 warn = False
 
 for ctx in contexts:
-    # The gate posts its check through the Checks API from the reusable, so no
-    # job here has its name: a job that calls the reusable produces it.
     if ctx == gate_ctx:
-        callers = [f for wname, jobs, job_ids, on_keys, src, f in index
-                   if src == "target" and any(
-                       isinstance(j, dict) and isinstance(j.get('uses'), str)
-                       and j['uses'].strip().lower().startswith(gate_reusable)
-                       and not job_excluded_from_prs(j.get('_if_expr', ''))[0]
-                       for j in jobs.values())]
-        if callers:
-            verdict_lines.append(f"    ✓  {ctx}\n        target/{callers[0]} (calls the review-gate reusable)")
-            continue
+        line, produced, warned = gate_verdict()
+        verdict_lines.append(line)
+        fail = fail or not produced
+        warn = warn or warned
+        continue
+    # The gate posts the shadow check only while review_gate is shadow, and
+    # stops at enforce: a rule that requires it then holds every PR.
+    if ctx == SHADOW_CTX:
+        verdict_lines.append(f"    ✗  {ctx}\n        never require the shadow check; the gate stops posting it at enforce,"
+                             " and every PR then waits on it")
+        fail = True
+        continue
     # Status check name shapes (GitHub):
     #   "Y"        — workflow has a top-level job named Y (rare for required checks)
     #   "X / Y"    — caller workflow has a job whose id is X; that job either uses
