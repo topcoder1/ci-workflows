@@ -208,6 +208,55 @@ MUTANTS = {
         swap(VERIFIER, LINE, "            --max-turns 30  # bounded\n" + LINE),
         f"{VERIFIER}: claude_args has a # inside a line",
     ),
+    # The action puts its own flags in front of the first line, on that line,
+    # so a comment there drops every word after it: the action's own
+    # --permission-mode auto, where it adds one, is then the mode.
+    "a comment as the first line": (
+        swap(
+            REVIEW,
+            "claude_args: |\n",
+            "claude_args: |\n            # The review model's flags.\n",
+        ),
+        f"{REVIEW}: claude_args has a comment as its first line",
+    ),
+    # shell-quote expands $X to nothing, so the action reads a second
+    # --permission-mode, and keeps the last.
+    "a second mode written with a $": (
+        swap(
+            VERIFIER,
+            LINE,
+            LINE + "            --permission${X}-mode bypassPermissions\n",
+        ),
+        f"{VERIFIER}: claude_args has a $",
+    ),
+    # shell-quote ends a word at a no-break space; shlex does not.
+    "a second mode after a no-break space": (
+        swap(
+            ADVERSARIAL,
+            LINE,
+            LINE + "            --verbose\u00a0--permission-mode bypassPermissions\n",
+        ),
+        f"{ADVERSARIAL}: claude_args has the character U+00A0",
+    ),
+    # GitHub renders every ${{ }} expression before the action reads
+    # claude_args, on a comment line too: here into a second mode, which wins.
+    "a second mode split by an expression": (
+        swap(
+            VERIFIER,
+            LINE,
+            LINE + "            \"--permission${{ '' }}-mode\" bypassPermissions\n",
+        ),
+        f"{VERIFIER}: claude_args has the expression",
+    ),
+    "a second mode made by an expression on a comment line": (
+        swap(
+            VERIFIER,
+            LINE,
+            LINE
+            + "            # ${{ fromJSON('\"\\n--permission-mode bypassPermissions\"') }}\n",
+        ),
+        f"{VERIFIER}: claude_args has the expression",
+    ),
     "flag given twice": (
         swap(VERIFIER, LINE, LINE + "            --permission-mode acceptEdits\n"),
         f"{VERIFIER}: claude_args carries --permission-mode 2 times",

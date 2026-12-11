@@ -277,6 +277,14 @@ GIT_REACHABLE_ALLOWLISTS = {
     "the allowlist only in a comment line": lambda args: ALLOW_LINE.sub(
         lambda m: "# " + m.group(0), args
     ),
+    # The CLI ends a rule at a comma or a space outside parentheses, not at
+    # every comma (RULE in the action's src/modes/agent/parse-tools.ts).
+    "a git rule with a comma inside its parentheses": lambda args: ALLOW_LINE.sub(
+        lambda m: m.group(0) + ' "Bash(git log --format=%h,%s:*)"', args
+    ),
+    "a git rule after a space in the same value": lambda args: ALLOW_LINE.sub(
+        lambda m: m.group(0)[:-1] + ' Bash(git diff:*)"', args
+    ),
 }
 
 

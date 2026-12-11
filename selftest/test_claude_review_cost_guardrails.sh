@@ -78,17 +78,24 @@ else:
         )
 # Both caps count as claude-code-action reads the review step's claude_args
 # (selftest/claude_args.py): no comment line, and a flag given twice keeps its
-# last value. GitHub renders each ${{ }} as one value before the action reads
-# it, so each counts as one word.
+# last value. Both caps are number inputs, so GitHub renders each ${{ }} to
+# one word before the action reads it, and the reader refuses any other
+# expression. Text the reader cannot vouch for (a flag
+# with no value clears the cap in the action) counts as no cap.
 claude = next((s for s in doc["jobs"]["review"]["steps"] if s.get("id") == "claude"), {})
 args = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", r"${{\1}}", str((claude.get("with") or {}).get("claude_args") or ""))
-budget = flag_values(args, "--max-budget-usd")
+def cap(flag):
+    try:
+        return flag_values(args, flag)
+    except ValueError as error:
+        return f"nothing the reader can vouch for ({error})"
+budget = cap("--max-budget-usd")
 if budget != ["${{inputs.max_budget_usd}}"]:
     problems.append(
         f"the review step's claude_args gives --max-budget-usd {budget}, as the action reads it; it must give "
         "`${{ inputs.max_budget_usd }}`, once. If the flag moved, move this guard with it"
     )
-turns = flag_values(args, "--max-turns")
+turns = cap("--max-turns")
 if turns != ["${{inputs.max_turns}}"]:
     problems.append(
         f"the review step's claude_args gives --max-turns {turns}; it must give "
@@ -198,8 +205,8 @@ fi
 # ---- negative controls ---------------------------------------------------------------
 # Each cap counts only as claude-code-action reads claude_args (see
 # selftest/claude_args.py): outside comment lines, and once, as the action
-# keeps the last value of a flag given twice. A search of the raw file passed
-# each edit below.
+# keeps the last value of a flag given twice; and a flag with no value clears
+# it. A search of the raw file passed each edit below.
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 control() { # control <what> <line> <what replaces it> <what the check must name>
@@ -230,6 +237,15 @@ control 'a second budget cap after it' "$BUDGET" \
   "$BUDGET"$'\n''            --max-budget-usd 100' 'inputs.max_budget_usd'
 control 'the turn cap in a comment line' "$TURNS" \
   '            # --max-turns ${{ inputs.max_turns }}' 'inputs.max_turns'
+# A flag with no value clears what the action read before: no cap at all.
+control 'a bare budget flag after the cap' "$BUDGET" \
+  "$BUDGET"$'\n''            --max-budget-usd' 'no value'
+control 'a bare turn flag after the cap' "$TURNS" \
+  "$TURNS"$'\n''            --max-turns' 'no value'
+# GitHub renders every ${{ }} expression before the action reads claude_args;
+# this one renders to nothing, and leaves a second budget cap, which wins.
+control 'a second budget cap split by an expression' "$BUDGET" \
+  "$BUDGET"$'\n'$'            "--max${{ \'\' }}-budget-usd" 100' 'expression'
 
 echo
 if [ "$failed" -ne 0 ]; then

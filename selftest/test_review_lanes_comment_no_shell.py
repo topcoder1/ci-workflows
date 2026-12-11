@@ -40,7 +40,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from selftest.claude_args import claude_words
+from selftest.claude_args import tool_rules
 from selftest.test_review_lanes_secret_redaction import install as install_redactor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +68,6 @@ POSTED_FROM = {
     ),
 }
 
-ALLOW_FLAGS = ("--allowedTools", "--allowed-tools")
 # gh commands that write to a PR or an issue. A Bash rule that reaches any of
 # them gives the model a shell for text that ends up on the PR.
 POSTING_COMMANDS = (
@@ -142,20 +141,10 @@ def allowed_rules(step):
     """Every allow rule a claude-code-action step passes the CLI. claude_args
     is read as the action reads it (selftest/claude_args.py)."""
     with_ = step.get("with") or {}
-    tokens = claude_words(str(with_.get("claude_args") or ""))
-    values, index = [], 0
-    while index < len(tokens):
-        token = tokens[index]
-        index += 1
-        if token in ALLOW_FLAGS:
-            while index < len(tokens) and not tokens[index].startswith("-"):
-                values.append(tokens[index])
-                index += 1
-        elif token.startswith(tuple(flag + "=" for flag in ALLOW_FLAGS)):
-            values.append(token.split("=", 1)[1])
+    rules = tool_rules(str(with_.get("claude_args") or ""), "--allowedTools")
     if with_.get("allowed_tools"):
-        values.append(str(with_["allowed_tools"]))
-    return [rule for value in values for rule in split_rules(value)]
+        rules += split_rules(str(with_["allowed_tools"]))
+    return rules
 
 
 def can_post(rule):
@@ -551,8 +540,20 @@ def test_the_check_reads_the_allowlist_however_it_is_written():
     assert [r for r in allowed_rules(step) if can_post(r)] == [
         "Bash(gh pr comment:*)"
     ]
-    step = {"with": {"claude_args": '--allowed-tools="Bash(gh api:*)" --model m'}}
+    # The action gives --allowedTools every word up to the next one that
+    # starts with --, a word that starts with one dash too.
+    step = {"with": {"claude_args": '--allowedTools Read -v "Bash(gh api:*)" --model m'}}
     assert [r for r in allowed_rules(step) if can_post(r)] == ["Bash(gh api:*)"]
+    # It passes a --flag=value word to the CLI outside the allowlist it
+    # builds, so the check cannot vouch for what the CLI makes of it.
+    step = {"with": {"claude_args": '--allowed-tools="Bash(gh api:*)" --model m'}}
+    with pytest.raises(ValueError, match="=value"):
+        allowed_rules(step)
+    # GitHub renders a ${{ }} expression before the action reads claude_args,
+    # here into a posting rule.
+    step = {"with": {"claude_args": "--model m\n--allowedTools \"Bash(gh${{ '' }} pr comment:*)\""}}
+    with pytest.raises(ValueError, match="expression"):
+        allowed_rules(step)
     step = {"with": {"allowed_tools": "Read,Bash(gh pr comment:*)"}}
     assert [r for r in allowed_rules(step) if can_post(r)] == [
         "Bash(gh pr comment:*)"
@@ -562,6 +563,7 @@ def test_the_check_reads_the_allowlist_however_it_is_written():
     step = {
         "with": {
             "claude_args": (
+                "--model m\n"
                 "# don't let it post\n"
                 '--allowedTools "Bash(gh pr comment:*)"\n'
                 "# it's read-only\n"

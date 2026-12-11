@@ -53,7 +53,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from selftest.claude_args import claude_words, tool_rules
+from selftest.claude_args import claude_words, flag_values, tool_rules
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -1641,7 +1641,7 @@ def locked(step):
         and GIT_DIR_DENIED in denied
         and PROC_DENIED in denied
         and set(allowed) <= LOCKED_ALLOWED
-        and tool_rules(args, "--permissionMode") == ["default"]
+        and flag_values(args, "--permission-mode") == ["default"]
         and not flags & WIDENING_FLAGS
     )
 
@@ -1728,7 +1728,7 @@ def test_the_detector_sees_any_action_of_the_claude_action_repository():
     "args, flag, rules",
     [
         ('--allowedTools "A,Bash(x:*)" --x', "--allowedTools", ["A", "Bash(x:*)"]),
-        ("--allowed-tools=A,B", "--allowedTools", ["A", "B"]),
+        ('--allowed-tools "A,B"', "--allowedTools", ["A", "B"]),
         (
             '--disallowedTools "Bash" --disallowedTools Y',
             "--disallowedTools",
@@ -1955,13 +1955,71 @@ def test_a_locked_lane_that_only_looks_locked_fails(edit):
     assert claude_violations(workflow, "claude-review.yml"), f"{edit} went unnoticed"
 
 
-def test_a_comment_after_a_flag_in_claude_args_fails():
-    # shell-quote, which the action splits claude_args with, reads nothing
-    # after an unquoted #, so the deny rules on the next line would be gone.
-    workflow = review_lane_with_claude_args(
-        lambda args: ALLOW_LINE.sub(r"\1  # the one tool it may use", args)
-    )
-    with pytest.raises(ValueError, match="a # inside a line"):
+def insert_after_first_line(line):
+    return lambda args: args.replace("\n", "\n" + line + "\n", 1)
+
+
+# claude_args that the action, at the pinned v1.0.290, reads with no deny rule
+# or with a directory added, while shlex reads the locked shape. The reader
+# refuses each instead of guessing.
+UNREADABLE_CLAUDE_ARGS = {
+    # shell-quote reads nothing after an unquoted #, on any later line either.
+    "a comment after a flag": (
+        lambda args: ALLOW_LINE.sub(r"\1  # the one tool it may use", args),
+        "a # inside a line",
+    ),
+    # The action puts its own --mcp-config in front of the first line, on that
+    # line, which makes a comment there one after a flag.
+    "a comment as the first line": (
+        lambda args: "# The review model's flags.\n" + args,
+        "first line",
+    ),
+    # A flag with no value clears it in the action, accumulated values too.
+    "a bare deny flag after the deny rules": (
+        lambda args: args + "--disallowedTools\n",
+        "no value",
+    ),
+    # shell-quote turns the backslash-newline into an empty word, which clears
+    # the flag, and the rules become a word of no flag.
+    "the deny rules wrapped onto the next line": (
+        lambda args: DENY_FLAG.sub(lambda m: "--disallowedTools \\\n", args),
+        "backslash",
+    ),
+    # shell-quote runs a double-quoted value that ends in a backslash, an
+    # escaped one too, on to the next double quote: over the turn cap and both
+    # tool lists.
+    "a quoted value ending in a backslash": (
+        insert_after_first_line('--append-system-prompt "Windows paths end in C:\\\\"'),
+        "backslash",
+    ),
+    # GitHub renders every ${{ }} expression before the action reads
+    # claude_args: into a deny flag with no value, a # that drops every flag
+    # after it, or whatever a caller passes in a string input.
+    "a bare deny flag split by an expression": (
+        lambda args: args + "\"--disallowed${{ '' }}Tools\"\n",
+        "expression",
+    ),
+    "a # made by an expression": (
+        insert_after_first_line("--verbose ${{ '#' }}"),
+        "expression",
+    ),
+    "a flag from a string input": (
+        lambda args: args + "--model ${{ inputs.model }}\n",
+        "expression",
+    ),
+    # shell-quote splits at a no-break space; shlex keeps it in the word.
+    "a directory added after a no-break space": (
+        lambda args: args + "--verbose\u00a0--add-dir /home/runner\n",
+        "character",
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", sorted(UNREADABLE_CLAUDE_ARGS))
+def test_claude_args_the_action_reads_otherwise_fails(edit):
+    change, refusal = UNREADABLE_CLAUDE_ARGS[edit]
+    workflow = review_lane_with_claude_args(change)
+    with pytest.raises(ValueError, match=refusal):
         claude_violations(workflow, "claude-review.yml")
 
 

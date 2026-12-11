@@ -120,17 +120,22 @@ if review is None:
 else:
     # Every rule of every --disallowedTools and --allowedTools, as
     # claude-code-action reads claude_args (selftest/claude_args.py): no
-    # comment line.
+    # comment line, and nothing the reader cannot vouch for.
     args = str(review.get("with", {}).get("claude_args", ""))
-    names = set(tool_rules(args, "--disallowedTools"))
-    if not names:
-        problems.append("claude_args has no `--disallowedTools` — the subagent/skill fan-out is back")
+    try:
+        names = set(tool_rules(args, "--disallowedTools"))
+        allowed = tool_rules(args, "--allowedTools")
+    except ValueError as error:
+        problems.append(f"claude_args is not read here as the action reads it: {error}")
     else:
-        for want in ("Task", "Agent", "Skill", "Workflow"):
-            if want not in names:
-                problems.append(f"--disallowedTools is missing {want!r} (has {sorted(names)})")
-    if "mcp__github_inline_comment__create_inline_comment" not in tool_rules(args, "--allowedTools"):
-        problems.append("claude_args no longer allowlists the inline-comment MCP tool")
+        if not names:
+            problems.append("claude_args has no `--disallowedTools` — the subagent/skill fan-out is back")
+        else:
+            for want in ("Task", "Agent", "Skill", "Workflow"):
+                if want not in names:
+                    problems.append(f"--disallowedTools is missing {want!r} (has {sorted(names)})")
+        if "mcp__github_inline_comment__create_inline_comment" not in allowed:
+            problems.append("claude_args no longer allowlists the inline-comment MCP tool")
 
 # The anchor must be taken BEFORE the action runs, and the guard AFTER it,
 # after the step that writes the summary the guard reads.
@@ -184,8 +189,8 @@ static_check "$WF" || failed=1
 [ "$failed" -eq 0 ] && pass "Task/Agent/Skill/Workflow disallowed; clock < claude < summary < guard; guard wired to execution_file + anchor + summary file"
 
 # Negative controls: the tool surface counts only as claude-code-action reads
-# claude_args (see selftest/claude_args.py), outside comment lines. A search of
-# the raw text passed both edits below.
+# claude_args (see selftest/claude_args.py), outside comment lines, with a flag
+# with no value clearing it. A search of the raw text passed each edit below.
 static_control() { # static_control <what> <line> <what replaces it> <what the check must say>
   python3 - "$WF" "$T/static.yml" "$2" "$3" <<'PY'
 import sys
@@ -212,6 +217,15 @@ static_control 'with the deny rules in a comment line' "$DENY" \
 static_control 'with the inline-comment tool allowed only in a comment line' "$ALLOW" \
   '            # --allowedTools "mcp__github_inline_comment__create_inline_comment"'$'\n''            --allowedTools "Read"' \
   'inline-comment MCP tool'
+# A flag with no value clears every deny rule the action read before it.
+static_control 'with a bare deny flag after the deny rules' "$DENY" \
+  "$DENY"$'\n''            --disallowedTools' \
+  'no value'
+# GitHub renders every ${{ }} expression before the action reads claude_args;
+# this one renders to nothing, and leaves a deny flag with no value.
+static_control 'with a bare deny flag split by an expression' "$DENY" \
+  "$DENY"$'\n'$'            "--disallowed${{ \'\' }}Tools"' \
+  'expression'
 
 # ---------------------------------------------------------------------------
 # 2. Behavioral: extract the shipped guard and run it against a gh stub

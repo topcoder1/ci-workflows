@@ -73,11 +73,16 @@ else:
 # The interpolation this all protects must still be the thing being fed, as
 # claude-code-action reads the review step's claude_args
 # (selftest/claude_args.py): no comment line, and a flag given twice keeps its
-# last value. GitHub renders the ${{ }} as one value before the action reads
-# it, so it counts as one word.
+# last value. max_turns is a number input, so GitHub renders the ${{ }} to one
+# word before the action reads it, and the reader refuses any other
+# expression. Text the reader cannot vouch for (a flag with
+# no value leaves the action no turn cap) counts as no cap.
 claude = next((s for s in doc["jobs"]["review"]["steps"] if s.get("id") == "claude"), {})
 args = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", r"${{\1}}", str((claude.get("with") or {}).get("claude_args") or ""))
-turns = flag_values(args, "--max-turns")
+try:
+    turns = flag_values(args, "--max-turns")
+except ValueError as error:
+    turns = f"nothing the reader can vouch for ({error})"
 if turns != ["${{inputs.max_turns}}"]:
     problems.append(
         f"the review step's claude_args gives --max-turns {turns}, as the action reads it; it must give "
@@ -99,8 +104,8 @@ fi
 # ---- negative controls ---------------------------------------------------------------
 # The interpolation counts only as claude-code-action reads claude_args (see
 # selftest/claude_args.py): outside comment lines, and once, as the action
-# keeps the last value of a flag given twice. A search of the raw file passed
-# each edit below.
+# keeps the last value of a flag given twice; and a flag with no value clears
+# it. A search of the raw file passed each edit below.
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 control() { # control <what> <line> <what replaces it>
@@ -124,6 +129,12 @@ PY
 TURNS='            --max-turns ${{ inputs.max_turns }}'
 control 'the turn cap in a comment line' "$TURNS" '            # --max-turns ${{ inputs.max_turns }}'
 control 'a second turn cap after it' "$TURNS" "$TURNS"$'\n''            --max-turns 500'
+# The action reads a flag with no value as null, and null as no turn cap.
+control 'a bare turn flag after it' "$TURNS" "$TURNS"$'\n''            --max-turns'
+# GitHub renders every ${{ }} expression before the action reads claude_args;
+# this one renders to nothing, and leaves a second turn cap, which wins.
+control 'a second turn cap split by an expression' "$TURNS" \
+  "$TURNS"$'\n'$'            "--max${{ \'\' }}-turns" 500'
 
 echo
 if [ "$failed" -ne 0 ]; then
