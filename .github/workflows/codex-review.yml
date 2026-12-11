@@ -30,8 +30,10 @@ on:
 
           When true, the job fails on evidence of a finding — a `regression:`
           line, or the `VERDICT: REGRESSION` trailer the prompt asks for — and
-          on a review that produced no output at all. Clean prose passes even
-          without the trailer: the model frequently omits it, and requiring it
+          on a review that produced nothing: no output at all, or, on a line
+          of its own, the text Codex writes in place of a review it never
+          finished or that came back empty. Clean prose passes even without
+          the trailer: the model frequently omits it, and requiring it
           reddened a clean PR the first time this ran for real.
 
           Opting in also withdraws the auto-merge bypass on a bad review:
@@ -116,8 +118,11 @@ jobs:
       # 0.158.0). A release that reads another path would read the PR's copy
       # until that step knew of it, so the CLI moves by decision: bump this
       # AND PINNED_CLI in selftest/test_codex_cli_install.py in the same PR,
-      # after re-checking which project paths the new version reads. The
-      # install step refuses to go on with any other version.
+      # after re-checking which project paths the new version reads, and
+      # that its text in place of a review it never finished or that came
+      # back empty still matches NO_REVIEW_NOTICES in
+      # .github/scripts/codex-verdict.mjs. The install step refuses to go on
+      # with any other version.
       CODEX_CLI_VERSION: "0.158.0"
     # Read only: the checkout, the gate's file list and the base fetch. The
     # comment job below holds the write.
