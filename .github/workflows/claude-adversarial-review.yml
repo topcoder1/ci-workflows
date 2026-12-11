@@ -1,7 +1,9 @@
 name: Claude Adversarial Review (reusable)
 
 # Second-pass Claude review focused specifically on regression scenarios.
-# Same model as claude-review.yml but a tighter prompt — three axes only:
+# Its own model pin (claude-sonnet-4-6, in claude_args below; claude-review.yml
+# moved to claude-sonnet-5-5 on 2026-12-10 after a replay this lane did not
+# get) and a tighter prompt — three axes only:
 #   1. TEST COVERAGE: tests that would break given the diff; missing coverage
 #   2. STATE MUTATIONS: new mutations not asserted by tests
 #   3. CONTRACT DRIFT: comment/JSDoc inconsistency with diff behavior
