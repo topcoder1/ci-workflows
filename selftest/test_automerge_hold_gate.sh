@@ -170,8 +170,8 @@ if grep -q 'degrade gracefully' "$WF"; then
 else
   echo "✓ hold-step header no longer promises fail-open graceful degradation"
 fi
-if awk '/^      - name: Revoke auto-merge on hold label$/ { f = 1 } f && /^        run: \|/ { exit } f' "$WF" \
-    | grep -qF "startsWith(steps.hold.outputs.reason, 'label-removed-by-bot:')"; then
+if grep -qF "startsWith(steps.hold.outputs.reason, 'label-removed-by-bot:')" \
+    <<<"$(awk '/^      - name: Revoke auto-merge on hold label$/ { f = 1 } f && /^        run: \|/ { exit } f' "$WF")"; then
   echo "✓ the hold-label revoke also runs for a hold label a bot removed"
 else
   echo "✗ the hold-label revoke does not run for reason label-removed-by-bot: — an arm placed after a bot lifted the hold survives it"
@@ -204,7 +204,7 @@ else
   echo "✓ manual-hold run block is interpolation-free (env vars only)"
 fi
 
-if grep -q 'labels?per_page=100' "$T/hold.sh" && grep -A1 'labels?per_page=100' "$T/hold.sh" | grep -q -- '--paginate'; then
+if grep -q 'labels?per_page=100' "$T/hold.sh" && grep -q -- '--paginate' <<<"$(grep -A1 'labels?per_page=100' "$T/hold.sh")"; then
   echo "✓ label read paginates (a hold label past the 30-label default page cannot read as absent)"
 else
   echo "✗ label read does not paginate — a hold label past the 30-label default page reads as absent"
@@ -221,8 +221,8 @@ else
   echo "✗ timeline read is not the bounded read_timeline (100 events a page, at most 30 pages)"
   failed=1
 fi
-if awk '/^      - name: Check manual hold$/ { f = 1; next } f && /^        run: \|/ { exit } f' "$WF" \
-    | grep -qE '^        timeout-minutes: [0-9]+$'; then
+if grep -qE '^        timeout-minutes: [0-9]+$' \
+    <<<"$(awk '/^      - name: Check manual hold$/ { f = 1; next } f && /^        run: \|/ { exit } f' "$WF")"; then
   echo "✓ the hold step has a timeout (a hung read fails it, and the error revoke runs)"
 else
   echo "✗ the hold step has no timeout-minutes — a hung timeline read holds the job to the 6-hour default, past any revoke"
@@ -394,7 +394,7 @@ expect_hold() {
 # expect_fail_closed <desc> <needle>
 expect_fail_closed() {
   local desc="$1" needle="$2"
-  if [ "$HOLD_RC" -ne 0 ] && echo "$HOLD_LOG" | grep -q "$needle"; then
+  if [ "$HOLD_RC" -ne 0 ] && grep -q "$needle" <<<"$HOLD_LOG"; then
     echo "✓ $desc"
   else
     echo "✗ $desc — want nonzero rc + '$needle'; got rc=$HOLD_RC. Output:"
