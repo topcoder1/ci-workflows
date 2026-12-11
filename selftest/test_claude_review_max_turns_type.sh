@@ -33,8 +33,13 @@ pass() { echo "  ok: $*"; }
 
 echo "== claude-review.yml max_turns input type =="
 
-python3 - "$WF" <<'PY' || failed=1
-import sys, yaml
+# The check, as a function of the workflow file, so that the negative
+# controls at the end can run it on an edited copy.
+check() {
+python3 - "$1" <<'PY'
+import re, sys, yaml
+
+from selftest.claude_args import flag_values
 
 path = sys.argv[1]
 with open(path) as fh:
@@ -65,23 +70,60 @@ else:
             "startup_failure that emits no check-run"
         )
 
-# The interpolation this all protects must still be the thing being fed.
-with open(path) as fh:
-    body = fh.read()
-if "--max-turns ${{ inputs.max_turns }}" not in body:
+# The interpolation this all protects must still be the thing being fed, as
+# claude-code-action reads the review step's claude_args
+# (selftest/claude_args.py): no comment line, and a flag given twice keeps its
+# last value. GitHub renders the ${{ }} as one value before the action reads
+# it, so it counts as one word.
+claude = next((s for s in doc["jobs"]["review"]["steps"] if s.get("id") == "claude"), {})
+args = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", r"${{\1}}", str((claude.get("with") or {}).get("claude_args") or ""))
+turns = flag_values(args, "--max-turns")
+if turns != ["${{inputs.max_turns}}"]:
     problems.append(
-        "claude_args no longer interpolates inputs.max_turns; if the flag moved, "
-        "move this guard with it"
+        f"the review step's claude_args gives --max-turns {turns}, as the action reads it; it must give "
+        "`${{ inputs.max_turns }}`, once. If the flag moved, move this guard with it"
     )
 
 for p in problems:
     print(f"  FAIL: {p}")
 sys.exit(1 if problems else 0)
 PY
+}
+
+check "$WF" || failed=1
 
 if [ "$failed" -eq 0 ]; then
   pass "max_turns is type: number with a bare-integer default, interpolated into claude_args"
 fi
+
+# ---- negative controls ---------------------------------------------------------------
+# The interpolation counts only as claude-code-action reads claude_args (see
+# selftest/claude_args.py): outside comment lines, and once, as the action
+# keeps the last value of a flag given twice. A search of the raw file passed
+# each edit below.
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+control() { # control <what> <line> <what replaces it>
+  python3 - "$WF" "$T/claude-review.yml" "$2" "$3" <<'PY'
+import sys
+
+source, target, old, new = sys.argv[1:]
+text = open(source).read()
+assert text.count("\n" + old + "\n") == 1, f"{old!r} is not one line of {source}; update the control"
+open(target, "w").write(text.replace("\n" + old + "\n", "\n" + new + "\n"))
+PY
+  local out
+  if out=$(check "$T/claude-review.yml" 2>&1); then
+    fail "the check passed $1"
+  elif [[ "$out" != *"inputs.max_turns"* ]]; then
+    fail "the check failed $1 without naming inputs.max_turns: $out"
+  else
+    pass "the check fails $1"
+  fi
+}
+TURNS='            --max-turns ${{ inputs.max_turns }}'
+control 'the turn cap in a comment line' "$TURNS" '            # --max-turns ${{ inputs.max_turns }}'
+control 'a second turn cap after it' "$TURNS" "$TURNS"$'\n''            --max-turns 500'
 
 echo
 if [ "$failed" -ne 0 ]; then

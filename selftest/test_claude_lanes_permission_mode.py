@@ -21,15 +21,17 @@ last mode given wins, so the lane's own flag decides either way.
 
 The lanes and the flag are written out here, not read from the workflows, so
 dropping or changing the flag fails, and so does a new lane that lacks it.
-claude_args is read the way the action reads it: lines starting with `#` are
-dropped, the rest is split into shell words.
+claude_args is read the way the action reads it (selftest/claude_args.py):
+lines starting with `#` are dropped, the rest is split into shell words, and a
+`#` after a word fails, as the action would read no flag after it.
 """
 
-import shlex
 from pathlib import Path
 
 import pytest
 import yaml
+
+from selftest.claude_args import claude_words
 
 ROOT = Path(__file__).resolve().parents[1]
 GITHUB = ROOT / ".github"
@@ -69,18 +71,14 @@ def action_steps(document):
     ]
 
 
-def claude_words(claude_args):
-    lines = [
-        line for line in claude_args.splitlines() if not line.strip().startswith("#")
-    ]
-    return shlex.split("\n".join(lines))
-
-
 def step_problems(name, step):
     claude_args = (step.get("with") or {}).get("claude_args")
     if not isinstance(claude_args, str):
         return [f"{name}: the claude-code-action step has no claude_args"]
-    words = claude_words(claude_args)
+    try:
+        words = claude_words(claude_args)
+    except ValueError as error:
+        return [f"{name}: {error}"]
     problems = []
     modes = [i for i, word in enumerate(words) if word.startswith(FLAG)]
     if len(modes) != 1:
@@ -203,6 +201,12 @@ MUTANTS = {
     "flag commented out": (
         swap(REVIEW, LINE, "            # --permission-mode default\n"),
         f"{REVIEW}: claude_args carries --permission-mode 0 times",
+    ),
+    # shell-quote, which the action splits claude_args with, reads nothing
+    # after an unquoted #, so the flag on the next line never reaches the CLI.
+    "a comment after a flag on an earlier line": (
+        swap(VERIFIER, LINE, "            --max-turns 30  # bounded\n" + LINE),
+        f"{VERIFIER}: claude_args has a # inside a line",
     ),
     "flag given twice": (
         swap(VERIFIER, LINE, LINE + "            --permission-mode acceptEdits\n"),

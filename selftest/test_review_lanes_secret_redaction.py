@@ -52,7 +52,6 @@ import json
 import os
 import random
 import re
-import shlex
 import shutil
 import string
 import subprocess
@@ -61,12 +60,15 @@ from pathlib import Path
 import pytest
 import yaml
 
+from selftest.claude_args import claude_words, flag_values, tool_rules
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 SCRIPTS = ROOT / ".github" / "scripts"
 INLINE_TOOL = "mcp__github_inline_comment__create_inline_comment"
 INSTALL = "Install the secret redactor"
-SETTINGS_ARG = '--settings "${{ runner.temp }}/secret-redactor/settings.json"'
+SETTINGS_PATH = "${{ runner.temp }}/secret-redactor/settings.json"
+SETTINGS_ARG = f'--settings "{SETTINGS_PATH}"'
 EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 
 REVIEW = ("claude-review.yml", "review")
@@ -812,12 +814,16 @@ def review_model_step():
 
 
 def check_hook_wiring(with_):
+    # claude_args is read as the action reads it (selftest/claude_args.py),
+    # which keeps the last --settings it is given.
     args = with_.get("claude_args", "")
-    assert SETTINGS_ARG in args, "claude_args no longer passes the redaction hook's settings file"
+    assert flag_values(args, "--settings") == [SETTINGS_PATH], (
+        "claude_args no longer passes the redaction hook's settings file, and only that one"
+    )
     assert "settings" not in with_, (
         "the action's `settings` input lands in user settings, which a base branch's disableAllHooks overrides"
     )
-    tools = re.search(r'--allowedTools\s+"([^"]*)"', args).group(1).split(",")
+    tools = tool_rules(args, "--allowedTools")
     assert INLINE_TOOL in tools, "the hook's matcher must be the inline-comment tool the allowlist grants"
 
 
@@ -831,11 +837,15 @@ def check_settings_file(settings, directory):
     assert [h["command"] for h in entry["hooks"]] == [f"python3 {directory}/redact_secrets.py --hook || exit 2"]
 
 
+def check_no_posting_tool(lane, with_):
+    posting = [tool for tool in tool_rules(with_["claude_args"], "--allowedTools") if "mcp__" in tool]
+    assert not posting, f"{lane[0]}: a model with an MCP posting tool needs the hook too: {posting}"
+
+
 def test_the_review_step_passes_the_hook_settings_and_nothing_else_does():
     check_hook_wiring(review_model_step().get("with") or {})
     for lane in (ADVERSARIAL,):
-        tools = re.search(r'--allowedTools\s+"([^"]*)"', model_step(lane)["with"]["claude_args"]).group(1)
-        assert "mcp__" not in tools, f"{lane[0]}: a model with an MCP posting tool needs the hook too"
+        check_no_posting_tool(lane, model_step(lane)["with"])
 
 
 def hook_command(directory):
@@ -1612,16 +1622,54 @@ def test_a_codex_review_step_without_its_answer_redaction_is_caught(tmp_path):
         assert_gone("\n".join(harness.bodies()), [key])
 
 
-@pytest.mark.parametrize("mutation", ["settings-dropped", "settings-input-instead"])
+POSTING_TOOL = "mcp__github_comment__update_claude_comment"
+INLINE_ALLOW = f'--allowedTools "{INLINE_TOOL}"'
+HOOK_WIRING_MUTATIONS = {
+    "settings-dropped": lambda args: args.replace(SETTINGS_ARG, ""),
+    "settings-commented-out": lambda args: args.replace(SETTINGS_ARG, "# " + SETTINGS_ARG),
+    # The action keeps the last value of a flag it does not accumulate.
+    "settings-overridden": lambda args: args + '--settings "/tmp/settings.json"\n',
+    "inline-tool-only-in-a-comment": lambda args: args.replace(
+        INLINE_ALLOW, f'# {INLINE_ALLOW}\n--allowedTools "{POSTING_TOOL}"'
+    ),
+}
+
+
+@pytest.mark.parametrize("mutation", [*sorted(HOOK_WIRING_MUTATIONS), "settings-input-instead"])
 def test_hook_wiring_mutations_are_caught(mutation):
     with_ = dict(review_model_step()["with"])
-    if mutation == "settings-dropped":
-        with_["claude_args"] = with_["claude_args"].replace(SETTINGS_ARG, "")
-    else:
+    if mutation == "settings-input-instead":
         with_["claude_args"] = with_["claude_args"].replace(SETTINGS_ARG, "")
         with_["settings"] = "${{ runner.temp }}/secret-redactor/settings.json"
+    else:
+        with_["claude_args"] = HOOK_WIRING_MUTATIONS[mutation](with_["claude_args"])
+    assert with_ != review_model_step()["with"], "mutation did not apply"
     with pytest.raises(AssertionError):
         check_hook_wiring(with_)
+
+
+ALLOW_LINE = re.compile(r"(?m)^--allowedTools .*$")
+# The action reads claude_args without its comment lines, and gives
+# --allowedTools every occurrence and every word up to the next flag.
+ADVERSARIAL_MUTATIONS = {
+    "a posting tool behind an allowlist in a comment line": lambda args: ALLOW_LINE.sub(
+        lambda m: f'# {m.group(0)}\n--allowedTools "Bash(gh pr diff:*),{POSTING_TOOL}"', args
+    ),
+    "a posting tool in a second allowlist": lambda args: ALLOW_LINE.sub(
+        lambda m: f'{m.group(0)}\n--allowedTools "{POSTING_TOOL}"', args
+    ),
+    "a posting tool as a second value": lambda args: ALLOW_LINE.sub(lambda m: f'{m.group(0)} "{POSTING_TOOL}"', args),
+}
+
+
+@pytest.mark.parametrize("mutation", sorted(ADVERSARIAL_MUTATIONS))
+def test_a_posting_tool_in_the_adversarial_allowlist_is_caught_however_written(mutation):
+    with_ = dict(model_step(ADVERSARIAL)["with"])
+    args = with_["claude_args"]
+    assert len(ALLOW_LINE.findall(args)) == 1, "the adversarial lane's allowlist line moved; update the mutation"
+    with_["claude_args"] = ADVERSARIAL_MUTATIONS[mutation](args)
+    with pytest.raises(AssertionError, match="needs the hook too"):
+        check_no_posting_tool(ADVERSARIAL, with_)
 
 
 @pytest.mark.parametrize(
@@ -1685,6 +1733,6 @@ def test_shlex_reads_the_settings_path_as_one_argument():
     # claude-code-action splits claude_args with shell-quote: the quoted path
     # must stay one argument after the runner fills in runner.temp.
     args = review_model_step()["with"]["claude_args"].replace("${{ runner.temp }}", "/home/runner/work/_temp")
-    tokens = shlex.split(args)
+    tokens = claude_words(args)
     index = tokens.index("--settings")
     assert tokens[index + 1] == "/home/runner/work/_temp/secret-redactor/settings.json"

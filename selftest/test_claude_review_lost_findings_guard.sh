@@ -99,8 +99,13 @@ extract_run() {
 # ---------------------------------------------------------------------------
 echo "== claude-review.yml: tool surface and guard wiring =="
 
-python3 - "$WF" <<'PY' || failed=1
-import re, sys, yaml
+# The static checks, as a function of the workflow file, so that the negative
+# controls below can run them on an edited copy.
+static_check() {
+python3 - "$1" <<'PY'
+import sys, yaml
+
+from selftest.claude_args import tool_rules
 
 path = sys.argv[1]
 with open(path) as fh:
@@ -113,16 +118,18 @@ review = by_id.get("claude")
 if review is None:
     problems.append("the claude-code-action step has no `id: claude` — the guard reads steps.claude.outputs.execution_file")
 else:
-    args = review.get("with", {}).get("claude_args", "")
-    m = re.search(r'--disallowedTools\s+"([^"]*)"', args)
-    if not m:
-        problems.append("claude_args has no `--disallowedTools \"...\"` — the subagent/skill fan-out is back")
+    # Every rule of every --disallowedTools and --allowedTools, as
+    # claude-code-action reads claude_args (selftest/claude_args.py): no
+    # comment line.
+    args = str(review.get("with", {}).get("claude_args", ""))
+    names = set(tool_rules(args, "--disallowedTools"))
+    if not names:
+        problems.append("claude_args has no `--disallowedTools` — the subagent/skill fan-out is back")
     else:
-        names = {t.strip() for t in m.group(1).split(",")}
         for want in ("Task", "Agent", "Skill", "Workflow"):
             if want not in names:
                 problems.append(f"--disallowedTools is missing {want!r} (has {sorted(names)})")
-    if "--allowedTools" not in args or "mcp__github_inline_comment__create_inline_comment" not in args:
+    if "mcp__github_inline_comment__create_inline_comment" not in tool_rules(args, "--allowedTools"):
         problems.append("claude_args no longer allowlists the inline-comment MCP tool")
 
 # The anchor must be taken BEFORE the action runs, and the guard AFTER it,
@@ -171,7 +178,40 @@ for p in problems:
     print(f"✗ {p}")
 sys.exit(1 if problems else 0)
 PY
+}
+
+static_check "$WF" || failed=1
 [ "$failed" -eq 0 ] && pass "Task/Agent/Skill/Workflow disallowed; clock < claude < summary < guard; guard wired to execution_file + anchor + summary file"
+
+# Negative controls: the tool surface counts only as claude-code-action reads
+# claude_args (see selftest/claude_args.py), outside comment lines. A search of
+# the raw text passed both edits below.
+static_control() { # static_control <what> <line> <what replaces it> <what the check must say>
+  python3 - "$WF" "$T/static.yml" "$2" "$3" <<'PY'
+import sys
+
+source, target, old, new = sys.argv[1:]
+text = open(source).read()
+assert text.count("\n" + old + "\n") == 1, f"{old!r} is not one line of {source}; update the control"
+open(target, "w").write(text.replace("\n" + old + "\n", "\n" + new + "\n"))
+PY
+  local out
+  if out=$(static_check "$T/static.yml" 2>&1); then
+    fail "the tool-surface check passed $1"
+  elif [[ "$out" != *"$4"* ]]; then
+    fail "the tool-surface check failed $1 without saying '$4': $out"
+  else
+    pass "the tool-surface check fails $1"
+  fi
+}
+DENY='            --disallowedTools "Task,Agent,Skill,Workflow,Bash,Read(**/.git/**),Read(//proc/**)"'
+ALLOW='            --allowedTools "mcp__github_inline_comment__create_inline_comment"'
+static_control 'with the deny rules in a comment line' "$DENY" \
+  '            # --disallowedTools "Task,Agent,Skill,Workflow,Bash,Read(**/.git/**),Read(//proc/**)"' \
+  '--disallowedTools'
+static_control 'with the inline-comment tool allowed only in a comment line' "$ALLOW" \
+  '            # --allowedTools "mcp__github_inline_comment__create_inline_comment"'$'\n''            --allowedTools "Read"' \
+  'inline-comment MCP tool'
 
 # ---------------------------------------------------------------------------
 # 2. Behavioral: extract the shipped guard and run it against a gh stub

@@ -34,13 +34,13 @@ Pinned here:
 import json
 import os
 import re
-import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 
+from selftest.claude_args import claude_words
 from selftest.test_review_lanes_secret_redaction import install as install_redactor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -139,9 +139,10 @@ def split_rules(value):
 
 
 def allowed_rules(step):
-    """Every allow rule a claude-code-action step passes the CLI."""
+    """Every allow rule a claude-code-action step passes the CLI. claude_args
+    is read as the action reads it (selftest/claude_args.py)."""
     with_ = step.get("with") or {}
-    tokens = shlex.split(str(with_.get("claude_args") or ""))
+    tokens = claude_words(str(with_.get("claude_args") or ""))
     values, index = [], 0
     while index < len(tokens):
         token = tokens[index]
@@ -553,6 +554,20 @@ def test_the_check_reads_the_allowlist_however_it_is_written():
     step = {"with": {"claude_args": '--allowed-tools="Bash(gh api:*)" --model m'}}
     assert [r for r in allowed_rules(step) if can_post(r)] == ["Bash(gh api:*)"]
     step = {"with": {"allowed_tools": "Read,Bash(gh pr comment:*)"}}
+    assert [r for r in allowed_rules(step) if can_post(r)] == [
+        "Bash(gh pr comment:*)"
+    ]
+    # The action drops comment lines before it splits the rest: their
+    # apostrophes must not quote the live line between them away.
+    step = {
+        "with": {
+            "claude_args": (
+                "# don't let it post\n"
+                '--allowedTools "Bash(gh pr comment:*)"\n'
+                "# it's read-only\n"
+            )
+        }
+    }
     assert [r for r in allowed_rules(step) if can_post(r)] == [
         "Bash(gh pr comment:*)"
     ]

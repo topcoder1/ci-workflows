@@ -47,12 +47,13 @@ import base64
 import json
 import os
 import re
-import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
+
+from selftest.claude_args import claude_words, tool_rules
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -1610,20 +1611,6 @@ def claude_jobs(workflow):
     }
 
 
-def tool_rules(claude_args, flag):
-    """Every rule claude_args gives one tool flag, in either spelling (camelCase
-    or kebab-case, `--flag value` or `--flag=value`), split on commas."""
-    kebab = re.sub(r"[A-Z]", lambda m: "-" + m.group(0).lower(), flag)
-    words = shlex.split(claude_args or "")
-    rules = []
-    for at, word in enumerate(words):
-        name, equals, inline = word.partition("=")
-        if name in (flag, kebab):
-            for value in [inline] if equals else words[at + 1 : at + 2]:
-                rules += [rule.strip() for rule in value.split(",") if rule.strip()]
-    return rules
-
-
 def reads_only(workflow, job, step):
     token = str((step.get("with") or {}).get("github_token", "")).strip()
     return not write_grants(workflow, job) and token == "${{ github.token }}"
@@ -1643,11 +1630,12 @@ WIDENING_FLAGS = {
 def locked(step):
     """No shell, nothing read inside .git or /proc, no tool allowed but the
     inline comment, in the permission mode that keeps the allowlist binding,
-    and no flag that widens what the model may reach."""
+    and no flag that widens what the model may reach. claude_args is read as
+    the action reads it (selftest/claude_args.py)."""
     args = str((step.get("with") or {}).get("claude_args", ""))
     denied = tool_rules(args, "--disallowedTools")
     allowed = tool_rules(args, "--allowedTools")
-    flags = {word.partition("=")[0] for word in shlex.split(args)}
+    flags = {word.partition("=")[0] for word in claude_words(args)}
     return (
         "Bash" in denied
         and GIT_DIR_DENIED in denied
@@ -1930,6 +1918,51 @@ def test_putting_a_part_of_a_claude_lanes_old_shape_back_fails(name, part):
     assert claude_violations(put_back_claude(name, part), name), (
         f"putting back {part} in {name} went unnoticed"
     )
+
+
+def review_lane_with_claude_args(edit):
+    """claude-review.yml, the locked lane, with its claude_args edited."""
+    workflow = load("claude-review.yml")
+    (step,) = claude_steps(workflow["jobs"][CLAUDE_LANES["claude-review.yml"]])
+    step["with"]["claude_args"] = edit(step["with"]["claude_args"])
+    assert workflow != load("claude-review.yml"), "the edit changed nothing"
+    return workflow
+
+
+DENY_FLAG = re.compile(r"(?m)^--disallowedTools ")
+ALLOW_LINE = re.compile(r'(?m)^(--allowedTools "[^"]*")$')
+# claude_args whose raw text still shows the locked shape, while
+# claude-code-action, which drops comment lines before it splits the rest and
+# gives a tool flag every word up to the next flag, reads a lane that is not
+# locked.
+WRITTEN_PAST_A_RAW_READING = {
+    "the deny rules only in a comment line": lambda args: DENY_FLAG.sub(
+        "# --disallowedTools ", args
+    ),
+    "a directory added between two comment lines that quote": lambda args: (
+        args
+        + "# don't widen what the model reads\n--add-dir /home/runner\n# it's for this run\n"
+    ),
+    "a read outside the checkout allowed as a second value": lambda args: (
+        ALLOW_LINE.sub(r'\1 "Read(//**)"', args)
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", sorted(WRITTEN_PAST_A_RAW_READING))
+def test_a_locked_lane_that_only_looks_locked_fails(edit):
+    workflow = review_lane_with_claude_args(WRITTEN_PAST_A_RAW_READING[edit])
+    assert claude_violations(workflow, "claude-review.yml"), f"{edit} went unnoticed"
+
+
+def test_a_comment_after_a_flag_in_claude_args_fails():
+    # shell-quote, which the action splits claude_args with, reads nothing
+    # after an unquoted #, so the deny rules on the next line would be gone.
+    workflow = review_lane_with_claude_args(
+        lambda args: ALLOW_LINE.sub(r"\1  # the one tool it may use", args)
+    )
+    with pytest.raises(ValueError, match="a # inside a line"):
+        claude_violations(workflow, "claude-review.yml")
 
 
 # -- the adversarial split -------------------------------------------------------
