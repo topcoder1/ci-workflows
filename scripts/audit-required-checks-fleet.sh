@@ -97,6 +97,11 @@
 # "# Required-checks audit digest" and marked INCOMPLETE, and in full at the
 # end: a run killed by its timeout leaves the repos audited so far.
 #
+# A repo is filed as not reached only on the validator's own stdout line
+# `==> DEADLINE: the audit's deadline has passed` with its exit 3 (gh's text,
+# which the validator copies indented, can never be that line). Each checkpoint
+# is a file this run creates beside --out (mktemp), renamed over --out.
+#
 # Designed to be safely runnable from a GHA scheduled job AND from a
 # local shell (the validate-required-checks.sh stub-substitution in
 # tests works because we look up the script via $PATH, not a fixed path).
@@ -267,6 +272,10 @@ INCREMENTAL=yes
 case "$OUT" in /dev/*) INCREMENTAL=no ;; esac
 write_partial() {
   if [[ $INCREMENTAL != yes ]]; then return 0; fi
+  # A file this run creates (never a predictable `$OUT.partial`, which could be
+  # somebody's file), beside --out so the rename is atomic.
+  local partial
+  partial=$(mktemp -- "$OUT.XXXXXX")
   {
     echo "# Required-checks audit digest"
     echo
@@ -277,9 +286,12 @@ write_partial() {
     for (( i = STARTED; i < ${#ELIGIBLE[@]}; i++ )); do pending="${pending:+$pending, }${ELIGIBLE[$i]}"; done
     if [[ -n "$pending" ]]; then echo "Not started yet: $pending"; fi
     echo
+    if [[ -n "$UNREACHED" ]]; then echo "Not reached, the audit's deadline passed: $UNREACHED"; fi
+    echo
     echo "$DIGEST"
-  } > "$OUT.partial"
-  mv -- "$OUT.partial" "$OUT"
+  } > "$partial"
+  chmod -- 644 "$partial"
+  mv -- "$partial" "$OUT"
 }
 # --out is first written once there is a repo to audit: a run with none exits 2
 # and leaves an existing file alone (nothing here deletes a file it did not write).
@@ -299,6 +311,7 @@ for repo in $REPOS; do
     NOT_REACHED=$((NOT_REACHED + 1))
     ERRORS=$((ERRORS + 1))
     ERROR_REPOS="${ERROR_REPOS:+$ERROR_REPOS, }$repo (not reached: the audit's deadline passed)"
+    write_partial
     continue
   fi
   allowed=$(allow_reason "$repo")
@@ -308,7 +321,8 @@ for repo in $REPOS; do
   out=$("$VALIDATOR" "$repo" 2>&1) || rc=$?
   # A request cut at the deadline (the validator's exit 3 saying so) is a repo
   # the audit did not reach, not a GitHub API error.
-  if [[ $rc -eq 3 ]] && grep -q "the audit's deadline has passed" <<< "$out"; then
+  # Only the validator's own marker line counts: gh's text it copies is indented.
+  if [[ $rc -eq 3 ]] && grep -qxF "==> DEADLINE: the audit's deadline has passed" <<< "$out"; then
     UNREACHED="${UNREACHED:+$UNREACHED, }$repo"
     NOT_REACHED=$((NOT_REACHED + 1))
     ERRORS=$((ERRORS + 1))

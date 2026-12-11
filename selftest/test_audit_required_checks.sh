@@ -172,6 +172,11 @@ failed=0
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
+# The fake commit sha the shim answers for a ref (see the shim's sha_of): every
+# read of the audited branch carries it as ?ref=.
+csha() { printf 'commit:%s' "$1" | shasum | cut -c1-40; }
+SHA_MAIN=$(csha main)
+SHA_RELEASE=$(csha release)
 pass() { echo "✓ $1"; }
 fail() {
   echo "✗ $1"
@@ -350,11 +355,29 @@ fi
 [ -d "$dir" ] || fail_with 404
 default_branch=main
 if [ -f "$dir/default_branch" ]; then default_branch=$(cat "$dir/default_branch"); fi
+# A fake commit sha per ref name (40 hex, stable), and its reverse: a request
+# whose ref is such a sha reads that ref's fixtures. A ref name still works.
+sha_of() { printf 'commit:%s' "$1" | shasum | cut -c1-40; }
+case "$path" in
+  git/trees/*) ref="${path#git/trees/}"; ref="${ref%%:*}" ;; # the sha is in the path
+esac
+case "$ref" in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+    want="$ref"
+    ref="?"
+    for cand in "$default_branch" $(cd "$dir/refs" 2> /dev/null && ls -A); do
+      if [ "$(sha_of "$cand")" = "$want" ]; then ref="$cand"; fi
+    done
+    if [ "$ref" = "?" ]; then
+      echo "shim: no commit $want in $owner/$repo" >&2
+      exit 96
+    fi ;;
+esac
 # The contents fixture for the ref asked: the default branch's for no ref or
 # its name, refs/<ref>/ for another, and none at all is refused.
 cdir="$dir"
 case "$path" in
-  contents | contents/*)
+  contents | contents/* | git/trees/*)
     if [ -n "$ref" ] && [ "$ref" != "$default_branch" ]; then
       if [ ! -d "$dir/refs/$ref" ]; then
         echo "shim: no contents fixture for ref $ref in $owner/$repo" >&2
@@ -432,6 +455,29 @@ case "$path" in
       serve_rules "$dir/branch-rules/$branch/rules.json"
     else
       echo '[]'
+    fi ;;
+  commits/*)
+    # The ref's commit; with `commit-moves`, the branch moves after the first
+    # answer (a later request gets a commit no fixture has).
+    cref="${path#commits/}"
+    n=0
+    if [ -f "$dir/.commits-n" ]; then n=$(cat "$dir/.commits-n"); fi
+    echo $((n + 1)) > "$dir/.commits-n"
+    if [ -f "$dir/commit-moves" ] && [ "$n" -ge 1 ]; then cref="$cref-moved"; fi
+    jq -n --arg s "$(sha_of "$cref")" '{sha: $s}' | respond ;;
+  git/trees/*)
+    # git/trees/<sha>:<dir>, the colon as %3A; entries with their git mode.
+    tpath="${path#git/trees/}"
+    tpath="${tpath#*:}"
+    if [ -f "$cdir/tree-fail" ]; then fail_with "$(cat "$cdir/tree-fail")"; fi
+    if [ -f "$cdir/tree.json" ] && [ "$tpath" = .github/workflows ]; then
+      respond < "$cdir/tree.json"
+    elif [ "$tpath" = .github/workflows ] && [ -d "$cdir/workflows" ]; then
+      (cd "$cdir/workflows" && for f in $(ls -A); do
+        printf '%s %s\n' "$f" "$(git hash-object -- "$f")"
+      done) | jq -R 'split(" ") | {path: .[0], mode: "100644", type: "blob", sha: .[1]}' | jq -s '{sha: "tree", tree: ., truncated: false}' | respond
+    else
+      fail_with 404
     fi ;;
   contents)
     echo '[{"name":"README.md","type":"file"}]' | respond ;;
@@ -538,9 +584,9 @@ fake_repo topcoder1/oddrules2 '["PRIVATE-BODY-CANARY-rules2"]' ci.yml
 # the negative controls below replay the old fetches, which sent no ref, so
 # each failure answers both requests.
 fake_repo topcoder1/nolisting "$(rules_json test)" ci.yml
-printf '%s\n' "contents/.github/workflows?ref=main 403" "contents/.github/workflows 403" > "$T/gh/topcoder1/nolisting/fail"
+printf '%s\n' "contents/.github/workflows?ref=$SHA_MAIN 403" "contents/.github/workflows 403" > "$T/gh/topcoder1/nolisting/fail"
 fake_repo topcoder1/nofile "$(rules_json test)" ci.yml
-printf '%s\n' "contents/.github/workflows/ci.yml?ref=main 404" "contents/.github/workflows/ci.yml 404" > "$T/gh/topcoder1/nofile/fail"
+printf '%s\n' "contents/.github/workflows/ci.yml?ref=$SHA_MAIN 404" "contents/.github/workflows/ci.yml 404" > "$T/gh/topcoder1/nofile/fail"
 fake_repo topcoder1/oddlisting "$(rules_json test)" ci.yml
 echo '{"name":"workflows","type":"file","content":"PRIVATE-BODY-CANARY-listing"}' > "$T/gh/topcoder1/oddlisting/listing.json"
 fake_repo topcoder1/emptylisting "$(rules_json test)" ci.yml
@@ -549,7 +595,7 @@ fake_repo topcoder1/noworkflows "$(rules_json test)"
 rmdir "$T/gh/topcoder1/noworkflows/workflows"
 fake_repo topcoder1/nocontents "$(rules_json test)"
 rmdir "$T/gh/topcoder1/nocontents/workflows"
-echo "contents?ref=main 404" > "$T/gh/topcoder1/nocontents/fail"
+echo "contents?ref=$SHA_MAIN 404" > "$T/gh/topcoder1/nocontents/fail"
 answer() { # owner/repo, workflow file, contents answer
   mkdir -p "$T/gh/$1/answers"
   printf '%s\n' "$3" > "$T/gh/$1/answers/$2"
@@ -659,7 +705,7 @@ done
 # ---------------------------------------------------------------------------
 run_validator topcoder1/nolisting
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nolisting/contents/.github/workflows?ref=main failed (HTTP 403)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nolisting/contents/.github/workflows?ref=$SHA_MAIN failed (HTTP 403)" &&
   has "$T/v.err" "gh: Resource not accessible by personal access token (HTTP 403)" &&
   ! has "$T/v.out" "==> FAIL" && api_error_only; then
   pass "b: a 403 listing the workflows exits 3, not a finding"
@@ -670,7 +716,7 @@ fi
 
 run_validator topcoder1/nofile
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nofile/contents/.github/workflows/ci.yml?ref=main failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nofile/contents/.github/workflows/ci.yml?ref=$SHA_MAIN failed (HTTP 404)" &&
   ! has "$T/v.out" "==> FAIL" && api_error_only; then
   pass "b: a 404 reading one workflow exits 3, not a finding"
 else
@@ -683,7 +729,7 @@ fi
 for r in oddlisting emptylisting; do
   run_validator "topcoder1/$r"
   if [[ $VRC -eq 3 ]] &&
-    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows?ref=main did not answer a directory listing" &&
+    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows?ref=$SHA_MAIN did not answer a directory listing" &&
     api_error_only && no_body_bytes; then
     pass "b: a listing that is not a directory listing ($r) exits 3 and echoes none of it"
   else
@@ -699,7 +745,7 @@ done
 for r in notbase64 badpadding shortb64 bigfile; do
   run_validator "topcoder1/$r"
   if [[ $VRC -eq 3 ]] &&
-    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows/ci.yml?ref=main did not answer base64 file content" &&
+    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows/ci.yml?ref=$SHA_MAIN did not answer base64 file content" &&
     api_error_only && no_body_bytes; then
     pass "b: a workflow file answer that is not base64 content ($r) exits 3 and echoes none of it"
   else
@@ -733,7 +779,7 @@ else
 fi
 run_validator topcoder1/nocontents
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nocontents/contents?ref=main failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nocontents/contents?ref=$SHA_MAIN failed (HTTP 404)" &&
   api_error_only; then
   pass "b: a 404 listing with an unreadable root exits 3, never a finding"
 else
@@ -1158,14 +1204,14 @@ done
 # list, for a branch whose `/` is sent as it is.
 fake_repo topcoder1/sent "$(rules_json test)"
 cp "$T/wf/ci.yml" "$T/gh/topcoder1/sent/workflows/ci#2.yml"
-echo "contents/.github/workflows/ci%232.yml?ref=main 404" > "$T/gh/topcoder1/sent/fail"
+echo "contents/.github/workflows/ci%232.yml?ref=$SHA_MAIN 404" > "$T/gh/topcoder1/sent/fail"
 run_validator topcoder1/sent
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/sent/contents/.github/workflows/ci%232.yml?ref=main failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/sent/contents/.github/workflows/ci%232.yml?ref=$SHA_MAIN failed (HTTP 404)" &&
   api_error_only; then
   pass "i: a failed read of 'ci#2.yml' names its endpoint as sent"
 else
-  fail "i: the 404 on 'ci#2.yml' should name .../ci%232.yml?ref=main (got $VRC)"
+  fail "i: the 404 on 'ci#2.yml' should name .../ci%232.yml?ref=$SHA_MAIN (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 fake_repo topcoder1/sent2 "$(rules_json test)"
@@ -1173,11 +1219,11 @@ cp "$T/wf/ci.yml" "$T/gh/topcoder1/sent2/workflows/ci#2.yml"
 answer topcoder1/sent2 "ci#2.yml" '{"type":"file","name":"ci#2.yml","encoding":"base64","content":"PRIVATE-BODY-CANARY not base64!"}'
 run_validator topcoder1/sent2
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/sent2/contents/.github/workflows/ci%232.yml?ref=main did not answer base64 file content" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/sent2/contents/.github/workflows/ci%232.yml?ref=$SHA_MAIN did not answer base64 file content" &&
   api_error_only && no_body_bytes; then
   pass "i: a 'ci#2.yml' answer that is not base64 content names its endpoint as sent"
 else
-  fail "i: the bad answer for 'ci#2.yml' should name .../ci%232.yml?ref=main (got $VRC)"
+  fail "i: the bad answer for 'ci#2.yml' should name .../ci%232.yml?ref=$SHA_MAIN (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 fake_repo topcoder1/sent3 '[]' ci.yml
@@ -1672,10 +1718,10 @@ fi
 # The scan reads the workflows first, so a failure there exits 3, never 6.
 fake_repo acme/e-nolisting '[]' ci.yml gate-caller.yml
 risk acme/e-nolisting "review_gate: enforce"
-echo "contents/.github/workflows?ref=main 403" > "$T/gh/acme/e-nolisting/fail"
+echo "contents/.github/workflows?ref=$SHA_MAIN 403" > "$T/gh/acme/e-nolisting/fail"
 run_validator acme/e-nolisting
 if [[ $VRC -eq 3 ]] && api_error_only && ! has "$T/v.out" "==> MISSING" &&
-  has "$T/v.err" "API error: GET /repos/acme/e-nolisting/contents/.github/workflows?ref=main failed (HTTP 403)"; then
+  has "$T/v.err" "API error: GET /repos/acme/e-nolisting/contents/.github/workflows?ref=$SHA_MAIN failed (HTTP 403)"; then
   pass "k2: no required check, enforce, and a 403 on the workflows listing: exit 3"
 else
   fail "k2: e-nolisting should exit 3 on the listing's 403 (got $VRC)"
@@ -1730,7 +1776,7 @@ else
 fi
 fake_repo acme/s-nofile "$(rules_ids test:)" ci.yml
 run_validator acme/s-nofile
-if [[ $VRC -eq 0 ]] && has "$T/gh/calls.log" "contents/.github/risk-paths.yml?ref=main"; then
+if [[ $VRC -eq 0 ]] && has "$T/gh/calls.log" "contents/.github/risk-paths.yml?ref=$SHA_MAIN"; then
   pass "k4: no risk-paths.yml (404) adds no check, and the base branch's file was asked for"
 else
   fail "k4: a repo with no risk-paths.yml should exit 0 (got $VRC)"
@@ -1791,9 +1837,9 @@ on_release acme/fb-none "$(rules_ids test:)"
 : > "$T/gh/calls.log"
 run_validator acme/fb-none --branch release
 if [[ $VRC -eq 0 ]] && has "$T/v.out" "==> OK" &&
-  grep -qxF "api /repos/acme/fb-none/contents/.github/risk-paths.yml?ref=release" "$T/gh/calls.log" &&
+  grep -qxF "api /repos/acme/fb-none/contents/.github/risk-paths.yml?ref=$SHA_RELEASE" "$T/gh/calls.log" &&
   grep -qxF "api /repos/acme/fb-none" "$T/gh/calls.log" &&
-  grep -qxF "api /repos/acme/fb-none/contents/.github/risk-paths.yml?ref=main" "$T/gh/calls.log"; then
+  grep -qxF "api /repos/acme/fb-none/contents/.github/risk-paths.yml?ref=$SHA_MAIN" "$T/gh/calls.log"; then
   pass "k9: neither branch has a risk-paths.yml: exit 0, after asking release, the default branch's name, then main"
 else
   fail "k9: fb-none should exit 0 having asked for both files (got $VRC)"
@@ -2330,7 +2376,7 @@ gate_branch() { # case, where the caller is ("release", "main" or "both")
 gate_branch onrelease release
 if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" &&
   has "$T/v.out" "release is not the default branch, and workflow_run and schedule run the default branch's copy (main): main has no caller: no job calls topcoder1/ci-workflows/.github/workflows/review-gate.yml; install the review-gate caller template there" &&
-  grep -qxF "api /repos/acme/gb-onrelease/contents/.github/workflows?ref=main" "$T/gh/calls.log"; then
+  grep -qxF "api /repos/acme/gb-onrelease/contents/.github/workflows?ref=$SHA_MAIN" "$T/gh/calls.log"; then
   pass "k15: --branch release, a caller only on release: not credited, the line names main (exit 1)"
 else
   fail "k15: gb-onrelease should exit 1 naming main (got $VRC)"
@@ -2378,10 +2424,10 @@ else
 fi
 # A failure reading main's copy still exits 3.
 gate_branch mainfail both
-echo "contents/.github/workflows?ref=main 403" > "$T/gh/acme/gb-mainfail/fail"
+echo "contents/.github/workflows?ref=$SHA_MAIN 403" > "$T/gh/acme/gb-mainfail/fail"
 run_validator acme/gb-mainfail --branch release
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/acme/gb-mainfail/contents/.github/workflows?ref=main failed (HTTP 403)" &&
+  has "$T/v.err" "API error: GET /repos/acme/gb-mainfail/contents/.github/workflows?ref=$SHA_MAIN failed (HTTP 403)" &&
   api_error_only; then
   pass "k15: a 403 on main's listing, read for a release audit, exits 3"
 else
@@ -2391,9 +2437,9 @@ fi
 
 # A risk-paths.yml that cannot be read is never "not enforce".
 fake_repo acme/u-403 "$(rules_ids test:)" ci.yml
-echo "contents/.github/risk-paths.yml?ref=main 403" > "$T/gh/acme/u-403/fail"
+echo "contents/.github/risk-paths.yml?ref=$SHA_MAIN 403" > "$T/gh/acme/u-403/fail"
 run_validator acme/u-403
-if [[ $VRC -eq 3 ]] && has "$T/v.err" "API error: GET /repos/acme/u-403/contents/.github/risk-paths.yml?ref=main failed (HTTP 403)" &&
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "API error: GET /repos/acme/u-403/contents/.github/risk-paths.yml?ref=$SHA_MAIN failed (HTTP 403)" &&
   api_error_only; then
   pass "k5: a 403 on risk-paths.yml exits 3"
 else
@@ -2490,7 +2536,7 @@ for shape in 'big:{"type":"file","name":"risk-paths.yml","size":2000000,"encodin
   want="did not answer base64 file content"
   if [[ $name != big ]]; then want="answered no content for a file whose size is not 0"; fi
   if [[ $VRC -eq 3 ]] && api_error_only &&
-    has "$T/v.err" "API error: GET /repos/acme/u-$name/contents/.github/risk-paths.yml?ref=main $want"; then
+    has "$T/v.err" "API error: GET /repos/acme/u-$name/contents/.github/risk-paths.yml?ref=$SHA_MAIN $want"; then
     pass "k5: a risk-paths.yml answered with no content but no size of 0 ($name) exits 3"
   else
     fail "k5: u-$name should exit 3, a file whose content did not come back (got $VRC)"
@@ -2702,24 +2748,24 @@ fi
 # repo's are read at its default branch.
 : > "$T/gh/calls.log"
 run_validator topcoder1/clean-a
-noref=$(grep -E '^api /repos/topcoder1/clean-a/contents' "$T/gh/calls.log" | grep -vF '?ref=main' || true)
+noref=$(grep -E '^api /repos/topcoder1/clean-a/contents' "$T/gh/calls.log" | grep -vF "?ref=$SHA_MAIN" || true)
 if [[ $VRC -eq 0 && -z "$noref" ]] &&
-  grep -qxF "api /repos/topcoder1/clean-a/contents/.github/workflows?ref=main" "$T/gh/calls.log" &&
-  grep -qxF "api /repos/topcoder1/clean-a/contents/.github/workflows/ci.yml?ref=main" "$T/gh/calls.log" &&
+  grep -qxF "api /repos/topcoder1/clean-a/contents/.github/workflows?ref=$SHA_MAIN" "$T/gh/calls.log" &&
+  grep -qxF "api /repos/topcoder1/clean-a/contents/.github/workflows/ci.yml?ref=$SHA_MAIN" "$T/gh/calls.log" &&
   grep -qxF "api /repos/topcoder1/ci-workflows/contents/.github/workflows" "$T/gh/calls.log"; then
-  pass "l1: the audited repo's workflows are read at the branch (?ref=main), the central repo's at its default"
+  pass "l1: the audited repo's workflows are read at the branch (?ref=$SHA_MAIN), the central repo's at its default"
 else
-  fail "l1: every contents call for the audited repo should carry ?ref=main, and the central listing none (got $VRC)"
+  fail "l1: every contents call for the audited repo should carry ?ref=$SHA_MAIN, and the central listing none (got $VRC)"
   show "$T/gh/calls.log"
 fi
 # No .github/workflows on the branch: the root listing that proves the token
 # reads contents is asked at the same branch.
 : > "$T/gh/calls.log"
 run_validator topcoder1/noworkflows
-if [[ $VRC -eq 1 ]] && grep -qxF "api /repos/topcoder1/noworkflows/contents?ref=main" "$T/gh/calls.log"; then
+if [[ $VRC -eq 1 ]] && grep -qxF "api /repos/topcoder1/noworkflows/contents?ref=$SHA_MAIN" "$T/gh/calls.log"; then
   pass "l1: with no workflows directory, the root listing is read at the branch too"
 else
-  fail "l1: the root listing should be asked with ?ref=main (got $VRC)"
+  fail "l1: the root listing should be asked with ?ref=$SHA_MAIN (got $VRC)"
   show "$T/gh/calls.log"
 fi
 
@@ -2755,14 +2801,14 @@ mkdir -p "$T/gh/topcoder1/relfail/branch-rules/release" "$T/gh/topcoder1/relfail
 rules_json test > "$T/gh/topcoder1/relfail/branch-rules/release/rules.json"
 cp "$T/wf/ci.yml" "$T/gh/topcoder1/relfail/refs/release/workflows/"
 cp "$T/wf/ci.yml" "$T/gh/topcoder1/relfail/workflows/"
-echo "contents/.github/workflows?ref=release 403" > "$T/gh/topcoder1/relfail/fail"
+echo "contents/.github/workflows?ref=$SHA_RELEASE 403" > "$T/gh/topcoder1/relfail/fail"
 run_validator topcoder1/relfail --branch release
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/relfail/contents/.github/workflows?ref=release failed (HTTP 403)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/relfail/contents/.github/workflows?ref=$SHA_RELEASE failed (HTTP 403)" &&
   api_error_only; then
   pass "l2: a 403 on release's own listing exits 3"
 else
-  fail "l2: the 403 on ?ref=release should exit 3 (got $VRC)"
+  fail "l2: the 403 on ?ref=$SHA_RELEASE should exit 3 (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 
@@ -2808,15 +2854,15 @@ else
   show "$T/v.out" "$T/v.err"
 fi
 fake_repo topcoder1/down "$(rules_json test)" ci.yml
-echo "contents/.github/workflows/ci.yml?ref=main 503" > "$T/gh/topcoder1/down/fail"
+echo "contents/.github/workflows/ci.yml?ref=$SHA_MAIN 503" > "$T/gh/topcoder1/down/fail"
 : > "$T/gh/calls.log"
 run_validator topcoder1/down
-if [[ $VRC -eq 3 && $(calls_to "api /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=main") -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=main failed (HTTP 503)" &&
+if [[ $VRC -eq 3 && $(calls_to "api /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=$SHA_MAIN") -eq 3 ]] &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=$SHA_MAIN failed (HTTP 503)" &&
   api_error_only; then
   pass "l5: a file read that answers 503 three times exits 3, failing closed after the third try"
 else
-  fail "l5: three 503s should exit 3 after 3 calls (got $VRC, $(calls_to "api /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=main") calls)"
+  fail "l5: three 503s should exit 3 after 3 calls (got $VRC, $(calls_to "api /repos/topcoder1/down/contents/.github/workflows/ci.yml?ref=$SHA_MAIN") calls)"
   show "$T/v.out" "$T/v.err"
 fi
 : > "$T/gh/calls.log"
@@ -2832,8 +2878,8 @@ run_validator topcoder1/nofile
 run_nofile=$VRC
 run_validator topcoder1/nolisting
 if [[ $run_nofile -eq 3 && $VRC -eq 3 && ! -s "$T/gh/sleep.log" ]] &&
-  [[ $(calls_to "api /repos/topcoder1/nofile/contents/.github/workflows/ci.yml?ref=main") -eq 1 ]] &&
-  [[ $(calls_to "api /repos/topcoder1/nolisting/contents/.github/workflows?ref=main") -eq 1 ]]; then
+  [[ $(calls_to "api /repos/topcoder1/nofile/contents/.github/workflows/ci.yml?ref=$SHA_MAIN") -eq 1 ]] &&
+  [[ $(calls_to "api /repos/topcoder1/nolisting/contents/.github/workflows?ref=$SHA_MAIN") -eq 1 ]]; then
   pass "l5: a 404 and a 403 are asked once, never retried"
 else
   fail "l5: a 4xx should be one call with no wait (got $run_nofile and $VRC)"
@@ -2886,12 +2932,12 @@ fi
 # and a deadline (AUDIT_DEADLINE, epoch seconds) past which a server error is
 # an API error with no wait, so the fleet job finishes inside its timeout.
 fake_repo topcoder1/budget "$(rules_json test)" ci.yml
-printf '%s\n' "rules/branches/main 502 2" "contents/.github/workflows?ref=main 502 2" > "$T/gh/topcoder1/budget/fail"
+printf '%s\n' "rules/branches/main 502 2" "contents/.github/workflows?ref=$SHA_MAIN 502 2" > "$T/gh/topcoder1/budget/fail"
 : > "$T/gh/sleep.log"
 VRC=0
 AUDIT_RETRY_BUDGET=3 PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/budget > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
 if [[ $VRC -eq 3 && "$(cat "$T/gh/sleep.log")" == $'5\n10\n5' ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/budget/contents/.github/workflows?ref=main failed (HTTP 502)"; then
+  has "$T/v.err" "API error: GET /repos/topcoder1/budget/contents/.github/workflows?ref=$SHA_MAIN failed (HTTP 502)"; then
   pass "l7: a budget of 3 retries is spent across calls, then the next server error exits 3 without waiting"
 else
   fail "l7: the budget should stop the second call after one wait (got $VRC, sleeps '$(tr '\n' ' ' < "$T/gh/sleep.log")')"
@@ -3177,8 +3223,11 @@ start=$(date +%s)
 AUDIT_DEADLINE=$((start + 2)) PATH="$T/slowbin:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/m4-slow \
   > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
 ncalls=$(wc -l < "$T/gh/calls.log" | tr -d ' ')
+# With a 2 s deadline and 1 s calls the deadline can fall between two calls
+# ("not sent") or inside one ("not completed"); either is the right outcome.
 if [[ $VRC -eq 3 && $ncalls -le 4 && $(( $(date +%s) - start )) -le 6 ]] &&
-  has "$T/v.err" "not sent: the audit's deadline has passed" && api_error_only; then
+  { has "$T/v.err" "not sent: the audit's deadline has passed" || has "$T/v.err" "not completed: the audit's deadline has passed"; } &&
+  api_error_only; then
   pass "m4: a slow API past the deadline stops the validator at the next call (exit 3, $ncalls calls)"
 else
   fail "m4: a validator past its deadline should start no new request (got $VRC after $ncalls calls)"
@@ -3451,6 +3500,7 @@ mkdir -p "$T/stub10"
 cat > "$T/stub10/validate-required-checks.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "==> Validating required status checks for $1 (branch: main)"
+echo "==> DEADLINE: the audit's deadline has passed"
 echo "  API error: GET /repos/$1/rules/branches/main not completed: the audit's deadline has passed" >&2
 exit 3
 STUB
@@ -3533,6 +3583,177 @@ for c in followed:513bc0be0000000000000000000000000000dead nosha:-; do
     show "$T/v.out" "$T/v.err"
   fi
 done
+
+# m9. Fix round 7 (Codex round 5, ruling R106).
+# m9a. A regular file is decided by git's tree mode at one resolved commit.
+tree_for() { # owner/repo, mode of review-gate.yml, its sha in the tree ("-": the file's real one), "-" or "omit"
+  local d="$T/gh/$1" real ci
+  real=$(git hash-object -- "$d/workflows/review-gate.yml")
+  ci=$(git hash-object -- "$d/workflows/ci.yml")
+  [[ $3 == - ]] || real="$3"
+  jq -n --arg m "$2" --arg s "$real" --arg ci "$ci" --arg omit "${4:--}" \
+    '{sha: "t", truncated: false, tree: ([{path: "ci.yml", mode: "100644", type: "blob", sha: $ci}]
+      + (if $omit == "omit" then [] else [{path: "review-gate.yml", mode: $m, type: "blob", sha: $s}] end))}' > "$d/tree.json"
+}
+tree_case() { # case, mode, sha, omit, expected exit, expected text
+  local r="acme/m9a-$1"
+  fake_repo "$r" "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+  risk "$r" "review_gate: enforce"
+  tree_for "$r" "$2" "$3" "$4"
+  run_validator "$r"
+  if [[ $VRC -eq $5 ]] && { [[ -z "$6" ]] || has "$T/v.out" "$6"; } && ! grep -q "API error" "$T/v.err"; then
+    pass "m9a: $1: exit $5"
+  else
+    fail "m9a: $1 should exit $5 ${6:+with '$6'} (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+REFUSED=".github/workflows/review-gate.yml must be a regular file"
+tree_case regular 100644 - - 0 "✓  review-gate"
+tree_case executable 100755 - - 0 "✓  review-gate"
+tree_case symlink-sha-matches 120000 - - 1 "$REFUSED"
+tree_case submodule 160000 - - 1 "$REFUSED"
+tree_case directory 040000 - - 1 "$REFUSED"
+tree_case missing-entry 100644 - omit 1 "$REFUSED"
+tree_case sha-mismatch 100644 513bc0be00000000000000000000000000000000 - 1 "$REFUSED"
+# A failed or malformed commit or tree read is exit 3, never a pass.
+tree_read_fails() { # case, how: fail404 | html | commit404
+  local r="acme/m9a-$1"
+  fake_repo "$r" "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+  risk "$r" "review_gate: enforce"
+  case "$2" in
+    fail404) echo 404 > "$T/gh/$r/tree-fail" ;;
+    html) printf '<html>PRIVATE-BODY-CANARY</html>\n' > "$T/gh/$r/tree.json" ;;
+    commit404) echo "commits/main 404" > "$T/gh/$r/fail" ;;
+  esac
+  run_validator "$r"
+  if [[ $VRC -eq 3 ]] && ! grep -qE "✓|==> OK" "$T/v.out" && no_body_bytes; then
+    pass "m9a: $1: exit 3"
+  else
+    fail "m9a: $1 should exit 3 (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+tree_read_fails tree-404 fail404
+tree_read_fails tree-not-json html
+tree_read_fails commit-404 commit404
+# One commit sha for every read of a verdict, though the branch moves.
+fake_repo acme/m9a-moves "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+risk acme/m9a-moves "review_gate: enforce"
+touch "$T/gh/acme/m9a-moves/commit-moves"
+: > "$T/gh/calls.log"
+run_validator acme/m9a-moves
+refs=$(grep -E '^api /repos/acme/m9a-moves/(contents|git/trees)' "$T/gh/calls.log" | grep -oE '(ref=|trees/)[0-9a-f]{40}' | sed -E 's/^(ref=|trees\/)//' | sort -u || true)
+if [[ $VRC -eq 0 && $(grep -c '^api /repos/acme/m9a-moves/commits/main' "$T/gh/calls.log" || true) -eq 1 && "$refs" == "$(csha main)" ]]; then
+  pass "m9a: every read uses the one commit sha the branch resolved to, though the branch moved after"
+else
+  fail "m9a: the reads should all use $(csha main) (got exit $VRC, refs '$refs')"
+  show "$T/gh/calls.log" "$T/v.err"
+fi
+
+# m9b. Strict UTF-8: one 0xff byte in a comment makes a workflow unreadable,
+# never credited, whatever reads it.
+printf 'name: CI\n# \377\non: [pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n' > "$T/wf/bad-utf8.yml"
+fake_repo topcoder1/m9b-producer "$(rules_json test)" bad-utf8.yml
+run_validator topcoder1/m9b-producer
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: bad-utf8.yml could not be loaded as YAML"; then
+  pass "m9b: a producer with invalid UTF-8 is unreadable, not credited (exit 4)"
+else
+  fail "m9b: bad-utf8.yml must not be a producer (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+printf 'name: Caller\non: [pull_request]\n# \377\njobs:\n  review:\n    uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main\n' > "$T/wf/bad-utf8-caller.yml"
+fake_repo topcoder1/m9b-scan '[]' bad-utf8-caller.yml
+run_validator topcoder1/m9b-scan
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "bad-utf8-caller.yml"; then
+  pass "m9b: the no-required-checks scan reads invalid UTF-8 as unreadable (exit 4), not as a caller (exit 5)"
+else
+  fail "m9b: the caller scan should treat invalid UTF-8 as unreadable (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/m9b-gate "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+python3 -I -c 'import sys
+t = open(sys.argv[1], "rb").read().replace(b"name: Review Gate\n", b"name: Review Gate\n# \xff\n", 1)
+open(sys.argv[2], "wb").write(t)' "$T/wf/gate-caller.yml" "$T/gh/acme/m9b-gate/workflows/review-gate.yml"
+risk acme/m9b-gate "review_gate: enforce"
+run_validator acme/m9b-gate
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "is not UTF-8 text" && ! has "$T/v.out" "✓  review-gate"; then
+  pass "m9b: the gate caller with one 0xff byte in a comment is refused"
+else
+  fail "m9b: the 0xff gate caller should be refused (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m9c. The checkpoint goes to a path this run creates: no existing file is
+# overwritten or moved.
+mkdir -p "$T/d9"
+printf 'KEEP ME\n' > "$T/d9/digest.md.partial"
+cp "$T/d9/digest.md.partial" "$T/d9/orig.partial"
+FRC=0
+PATH="$T/stub9:$PATH" STUB_LOG="$T/stub9.log" bash "$FLEET" --repos "acme/ok-1 acme/find-2" --out "$T/d9/digest.md" > /dev/null 2> "$T/f.err" < /dev/null || FRC=$?
+if cmp -s "$T/d9/digest.md.partial" "$T/d9/orig.partial" && [[ -f "$T/d9/digest.md" ]] && [[ $(ls -A "$T/d9" | wc -l | tr -d ' ') -eq 3 ]]; then
+  pass "m9c: an existing digest.md.partial survives byte for byte, and no stray file is left"
+else
+  fail "m9c: digest.md.partial must survive (got $FRC)"
+  ls -A "$T/d9"
+fi
+
+# m9d. A repo cut by the deadline stays in every later checkpoint, and only the
+# validator's marker line, never gh's text, files a repo as not reached.
+mkdir -p "$T/stub11"
+cat > "$T/stub11/validate-required-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "==> Validating required status checks for $1 (branch: main)"
+case "$1" in
+  */hung-*)
+    echo "==> DEADLINE: the audit's deadline has passed"
+    echo "  API error: GET /repos/$1/rules/branches/main not completed: the audit's deadline has passed" >&2
+    exit 3 ;;
+  */ghtext-*)
+    # gh's own stderr, as the validator copies it (indented), saying the phrase
+    echo "  API error: GET /repos/$1/rules/branches/main failed (HTTP 500)" >&2
+    echo "    the audit's deadline has passed (gh's text)" >&2
+    exit 3 ;;
+  */slow-*) /bin/sleep 4 ;;
+esac
+exit 0
+STUB
+chmod +x "$T/stub11/validate-required-checks.sh"
+rm -f "$T/fleet14.md"
+PATH="$T/stub11:$PATH" bash "$FLEET" --repos "acme/hung-1 acme/slow-2" --out "$T/fleet14.md" > /dev/null 2> "$T/f14.err" < /dev/null &
+fpid=$!
+seen=no
+for _ in $(seq 1 30); do
+  if [[ -f "$T/fleet14.md" ]] && grep -q "Not reached.*acme/hung-1" "$T/fleet14.md"; then seen=yes; break; fi
+  sleep 0.2
+done
+wait "$fpid" || true
+if [[ $seen == yes ]]; then
+  pass "m9d: a timed-out repo is named in the checkpoint a cut run would leave"
+else
+  fail "m9d: the checkpoint should name acme/hung-1 as not reached while slow-2 runs"
+  show "$T/fleet14.md"
+fi
+FRC=0
+PATH="$T/stub11:$PATH" bash "$FLEET" --repos "acme/ghtext-1" --out "$T/fleet15.md" > /dev/null 2> "$T/f15.err" < /dev/null || FRC=$?
+if [[ $FRC -eq 3 ]] && has "$T/fleet15.md" "### acme/ghtext-1 — ERROR" && ! has "$T/fleet15.md" "Not audited, the audit's deadline passed"; then
+  pass "m9d: gh's own text saying the phrase does not file a repo as not reached"
+else
+  fail "m9d: only the validator's marker may file a repo as not reached (got $FRC)"
+  show "$T/fleet15.md"
+fi
+
+# m9e. An inherited ignored SIGALRM does not disable the per-call bound.
+VRC=0
+start=$(date +%s)
+(trap '' ALRM; AUDIT_DEADLINE=$((start + 2)) PATH="$T/hangbin:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/clean-a \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null) || VRC=$?
+took=$(( $(date +%s) - start ))
+if [[ $VRC -eq 3 && $took -le 6 ]]; then
+  pass "m9e: with SIGALRM ignored by the parent, a hung call still ends at the deadline (${took} s)"
+else
+  fail "m9e: the alarm must work under an ignored SIGALRM (got $VRC after ${took} s)"
+fi
 
 echo
 if [[ $failed -ne 0 ]]; then

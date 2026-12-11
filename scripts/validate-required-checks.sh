@@ -129,8 +129,14 @@
 #     that name is refused naming the path, and never fetched (a listing
 #     entry with no type is a malformed answer, exit 3). GitHub lists an
 #     in-repository symlink as `file` and answers its read with the target's
-#     content under the link's own sha, so the content's git blob hash must
-#     equal the answer's sha too, else the caller is refused naming the path.
+#     content, so git's tree decides: the branch is resolved to one commit sha
+#     (commits/<ref>), every read of the verdict uses that sha, and the caller
+#     is credited only when git/trees/<sha>:.github/workflows lists it with
+#     mode 100644 or 100755 and the contents answer's sha is the entry's;
+#     mode 120000, 160000 or 040000, a missing entry or another sha refuses it
+#     naming the path. A failed or malformed commit or tree read is exit 3.
+#     Workflow files are decoded as strict UTF-8: a file that is not valid
+#     UTF-8 is unreadable, never repaired into text that is credited.
 #     Event lists `types` and `workflow_run.workflows`
 #     compare as sets; everything else exactly, with no key extra or missing.
 #     The block that does the comparing is self-contained, so another copy of
@@ -207,7 +213,6 @@ done
 command -v gh >/dev/null || { echo "gh CLI required" >&2; exit 2; }
 command -v jq >/dev/null || { echo "jq required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 2; }
-command -v git >/dev/null || { echo "git required (it hashes the gate caller's content)" >&2; exit 2; }
 command -v perl >/dev/null || { echo "perl required (it times out each gh call at the audit's deadline)" >&2; exit 2; }
 
 echo "==> Validating required status checks for $REPO (branch: $BRANCH)"
@@ -257,18 +262,22 @@ api_get() { # [--allow-404] <endpoint> [extra gh api args...]
     # whatever it would have been, so a slow API cannot carry the run past
     # its timeout before the fleet writes its digest.
     if [[ -n "${AUDIT_DEADLINE:-}" ]] && [[ $(date +%s) -ge $AUDIT_DEADLINE ]]; then
+      echo "==> DEADLINE: the audit's deadline has passed"
       echo "  API error: GET $endpoint not sent: the audit's deadline has passed" >&2
       exit 3
     fi
     # Every call runs under a timeout of the seconds left before the deadline
     # (at least 1), by perl's alarm (macOS bash 3.2 has no `timeout`): a slow
     # request, and the pages --paginate fetches, end with it. perl execs gh,
-    # so a SIGALRM ends gh itself (rc 142).
+    # so a SIGALRM ends gh itself (rc 142); the handler is reset first, since
+    # a SIGALRM ignored by whatever started this run survives exec and would
+    # make the bound a no-op. The validator's own stdout line `==> DEADLINE`
+    # is what the fleet reads as "not reached".
     gh_rc=0
     if [[ -n "${AUDIT_DEADLINE:-}" ]]; then
       left=$(( AUDIT_DEADLINE - $(date +%s) ))
       [[ $left -ge 1 ]] || left=1
-      API_BODY=$(perl -e 'alarm shift; exec @ARGV' "$left" gh api "$endpoint" "$@" 2> "$TMP/gh.err") || gh_rc=$?
+      API_BODY=$(perl -e '$SIG{ALRM} = "DEFAULT"; alarm shift; exec @ARGV' "$left" gh api "$endpoint" "$@" 2> "$TMP/gh.err") || gh_rc=$?
     else
       API_BODY=$(gh api "$endpoint" "$@" 2> "$TMP/gh.err") || gh_rc=$?
     fi
@@ -276,6 +285,7 @@ api_get() { # [--allow-404] <endpoint> [extra gh api args...]
       return 0
     fi
     if [[ $gh_rc -eq 142 && -n "${AUDIT_DEADLINE:-}" ]]; then
+      echo "==> DEADLINE: the audit's deadline has passed"
       echo "  API error: GET $endpoint not completed: the audit's deadline has passed" >&2
       exit 3
     fi
@@ -337,6 +347,24 @@ default_branch() {
     exit 3
   fi
 }
+
+# resolve_commit <ref>: the commit sha the ref names now, in $COMMIT_SHA. A
+# verdict reads one commit, never the moving branch: every read of the audited
+# branch (the risk file, the workflows listing, the gate caller's tree and
+# content) uses the sha resolved here, so a push between two calls cannot mix
+# two commits. A failed or malformed answer exits 3. Call it as a plain command.
+COMMIT_SHA=""
+resolve_commit() {
+  api_get "/repos/$REPO/commits/$(uri "$1")"
+  if ! COMMIT_SHA=$(jq -er 'if type == "object" and (.sha | type) == "string" and (.sha | test("^[0-9a-f]{40,64}$"))
+      then .sha else error("no sha") end' 2>/dev/null <<< "$API_BODY"); then
+    COMMIT_SHA=""
+    echo "  API error: GET /repos/$REPO/commits/$(uri "$1") did not answer a commit sha" >&2
+    exit 3
+  fi
+}
+BRANCH_SHA=""
+DEFAULT_SHA=""
 
 # 1. Fetch ruleset for the branch and pull required contexts.
 #    Use the branch-rules endpoint (lists rulesets that apply to a branch),
@@ -402,14 +430,18 @@ GATE_REUSABLE="topcoder1/ci-workflows/.github/workflows/review-gate.yml"
 GATE_FAIL="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
 GATE_MODE=none # none (no key, or no file), shadow or enforce
 RISK_LABEL="$BRANCH's .github/risk-paths.yml"
-RISK_ENDPOINT="/repos/$REPO/contents/.github/risk-paths.yml?ref=$(uri "$BRANCH")"
+resolve_commit "$BRANCH"
+BRANCH_SHA="$COMMIT_SHA"
+RISK_ENDPOINT="/repos/$REPO/contents/.github/risk-paths.yml?ref=$BRANCH_SHA"
 RISK_FOUND=0
 if api_get --allow-404 "$RISK_ENDPOINT"; then
   RISK_FOUND=1
 else
   default_branch
   if [[ "$DEFAULT_BRANCH" != "$BRANCH" ]]; then
-    RISK_ENDPOINT="/repos/$REPO/contents/.github/risk-paths.yml?ref=$(uri "$DEFAULT_BRANCH")"
+    resolve_commit "$DEFAULT_BRANCH"
+    DEFAULT_SHA="$COMMIT_SHA"
+    RISK_ENDPOINT="/repos/$REPO/contents/.github/risk-paths.yml?ref=$DEFAULT_SHA"
     if api_get --allow-404 "$RISK_ENDPOINT"; then
       RISK_FOUND=1
       # shellcheck disable=SC2089 # display text: its apostrophe is meant literally
@@ -512,14 +544,14 @@ fi
 #    argument, the ref), as GitHub runs that branch's copy for its PRs: read
 #    at the default branch, one branch's rules were judged against another
 #    branch's producers. The central repo's are read at its default branch.
-dump_workflows() { # repo, out_dir[, ref]
+dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
   local repo="$1"
   local out_dir="$2"
   mkdir -p "$out_dir"
   local names f content endpoint q="" at=""
   if [[ -n "${3:-}" ]]; then
-    q="?ref=$(uri "$3")"
-    at=" on $3"
+    q="?ref=$3"
+    at=" on ${4:-$3}"
   fi
   endpoint="/repos/$repo/contents/.github/workflows$q"
   if ! api_get --allow-404 "$endpoint"; then
@@ -557,6 +589,45 @@ dump_workflows() { # repo, out_dir[, ref]
   # with an array) is a non-file too, never an API error.
   jq -c 'map(select(.name | endswith(".yml") or endswith(".yaml")) | {key: .name, value: (.type | if type == "string" then . else "" end)}) | from_entries' \
     <<< "$API_BODY" > "$out_dir/.types.json"
+  mark_type() { # name, kind: record why a workflow file is no regular file
+    jq -c --arg n "$1" --arg t "$2" '.[$n] = $t' "$out_dir/.types.json" > "$out_dir/.types.tmp"
+    mv -- "$out_dir/.types.tmp" "$out_dir/.types.json"
+  }
+  # A regular file is decided by git's tree at the one resolved commit, not by
+  # the listing (GitHub lists an in-repository symlink as `file` and answers
+  # its read with the target's content) and not by a hash of the content (a
+  # symlink whose target path is itself template text hashes like its target).
+  # `git/trees/<sha>:.github/workflows` lists each entry with its mode: the
+  # gate caller is read only for mode 100644 or 100755, and its contents
+  # answer's sha must be the tree entry's. Other modes (120000 symlink, 160000
+  # submodule, 040000 directory) and a missing entry refuse it by name, without
+  # a content read; a failed or malformed tree read is exit 3. Only the gate
+  # caller, and only for a commit read (the central repo's own files are not).
+  gate_sha=""
+  if [[ -n "${3:-}" ]] && grep -qxF review-gate.yml <<< "$names"; then
+    tree_endpoint="/repos/$repo/git/trees/$3%3A.github/workflows"
+    api_get "$tree_endpoint"
+    if ! jq -e 'type == "object" and (.tree | type) == "array"
+        and all(.tree[]; type == "object" and (.path | type) == "string" and (.mode | type) == "string" and (.sha | type) == "string")' \
+      >/dev/null 2>&1 <<< "$API_BODY"; then
+      echo "  API error: GET $tree_endpoint did not answer a directory tree" >&2
+      exit 3
+    fi
+    tree_entry=$(jq -r '[.tree[] | select(.path == "review-gate.yml")] | if length == 0 then "missing" else (.[0] | "\(.mode) \(.sha)") end' <<< "$API_BODY")
+    tree_kind=""
+    case "$tree_entry" in
+      "100644 "* | "100755 "*) gate_sha="${tree_entry#* }" ;;
+      "120000 "*) tree_kind=tree-symlink ;;
+      "160000 "*) tree_kind=tree-submodule ;;
+      "040000 "*) tree_kind=tree-dir ;;
+      missing) tree_kind=tree-missing ;;
+      *) tree_kind=tree-mode ;;
+    esac
+    if [[ -n "$tree_kind" ]]; then
+      mark_type review-gate.yml "$tree_kind"
+      names=$(grep -vxF review-gate.yml <<< "$names" || true)
+    fi
+  fi
   # A here-string, not a pipe: the loop runs in this shell, so exit 3 ends
   # the script.
   while IFS= read -r f; do
@@ -565,8 +636,7 @@ dump_workflows() { # repo, out_dir[, ref]
     api_get "$endpoint"
     answer_type=$(jq -r 'if type == "array" then "dir" elif type == "object" and (.type | type) == "string" then .type else "file" end' 2>/dev/null <<< "$API_BODY" || echo file)
     if [[ "$answer_type" != file ]]; then
-      jq -c --arg n "$f" --arg t "$answer_type" '.[$n] = $t' "$out_dir/.types.json" > "$out_dir/.types.tmp"
-      mv -- "$out_dir/.types.tmp" "$out_dir/.types.json"
+      mark_type "$f" "$answer_type"
       continue
     fi
     # Base64 file content, or exit 3. A directory under that name, a file
@@ -580,20 +650,11 @@ dump_workflows() { # repo, out_dir[, ref]
       echo "  API error: GET $endpoint did not answer base64 file content" >&2
       exit 3
     fi
-    # The gate caller's content must be its own. GitHub lists an in-repository
-    # symlink as `type: file` and answers a read of it with the TARGET's
-    # content under the link blob's own `sha` (checked live, 2026-12-10, on a
-    # public repo's mode-120000 file). So the git blob hash of the decoded
-    # content, sha1("blob <len>\0" + content), must equal the answer's sha;
-    # else GitHub followed a symlink, and the file is recorded as not regular
-    # and dropped (a missing sha cannot be confirmed either). Only the gate
-    # caller: no other file's credit depends on being a regular file.
-    if [[ "$f" == review-gate.yml ]]; then
+    # The gate caller's content answer must be the tree entry's blob.
+    if [[ "$f" == review-gate.yml && -n "$gate_sha" ]]; then
       answer_sha=$(jq -r 'if (.sha | type) == "string" then .sha else "" end' <<< "$API_BODY")
-      own_sha=$(git hash-object --no-filters -- "$out_dir/$f")
-      if [[ -z "$answer_sha" || "$answer_sha" != "$own_sha" ]]; then
-        jq -c --arg n "$f" '.[$n] = "followed"' "$out_dir/.types.json" > "$out_dir/.types.tmp"
-        mv -- "$out_dir/.types.tmp" "$out_dir/.types.json"
+      if [[ "$answer_sha" != "$gate_sha" ]]; then
+        mark_type "$f" mismatch
         rm -f -- "$out_dir/$f"
       fi
     fi
@@ -614,7 +675,7 @@ dump_workflows() { # repo, out_dir[, ref]
 # means no workflow calls a ci-workflows reusable, and so no gate caller.
 if [[ -z "$CONTEXTS" ]]; then
   echo "  no required_status_checks rule on $BRANCH"
-  dump_workflows "$REPO" "$TMP/target" "$BRANCH"
+  dump_workflows "$REPO" "$TMP/target" "$BRANCH_SHA" "$BRANCH"
   # Each workflow is read as YAML, so a call in any form GitHub reads counts
   # (a flow mapping, a quoted key, a folded value) and a `uses:` line inside a
   # run script does not. PyYAML's BaseLoader reads every value as a string,
@@ -657,8 +718,13 @@ d = sys.argv[1]
 # Dotfiles too: GitHub runs a .yml in .github/workflows whatever its name.
 found, unread = [], []
 for name in sorted(os.listdir(d)):
-    with open(os.path.join(d, name), encoding="utf-8", errors="replace") as fh:
-        verdict = calls(fh.read())
+    # Strict: invalid UTF-8 is a file GitHub rejects, never silently repaired
+    # into text that reads as a caller (or as no caller).
+    try:
+        with open(os.path.join(d, name), encoding="utf-8") as fh:
+            verdict = calls(fh.read())
+    except UnicodeDecodeError:
+        verdict = None
     if verdict:
         found.append(name)
     elif verdict is None:
@@ -707,7 +773,7 @@ echo "  found $CTX_COUNT required context(s):"
 echo "$CONTEXTS" | sed 's/^/    - /'
 echo
 
-dump_workflows "$REPO" "$TMP/target" "$BRANCH"
+dump_workflows "$REPO" "$TMP/target" "$BRANCH_SHA" "$BRANCH"
 dump_workflows "topcoder1/ci-workflows" "$TMP/central"
 # A required review-gate on a branch that is not the default one needs a
 # conforming caller on the default branch too: workflow_run and schedule run
@@ -716,7 +782,11 @@ dump_workflows "topcoder1/ci-workflows" "$TMP/central"
 if [[ "$GATE_MODE" == enforce ]] && grep -qxF "$GATE_CTX" <<< "$CONTEXTS"; then
   default_branch
   if [[ "$DEFAULT_BRANCH" != "$BRANCH" ]]; then
-    dump_workflows "$REPO" "$TMP/default" "$DEFAULT_BRANCH"
+    if [[ -z "$DEFAULT_SHA" ]]; then
+      resolve_commit "$DEFAULT_BRANCH"
+      DEFAULT_SHA="$COMMIT_SHA"
+    fi
+    dump_workflows "$REPO" "$TMP/default" "$DEFAULT_SHA" "$DEFAULT_BRANCH"
   fi
 fi
 
@@ -1114,7 +1184,7 @@ def parse_workflow(path):
         return None, {}, set(), set()
 
 def _parse_workflow(path):
-    with open(path, encoding="utf-8", errors="replace") as fh:
+    with open(path, encoding="utf-8") as fh:  # strict: invalid UTF-8 is unreadable
         txt = fh.read()
     if yaml:
         # YAML 1.2's core schema, as GitHub reads a workflow: PyYAML's own
@@ -1279,8 +1349,15 @@ def workflow_text(path):
 def not_regular(kind):
     """The refusal for a gate caller that is not a regular file. The kind is
     named only from GitHub's own set, never from text of the listing."""
-    says = ("GitHub followed a symlink: the content read is not the file's own, its git blob hash differs from the answer's sha"
-            if kind == "followed"
+    words = {
+        "tree-symlink": "git's tree for the commit lists it as a symlink",
+        "tree-submodule": "git's tree for the commit lists it as a submodule",
+        "tree-dir": "git's tree for the commit lists it as a directory",
+        "tree-missing": "git's tree for the commit does not list it",
+        "tree-mode": "git's tree for the commit lists it with a mode that is no regular file",
+        "mismatch": "the contents answer's sha is not the tree entry's",
+    }
+    says = (words[kind] if kind in words
             else "the listing says " + kind if kind in ("symlink", "submodule", "dir")
             else "the listing gives no type" if not kind else "the listing gives another type")
     return (f"is not a regular file ({says}): {gt().GT_CALLER_PATH} must be a regular file, "

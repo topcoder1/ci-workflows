@@ -157,6 +157,20 @@ ref=""
 case "$rest" in
   *\?ref=*) ref=$(decode "${rest#*\?ref=}") ;;
 esac
+# A fake commit sha per ref name, and its reverse (a request whose ref is such a
+# sha reads that ref's fixtures).
+sha_of() { printf 'commit:%s' "$1" | shasum | cut -c1-40; }
+if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+  want="$ref"
+  ref="?"
+  for cand in main $(cd "$dir/refs" 2> /dev/null && ls -A); do
+    if [ "$(sha_of "$cand")" = "$want" ]; then ref="$cand"; fi
+  done
+  if [ "$ref" = "?" ]; then
+    echo "shim: no commit $want in $owner/$repo" >&2
+    exit 96
+  fi
+fi
 cdir="$dir"
 case "$path" in
   contents | contents/*)
@@ -173,6 +187,8 @@ case "$path" in
     jq -n --arg o "$owner" --arg r "$repo" '{name: $r, full_name: ($o + "/" + $r), default_branch: "main"}' ;;
   rules/branches/*)
     cat "$dir/rules.json" ;;
+  commits/*)
+    jq -n --arg s "$(sha_of "${path#commits/}")" '{sha: $s}' ;;
   contents)
     if [ -f "$cdir/root.json" ]; then
       cat "$cdir/root.json"
@@ -207,6 +223,8 @@ chmod +x "$T/bin/sleep"
 # ---------------------------------------------------------------------------
 # Workflow fixtures.
 # ---------------------------------------------------------------------------
+SHA_MAIN=$(printf 'commit:%s' main | shasum | cut -c1-40)
+SHA_RELEASE=$(printf 'commit:%s' release | shasum | cut -c1-40)
 mkdir -p "$T/wf"
 # The fleet's CI install: the caller install-pr-review.sh drops in.
 cat > "$T/wf/pr-review.yml" <<'YML'
@@ -354,12 +372,12 @@ fake_repo topcoder1/plainci '[]' ci.yml not-callers.yml
 fake_repo topcoder1/noworkflows '[]'
 rmdir "$T/gh/topcoder1/noworkflows/workflows"
 fake_repo topcoder1/nolisting '[]' pr-review.yml
-echo "contents/.github/workflows?ref=main 403" > "$T/gh/topcoder1/nolisting/fail"
+echo "contents/.github/workflows?ref=$SHA_MAIN 403" > "$T/gh/topcoder1/nolisting/fail"
 fake_repo topcoder1/nofile '[]' ci.yml pr-review.yml
-echo "contents/.github/workflows/pr-review.yml?ref=main 404" > "$T/gh/topcoder1/nofile/fail"
+echo "contents/.github/workflows/pr-review.yml?ref=$SHA_MAIN 404" > "$T/gh/topcoder1/nofile/fail"
 fake_repo topcoder1/nocontents '[]'
 rmdir "$T/gh/topcoder1/nocontents/workflows"
-echo "contents?ref=main 404" > "$T/gh/topcoder1/nocontents/fail"
+echo "contents?ref=$SHA_MAIN 404" > "$T/gh/topcoder1/nocontents/fail"
 fake_repo topcoder1/variants '[]' ci.yml not-callers.yml quoted-dq.yml quoted-sq.yml \
   mixed-case.yml pinned.yaml .hidden.yml flow.yml quoted-key.yml folded.yml
 fake_repo topcoder1/brokenyaml '[]' ci.yml broken.yml
@@ -470,7 +488,7 @@ fi
 api_error_only() { ! grep -qE '✗|✓|==> (FAIL|OK|MISSING)|internal error|does not run the fleet' "$T/v.out" "$T/v.err"; }
 run_validator topcoder1/nolisting
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nolisting/contents/.github/workflows?ref=main failed (HTTP 403)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nolisting/contents/.github/workflows?ref=$SHA_MAIN failed (HTTP 403)" &&
   api_error_only; then
   pass "v5: no rule and a 403 listing the workflows exits 3"
 else
@@ -479,7 +497,7 @@ else
 fi
 run_validator topcoder1/nofile
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nofile/contents/.github/workflows/pr-review.yml?ref=main failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nofile/contents/.github/workflows/pr-review.yml?ref=$SHA_MAIN failed (HTTP 404)" &&
   api_error_only; then
   pass "v5: no rule and a 404 reading the caller itself exits 3"
 else
@@ -488,7 +506,7 @@ else
 fi
 run_validator topcoder1/nocontents
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/nocontents/contents?ref=main failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/nocontents/contents?ref=$SHA_MAIN failed (HTTP 404)" &&
   api_error_only; then
   pass "v5: no rule, a 404 listing and an unreadable root exits 3"
 else
@@ -501,7 +519,7 @@ fi
 for r in oddroot emptyroot blankroot; do
   run_validator "topcoder1/$r"
   if [[ $VRC -eq 3 ]] &&
-    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents?ref=main did not answer a directory listing" &&
+    has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents?ref=$SHA_MAIN did not answer a directory listing" &&
     api_error_only && ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
     pass "v5: no rule, a 404 listing and a root answer that is no listing ($r) exits 3"
   else
@@ -669,8 +687,8 @@ cp "$T/wf/ci.yml" "$T/gh/topcoder1/caller-on-main/refs/release/workflows/"
 run_validator topcoder1/caller-on-release --branch release
 if [[ $VRC -eq 5 && "$(callers_line)" == "pr-review.yml" ]] &&
   has "$T/v.out" "==> MISSING: this repo runs the fleet's CI, but no required status check applies to release." &&
-  grep -qxF "api /repos/topcoder1/caller-on-release/contents/.github/workflows?ref=release" "$T/gh/calls.log"; then
-  pass "v10: --branch release with the caller only on release exits 5, read at ?ref=release"
+  grep -qxF "api /repos/topcoder1/caller-on-release/contents/.github/workflows?ref=$SHA_RELEASE" "$T/gh/calls.log"; then
+  pass "v10: --branch release with the caller only on release exits 5, read at ?ref=$SHA_RELEASE"
 else
   fail "v10: caller-on-release should exit 5 naming pr-review.yml (got $VRC, callers '$(callers_line)')"
   show "$T/v.out" "$T/v.err"
