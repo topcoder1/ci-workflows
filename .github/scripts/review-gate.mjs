@@ -47,7 +47,9 @@ import { fileURLToPath } from 'node:url';
 import { isAlias, isMap, isScalar, isSeq, minimatch, parseDocument } from './classifier-deps.mjs';
 import {
   CLASSES,
+  DETAIL_LIMIT,
   codexFindings,
+  cutDetail,
   decide,
   mergeLedgers,
   parseCodexItems,
@@ -539,7 +541,7 @@ function gateHead(s) {
       // this posts names its PR to the other PR's gate. The other PRs' check runs here that
       // show no failure yet are marked with it: the newest run on the head, whichever PR's, is
       // the one GitHub reads, and a review lane's re-run can copy any of them to the newest.
-      s.carried = writeLedger(start);
+      s.carried = ledgerText(start);
       s.sharing = open.filter((n) => n !== s.number);
       const title = `needs Jonathan: ${open.length} open pull requests share this commit; the gate can't judge them apart`;
       const detail = `Pull requests ${open.map((n) => `#${n}`).join(', ')} all have head ${s.head}.`;
@@ -638,7 +640,7 @@ function openOnHead(s, others) {
 
 function compute(s, input, start) {
   const out = decide({ ...input, ledger: reopenDropped(start, s.descends) });
-  const text = writeLedger({ ...out.ledger, updated_at: s.ctx.now() });
+  const text = ledgerText({ ...out.ledger, updated_at: s.ctx.now() });
   if (bytes(text) > OUTPUT_LIMIT) {
     const why = `The ledger came to ${bytes(text)} bytes; a check run's text holds at most ${OUTPUT_LIMIT}.`;
     return { result: own(s, 'failure', 'needs Jonathan: ledger too large', why), keep: true };
@@ -648,6 +650,36 @@ function compute(s, input, start) {
     keep: false,
     due: out.due,
   };
+}
+
+// A ledger as the gate stores it: in its check run's output.text, the ledger marker and a JSON
+// block (writeLedger), which a check run holds at most OUTPUT_LIMIT of. When the ledger doesn't
+// fit, the Codex explanations (each finding's `detail`) are cut to one length, as long as still
+// fits, so the longest are cut first and no finding is dropped to make room; a line above the
+// ledger says so. Too large even with every explanation empty, the ledger comes back whole,
+// and compute fails the run as too large. The due files take their findings from the core's
+// result, not from this text, so a re-check still reads each explanation up to DETAIL_LIMIT.
+function ledgerText(l) {
+  const whole = writeLedger(l);
+  if (bytes(whole) <= OUTPUT_LIMIT) return whole;
+  const cutTo = (cap) => {
+    const cut = l.findings.filter((f) => [...f.detail].length > cap).length;
+    const findings = l.findings.map((f) => ({ ...f, detail: cutDetail(f.detail, cap) }));
+    const note =
+      `Cut to fit: a check run's text holds at most ${OUTPUT_LIMIT} bytes, so the explanations of ${cut} ` +
+      `finding(s) were cut to ${cap} characters each, the longest first; no finding was dropped.`;
+    return `${note}\n\n${writeLedger({ ...l, findings })}`;
+  };
+  if (bytes(cutTo(0)) > OUTPUT_LIMIT) return whole;
+  // cutTo(fits) fits and cutTo(over) doesn't: at DETAIL_LIMIT nothing is cut, and `whole` didn't fit
+  let fits = 0;
+  let over = DETAIL_LIMIT;
+  while (over - fits > 1) {
+    const cap = Math.floor((fits + over) / 2);
+    if (bytes(cutTo(cap)) <= OUTPUT_LIMIT) fits = cap;
+    else over = cap;
+  }
+  return cutTo(fits);
 }
 
 // The core's GateInput, less the ledger; or `result`, a failure that needs no lanes.
@@ -1175,7 +1207,7 @@ function startingLedger(s) {
   const { ctx, number, head } = s;
   const pick = (ledgers) => {
     const l = mergeLedgers(ledgers);
-    s.carried = writeLedger(l);
+    s.carried = ledgerText(l);
     return l;
   };
   const runsOn = (sha) => {

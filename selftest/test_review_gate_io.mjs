@@ -596,7 +596,9 @@ test('(h) a ledger over 65,535 characters fails with "needs Jonathan: ledger too
   const r = gate(w);
   const write = onlyWrite(r);
   assert.deepEqual(verdict(write.body), done('failure', 'needs Jonathan: ledger too large'));
-  assert.equal(write.body.output.text, old);
+  // the old ledger, as it reads: an entry written before findings kept a detail has an empty one
+  assert.deepEqual(readLedger(write.body.output.text), readLedger(old));
+  assert.deepEqual(readLedger(old).findings.map((f) => f.detail), ['']);
   // with no check run to keep, the new one carries only its PR's name, never a cut ledger
   const bare = cleanWorld();
   bare.reviewComments[7] = w.reviewComments[7];
@@ -2058,7 +2060,7 @@ test("a lost-findings comment's run that is gone has no head; one GitHub can't r
     verdict(write.body),
     done('failure', 'lane error: Claude run 556, which posted lost findings, could not be read; the next gate run retries')
   );
-  assert.equal(write.body.output.text, old);
+  assert.deepEqual(readLedger(write.body.output.text), readLedger(old));
 });
 
 test('a pull_request_target event that leaves the head as it was computes in full, so a final result stays final', () => {
@@ -2415,4 +2417,146 @@ test('an empty codex_classes is a configuration error posted as a failure, never
   }
   const off = world({ rules: { main: fixture('risk-paths-no-key.yml') } });
   assert.deepEqual(writes(gate(off, { config: { ...CONFIG, codex_classes: [] } })), [], 'the gate is off: nothing is posted');
+});
+
+// --- a Codex item's explanation ---------------------------------------------------------
+
+// A Codex review comment as the lane posts one, unmarked: the review, then the trailer.
+function codexComment(id, review) {
+  return comment(id, 'github-actions[bot]', `### Codex review\n\n${review}\n\nVERDICT: REGRESSION\n`);
+}
+
+test("the due file carries each due finding's detail, a string on every one: a Codex item's explanation, else empty", () => {
+  const w = cleanWorld();
+  // an earlier Claude finding, in a ledger written before findings had a detail
+  w.checkRuns[B] = [checkRun(801, 'review-gate', B, ledgerText([finding('claude:31')]))];
+  w.issueComments[7] = [
+    codexComment(
+      81,
+      [
+        '- [P1] Stop retrying on a 4xx reply — ./src/app.py:40-42',
+        '  The loop retries every status,',
+        '  so a rejected request goes out five times.',
+        '- [P2] Count the skipped rows — ./src/rows.py:3',
+      ].join('\n')
+    ),
+  ];
+  const dueOut = scratch();
+  const r = gate(w, { dueOut });
+  assert.equal(r.code, 0, r.stderr);
+  const [claude, codex] = dueFiles(dueOut);
+  assert.deepEqual(claude.map((d) => d.findings.map((f) => [f.id, f.detail])), [[['claude:31', '']]]);
+  const explained = 'The loop retries every status,\nso a rejected request goes out five times.';
+  assert.deepEqual(codex.map((d) => d.findings.map((f) => [f.id, f.text, f.where, f.detail])), [
+    [
+      ['codex:c81:0', 'Stop retrying on a 4xx reply — ./src/app.py:40-42', './src/app.py:40-42', explained],
+      ['codex:c81:1', 'Count the skipped rows — ./src/rows.py:3', './src/rows.py:3', ''],
+    ],
+  ]);
+  // the ledger keeps them too, and nothing was cut to fit
+  const made = onlyWrite(r);
+  assert.deepEqual(verdict(made.body), pending('waiting: re-check of 3 earlier finding(s)'));
+  assert.ok(made.body.output.text.startsWith('<!-- review-gate-ledger v1 -->\n'), made.body.output.text.slice(0, 80));
+  assert.deepEqual(readLedger(made.body.output.text).findings.map((f) => [f.id, f.detail]), [
+    ['claude:31', ''],
+    ['codex:c81:0', explained],
+    ['codex:c81:1', ''],
+  ]);
+});
+
+test("a due Codex finding's detail is at most 2000 characters (code points), its cut mark the last of them", () => {
+  const prose = 'The loop retries every status. '.repeat(100);
+  const w = cleanWorld();
+  w.issueComments[7] = [
+    codexComment(
+      81,
+      [
+        '- [P1] Stop retrying on a 4xx reply — ./src/app.py:40-42',
+        `  ${prose}`,
+        '- [P1] Free the lock on the error path — ./src/lock.py:9',
+        `  ${'\u{1F600}'.repeat(2500)}`,
+      ].join('\n')
+    ),
+  ];
+  const dueOut = scratch();
+  assert.equal(gate(w, { dueOut }).code, 0);
+  const [, codex] = dueFiles(dueOut);
+  const [long, wide] = codex[0].findings.map((f) => f.detail);
+  assert.equal([...long].length, 2000);
+  assert.equal(long, `${prose.slice(0, 1999)}…`);
+  // 2000 code points, 3999 UTF-16 units: the limit counts code points, and no emoji is split
+  assert.equal([...wide].length, 2000);
+  assert.equal(wide.length, 3999);
+  assert.equal(wide, `${'\u{1F600}'.repeat(1999)}…`);
+});
+
+test('a ledger too large for its check run cuts explanations, the longest first, never a finding, and its text says so', () => {
+  const item = (i, why) => [`- [P1] Finding ${i} — ./src/f${i}.py:${i}`, `  ${why}`];
+  const long = (i) => `Finding ${i} explained. ${'The loop retries every status. '.repeat(70)}`;
+  const items = (from, to) => Array.from({ length: to - from }, (_, k) => item(from + k, long(from + k))).flat();
+  const w = cleanWorld();
+  // two comments of 20 long items each, and two short ones
+  w.issueComments[7] = [
+    codexComment(81, [...items(0, 20), ...item(20, 'A short explanation.'), ...item(21, 'x'.repeat(500))].join('\n')),
+    codexComment(82, items(22, 42).join('\n')),
+  ];
+  const dueOut = scratch();
+  const r = gate(w, { dueOut });
+  assert.equal(r.code, 0, r.stderr);
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 42 earlier finding(s)'));
+  const text = write.body.output.text;
+  const size = Buffer.byteLength(text, 'utf8');
+  assert.ok(size <= 65535, `${size} bytes`);
+  const said = text.match(
+    /^Cut to fit: a check run's text holds at most 65535 bytes, so the explanations of 40 finding\(s\) were cut to (\d+) characters each, the longest first; no finding was dropped\.\n\n<!-- review-gate-ledger v1 -->\n/
+  );
+  assert.ok(said, text.slice(0, 300));
+  const cap = Number(said[1]);
+  assert.ok(cap > 500 && cap < 2000, `cut to ${cap}`);
+  // as long as fits: one character more on each of the 40 would not
+  assert.ok(size + 40 > 65535, `${size} bytes`);
+  const ids = [...Array.from({ length: 22 }, (_, i) => `codex:c81:${i}`), ...Array.from({ length: 20 }, (_, i) => `codex:c82:${i}`)];
+  const findings = readLedger(text).findings;
+  assert.deepEqual(findings.map((f) => f.id), ids);
+  for (const f of findings) {
+    const i = Number(f.text.match(/^Finding (\d+) /)[1]);
+    if (i === 20) assert.equal(f.detail, 'A short explanation.');
+    else if (i === 21) assert.equal(f.detail, 'x'.repeat(500));
+    else assert.equal(f.detail, `${long(i).slice(0, cap - 1)}…`, f.id);
+  }
+  // the due file is no check run's text: its details are cut only to 2000 characters
+  const [, codex] = dueFiles(dueOut);
+  assert.deepEqual(codex.map((d) => d.findings.length), [20]);
+  for (const f of codex[0].findings) assert.ok([...f.detail].length <= 2000, f.id);
+});
+
+test('a ledger a run carries over, merged from two check runs, is cut to fit the same way, every finding kept', () => {
+  // each fits on its own; together they hold 40 explanations of 2000 characters
+  const many = (from) =>
+    Array.from({ length: 20 }, (_, i) => finding(`codex:c${from + i}:0`, { prio: 1, detail: 'x'.repeat(2000) }));
+  const ids = [...many(100), ...many(200)].map((f) => f.id);
+  const runs = () => [checkRun(4401, 'review-gate', B, ledgerText(many(100))), checkRun(4402, 'review-gate', B, ledgerText(many(200)))];
+  const fitted = (text) => {
+    const size = Buffer.byteLength(text, 'utf8');
+    assert.ok(size <= 65535, `${size} bytes`);
+    assert.match(
+      text,
+      /^Cut to fit: a check run's text holds at most 65535 bytes, so the explanations of 40 finding\(s\) were cut to \d+ characters each, the longest first; no finding was dropped\.\n\n/
+    );
+    assert.deepEqual(readLedger(text).findings.map((f) => f.id), ids);
+  };
+  // a lane error keeps the ledger the run started from
+  const flaky = cleanWorld({ fail: [/actions\/runs\/556$/] });
+  flaky.checkRuns[B] = runs();
+  flaky.issueComments[7] = [comment(76, 'github-actions[bot]', fixture('lost-findings.md', { RUN_ID: '556' }))];
+  const write = onlyWrite(gate(flaky));
+  assert.match(write.body.output.title, /^lane error: Claude run 556, which posted lost findings, could not be read/);
+  fitted(write.body.output.text);
+  // so does a head another open pull request shares
+  const shared = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, open: [7, 8], commitPulls: { [B]: [7, 8] } });
+  shared.checkRuns[B] = runs();
+  const [seven] = writes(gate(shared));
+  assert.deepEqual(verdict(seven.body), done('failure', SHARED));
+  fitted(seven.body.output.text);
 });

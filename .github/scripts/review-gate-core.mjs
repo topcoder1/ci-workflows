@@ -46,6 +46,22 @@ const EMPTY_BUCKET =
   /^(?:none|nothing|n\/a|not applicable|no (?:findings|issues)|(?:0|zero) (?:findings?|issues?))(?: (?:found|identified|noted|reported|flagged|remain|to report|to flag))?[.!]?$/i;
 // Codex's review format ends an item's title with its place: `<title> — <path>:<lines>`.
 const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
+// An item's explanation (`detail`), as Codex prints a finding (codex-rs review_format.rs):
+// the bullet `- <title> — <place>`, then each line of the finding's body two blanks in. The
+// lines after the item's text that sit indented under its bullet, and the blank lines among
+// them, are its explanation. It ends at the first line that is neither blank nor indented
+// under the bullet: the summary after the last item, a second copy of the review, a log
+// line, the lane's footer. However indented, it ends before a line that starts
+// another item, a heading, a `regression:` line or the `VERDICT:` trailer, the closing parts
+// the lane's prompt asks for (codex-review.yml). Common indentation removed, joined with LF,
+// cut to DETAIL_LIMIT; '' when there is none.
+const ITEM_START = /^[ \t]*[-*+][ \t]*\[P[0-3]\]/;
+const HEADING = /^[ \t]*#{1,6}(?:[ \t]|$)/;
+// The trailer as codex-verdict.mjs reads one: the line with its `*`, `_` and `` ` `` blanked, trimmed.
+const TRAILER = /^verdict:\s*(?:clean|regression)\s*\.?$/i;
+// An explanation's length in characters (code points), its cut mark included. The re-check
+// (review-gate-recheck.mjs) refuses a due file holding a longer one.
+export const DETAIL_LIMIT = 2000;
 
 // The regression rule, one rule with the dotclaude merge guard, which reads findings
 // through dotclaude's detector (bb-unaddressed-findings.sh); both repos pin the same
@@ -89,7 +105,8 @@ const PLACE = /^[^\s`]+:\d+(?:-\d+)?$/;
 // `verdict_regression` is true when `VERDICT: REGRESSION` appears and no [P0]-[P2] item
 // or regression finding does; `verdict_line` is the line holding the verdict ('' when
 // there is none). The lane prints its review twice over, so a repeated item or
-// regression finding counts once.
+// regression finding counts once. An item is named by its text line (`raw`); its
+// explanation (`detail`) rides along and never changes which item it is.
 export function parseCodexItems(text) {
   const body = String(text ?? '').replace(/\r\n?/g, '\n');
   const items = [];
@@ -100,14 +117,13 @@ export function parseCodexItems(text) {
     if (!raw || EMPTY_BUCKET.test(words) || seenItems.has(`${m[2]} ${words}`)) continue;
     seenItems.add(`${m[2]} ${words}`);
     const at = raw.match(LOCATION);
-    items.push({ prio: Number(m[2]), title: at ? at[1] : raw, where: at ? at[2] : '', raw });
+    items.push({ prio: Number(m[2]), title: at ? at[1] : raw, where: at ? at[2] : '', raw, detail: itemDetail(body, m) });
   }
   const regression = [];
   const seenLines = new Set();
   for (const line of body.split('\n')) {
-    for (const piece of line.replace(BLOCK_PREFIX, '').split(';')) {
-      const part = piece.trimStart().replace(BLOCK_PREFIX, '').replace(MARKER_CANON, 'regression: ').trimEnd();
-      if (!part.startsWith('regression:') || saysNone(part.slice('regression:'.length))) continue;
+    for (const part of markedParts(line)) {
+      if (saysNone(part.slice('regression:'.length))) continue;
       const words = part.split(/\s+/).join(' ');
       if (seenLines.has(words)) continue;
       seenLines.add(words);
@@ -122,6 +138,55 @@ export function parseCodexItems(text) {
     verdict_regression: verdict !== null && !blocks,
     verdict_line: verdict ? lineAround(body, verdict.index, verdict[0].length) : '',
   };
+}
+
+// The explanation of the item `m` matched in `body` (see ITEM_START above). It takes the lines
+// after the match one at a time, so a review of many items is read through once.
+function itemDetail(body, m) {
+  const lines = [];
+  for (let end = m.index + m[0].length; end < body.length; ) {
+    const next = body.indexOf('\n', end + 1);
+    const line = body.slice(end + 1, next < 0 ? body.length : next);
+    end = next < 0 ? body.length : next;
+    if (line.trim() === '') {
+      lines.push('');
+      continue;
+    }
+    const under = line.startsWith(m[1]) && /^[ \t]/.test(line.slice(m[1].length));
+    const trailer = TRAILER.test(line.replace(/[`*_]/g, ' ').trim());
+    if (!under || ITEM_START.test(line) || HEADING.test(line) || markedParts(line).length > 0 || trailer) break;
+    lines.push(line);
+  }
+  const first = lines.findIndex((line) => line !== '');
+  if (first < 0) return '';
+  const kept = lines.slice(first, lines.findLastIndex((line) => line !== '') + 1);
+  const indent = kept
+    .filter((line) => line !== '')
+    .map((line) => line.match(/^[ \t]*/)[0])
+    .reduce((a, b) => {
+      let i = 0;
+      while (i < a.length && a[i] === b[i]) i += 1;
+      return a.slice(0, i);
+    });
+  return cutDetail(kept.map((line) => line.slice(indent.length)).join('\n'), DETAIL_LIMIT);
+}
+
+// At most `limit` characters (code points), ending in `…` when cut, the mark counted in the
+// limit; a code point is never split.
+export function cutDetail(text, limit) {
+  const chars = [...text];
+  if (chars.length <= limit) return text;
+  return limit < 1 ? '' : `${chars.slice(0, limit - 1).join('')}…`;
+}
+
+// The parts of a line that open with the regression marker as the regression rule reads
+// them (see BLOCK_PREFIX above), one that says there is none among them.
+function markedParts(line) {
+  return line
+    .replace(BLOCK_PREFIX, '')
+    .split(';')
+    .map((piece) => piece.trimStart().replace(BLOCK_PREFIX, '').replace(MARKER_CANON, 'regression: ').trimEnd())
+    .filter((part) => part.startsWith('regression:'));
 }
 
 // A regression finding's description says there is none: it is empty; or, lowercased
@@ -172,10 +237,13 @@ export function codexBlocking(parsed) {
 // `codex:<run id>.<run attempt>` or `codex:c<comment id>`.
 // `review` is the text `parsed` was read from (the comment's body, or the lane's
 // verdict_text): a lone verdict's finding is its verdict line, then the review, so the
-// summary still shows the verdict and the re-check gets the review's reasoning.
+// summary still shows the verdict and the re-check gets the review's reasoning. An item's
+// finding is its text line, as before, with the item's explanation beside it as `detail`
+// for the re-check; a regression or verdict finding has none.
 export function codexFindings(parsed, prefix, firstHead, review = '') {
-  const make = (id, prio, where, text) => newFinding({ id, lane: 'codex', prio, where, text, first_head: firstHead });
-  const findings = parsed.items.map((item, i) => make(`${prefix}:${i}`, item.prio, item.where, item.raw));
+  const make = (id, prio, where, text, detail) =>
+    newFinding({ id, lane: 'codex', prio, where, text, detail, first_head: firstHead });
+  const findings = parsed.items.map((item, i) => make(`${prefix}:${i}`, item.prio, item.where, item.raw, item.detail));
   parsed.regression.forEach((line, i) => findings.push(make(`${prefix}:r${i}`, null, regressionWhere(line), line)));
   if (parsed.verdict_regression) {
     const verdictLine = parsed.verdict_line || 'VERDICT: REGRESSION';
@@ -186,7 +254,7 @@ export function codexFindings(parsed, prefix, firstHead, review = '') {
 }
 
 // A new open finding. Every Claude finding blocks; a Codex one blocks unless it is [P3].
-function newFinding({ id, lane, prio, where, text, first_head }) {
+function newFinding({ id, lane, prio, where, text, detail, first_head }) {
   return {
     id,
     lane,
@@ -194,6 +262,7 @@ function newFinding({ id, lane, prio, where, text, first_head }) {
     blocking: lane === 'claude' || prio == null || prio <= 2,
     where: where ?? '',
     text: typeof text === 'string' ? clip(text, TEXT_LIMIT) : (text ?? ''),
+    detail: detail ?? '',
     first_head: first_head ?? null,
     state: 'open',
     rechecks: 0,
@@ -220,7 +289,8 @@ export function writeLedger(l) {
 }
 
 // The ledger in a check run's text: null without the marker. A marker followed by
-// anything but a ledger throws, since a ledger read as empty would forget findings.
+// anything but a ledger throws, since a ledger read as empty would forget findings. A
+// finding written before findings kept a detail reads with an empty one.
 export function readLedger(text) {
   const body = String(text ?? '');
   const at = body.indexOf(LEDGER_MARKER);
@@ -235,6 +305,7 @@ export function readLedger(text) {
   }
   const problem = ledgerProblem(ledger);
   if (problem) throw new Error(`readLedger: ${problem}`);
+  for (const f of ledger.findings) f.detail ??= '';
   return ledger;
 }
 
@@ -268,6 +339,8 @@ function badField(f) {
   if (!Number.isInteger(f.rechecks) || f.rechecks < 0) return 'rechecks';
   for (const key of ['blocking', 'split', 'disputed']) if (typeof f[key] !== 'boolean') return key;
   for (const key of ['where', 'text']) if (typeof f[key] !== 'string') return key;
+  // absent in a ledger written before findings kept one; else what the re-check reads
+  if (f.detail !== undefined && (typeof f.detail !== 'string' || [...f.detail].length > DETAIL_LIMIT)) return 'detail';
   for (const key of ['first_head', 'last_rechecked_head', 'closed_head', 'evidence']) {
     if (f[key] !== null && typeof f[key] !== 'string') return key;
   }

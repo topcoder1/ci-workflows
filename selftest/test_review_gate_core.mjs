@@ -31,6 +31,7 @@ function finding(over = {}) {
     blocking: true,
     where: 'src/app.py:12',
     text: 'The retry loop never stops on a 4xx reply.',
+    detail: '',
     first_head: A,
     state: 'open',
     rechecks: 0,
@@ -152,6 +153,7 @@ test('parseCodexItems reads an item on its bullet line and splits off where', ()
         title: 'Stop retrying on a 4xx reply',
         where: '/home/runner/work/example/example/src/app.py:40-42',
         raw: 'Stop retrying on a 4xx reply — /home/runner/work/example/example/src/app.py:40-42',
+        detail: 'The loop retries every status, so a rejected request goes out five times.',
       },
     ],
     regression: [],
@@ -165,30 +167,36 @@ test('parseCodexItems reads `*` and `+` bullets, indented or not', () => {
     '\n'
   );
   assert.deepEqual(parseCodexItems(text).items, [
-    { prio: 0, title: 'Free the lock on the error path', where: 'src/lock.py:9-9', raw: 'Free the lock on the error path — src/lock.py:9-9' },
-    { prio: 2, title: 'Count the skipped rows', where: '', raw: 'Count the skipped rows' },
+    {
+      prio: 0,
+      title: 'Free the lock on the error path',
+      where: 'src/lock.py:9-9',
+      raw: 'Free the lock on the error path — src/lock.py:9-9',
+      detail: '',
+    },
+    { prio: 2, title: 'Count the skipped rows', where: '', raw: 'Count the skipped rows', detail: '' },
   ]);
 });
 
 test('parseCodexItems reads an item whose text is on the indented next line, past blank lines', () => {
   assert.deepEqual(parseCodexItems('- [P2]\n  Check the exit status of the copy').items, [
-    { prio: 2, title: 'Check the exit status of the copy', where: '', raw: 'Check the exit status of the copy' },
+    { prio: 2, title: 'Check the exit status of the copy', where: '', raw: 'Check the exit status of the copy', detail: '' },
   ]);
   assert.deepEqual(parseCodexItems('  - [P1]\n\n\n    Validate the signature first').items, [
-    { prio: 1, title: 'Validate the signature first', where: '', raw: 'Validate the signature first' },
+    { prio: 1, title: 'Validate the signature first', where: '', raw: 'Validate the signature first', detail: '' },
   ]);
 });
 
 test('parseCodexItems reads an item whose text is on the unindented next line', () => {
   assert.deepEqual(parseCodexItems('+ [P3]\nRename the helper to match its use').items, [
-    { prio: 3, title: 'Rename the helper to match its use', where: '', raw: 'Rename the helper to match its use' },
+    { prio: 3, title: 'Rename the helper to match its use', where: '', raw: 'Rename the helper to match its use', detail: '' },
   ]);
 });
 
 test('parseCodexItems never takes another item, a numbered step or a heading as an item text', () => {
   const text = ['- [P1]', '- [P2] Second item', '- [P0]', '1. a numbered step', '- [P1]', '## A heading'].join('\n');
   assert.deepEqual(parseCodexItems(text).items, [
-    { prio: 2, title: 'Second item', where: '', raw: 'Second item' },
+    { prio: 2, title: 'Second item', where: '', raw: 'Second item', detail: '' },
   ]);
 });
 
@@ -205,14 +213,14 @@ test('parseCodexItems drops "None found"-style buckets and bare items', () => {
   assert.deepEqual(parseCodexItems(text), { items: [], regression: [], verdict_regression: false, verdict_line: '' });
   // The whole item must say there is nothing: this one is a finding.
   assert.deepEqual(parseCodexItems('- [P1] Nothing checks the exit status').items, [
-    { prio: 1, title: 'Nothing checks the exit status', where: '', raw: 'Nothing checks the exit status' },
+    { prio: 1, title: 'Nothing checks the exit status', where: '', raw: 'Nothing checks the exit status', detail: '' },
   ]);
 });
 
 test('a lone [P3] item blocks nothing', () => {
   const parsed = parseCodexItems('- [P3] Rename the helper — src/util.py:3-3\n\nVERDICT: CLEAN');
   assert.deepEqual(parsed.items, [
-    { prio: 3, title: 'Rename the helper', where: 'src/util.py:3-3', raw: 'Rename the helper — src/util.py:3-3' },
+    { prio: 3, title: 'Rename the helper', where: 'src/util.py:3-3', raw: 'Rename the helper — src/util.py:3-3', detail: '' },
   ]);
   assert.equal(parsed.verdict_regression, false);
   assert.equal(codexBlocking(parsed), 0);
@@ -236,6 +244,7 @@ test('a review the lane printed twice gives each item and regression finding onc
         title: 'Add a test for the empty input',
         where: 'src/a.py:5-6',
         raw: 'Add a test for the empty input — src/a.py:5-6',
+        detail: 'Nothing exercises the new branch.',
       },
     ],
     regression: ['regression: src/a.py:5 - the empty input is not covered'],
@@ -243,6 +252,157 @@ test('a review the lane printed twice gives each item and regression finding onc
     verdict_line: 'VERDICT: REGRESSION',
   });
   assert.equal(codexBlocking(parsed), 2);
+});
+
+// ---------------------------------------------------------------- an item's explanation
+
+// Codex prints a finding as `- <title> — <place>`, then each line of its body two blanks in;
+// the lane's prompt asks for `regression:` lines and a `VERDICT:` trailer around the items.
+
+test("parseCodexItems keeps an item's explanation: the lines indented under its bullet, dedented, joined with LF", () => {
+  const text = [
+    'The change adds a retry.',
+    '',
+    'Full review comments:',
+    '',
+    '- [P1] Stop retrying on a 4xx reply — ./src/app.py:40-42',
+    '  The loop retries every status, so a rejected request',
+    '  goes out five times.',
+    '  ',
+    '  For example:',
+    '',
+    '      retry(fetch, times=5)',
+    '',
+    '- [P3] Rename the helper — ./src/util.py:3-3',
+    '  It returns a list now.',
+  ].join('\n');
+  assert.deepEqual(parseCodexItems(text).items, [
+    {
+      prio: 1,
+      title: 'Stop retrying on a 4xx reply',
+      where: './src/app.py:40-42',
+      raw: 'Stop retrying on a 4xx reply — ./src/app.py:40-42',
+      detail: 'The loop retries every status, so a rejected request\ngoes out five times.\n\nFor example:\n\n    retry(fetch, times=5)',
+    },
+    {
+      prio: 3,
+      title: 'Rename the helper',
+      where: './src/util.py:3-3',
+      raw: 'Rename the helper — ./src/util.py:3-3',
+      detail: 'It returns a list now.',
+    },
+  ]);
+});
+
+test("parseCodexItems reads an item's explanation in each form an item takes", () => {
+  const read = (text) => parseCodexItems(text).items.map((item) => [item.raw, item.detail]);
+  // past blank lines after the bullet
+  assert.deepEqual(read('- [P2] Check the copy — a.sh:3\n\n\n  The copy can fail.'), [['Check the copy — a.sh:3', 'The copy can fail.']]);
+  // under an indented bullet: a deeper line keeps what it has past the common indent
+  assert.deepEqual(read('  * [P0] Free the lock — src/lock.py:9-9\n      It leaks on the error path:\n    every early return skips it.'), [
+    ['Free the lock — src/lock.py:9-9', '  It leaks on the error path:\nevery early return skips it.'],
+  ]);
+  // a tab in
+  assert.deepEqual(read('+ [P2] Count the rows\n\tThe count skips the header.'), [['Count the rows', 'The count skips the header.']]);
+  // the item's text on the indented next line, then its explanation
+  assert.deepEqual(read('- [P2]\n  Check the exit status of the copy\n  The copy can fail silently.'), [
+    ['Check the exit status of the copy', 'The copy can fail silently.'],
+  ]);
+  // the item's text on the unindented next line, then its explanation
+  assert.deepEqual(read('+ [P3]\nRename the helper to match its use\n  It returns a list now.'), [
+    ['Rename the helper to match its use', 'It returns a list now.'],
+  ]);
+  // CRLF line ends
+  assert.deepEqual(read('- [P1] Validate first — a.py:1\r\n  The signature is read\r\n  before it is checked.\r\n'), [
+    ['Validate first — a.py:1', 'The signature is read\nbefore it is checked.'],
+  ]);
+});
+
+test('parseCodexItems gives an item with no explanation an empty detail', () => {
+  const read = (text) => parseCodexItems(text).items.map((item) => item.detail);
+  assert.deepEqual(read('- [P1] Nothing checks the exit status'), ['']);
+  assert.deepEqual(read('- [P1] Nothing checks the exit status — a.py:1\n  \n\n'), ['']);
+  assert.deepEqual(read('- [P1] Nothing checks the exit status — a.py:1\n\nThe rest of the change is fine.\n  Indented under it.'), ['']);
+});
+
+test("an item's explanation ends before the next item, a heading, a regression line, the VERDICT trailer and the summary", () => {
+  const head = ['- [P1] Stop retrying on a 4xx reply — src/app.py:40-42', '  The loop retries every status.'];
+  const why = 'The loop retries every status.';
+  const read = (...after) => parseCodexItems([...head, ...after].join('\n')).items[0].detail;
+  // another item, however indented
+  assert.equal(read('  - [P2] Count the rows — src/rows.py:3', '    The count skips the header.'), why);
+  assert.equal(read('', '- [P2] Count the rows — src/rows.py:3'), why);
+  // a heading, however indented
+  assert.equal(read('  ## Notes', '  More text.'), why);
+  assert.equal(read('### Codex review'), why);
+  // a regression line, however indented, one that says there is none too
+  assert.equal(read('  regression: src/b.py:2 - drops the header', '  More text.'), why);
+  assert.equal(read('  - **regression:** none', '  More text.'), why);
+  assert.equal(read('regression: src/b.py:2 - drops the header'), why);
+  // the VERDICT trailer, however indented, in emphasis too
+  assert.equal(read('  VERDICT: REGRESSION', '  More text.'), why);
+  assert.equal(read('  **VERDICT: CLEAN**', '  More text.'), why);
+  assert.equal(read('', 'VERDICT: REGRESSION'), why);
+  // the summary after the last item, and what follows it
+  assert.equal(read('', 'The rest of the change is fine.', '  Indented under it.'), why);
+  // the next item's explanation ends the same way
+  const two = [...head, '  - [P2] Count the rows — src/rows.py:3', '    The count skips the header.', 'VERDICT: REGRESSION'];
+  assert.deepEqual(
+    parseCodexItems(two.join('\n')).items.map((item) => item.detail),
+    [why, 'The count skips the header.']
+  );
+});
+
+test("an item's explanation keeps lines that only mention a regression, a verdict, a number sign or a bullet", () => {
+  const text = [
+    '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42',
+    '  The old code had a regression: it dropped the header.',
+    '  Verdict: worth a test.',
+    '  #1 is the first case; [P2] items wait.',
+    '  - a plain bullet',
+  ].join('\n');
+  assert.equal(
+    parseCodexItems(text).items[0].detail,
+    'The old code had a regression: it dropped the header.\nVerdict: worth a test.\n#1 is the first case; [P2] items wait.\n- a plain bullet'
+  );
+});
+
+test("an item's explanation is cut to 2000 characters (code points), its cut mark inside the limit", () => {
+  const read = (body) => parseCodexItems(`- [P1] Stop retrying — src/app.py:40\n  ${body}`).items[0].detail;
+  assert.equal(read('x'.repeat(2000)), 'x'.repeat(2000));
+  assert.equal(read('x'.repeat(2001)), `${'x'.repeat(1999)}…`);
+  // 2500 emoji are 5000 UTF-16 units: the cut counts code points and never splits one.
+  const wide = read('\u{1F600}'.repeat(2500));
+  assert.equal(wide, `${'\u{1F600}'.repeat(1999)}…`);
+  assert.equal([...wide].length, 2000);
+  // the LF between lines counts
+  assert.equal(read(`${'x'.repeat(1000)}\n  ${'y'.repeat(1000)}`), `${'x'.repeat(1000)}\n${'y'.repeat(998)}…`);
+});
+
+test("an item's explanation leaves its finding as it was: id, text, place and the repeat rule", () => {
+  const bare = ['- [P1] Stop retrying on a 4xx reply — src/app.py:40-42', '- [P2] Count the rows — src/rows.py:3'];
+  const explained = [bare[0], '  The loop retries every status.', bare[1], '  The count skips the header.'];
+  const without = ({ detail, ...rest }) => rest;
+  const before = codexFindings(parseCodexItems(bare.join('\n')), 'codex:902.1', B);
+  const after = codexFindings(parseCodexItems(explained.join('\n')), 'codex:902.1', B);
+  assert.deepEqual(after.map(without), before.map(without));
+  assert.deepEqual(
+    after.map((f) => [f.id, f.text, f.where, f.detail]),
+    [
+      ['codex:902.1:0', 'Stop retrying on a 4xx reply — src/app.py:40-42', 'src/app.py:40-42', 'The loop retries every status.'],
+      ['codex:902.1:1', 'Count the rows — src/rows.py:3', 'src/rows.py:3', 'The count skips the header.'],
+    ]
+  );
+  // An item counts once by its title line, as before: a repeat with another explanation is
+  // the same item, and keeps the first.
+  const again = [bare[0], '  Another wording of the same finding.'];
+  assert.deepEqual(
+    parseCodexItems([...explained, '', ...again].join('\n')).items.map((item) => [item.raw, item.detail]),
+    [
+      ['Stop retrying on a 4xx reply — src/app.py:40-42', 'The loop retries every status.'],
+      ['Count the rows — src/rows.py:3', 'The count skips the header.'],
+    ]
+  );
 });
 
 // The regression rule's corpus, shared with the dotclaude merge guard: every line the
@@ -577,6 +737,65 @@ test('readLedger throws on JSON that is not a ledger, which would otherwise read
   assert.throws(() => readLedger(writeLedger(ledger([finding(), finding()]))), /twice/);
   assert.throws(() => readLedger(writeLedger({ ...ledger(), v: 2 })), /version/);
   assert.throws(() => readLedger(writeLedger({ ...ledger(), findings: {} })), /findings/);
+});
+
+test("codexFindings keeps each item's explanation as detail beside its text; a regression or verdict finding has none", () => {
+  const review = [
+    '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42',
+    '  The loop retries every status.',
+    'regression: src/b.py:2 - drops the header',
+    '',
+    'VERDICT: REGRESSION',
+  ].join('\n');
+  assert.deepEqual(codexFindings(parseCodexItems(review), 'codex:902.1', B, review), [
+    codexFinding({ first_head: B, detail: 'The loop retries every status.' }),
+    codexFinding({ id: 'codex:902.1:r0', prio: null, where: 'src/b.py:2', text: 'regression: src/b.py:2 - drops the header', first_head: B }),
+  ]);
+  const lone = 'The cache key ignores the tenant.\n\nVERDICT: REGRESSION';
+  assert.equal(codexFindings(parseCodexItems(lone), 'codex:902.1', B, lone)[0].detail, '');
+});
+
+test("the ledger keeps a finding's detail, and an entry written without one reads with an empty one", () => {
+  const explained = codexFinding({ detail: 'The loop retries every status.\n\n    retry(fetch, times=5)' });
+  assert.deepEqual(readLedger(writeLedger(ledger([explained]))), ledger([explained]));
+  const { detail, ...older } = codexFinding();
+  assert.equal(detail, '');
+  assert.equal('detail' in older, false);
+  assert.deepEqual(readLedger(writeLedger(ledger([older]))), ledger([codexFinding()]));
+});
+
+test('readLedger refuses a detail that is not text of at most 2000 characters (code points), as the re-check refuses one', () => {
+  for (const detail of [null, 7, false, ['why'], 'x'.repeat(2001), '\u{1F600}'.repeat(2001)]) {
+    assert.throws(() => readLedger(writeLedger(ledger([codexFinding({ detail })]))), /has a bad detail/, String(detail).slice(0, 9));
+  }
+  // 2000 emoji are 4000 UTF-16 units and 2000 characters: they read.
+  for (const detail of ['x'.repeat(2000), '\u{1F600}'.repeat(2000)]) {
+    assert.equal(readLedger(writeLedger(ledger([codexFinding({ detail })]))).findings[0].detail, detail);
+  }
+});
+
+test("decide keeps a finding's detail in the ledger and in its due entry; one posted without a detail has an empty one", () => {
+  const { detail, ...bare } = finding({ id: 'claude:301' });
+  assert.equal(detail, '');
+  const posted = [bare, codexFinding({ id: 'codex:c55:0', first_head: null, detail: 'The loop retries every status.' })];
+  const review = '- [P2] Add a test for the empty input — src/a.py:5-6\n  Nothing exercises the new branch.\nVERDICT: REGRESSION';
+  const out = decide(input({ posted, lanes: { claude: claudeReviewed(), codex: codexReviewed(review, 903) } }));
+  assert.deepEqual(
+    out.ledger.findings.map((f) => [f.id, f.detail]),
+    [
+      ['claude:301', ''],
+      ['codex:c55:0', 'The loop retries every status.'],
+      ['codex:903.1:0', 'Nothing exercises the new branch.'],
+    ]
+  );
+  assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 2 earlier finding(s)' });
+  assert.deepEqual(
+    [...out.due.claude, ...out.due.codex].map((f) => [f.id, f.detail]),
+    [
+      ['claude:301', ''],
+      ['codex:c55:0', 'The loop retries every status.'],
+    ]
+  );
 });
 
 test('mergeLedgers keeps an id present only in an older ledger', () => {
