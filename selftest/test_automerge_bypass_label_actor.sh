@@ -229,8 +229,8 @@ echo "✓ extracted Option A ($(wc -l < "$T/optiona.sh" | tr -d ' ') lines), the
 step_header() { # <workflow> <step name> → the step's lines before its run block
   awk -v name="      - name: $2" '$0 == name { f = 1; next } f && /^        run: \|/ { exit } f' "$1"
 }
-if awk '/^      - name: Check risk bypass label \(Option A\)$/ { f = 1; next } f && /^      - name:/ { exit } f' "$WF" \
-    | grep -q 'github.event.pull_request.labels'; then
+if grep -q 'github.event.pull_request.labels' \
+    <<<"$(awk '/^      - name: Check risk bypass label \(Option A\)$/ { f = 1; next } f && /^      - name:/ { exit } f' "$WF")"; then
   echo "✗ Option A still reads the event payload's labels — the payload neither says who applied a label nor shows one applied after the event"
   failed=1
 else
@@ -250,7 +250,7 @@ for pair in "$WF|Check manual hold" "$WF|Check risk bypass label (Option A)" \
   "$SP|Check if every changed file is in a safe path" "$SP|Re-read the bypass label before the arm" \
   "$SP|Enable auto-merge"; do
   wf=${pair%%|*}; step=${pair#*|}
-  if step_header "$wf" "$step" | grep -qE '^        timeout-minutes: [0-9]+$'; then
+  if grep -qE '^        timeout-minutes: [0-9]+$' <<<"$(step_header "$wf" "$step")"; then
     echo "✓ '$step' has a timeout (a hung timeline read fails it, leaving the revoke its time)"
   else
     echo "✗ '$step' in $wf has no timeout-minutes — a hung timeline read runs to the 6-hour job default"

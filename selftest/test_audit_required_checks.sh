@@ -3570,7 +3570,7 @@ fi
 mkdir -p "$T/cwd"
 FRC=0
 (cd "$T/cwd" && PATH="$T/stub9:$PATH" STUB_LOG="$T/stub9.log" bash "$FLEET" --repos "acme/ok-1" --out -digest.md > /dev/null 2> "$T/f13.err" < /dev/null) || FRC=$?
-if [[ $FRC -eq 0 && -f "$T/cwd/-digest.md" ]] && head -1 "$T/cwd/-digest.md" | grep -q "^All 1 repos clean"; then
+if [[ $FRC -eq 0 && -f "$T/cwd/-digest.md" ]] && grep -q "^All 1 repos clean" <<<"$(head -1 "$T/cwd/-digest.md")"; then
   pass "m8d: --out -digest.md is a file name, not an option"
 else
   fail "m8d: --out -digest.md should write that file (got $FRC)"

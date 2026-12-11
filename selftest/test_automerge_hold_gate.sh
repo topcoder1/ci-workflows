@@ -170,8 +170,8 @@ if grep -q 'degrade gracefully' "$WF"; then
 else
   echo "✓ hold-step header no longer promises fail-open graceful degradation"
 fi
-if awk '/^      - name: Revoke auto-merge on hold label$/ { f = 1 } f && /^        run: \|/ { exit } f' "$WF" \
-    | grep -qF "startsWith(steps.hold.outputs.reason, 'label-removed-by-bot:')"; then
+if grep -qF "startsWith(steps.hold.outputs.reason, 'label-removed-by-bot:')" \
+    <<<"$(awk '/^      - name: Revoke auto-merge on hold label$/ { f = 1 } f && /^        run: \|/ { exit } f' "$WF")"; then
   echo "✓ the hold-label revoke also runs for a hold label a bot removed"
 else
   echo "✗ the hold-label revoke does not run for reason label-removed-by-bot: — an arm placed after a bot lifted the hold survives it"
@@ -221,8 +221,8 @@ else
   echo "✗ timeline read is not the bounded read_timeline (100 events a page, at most 30 pages)"
   failed=1
 fi
-if awk '/^      - name: Check manual hold$/ { f = 1; next } f && /^        run: \|/ { exit } f' "$WF" \
-    | grep -qE '^        timeout-minutes: [0-9]+$'; then
+if grep -qE '^        timeout-minutes: [0-9]+$' \
+    <<<"$(awk '/^      - name: Check manual hold$/ { f = 1; next } f && /^        run: \|/ { exit } f' "$WF")"; then
   echo "✓ the hold step has a timeout (a hung read fails it, and the error revoke runs)"
 else
   echo "✗ the hold step has no timeout-minutes — a hung timeline read holds the job to the 6-hour default, past any revoke"
