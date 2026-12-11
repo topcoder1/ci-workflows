@@ -10,6 +10,12 @@ noise), commented on none of the 30, and cost 40% less on those PRs, all of
 so this test holds both: a change to either is a reviewed change to this file
 too, after a new replay. The expectations are written out here, not read from
 the workflow.
+
+claude-code-action hands the SDK `process.env.ANTHROPIC_MODEL` ahead of the
+`--model` in claude_args (src/entrypoints/run.ts and
+base-action/src/parse-sdk-options.ts at the pinned v1.0.290), so a workflow
+that sets that variable anywhere would run another model past the flag this
+test reads. The workflow may not name it at all.
 """
 
 from pathlib import Path
@@ -35,6 +41,7 @@ OLD_PARAGRAPH = (
     "you're 80%+ sure are real bugs.\n"
 )
 OLD_THRESHOLD = "80%+ sure"
+MODEL_ENV = "ANTHROPIC_MODEL"
 PROMPT_INDENT = " " * 12
 
 
@@ -70,6 +77,10 @@ def problems(text):
         found.append("the prompt lacks the measured every-likely-bug paragraph")
     if OLD_THRESHOLD in prompt:
         found.append("the prompt still carries the old 80%+ threshold")
+    if MODEL_ENV in text:
+        found.append(
+            f"the workflow names {MODEL_ENV}, which the action takes ahead of --model"
+        )
     return found
 
 
@@ -86,6 +97,9 @@ def swap(old, new):
 
 
 MODEL_LINE = f"            --model {EXPECTED_MODEL}\n"
+STEP_WITH = (
+    "        with:\n          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}\n"
+)
 MUTANTS = {
     "the old model": (
         swap(MODEL_LINE, "            --model claude-sonnet-4-6\n"),
@@ -111,6 +125,13 @@ MUTANTS = {
     "the paragraph reworded": (
         swap("more likely than not a real bug", "very likely a real bug"),
         "the prompt lacks the measured every-likely-bug paragraph",
+    ),
+    "a model set through the environment": (
+        swap(
+            STEP_WITH,
+            f"        env:\n          {MODEL_ENV}: claude-opus-5-5\n" + STEP_WITH,
+        ),
+        f"the workflow names {MODEL_ENV}",
     ),
 }
 
