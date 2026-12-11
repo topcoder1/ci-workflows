@@ -88,6 +88,9 @@ function codexReviewed(verdict = 'No regressions found.\nVERDICT: CLEAN', runId 
   };
 }
 
+// A Codex answer with one P1 finding and the trailer codex-verdict.mjs reads.
+const P1_VERDICT = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\nVERDICT: REGRESSION';
+
 function skipped(lane, reason) {
   return {
     state: 'done',
@@ -103,7 +106,9 @@ function input(over = {}) {
     mode: 'enforce',
     draft: false,
     headSha: B,
+    riskClass: 'standard',
     callerFilesChanged: [],
+    workflowFilesChanged: [],
     depBotOnly: false,
     codexExpected: { expected: true, reason: 'class standard is reviewed by Codex' },
     alwaysReviewHit: [],
@@ -819,7 +824,8 @@ test('rule 3b: a lane that skips by design while a changed path is always-review
     needs('Codex', 'no reason')
   );
   // a skip the lane reports, the dependency-bot one included
-  assert.deepEqual(verdict(decide(input({ ...hit, lanes: { claude: skipped('claude', 'docs_only'), codex: { state: 'running' } } }))), needs('Claude', 'docs_only'));
+  const docs = { ...hit, riskClass: 'trivial' };
+  assert.deepEqual(verdict(decide(input({ ...docs, lanes: { claude: skipped('claude', 'docs_only'), codex: { state: 'running' } } }))), needs('Claude', 'docs_only'));
   assert.deepEqual(verdict(decide(input({ ...hit, lanes: { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_small') } }))), needs('Codex', 'cost_gate_small'));
   assert.deepEqual(
     verdict(decide(input({ ...hit, lanes: { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_docs_tests') } }))),
@@ -830,7 +836,7 @@ test('rule 3b: a lane that skips by design while a changed path is always-review
     needs('Claude', 'bot_pr')
   );
   // shadow mode names it
-  assert.deepEqual(verdict(decide(input({ ...hit, mode: 'shadow', lanes: { claude: skipped('claude', 'docs_only'), codex: codexReviewed() } }))), {
+  assert.deepEqual(verdict(decide(input({ ...docs, mode: 'shadow', lanes: { claude: skipped('claude', 'docs_only'), codex: codexReviewed() } }))), {
     conclusion: 'success',
     title: 'shadow, would be failure: needs Jonathan: Claude skips this pull request (docs_only) but src/auth/login.py is always-review',
   });
@@ -913,10 +919,19 @@ test('rule 5: an expected lane not started or still running waits', () => {
   });
 });
 
-test('rule 6: an expected lane error or an unreadable lane result is a lane error', () => {
+test('rule 6: an expected lane whose run failed, or that left no readable result, is a lane error', () => {
   const title = (lane) => ({ conclusion: 'failure', title: `lane error: ${lane} left no readable result; re-run it` });
+  const failed = (lane) => ({
+    conclusion: 'failure',
+    title: `lane error: ${lane} run failed; re-run it if it crashed, or push a fix if it posted findings`,
+  });
   const lanes = (claude, codex) => input({ lanes: { claude, codex } });
-  assert.deepEqual(verdict(decide(lanes(claudeReviewed(), { state: 'error' }))), title('Codex'));
+  // a run that did not conclude success: a re-run repeats a run that failed on its own findings
+  assert.deepEqual(verdict(decide(lanes(claudeReviewed(), { state: 'error' }))), failed('Codex'));
+  assert.deepEqual(verdict(decide(lanes({ state: 'error' }, codexReviewed()))), failed('Claude'));
+  // a run that concluded success but left nothing the gate can read, or a state the gate doesn't know
+  assert.deepEqual(verdict(decide(lanes(claudeReviewed(), { state: 'unreadable' }))), title('Codex'));
+  assert.deepEqual(verdict(decide(lanes({ state: 'queued' }, codexReviewed()))), title('Claude'));
   assert.deepEqual(verdict(decide(lanes({ state: 'done', runId: 901, found: [] }, codexReviewed()))), title('Claude'));
   const noCount = { ...claudeReviewed(), result: laneResult('claude', { claimed_count: '2' }) };
   assert.deepEqual(verdict(decide(lanes(noCount, codexReviewed()))), title('Claude'));
@@ -924,12 +939,15 @@ test('rule 6: an expected lane error or an unreadable lane result is a lane erro
   assert.deepEqual(verdict(decide(lanes(missingCount, codexReviewed()))), title('Claude'));
   assert.deepEqual(verdict(decide(lanes(claudeReviewed(), codexReviewed('')))), title('Codex'));
   assert.deepEqual(verdict(decide(lanes(claudeReviewed(), codexReviewed(' \n ')))), title('Codex'));
-  // Codex not expected: its lane error doesn't matter, but a done lane with no result still does
+  // Codex not expected: a failed or unreadable run doesn't matter, but a done lane with no result still does
   const notExpected = { expected: false, reason: 'class trivial is not reviewed by Codex' };
-  assert.deepEqual(
-    verdict(decide(input({ codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex: { state: 'error' } } }))),
-    { conclusion: 'success', title: 'skipped by design: Codex: class trivial is not reviewed by Codex' }
-  );
+  for (const state of ['error', 'unreadable']) {
+    assert.deepEqual(
+      verdict(decide(input({ codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex: { state } } }))),
+      { conclusion: 'success', title: 'skipped by design: Codex: class trivial is not reviewed by Codex' },
+      state
+    );
+  }
   assert.deepEqual(
     verdict(decide(input({ codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex: { state: 'done', runId: 902 } } }))),
     title('Codex')
@@ -938,7 +956,7 @@ test('rule 6: an expected lane error or an unreadable lane result is a lane erro
 
 test('rule 6: a done Codex lane without its run id or attempt, or with another run\'s result, is a lane error', () => {
   const laneError = { conclusion: 'failure', title: 'lane error: Codex left no readable result; re-run it' };
-  const p1 = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42';
+  const p1 = P1_VERDICT;
   const reviewed = codexReviewed(p1, 902, 1);
   const cases = [
     { ...reviewed, runId: undefined },
@@ -954,6 +972,35 @@ test('rule 6: a done Codex lane without its run id or attempt, or with another r
     assert.deepEqual(verdict(out), laneError, JSON.stringify(codex));
     assert.deepEqual(out.ledger.findings, []);
   }
+});
+
+test("rule 6: a Codex review that doesn't end in the VERDICT trailer codex-verdict.mjs reads is no readable result", () => {
+  const laneError = { conclusion: 'failure', title: 'lane error: Codex left no readable result; re-run it' };
+  const judged = (text) => decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(text) } }));
+  const refused = {
+    "the lane's sentinel for an answer it could not extract": '(Codex produced no parseable verdict — see workflow logs)',
+    'an empty answer': '',
+    'prose with no trailer': 'No regressions found.',
+    'a trailer that is not the last line': 'VERDICT: CLEAN\nMore prose after it.',
+    'a trailer with more on its line': 'Looks fine.\nVERDICT: CLEAN, nothing found',
+    'a [P1] item with no trailer': '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42',
+  };
+  for (const [name, text] of Object.entries(refused)) {
+    const out = judged(text);
+    assert.deepEqual(verdict(out), laneError, name);
+    assert.deepEqual(out.ledger.findings, [], name);
+  }
+  // a [P1] item with its trailer is read and recorded
+  const p1 = judged(P1_VERDICT);
+  assert.deepEqual(verdict(p1), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.deepEqual(p1.ledger.findings, [codexFinding({ first_head: B })]);
+  // the trailer forms codex-verdict.mjs reads: any case, marked up, padded, a final period,
+  // blank lines and lone markup after it, CRLF line ends
+  const clean = { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' };
+  const forms = ['VERDICT: CLEAN', 'verdict: clean', '**VERDICT: CLEAN**', '`VERDICT: CLEAN`', '__VERDICT:CLEAN__', '  VERDICT:   CLEAN   ', 'VERDICT: CLEAN.', 'VERDICT: CLEAN\n\n```\n  \n'];
+  for (const trailer of forms) assert.deepEqual(verdict(judged(`Looks fine.\n${trailer}`)), clean, JSON.stringify(trailer));
+  assert.deepEqual(verdict(judged('Looks fine.\r\nVERDICT: CLEAN\r\n')), clean, 'CRLF');
+  assert.deepEqual(verdict(judged('Looks fine.\nVerdict: Regression')), { conclusion: 'failure', title: 'open findings: 1' });
 });
 
 test('rule 6: a lane result for another head, pull request or lane is a lane error', () => {
@@ -972,12 +1019,12 @@ test('rule 6: a lane result for another head, pull request or lane is a lane err
   const oldSkip = { ...skipped('claude', 'docs_only'), result: laneResult('claude', { outcome: 'skipped', skip_reason: 'docs_only', head_sha: A }) };
   assert.deepEqual(verdict(decide(input({ alwaysReviewHit: ['src/auth/login.py'], lanes: { claude: oldSkip, codex: codexReviewed() } }))), laneError('Claude'));
   // a Codex review of another head records no findings
-  const old = judged(claudeReviewed(), codexWith({ head_sha: A, verdict_text: '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42' }));
+  const old = judged(claudeReviewed(), codexWith({ head_sha: A, verdict_text: P1_VERDICT }));
   assert.deepEqual(old.ledger.findings, []);
 });
 
 test('Codex finding ids carry the run and its attempt', () => {
-  const p1 = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42';
+  const p1 = P1_VERDICT;
   const out = decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(p1, 903, 2) } }));
   assert.deepEqual(out.ledger.findings, [codexFinding({ id: 'codex:903.2:0', first_head: B })]);
 });
@@ -991,7 +1038,7 @@ test('a re-run attempt of a Codex review records its own findings, never skipped
     text: 'Rename the helper',
     first_head: B,
   });
-  const p1 = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42';
+  const p1 = P1_VERDICT;
   const out = decide(input({ ledger: ledger([firstAttempt]), lanes: { claude: claudeReviewed(), codex: codexReviewed(p1, 903, 2) } }));
   assert.deepEqual(out.ledger.findings, [firstAttempt, codexFinding({ id: 'codex:903.2:0', first_head: B })]);
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
@@ -1005,7 +1052,7 @@ test('rule 7: Claude claiming more findings than were found is a lane error', ()
 
 test('rule 7: only found ids recorded as Claude findings count', () => {
   const posted = [finding({ id: 'claude:1', first_head: B })];
-  const codex = codexReviewed('- [P1] Stop retrying on a 4xx reply — src/app.py:40-42');
+  const codex = codexReviewed(P1_VERDICT);
   const out = decide(input({ posted, lanes: { claude: claudeReviewed(2, ['claude:1', 'claude:5', 'codex:902.1:0']), codex } }));
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Claude claimed 2 findings, found 1' });
   const nonePosted = decide(input({ lanes: { claude: claudeReviewed(1, ['claude:5']), codex: codexReviewed() } }));
@@ -1078,6 +1125,22 @@ test('rule 8: a bot_pr skip on a dependency-bot PR passes, and the open findings
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
 });
 
+test("rule 8: Claude's docs_only skip passes only when the gate's own class for the PR is trivial", () => {
+  const docsOnly = (over) => verdict(decide(input({ lanes: { claude: skipped('claude', 'docs_only'), codex: codexReviewed() }, ...over })));
+  const needs = (cls) => ({ conclusion: 'failure', title: `needs Jonathan: Claude skipped review as docs only, but the change is class ${cls}` });
+  // src/app.py is class standard: the lane's word can't make it docs only, and a re-run repeats the skip
+  assert.deepEqual(docsOnly({ riskClass: 'standard' }), needs('standard'));
+  assert.deepEqual(docsOnly({ riskClass: 'safe_test' }), needs('safe_test'));
+  assert.deepEqual(docsOnly({ riskClass: 'trivial' }), { conclusion: 'success', title: 'skipped by design: Claude: docs_only' });
+  // a class that is missing, or not one of classify.mjs's, refuses the skip
+  for (const riskClass of [undefined, null, '', 'Trivial', 'docs', 7]) assert.deepEqual(docsOnly({ riskClass }), needs('unknown'), String(riskClass));
+  // before open findings, as every refused skip (rules 9 and 10)
+  assert.deepEqual(docsOnly({ riskClass: 'standard', ledger: ledger([finding({ first_head: B })]) }), needs('standard'));
+  // the class decides docs_only alone: bot_pr still turns on the dependency-bot check
+  const botPr = { lanes: { claude: skipped('claude', 'bot_pr'), codex: codexReviewed() }, depBotOnly: true, ledger: ledger([finding({ first_head: B })]) };
+  assert.deepEqual(verdict(decide(input({ ...botPr, riskClass: undefined }))), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
 test('rule 8 comes before rules 9 and 10: a refused skip with findings open is a lane error', () => {
   const open = finding({ first_head: B });
   const capped = finding({ id: 'claude:2', state: 'capped', rechecks: 5, last_rechecked_head: B });
@@ -1117,7 +1180,8 @@ test('rule 11: both reviews clean pass, naming the head', () => {
 
 test('rule 11: an allowed skip passes, skipped by design, with its reason', () => {
   const pass = (claude, codex, over = {}) => verdict(decide(input({ lanes: { claude, codex }, ...over })));
-  assert.deepEqual(pass(skipped('claude', 'docs_only'), codexReviewed()), {
+  const docs = { riskClass: 'trivial' };
+  assert.deepEqual(pass(skipped('claude', 'docs_only'), codexReviewed(), docs), {
     conclusion: 'success',
     title: 'skipped by design: Claude: docs_only',
   });
@@ -1125,7 +1189,7 @@ test('rule 11: an allowed skip passes, skipped by design, with its reason', () =
     conclusion: 'success',
     title: 'skipped by design: Codex: cost_gate_small',
   });
-  assert.deepEqual(pass(skipped('claude', 'docs_only'), skipped('codex', 'cost_gate_docs_tests')), {
+  assert.deepEqual(pass(skipped('claude', 'docs_only'), skipped('codex', 'cost_gate_docs_tests'), docs), {
     conclusion: 'success',
     title: 'skipped by design: Claude: docs_only; Codex: cost_gate_docs_tests',
   });
@@ -1160,6 +1224,40 @@ test('shadow mode passes and names the result it would have had', () => {
   });
   const due = decide(input({ mode: 'shadow', ledger: ledger([finding()]) }));
   assert.deepEqual(due.due, { claude: [finding()], codex: [] });
+});
+
+test('a PR that changes other workflow or action files never passes: a would-be success needs Jonathan, naming them', () => {
+  const judged = (over) => decide(input({ workflowFilesChanged: ['.github/workflows/new.yml'], ...over }));
+  const out = judged({});
+  assert.deepEqual(verdict(out), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: changes workflow files (.github/workflows/new.yml); clean: both reviews cleared bbbbbbb',
+  });
+  assert.ok(out.summary.startsWith(`${out.title}\n`), out.summary);
+  const three = ['.github/workflows/a.yml', '.github/actions/x/action.yml', '.github/workflows/b.yml'];
+  assert.deepEqual(verdict(judged({ workflowFilesChanged: three })), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: changes workflow files (.github/workflows/a.yml, +2 more); clean: both reviews cleared bbbbbbb',
+  });
+  // every success: a skip by design, the dependency-bot pass
+  assert.deepEqual(verdict(judged({ codexExpected: { expected: false, reason: 'not run for class trivial' }, lanes: { claude: claudeReviewed(), codex: { state: 'none' } } })), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: changes workflow files (.github/workflows/new.yml); skipped by design: Codex: not run for class trivial',
+  });
+  assert.deepEqual(verdict(judged({ depBotOnly: true, lanes: {} })), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: changes workflow files (.github/workflows/new.yml); skipped by design: dependency bot',
+  });
+  // pending and failure stay as they are
+  assert.deepEqual(verdict(judged({ draft: true })), { conclusion: null, title: 'waiting: draft' });
+  assert.deepEqual(verdict(judged({ ledger: ledger([finding({ first_head: B })]) })), { conclusion: 'failure', title: 'open findings: 1' });
+  // shadow mode names the failure it would be
+  assert.deepEqual(verdict(judged({ mode: 'shadow' })), {
+    conclusion: 'success',
+    title: 'shadow, would be failure: needs Jonathan: changes workflow files (.github/workflows/new.yml); clean: both reviews cleared bbbbbbb',
+  });
+  // a list the caller didn't give fails the run (held), never a pass
+  assert.throws(() => decide(input({ workflowFilesChanged: undefined })), /workflowFilesChanged/);
 });
 
 // ---------------------------------------------------------------- decide: the ledger

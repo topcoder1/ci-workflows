@@ -31,6 +31,20 @@ name: Review Gate
 # artifact are written first, whatever the exit. A sweep that stops early to stay inside the
 # repository's hourly request limit is not a hold: the script exits 0 and the next sweep
 # gates the rest.
+#
+# Known limits, for a repo that turns the gate on:
+# - Any workflow with `checks: write` posts its check runs as GitHub Actions, the app the
+#   required check names. A pull request that adds or changes a workflow or an action
+#   (.github/workflows/, .github/actions/) never passes the gate: it needs Jonathan, even a
+#   dependency bot's version bump. A workflow already on the base branch that has
+#   `checks: write` and runs the pull request's code can still post a `review-gate` of its
+#   own; the gate can't stop that.
+# - Claude's `docs_only` skip passes only when classify.mjs, on the base branch's rules,
+#   puts the change in class `trivial`. A repo whose rules have no `trivial:` globs gets
+#   "needs Jonathan" on every such skip.
+# - Keep the Codex caller's `fail_on_regression: false`: the gate does the blocking. A Codex
+#   run that fails reads as a lane error, and one that fails on findings it posted fails the
+#   same way on a re-run.
 
 on:
   workflow_call:

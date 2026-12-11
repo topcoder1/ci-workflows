@@ -24,12 +24,17 @@
 // Off by default: with no `review_gate:` key in the base branch's .github/risk-paths.yml,
 // the gate makes no check-runs call. Fail closed: a read that fails once the head's gate
 // checks are known holds the check pending, keeping every ledger it carries, and nothing
-// unreadable passes. A check run holding the ledger of another PR open at the same head is
-// never written; one of a PR closed or moved off the head shows this PR's result and keeps
-// that ledger. Two open PRs on one head commit both fail, as their checks can't be told
-// apart, and the run gates each of them. A ledger another gate run posts meanwhile sends the
-// PR back to fresh reads. Exit 1 when a PR could not be computed and posted; the next gate
-// run retries. A request-budget stop leaves the rest to the next run and exits 0.
+// unreadable passes. GitHub's required check reads the newest check run created on the head
+// with the name, and keeps a completed run completed, so a pending result whose newest run
+// there has completed goes on a new run in progress. A check run holding the ledger of a PR
+// closed or moved off the head (read again just before) shows this PR's result and keeps that
+// ledger. Two open PRs on one head commit both fail, as their checks can't be told apart: a
+// PR that finds its head shared writes the failure on the other PRs' check runs there too,
+// each keeping its own ledger, and the run gates each of them; a check run of another open PR
+// is never written otherwise. A ledger another gate run posts meanwhile sends the PR back to
+// fresh reads. Exit 1 when a PR could not be computed and posted; the next gate run retries.
+// A request-budget stop leaves the rest to the next run and exits 0. A sweep, and a run a
+// budget stop cut, ends with one `request budget:` log line.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -39,6 +44,7 @@ import { fileURLToPath } from 'node:url';
 
 import { isAlias, isMap, isScalar, isSeq, minimatch, parseDocument } from './classifier-deps.mjs';
 import {
+  CLASSES,
   codexFindings,
   decide,
   mergeLedgers,
@@ -54,7 +60,8 @@ const GATE_NAMES = Object.values(CHECK_NAME);
 const ACTIONS_APP = 15368;
 const RULES_PATH = '.github/risk-paths.yml';
 const CLASSIFY = fileURLToPath(new URL('./classify.mjs', import.meta.url));
-const CLASSES = ['blocked', 'sensitive', 'standard', 'safe_test', 'safe_deps', 'safe_config', 'trivial'];
+// Where GitHub reads workflows, and actions a workflow may run from the repository.
+const WORKFLOW_DIRS = ['.github/workflows/', '.github/actions/'];
 const LANES = ['claude', 'codex'];
 // The Checks API documents at most 65,535 characters for output.summary and output.text,
 // counted here in UTF-8 bytes, never fewer than characters. It documents no maximum for
@@ -184,17 +191,39 @@ function counted(gh, requests) {
   };
 }
 
-// Why the run should not start another pull request, or null.
-function budgetLow(ctx) {
+// The hour's remaining requests and limit, as GitHub reports them (one try; the read costs none
+// and isn't counted), kept in ctx.budget as the last read; null when they can't be read.
+function readBudget(ctx) {
   try {
     const core = JSON.parse(ctx.gh(['api', 'rate_limit'], { once: true })).resources?.core;
     if (Number.isInteger(core?.remaining) && Number.isInteger(core?.limit) && core.limit > 0) {
-      return core.remaining < core.limit / 2 ? `${core.remaining} of ${core.limit} requests left this hour` : null;
+      ctx.budget = { remaining: core.remaining, limit: core.limit };
+      return ctx.budget;
     }
   } catch {
-    // unreadable: count this run's own requests instead
+    // unreadable
   }
+  return null;
+}
+
+// Why the run should not start another pull request, or null.
+function budgetLow(ctx) {
+  const core = readBudget(ctx);
+  if (core) {
+    return core.remaining < core.limit / 2 ? `${core.remaining} of ${core.limit} requests left this hour` : null;
+  }
+  // unreadable: count this run's own requests instead
   return ctx.requests.n >= ctx.requestBudget ? `this run has made ${ctx.requests.n} requests` : null;
+}
+
+// The run's budget line: the hour's requests left as last read (read once more here), or
+// `unread`; the run's own requests; the pull requests it gated, of those open (a sweep) or
+// of those it set out to gate (an event's).
+function budgetLine(ctx, gated, of) {
+  readBudget(ctx);
+  const n = (x) => x.toLocaleString('en-US');
+  const left = ctx.budget ? `${n(ctx.budget.remaining)} of ${n(ctx.budget.limit)} left` : 'unread';
+  return `request budget: ${left}; this run ${ctx.requests.n} requests; gated ${gated} of ${of}`;
 }
 
 function parseArgs(argv) {
@@ -211,7 +240,7 @@ function parseArgs(argv) {
   for (const name of FLAGS.slice(0, 5)) if (!flags[name]) throw new Error(`--${name} is required`);
   if (!/^[\w.-]+\/[\w.-]+$/.test(flags.repo)) throw new Error('--repo must be owner/repo');
   if (!/^[0-9a-f]{7,40}$/.test(flags['scripts-sha'])) throw new Error('--scripts-sha must be a commit');
-  // The check run's details_url: GitHub wants a full URL there.
+  // The gate run's link, in each check run's summary.
   if (!/^https:\/\/\S+$/.test(flags['run-url'])) throw new Error('--run-url must be an https URL');
   let config = null;
   try {
@@ -293,12 +322,14 @@ export function alwaysReviewHits(rules, paths) {
 function runGate(ctx) {
   const due = { claude: [], codex: [] };
   const last = new Map();
+  const gated = new Set();
+  let queue = [];
+  let stopped = false;
   let ok = true;
   try {
     ctx.event = JSON.parse(readFileSync(ctx.eventPath, 'utf8'));
-    const queue = pullRequests(ctx);
+    queue = pullRequests(ctx);
     const followUps = new Set();
-    let stopped = false;
     for (let i = 0; i < queue.length; i += 1) {
       const number = queue[i];
       if (stopped && !followUps.has(number)) continue;
@@ -311,6 +342,7 @@ function runGate(ctx) {
         ctx.log(`request budget low: ${low}; not gating ${left.map((n) => `#${n}`).join(', ')} in this run`);
         continue;
       }
+      gated.add(number);
       let out;
       try {
         out = gatePullRequest(ctx, number);
@@ -332,6 +364,9 @@ function runGate(ctx) {
   } catch (e) {
     ok = false;
     ctx.log(`could not tell which pull requests to gate: ${e.message}`);
+  }
+  if (ctx.sweep || stopped) {
+    ctx.log(budgetLine(ctx, gated.size, ctx.sweep ? (ctx.sweep.open ?? 'unread') : new Set(queue).size));
   }
   for (const [number, out] of last) {
     for (const lane of LANES) {
@@ -361,7 +396,9 @@ function pullRequests(ctx) {
     if (!Number.isInteger(event.pull_request.number)) throw new Error('the pull_request event names no number');
     return [event.pull_request.number];
   }
+  ctx.sweep = { open: null };
   const open = api(ctx, `repos/${ctx.repo}/pulls?state=open&per_page=100`).map((p) => p.number);
+  ctx.sweep.open = open.length;
   const slot = Math.floor(Date.parse(ctx.now()) / SWEEP_SLOT_MS);
   const turn = sweepOrder(open, slot).slice(0, SWEEP_MAX_PRS);
   if (open.length > SWEEP_MAX_PRS) {
@@ -454,11 +491,13 @@ function gateHead(s) {
     s.departed = others.filter((n) => !open.includes(n));
     if (open.length > 1) {
       // The ledger it started from goes on unchanged; an empty one too, so that a check run
-      // this posts names its PR to the other PR's gate.
+      // this posts names its PR to the other PR's gate. The other PRs' check runs here show
+      // the failure too: the newest run on the head, whichever PR's, is the one GitHub reads.
       s.carried = writeLedger(start);
+      s.sharing = open.filter((n) => n !== s.number);
       const title = `needs Jonathan: ${open.length} open pull requests share this commit; the gate can't judge them apart`;
       const detail = `Pull requests ${open.map((n) => `#${n}`).join(', ')} all have head ${s.head}.`;
-      return { ...finish(s, own(s, 'failure', title, detail), true), shares: open.filter((n) => n !== s.number) };
+      return { ...finish(s, own(s, 'failure', title, detail), true), shares: s.sharing };
     }
     input = gateInput(s);
   } catch (e) {
@@ -486,7 +525,26 @@ function gateHead(s) {
   } catch (e) {
     return e instanceof Unreadable ? unreadable(e) : hold(s, READ_FAILED, e);
   }
+  // A PR found closed or moved off the head may be back on it by now (reopened, or pushed
+  // back), and its check runs here are about to show this PR's result, the one that can pass:
+  // each is read again just before, and one back on the head sends the PR to fresh reads,
+  // which find the head shared.
+  try {
+    if (s.departed.some((n) => backOnHead(s, n))) return AGAIN;
+  } catch (e) {
+    return hold(s, READ_FAILED, e);
+  }
   return finish(s, computed.result, computed.keep, computed.due);
+}
+
+function backOnHead(s, number) {
+  let p = null;
+  try {
+    p = api(s.ctx, `repos/${s.ctx.repo}/pulls/${number}`);
+  } catch (e) {
+    if (e.status !== 404) throw e;
+  }
+  return p?.state === 'open' && p.head?.sha === s.head;
 }
 
 // The open PRs whose head is this commit, this one included: those GitHub lists for the
@@ -537,6 +595,8 @@ function gateInput(s) {
     };
   }
   const watched = [...new Set([ctx.config.gate_workflow, ctx.config.claude_workflow, ctx.config.codex_workflow])];
+  // Any other workflow or action file the PR adds, changes, deletes or renames away.
+  const workflowFiles = paths.filter((p) => WORKFLOW_DIRS.some((dir) => p.startsWith(dir)) && !watched.includes(p));
   const lanes = laneStates(s);
   const posted = postedFindings(s);
   const { run: _claudeRun, ...claude } = withFound(lanes.claude, posted, head);
@@ -545,7 +605,9 @@ function gateInput(s) {
     mode: s.mode,
     draft: pr.draft === true,
     headSha: head,
+    riskClass: cls.name,
     callerFilesChanged: watched.filter((f) => paths.includes(f)),
+    workflowFilesChanged: [...new Set(workflowFiles)],
     depBotOnly: depBotOnly(s),
     codexExpected: codexExpected(ctx, pr, cls.name, paths),
     alwaysReviewHit: alwaysReviewHits(s.rules.data, paths),
@@ -808,14 +870,15 @@ function laneStates(s) {
 }
 
 // A finished run is `done` only with its lane result: this lane's, for this PR, head,
-// run and attempt, and not an error.
+// run and attempt, and not an error. A run that did not conclude success is in `error`; one
+// that did, with no such result, is `unreadable`.
 function laneState(s, lane, run) {
   if (run.status !== 'completed') return { state: 'running' };
   if (run.conclusion !== 'success') return { state: 'error' };
   const { ctx } = s;
   const name = `review-gate-lane-${lane}`;
   const listing = api(ctx, `repos/${ctx.repo}/actions/runs/${run.id}/artifacts?name=${name}&per_page=100`);
-  if (!(listing.artifacts ?? []).some((a) => a?.name === name && a.expired !== true)) return { state: 'error' };
+  if (!(listing.artifacts ?? []).some((a) => a?.name === name && a.expired !== true)) return { state: 'unreadable' };
   const dir = mkdtempSync(join(ctx.tmpRoot, 'review-gate-lane-'));
   try {
     ctx.gh(['run', 'download', String(run.id), '-R', ctx.repo, '-n', name, '-D', dir]);
@@ -823,7 +886,7 @@ function laneState(s, lane, run) {
     try {
       result = JSON.parse(readFileSync(join(dir, 'lane-result.json'), 'utf8'));
     } catch {
-      return { state: 'error' };
+      return { state: 'unreadable' };
     }
     const theirs =
       !!result &&
@@ -834,7 +897,8 @@ function laneState(s, lane, run) {
       result.run_id === run.id &&
       result.run_attempt === run.run_attempt &&
       result.outcome !== 'error';
-    return theirs ? { state: 'done', runId: run.id, runAttempt: run.run_attempt, result, run } : { state: 'error' };
+    if (!theirs) return { state: 'unreadable' };
+    return { state: 'done', runId: run.id, runAttempt: run.run_attempt, result, run };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1107,11 +1171,15 @@ function hold(s, title, error) {
 }
 
 // The check runs with the mode's name on the head show this result: this PR's runs, any run
-// naming no PR, and the runs of PRs this try found closed or moved off the head (departed),
-// which keep their ledgers; never a run of another PR open at the head, or not looked up.
-// With no run of this PR, one is created. `keep`: no new ledger, so each run keeps its own
-// text, listed again just before (another gate run may have posted a newer one), and a new
-// run carries the one this run read.
+// naming no PR, and the runs of PRs this try found closed or moved off the head (departed) or
+// sharing it, which keep their ledgers; never another open PR's run otherwise, or one not
+// looked up. With no run of this PR, one is created. GitHub's required check reads the
+// newest run created on the head, and GitHub keeps a completed run completed, whatever a
+// PATCH says: a pending result also creates a run in progress when the newest of the runs it
+// writes has completed, and the older runs keep their conclusions. `keep`: no new ledger, so
+// each run keeps its own text, listed again just before (another gate run may have posted a
+// newer one), and a new run carries the one this run read. The summary ends with the gate
+// run's link: GitHub ignores the details_url of a run a GITHUB_TOKEN writes, so none is sent.
 function finish(s, result, keep, due) {
   const { ctx } = s;
   if (keep) {
@@ -1121,7 +1189,7 @@ function finish(s, result, keep, due) {
       ctx.log(`PR #${s.number}: the head's gate checks could not be listed again: ${e.message}`);
     }
   }
-  const tail = `\n\ngate scripts: ${ctx.scriptsSha.slice(0, 7)}`;
+  const tail = `\n\ngate scripts: ${ctx.scriptsSha.slice(0, 7)}; gate run: ${ctx.runUrl}`;
   const output = {
     title: cut(result.title, TITLE_LIMIT),
     summary: cut(result.summary, OUTPUT_LIMIT - bytes(tail)) + tail,
@@ -1131,23 +1199,19 @@ function finish(s, result, keep, due) {
   const withText = (text) => (typeof text === 'string' && bytes(text) <= OUTPUT_LIMIT ? { ...output, text } : output);
   const named = s.headRuns.filter((r) => r.name === s.name);
   const mine = named.filter((r) => [null, s.number].includes(ledgerOwner(r)));
-  const departed = named.filter((r) => s.departed?.includes(ledgerOwner(r)));
-  if (mine.length === 0) {
-    const body = {
-      name: s.name,
-      head_sha: s.head,
-      details_url: ctx.runUrl,
-      ...state,
-      output: withText(keep ? s.carried : result.text),
-    };
+  const others = named.filter((r) => [...(s.departed ?? []), ...(s.sharing ?? [])].includes(ledgerOwner(r)));
+  const newest = [...mine, ...others].reduce((n, r) => (n === null || r.id > n.id ? r : n), null);
+  const running = ['queued', 'in_progress'].includes(newest?.status);
+  if (mine.length === 0 || (result.conclusion === null && !running)) {
+    const body = { name: s.name, head_sha: s.head, ...state, output: withText(keep ? s.carried : result.text) };
     ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/check-runs`], { body });
   }
   const patch = (run, text) => {
-    const body = { details_url: ctx.runUrl, ...state, output: withText(text) };
+    const body = { ...state, output: withText(text) };
     ctx.gh(['api', '-X', 'PATCH', `repos/${ctx.repo}/check-runs/${run.id}`], { body });
   };
   for (const run of mine) patch(run, keep ? run.output?.text : result.text);
-  for (const run of departed) patch(run, run.output?.text);
+  for (const run of others) patch(run, run.output?.text);
   ctx.log(`PR #${s.number} at ${s.head.slice(0, 7)}: ${s.name}: ${result.conclusion ?? 'pending'}: ${output.title}`);
   return { ok: true, head: s.head, due };
 }

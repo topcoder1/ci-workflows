@@ -214,7 +214,10 @@ function fakeGh(w) {
     if (method === 'PATCH' && (m = path.match(/^\/check-runs\/(\d+)$/))) {
       const run = Object.values(w.checkRuns).flat().find((r) => r.id === Number(m[1]));
       if (!run) throw notFound(path);
-      Object.assign(run, opts.body);
+      // As GitHub answers (the trial): `in_progress` or `queued` sent to a completed run
+      // returns 200 and leaves it completed, its conclusion too; the rest of the body applies.
+      const { status, ...rest } = opts.body;
+      Object.assign(run, run.status === 'completed' && ['in_progress', 'queued'].includes(status) ? rest : opts.body);
       return JSON.stringify(run);
     }
     assert.equal(method, 'GET', `fake gh: unexpected call ${line}`);
@@ -308,6 +311,24 @@ function onlyWrite(r) {
   return all[0];
 }
 
+// The check GitHub requires on a commit: the newest created run of the name there, whatever
+// its status and whichever run completed last (the trial).
+function required(w, sha, name = 'review-gate') {
+  const runs = (w.checkRuns[sha] ?? []).filter((r) => r.name === name && r.app?.id === 15368);
+  const newest = runs.reduce((n, r) => (n === null || r.id > n.id ? r : n), null);
+  return newest && { status: newest.status, conclusion: newest.conclusion ?? null, title: newest.output?.title };
+}
+
+// A pending result over a run that has completed: a new run in progress, then the earlier
+// run patched with the same title and summary, its conclusion kept. The two writes.
+function overCompleted(r, id) {
+  const all = writes(r);
+  assert.deepEqual(all.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', id]], r.stderr);
+  assert.equal(all[1].body.output.title, all[0].body.output.title);
+  assert.equal(all[1].body.output.summary, all[0].body.output.summary);
+  return all;
+}
+
 const verdict = (body) => ({ status: body.status, conclusion: body.conclusion ?? null, title: body.output.title });
 const pending = (title) => ({ status: 'in_progress', conclusion: null, title });
 const done = (conclusion, title) => ({ status: 'completed', conclusion, title });
@@ -376,7 +397,7 @@ test('(d) a risk-paths.yml that does not parse fails `review-gate` with a config
   const write = onlyWrite(r);
   assert.equal(write.body.name, 'review-gate');
   assert.deepEqual(verdict(write.body), done('failure', title));
-  assert.ok(write.body.output.summary.endsWith('gate scripts: 1234abc'));
+  assert.ok(write.body.output.summary.endsWith(`gate scripts: 1234abc; gate run: ${RUN_URL}`));
   // the base branch has no file: the default branch's is read, and named
   const release = world({ prs: { 7: pr(7, B, { base: { ref: 'release-1' } }) }, rules: { main: fixture('risk-paths-broken.yml') } });
   assert.deepEqual(verdict(onlyWrite(gate(release)).body), done('failure', title));
@@ -495,16 +516,12 @@ test('(g) every check run with the mode\'s name is patched; with none, one is po
   const r = gate(w);
   const all = writes(r);
   assert.deepEqual(all.map((x) => [x.method, x.id]), [['PATCH', 501], ['PATCH', 502]]);
-  for (const x of all) {
-    assert.deepEqual(verdict(x.body), done('success', 'clean: both reviews cleared bbbbbbb'));
-    assert.equal(x.body.details_url, RUN_URL);
-  }
+  for (const x of all) assert.deepEqual(verdict(x.body), done('success', 'clean: both reviews cleared bbbbbbb'));
   const fresh = gate(cleanWorld());
   const post = onlyWrite(fresh);
   assert.equal(post.method, 'POST');
   assert.equal(post.body.name, 'review-gate');
   assert.equal(post.body.head_sha, B);
-  assert.equal(post.body.details_url, RUN_URL);
   // shadow mode writes only the shadow name, always success
   const shadow = cleanWorld({ rules: { main: fixture('risk-paths-shadow.yml') } });
   shadow.checkRuns[B] = [checkRun(511, 'review-gate', B, ledgerText([])), checkRun(512, 'review-gate (shadow)', B, ledgerText([]))];
@@ -602,10 +619,11 @@ test('only the full marker, as the last line of a Codex review comment by github
   assert.deepEqual(verdict(write.body), pending('waiting: re-check of 3 earlier finding(s)'));
 });
 
-test('(k) the summary ends with the gate scripts commit', () => {
+test("(k) the summary ends with the gate scripts commit and the gate run's link; nothing rests on details_url, which GitHub ignores on these runs", () => {
   const write = onlyWrite(gate(cleanWorld()));
-  assert.ok(write.body.output.summary.endsWith('\n\ngate scripts: 1234abc'), write.body.output.summary);
+  assert.ok(write.body.output.summary.endsWith(`\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`), write.body.output.summary);
   assert.ok(write.body.output.summary.startsWith('clean: both reviews cleared bbbbbbb\n'));
+  assert.equal('details_url' in write.body, false);
 });
 
 test('(l) a Codex comment posted for head A after head B was pushed is an open finding on B', () => {
@@ -628,8 +646,9 @@ test('(m) a finding closed at a force-pushed-away commit reopens and is due', ()
   w.checkRuns[B] = [checkRun(701, 'review-gate', B, ledgerText([closed]))];
   w.compare[`${F}...${B}`] = 'diverged';
   const dueOut = scratch();
-  const write = onlyWrite(gate(w, { dueOut }));
+  const [write] = overCompleted(gate(w, { dueOut }), 701);
   assert.deepEqual(verdict(write.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.deepEqual(required(w, B), pending('waiting: re-check of 1 earlier finding(s)'));
   const f = entry(write.body, 'claude:31');
   assert.deepEqual([f.state, f.closed_head, f.evidence, f.rechecks], ['open', null, null, 1]);
   const due = JSON.parse(readFileSync(join(dueOut, 'due-claude.json'), 'utf8'));
@@ -649,7 +668,7 @@ test('(m) a finding closed at a force-pushed-away commit reopens and is due', ()
   // a compare that fails counts as not descending
   const lost = cleanWorld();
   lost.checkRuns[B] = [checkRun(704, 'review-gate', B, ledgerText([closed]))];
-  assert.deepEqual(verdict(onlyWrite(gate(lost)).body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.deepEqual(verdict(overCompleted(gate(lost), 704)[0].body), pending('waiting: re-check of 1 earlier finding(s)'));
 });
 
 test('(n) a marked Codex comment and its run\'s artifact give the same ids', () => {
@@ -701,9 +720,14 @@ test('(o) an artifact from an earlier attempt of the run, or otherwise not this 
   const missing = cleanWorld();
   delete missing.artifacts['902/review-gate-lane-codex'];
   assert.deepEqual(verdict(onlyWrite(gate(missing)).body), title, 'no artifact');
+  // a run that did not conclude success: a re-run repeats one that failed on its own findings
+  const ranOut = (lane) => done('failure', `lane error: ${lane} run failed; re-run it if it crashed, or push a fix if it posted findings`);
   const failed = cleanWorld();
   failed.runs[B][1] = laneRun('codex', B, { conclusion: 'failure' });
-  assert.deepEqual(verdict(onlyWrite(gate(failed)).body), title, 'a failed run');
+  assert.deepEqual(verdict(onlyWrite(gate(failed)).body), ranOut('Codex'), 'a failed run');
+  const cancelled = cleanWorld();
+  cancelled.runs[B][0] = laneRun('claude', B, { conclusion: 'cancelled' });
+  assert.deepEqual(verdict(onlyWrite(gate(cancelled)).body), ranOut('Claude'), 'a cancelled run');
   const running = cleanWorld();
   running.runs[B][1] = laneRun('codex', B, { status: 'in_progress', conclusion: null });
   assert.deepEqual(verdict(onlyWrite(gate(running)).body), pending('waiting: Codex review'), 'a running lane');
@@ -722,10 +746,105 @@ test('(p) --due-out writes at most 20 findings per lane across the run\'s PRs', 
   assert.deepEqual(claude[1].findings.map((f) => f.id), ['claude:200', 'claude:201', 'claude:202', 'claude:203', 'claude:204']);
   assert.deepEqual(JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8')), []);
   assert.equal(r.stdout, 'recheck_claude=true\nrecheck_codex=false\n');
-  assert.deepEqual(writes(r).map((x) => [x.method, x.id, x.body.output.title]), [
-    ['PATCH', 801, 'waiting: re-check of 15 earlier finding(s)'],
-    ['PATCH', 802, 'waiting: re-check of 15 earlier finding(s)'],
+  // pending over completed runs: each head gets a run in progress
+  const waiting = 'waiting: re-check of 15 earlier finding(s)';
+  assert.deepEqual(writes(r).map((x) => [x.method, x.id || null, x.body.output.title]), [
+    ['POST', null, waiting],
+    ['PATCH', 801, waiting],
+    ['POST', null, waiting],
+    ['PATCH', 802, waiting],
   ]);
+  assert.deepEqual([required(w, B), required(w, C)], [pending(waiting), pending(waiting)]);
+});
+
+// --- what the required check shows ------------------------------------------------------
+
+const passedText = ledgerText([], '2026-12-10T17:10:00.000Z');
+const passedRun = (id) =>
+  checkRun(id, 'review-gate', B, passedText, { conclusion: 'success', output: { title: 'clean: both reviews cleared bbbbbbb', summary: 'clean', text: passedText } });
+
+test('a pending result over a completed run posts a new in_progress run, so the required check reads pending', () => {
+  // a pass, then the PR turns draft
+  const w = cleanWorld({ prs: { 7: pr(7, B, { draft: true }) } });
+  w.checkRuns[B] = [passedRun(4501)];
+  const r = gate(w);
+  assert.deepEqual(writes(r).map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 4501]]);
+  assert.deepEqual(required(w, B), pending('waiting: draft'));
+  // the older run keeps its conclusion, and both carry the new ledger
+  assert.deepEqual([w.checkRuns[B][0].status, w.checkRuns[B][0].conclusion, w.checkRuns[B][0].output.title], ['completed', 'success', 'waiting: draft']);
+  assert.equal(w.checkRuns[B][1].output.text, w.checkRuns[B][0].output.text);
+  assert.equal(readLedger(w.checkRuns[B][1].output.text).pr, 7);
+  // the same through a hold, after a read fails: the new run carries the ledger the hold keeps
+  const held = cleanWorld({ fail: [/issues\/7\/comments/] });
+  held.checkRuns[B] = [passedRun(4502)];
+  const h = gate(held);
+  assert.equal(h.code, 1);
+  assert.deepEqual(required(held, B), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.deepEqual(readLedger(held.checkRuns[B][1].output.text), readLedger(passedText));
+  assert.equal(held.checkRuns[B][0].output.text, passedText);
+  // a run already in progress is patched, and nothing is posted
+  const running = cleanWorld({ prs: { 7: pr(7, B, { draft: true }) } });
+  running.checkRuns[B] = [checkRun(4503, 'review-gate', B, passedText, { status: 'in_progress', conclusion: null })];
+  assert.deepEqual([onlyWrite(gate(running)).method, running.checkRuns[B].length], ['PATCH', 1]);
+  assert.deepEqual(required(running, B), pending('waiting: draft'));
+  // two pending results in a row add one run, not two
+  const twice = cleanWorld({ prs: { 7: pr(7, B, { draft: true }) } });
+  twice.checkRuns[B] = [passedRun(4504)];
+  gate(twice);
+  const second = gate(twice);
+  assert.deepEqual(writes(second).map((x) => x.method), ['PATCH', 'PATCH']);
+  assert.equal(twice.checkRuns[B].length, 2);
+  assert.deepEqual(required(twice, B), pending('waiting: draft'));
+  // then a pass completes every run again
+  twice.prs[7] = pr(7, B);
+  gate(twice);
+  assert.deepEqual(twice.checkRuns[B].map((x) => x.conclusion), ['success', 'success']);
+  assert.deepEqual(required(twice, B), done('success', 'clean: both reviews cleared bbbbbbb'));
+});
+
+test('a run in progress older than a completed one is no help: the newest is what GitHub reads, so a new one is posted', () => {
+  const w = cleanWorld({ prs: { 7: pr(7, B, { draft: true }) } });
+  w.checkRuns[B] = [checkRun(4511, 'review-gate', B, passedText, { status: 'in_progress', conclusion: null }), passedRun(4512)];
+  const r = gate(w);
+  assert.deepEqual(writes(r).map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 4511], ['PATCH', 4512]]);
+  assert.deepEqual(required(w, B), pending('waiting: draft'));
+});
+
+test('a PR that changes other workflow or action files never passes: a would-be success needs Jonathan, naming them', () => {
+  const judged = (files, over = {}) => {
+    const w = cleanWorld(over);
+    w.files[7] = files;
+    return verdict(onlyWrite(gate(w)).body);
+  };
+  const needs = (shown) => done('failure', `needs Jonathan: changes workflow files (${shown}); clean: both reviews cleared bbbbbbb`);
+  assert.deepEqual(judged([{ filename: '.github/workflows/new.yml', status: 'added' }]), needs('.github/workflows/new.yml'));
+  assert.deepEqual(judged([{ filename: '.github/actions/x/action.yml', status: 'added' }]), needs('.github/actions/x/action.yml'));
+  assert.deepEqual(judged([{ filename: 'ci/a.yml', status: 'renamed', previous_filename: '.github/workflows/a.yml' }]), needs('.github/workflows/a.yml'));
+  const three = ['.github/workflows/a.yml', 'src/app.py', '.github/actions/x/action.yml', '.github/workflows/b.yml'];
+  assert.deepEqual(judged(three.map((filename) => ({ filename, status: 'modified' }))), needs('.github/workflows/a.yml, +2 more'));
+  // with an open finding the failure is the one it was
+  const open = cleanWorld();
+  open.files[7] = [{ filename: '.github/workflows/new.yml', status: 'added' }];
+  open.checkRuns[B] = [checkRun(4521, 'review-gate', B, ledgerText([finding('claude:11', { first_head: B })]))];
+  assert.deepEqual(verdict(onlyWrite(gate(open)).body), done('failure', 'open findings: 1'));
+  // only a path that starts with them: a folder of the same name elsewhere is no workflow file
+  assert.deepEqual(judged([{ filename: 'docs/.github/workflows/x.yml', status: 'added' }]), done('success', 'clean: both reviews cleared bbbbbbb'));
+  // the review workflows themselves keep their own rule
+  assert.deepEqual(
+    judged([{ filename: CONFIG.claude_workflow, status: 'modified' }]),
+    done('failure', `needs Jonathan: changes review workflow files (${CONFIG.claude_workflow})`)
+  );
+});
+
+test("Claude's docs_only skip passes only on a PR classify.mjs puts in class trivial", () => {
+  const judged = (filename) => {
+    const w = cleanWorld();
+    w.files[7] = [{ filename, status: 'modified' }];
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { outcome: 'skipped', skip_reason: 'docs_only' });
+    return verdict(onlyWrite(gate(w)).body);
+  };
+  assert.deepEqual(judged('src/app.py'), done('failure', 'needs Jonathan: Claude skipped review as docs only, but the change is class standard'));
+  assert.deepEqual(judged('docs/guide.md'), done('success', 'skipped by design: Claude: docs_only'));
 });
 
 // --- the rest of the contract -----------------------------------------------------------
@@ -749,14 +868,14 @@ test('a title with a long path list is cut to 255 characters; the summary keeps 
   assert.equal(write.body.conclusion, 'failure');
 });
 
-test('a summary over 65,535 characters is cut and still ends with the scripts commit', () => {
+test("a summary over 65,535 characters is cut and still ends with the scripts commit and the run's link", () => {
   const w = cleanWorld();
   w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { outcome: 'skipped', skip_reason: 'é'.repeat(40000) });
   const { title, summary } = onlyWrite(gate(w)).body.output;
   assert.ok(title.startsWith('lane error: Claude skipped (éé'));
   assert.ok(Buffer.byteLength(title) <= 255);
   assert.ok(Buffer.byteLength(summary) <= 65535, `${Buffer.byteLength(summary)} bytes`);
-  assert.ok(summary.endsWith('…\n\ngate scripts: 1234abc'));
+  assert.ok(summary.endsWith(`…\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`));
 });
 
 test('Claude found: its own run\'s comments on this head, from its start to two minutes past its end', () => {
@@ -801,11 +920,12 @@ test('a newer ledger posted at the head while the gate ran is read, with everyth
     if (sha === B && count === 2) w.checkRuns[B].push(checkRun(812, 'review-gate', B, ledgerText([finding('claude:55')], '2026-12-10T17:30:00.000Z')));
   };
   const all = writes(gate(w));
-  assert.deepEqual(all.map((x) => [x.method, x.id]), [['PATCH', 811], ['PATCH', 812]]);
+  assert.deepEqual(all.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 811], ['PATCH', 812]]);
   for (const x of all) {
     assert.deepEqual(verdict(x.body), pending('waiting: re-check of 1 earlier finding(s)'));
     assert.deepEqual(ids(x.body), ['claude:55']);
   }
+  assert.deepEqual(required(w, B), pending('waiting: re-check of 1 earlier finding(s)'));
 });
 
 test('a ledger that keeps changing under the gate is held pending after three tries', () => {
@@ -816,11 +936,13 @@ test('a ledger that keeps changing under the gate is held pending after three tr
     if (sha === B && count >= 2) w.checkRuns[B][0].output = { ...w.checkRuns[B][0].output, text: newer(count) };
   };
   const r = gate(w);
-  const write = onlyWrite(r);
-  assert.deepEqual(verdict(write.body), pending('waiting: the ledger changed while the gate ran; the next gate run retries'));
+  const [post, write] = overCompleted(r, 821);
+  assert.deepEqual(verdict(post.body), pending('waiting: the ledger changed while the gate ran; the next gate run retries'));
   // the first listing, three re-reads and the hold's own; the hold keeps the ledger the last one showed
   assert.equal(r.calls.filter((c) => c.args.some((a) => a.includes(`commits/${B}/check-runs`))).length, 5);
   assert.equal(write.body.output.text, newer(5));
+  // the new run carries the ledger the last try read; ledgers merge by age, so it hides nothing newer
+  assert.deepEqual(ids(post.body), ['claude:3']);
   assert.equal(r.code, 1);
 });
 
@@ -875,7 +997,8 @@ test('a try that starts over reads the PR again: its draft flag, its head, or a 
   };
   // the PR became a draft meanwhile
   const drafted = racing((w) => (w.prs[7] = pr(7, B, { draft: true })));
-  assert.deepEqual(verdict(onlyWrite(gate(drafted)).body), pending('waiting: draft'));
+  assert.deepEqual(verdict(overCompleted(gate(drafted), 4101)[0].body), pending('waiting: draft'));
+  assert.deepEqual(required(drafted, B), pending('waiting: draft'));
   // the PR moved on to C meanwhile: the next try gates C, and B is left as the other run left it
   const moved = racing((w) => (w.prs[7] = pr(7, C)));
   const write = onlyWrite(gate(moved));
@@ -886,9 +1009,9 @@ test('a try that starts over reads the PR again: its draft flag, its head, or a 
   // the PR can't be read again: held pending, with the newer ledger kept
   const lost = racing((w) => w.fail.push(/pulls\/7$/));
   const r = gate(lost);
-  const held = onlyWrite(r);
+  const [held, kept] = overCompleted(r, 4101);
   assert.deepEqual(verdict(held.body), pending('waiting: a GitHub read failed; the next gate run retries'));
-  assert.equal(held.body.output.text, newer);
+  assert.equal(kept.body.output.text, newer);
   assert.equal(r.code, 1);
 });
 
@@ -905,25 +1028,26 @@ test("two open PRs on one head: another PR's failing check never turns to succes
   const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, open: [7, 8] });
   w.checkRuns[B] = [run8()];
   const r = gate(w, { event: runEvent(laneRun('codex', B), [7]) });
-  // PR 7's own check, then PR 8's, which this run gates too: PR 8 shares the head
-  const [write, eight] = writes(r);
-  assert.equal(writes(r).length, 2);
-  assert.deepEqual([write.method, write.body.name, write.body.head_sha], ['POST', 'review-gate', B]);
-  assert.deepEqual(verdict(write.body), done('failure', SHARED));
+  // PR 7's gate: its own check, and PR 8's, keeping PR 8's ledger; then PR 8's gate, which this
+  // run makes too, as PR 8 shares the head: its own check, and PR 7's
+  const all = writes(r);
+  assert.deepEqual(all.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 3001], ['PATCH', 3001], ['PATCH', 7000]]);
+  for (const x of all) assert.deepEqual(verdict(x.body), done('failure', SHARED));
+  const [write] = all;
+  assert.deepEqual([write.body.name, write.body.head_sha], ['review-gate', B]);
   assert.match(write.body.output.summary, /#7, #8/);
   // with no earlier ledger, the empty one it started from, so the check names its PR
   assert.deepEqual(readLedger(write.body.output.text), freshLedger(7));
-  assert.deepEqual([eight.method, eight.id], ['PATCH', 3001]);
-  assert.deepEqual(verdict(eight.body), done('failure', SHARED));
   assert.deepEqual([w.checkRuns[B][0].conclusion, w.checkRuns[B][0].output.text], ['failure', L8]);
+  assert.deepEqual(readLedger(w.checkRuns[B][1].output.text), freshLedger(7));
   // PR 8 is read twice: by PR 7's gate, as GitHub listed no PR for the commit, then to gate it
   assert.equal(r.calls.filter((c) => c.args.some((a) => a.endsWith('/pulls/8'))).length, 2);
   // Both PRs in one event: each fails closed on its own check run, keeping its own ledger.
   const both = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, open: [7, 8] });
   both.checkRuns[B] = [run8()];
-  const all = writes(gate(both, { event: runEvent(laneRun('codex', B), [7, 8]) }));
-  assert.deepEqual(all.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 3001]]);
-  for (const x of all) assert.deepEqual(verdict(x.body), done('failure', SHARED));
+  const both7and8 = writes(gate(both, { event: runEvent(laneRun('codex', B), [7, 8]) }));
+  assert.deepEqual(both7and8.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 3001], ['PATCH', 3001], ['PATCH', 7000]]);
+  for (const x of both7and8) assert.deepEqual(verdict(x.body), done('failure', SHARED));
   assert.equal(both.checkRuns[B][0].output.text, L8);
   assert.deepEqual(readLedger(both.checkRuns[B][1].output.text), freshLedger(7));
 });
@@ -933,14 +1057,12 @@ test("a PR GitHub lists for the head shares it with no gate check there yet; the
   const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, open: [7, 8], commitPulls: { [B]: [7, 8] } });
   w.checkRuns[B] = [checkRun(3003, 'review-gate', B, l7)];
   const r = gate(w);
-  const [write, eight] = writes(r);
-  assert.equal(writes(r).length, 2);
-  assert.deepEqual([write.method, write.id], ['PATCH', 3003]);
-  assert.deepEqual(verdict(write.body), done('failure', SHARED));
+  // PR 8, gated in the same run, posts its own check, naming PR 8, and writes PR 7's again
+  const [write, eight, again] = writes(r);
+  assert.deepEqual(writes(r).map((x) => [x.method, x.id || null]), [['PATCH', 3003], ['POST', null], ['PATCH', 3003]]);
+  for (const x of writes(r)) assert.deepEqual(verdict(x.body), done('failure', SHARED));
   assert.equal(write.body.output.text, l7);
-  // PR 8, gated in the same run, posts its own check, naming PR 8
-  assert.equal(eight.method, 'POST');
-  assert.deepEqual(verdict(eight.body), done('failure', SHARED));
+  assert.equal(again.body.output.text, l7);
   assert.deepEqual(readLedger(eight.body.output.text), freshLedger(8));
   // PR 8 is read once, to gate it: listed for the commit, it needs no second read to share it
   assert.equal(r.calls.filter((c) => c.args.some((a) => a.endsWith('/pulls/8'))).length, 1);
@@ -992,10 +1114,50 @@ test("PRs 7 and 8 share a head and 8 closes: PR 7's next run replaces 8's failur
   w.prs[8] = pr(8, B);
   const { before: _before, after: _after, ...reopened } = { ...syncEvent(A, B, 8), action: 'reopened' };
   const back = writes(gate(w, { event: reopened }));
-  assert.deepEqual(back.map((x) => [x.method, x.id]), [['PATCH', 3001], ['PATCH', 7001]]);
+  assert.deepEqual(back.map((x) => [x.method, x.id]), [['PATCH', 3001], ['PATCH', 7001], ['PATCH', 7001], ['PATCH', 3001]]);
   for (const x of back) assert.deepEqual(verdict(x.body), done('failure', SHARED));
   assert.equal(w.checkRuns[B][1].output.text, L8);
   assert.equal(readLedger(w.checkRuns[B][0].output.text).pr, 7);
+});
+
+test("PR 8 finds PR 7 on its head and writes the shared-head failure on 7's runs too, so a re-gate of 7 that can't read it leaves no success standing", () => {
+  // PR 7 passed at B after PR 8's run there: 7's success is the newer run, the one GitHub reads
+  const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, commitPulls: { [B]: [7, 8] }, fail: [/pulls\/7$/] });
+  w.checkRuns[B] = [run8(3001), passedRun(7001)];
+  const { before: _before, after: _after, ...opened } = { ...syncEvent(A, B, 8), action: 'opened' };
+  const r = gate(w, { event: opened });
+  assert.equal(r.code, 1, "PR 7's re-gate could not read it");
+  assert.match(r.stderr, /PR #7: .*HTTP 502/);
+  assert.deepEqual(writes(r).map((x) => [x.method, x.id]), [['PATCH', 3001], ['PATCH', 7001]]);
+  assert.deepEqual(required(w, B), done('failure', SHARED));
+  // each run keeps its own PR's ledger
+  assert.deepEqual(w.checkRuns[B].map((x) => [x.id, x.conclusion, x.output.title, x.output.text]), [
+    [3001, 'failure', SHARED, L8],
+    [7001, 'failure', SHARED, passedText],
+  ]);
+});
+
+test("PR 8 reopens on the head after PR 7's gate read it closed: 7 reads it again before writing, and both PRs fail on the shared head", () => {
+  const l7 = ledgerText([], '2026-12-10T17:10:00.000Z');
+  const failed = (id, text) => checkRun(id, 'review-gate', B, text, { output: { title: SHARED, summary: SHARED, text } });
+  const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B, { state: 'closed' }) }, commitPulls: { [B]: [7, 8] } });
+  w.checkRuns[B] = [failed(7001, l7), failed(3001, L8)];
+  // PR 8 reopens on B while PR 7's gate computes: after the check that PR 8 was closed
+  w.onList = (sha, count) => {
+    if (sha === B && count === 2) w.prs[8] = pr(8, B);
+  };
+  const r = gate(w, { event: runEvent(laneRun('codex', B), [7]) });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(w.checkRuns[B].map((x) => [x.id, x.conclusion, x.output.title]), [
+    [7001, 'failure', SHARED],
+    [3001, 'failure', SHARED],
+  ]);
+  assert.equal(w.checkRuns[B][1].output.text, L8);
+  assert.equal(readLedger(w.checkRuns[B][0].output.text).pr, 7);
+  // no write ever turned PR 8's run to success
+  assert.ok(writes(r).every((x) => x.body.conclusion === 'failure'), JSON.stringify(writes(r).map((x) => [x.id, x.body.conclusion])));
+  // PR 8 was read again right before PR 7's result would have been written on its run
+  assert.ok(r.calls.filter((c) => c.args.some((a) => a.endsWith('/pulls/8'))).length >= 1);
 });
 
 test("another open PR's check landing on the head while the gate ran sends it back, so it sees the shared head", () => {
@@ -1009,10 +1171,11 @@ test("another open PR's check landing on the head while the gate ran sends it ba
     }
   };
   const all = writes(gate(w));
-  // PR 7's check, then PR 8's, gated in the same run, each keeping its ledger
-  assert.deepEqual(all.map((x) => [x.method, x.id]), [['PATCH', 3101], ['PATCH', 3102]]);
+  // PR 7's gate writes both checks, then PR 8's, gated in the same run; each keeps its ledger
+  assert.deepEqual(all.map((x) => [x.method, x.id]), [['PATCH', 3101], ['PATCH', 3102], ['PATCH', 3102], ['PATCH', 3101]]);
   for (const x of all) assert.deepEqual(verdict(x.body), done('failure', SHARED));
   assert.equal(all[0].body.output.text, l7);
+  assert.equal(all[3].body.output.text, l7);
   assert.deepEqual([w.checkRuns[B][1].conclusion, w.checkRuns[B][1].output.text], ['failure', L8]);
 });
 
@@ -1024,7 +1187,8 @@ test('a PR that finds its head shared gates the other open PRs on it in the same
   w.checkRuns[B] = [checkRun(7101, 'review-gate', B, passed, { conclusion: 'success', output: clean })];
   const { before: _before, after: _after, ...opened } = { ...syncEvent(A, B, 8), action: 'opened' };
   const all = writes(gate(w, { event: opened }));
-  assert.deepEqual(all.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 7101]]);
+  // PR 8's gate writes PR 7's check too; then PR 7's gate writes both again
+  assert.deepEqual(all.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 7101], ['PATCH', 7101], ['PATCH', 7102]]);
   for (const x of all) assert.deepEqual(verdict(x.body), done('failure', SHARED));
   assert.equal(readLedger(all[0].body.output.text).pr, 8);
   assert.equal(w.checkRuns[B][0].output.text, passed);
@@ -1034,7 +1198,7 @@ test('a PR that finds its head shared gates the other open PRs on it in the same
   const r = gate(lag, { event: runEvent(laneRun('codex', B), [7, 8]) });
   assert.deepEqual(
     writes(r).map((x) => [x.method, verdict(x.body).conclusion]),
-    [['POST', 'success'], ['POST', 'failure'], ['PATCH', 'failure']]
+    [['POST', 'success'], ['POST', 'failure'], ['PATCH', 'failure'], ['PATCH', 'failure'], ['PATCH', 'failure']]
   );
   assert.deepEqual(
     lag.checkRuns[B].map((x) => [readLedger(x.output.text).pr, x.conclusion, x.output.title]),
@@ -1055,7 +1219,7 @@ test('a PR that finds its head shared gates the other open PRs on it in the same
   const d = gate(due, { event: runEvent(laneRun('codex', C), [7, 8]), dueOut });
   assert.deepEqual(
     writes(d).map((x) => [x.method, x.body.output.title]),
-    [['POST', 'waiting: re-check of 1 earlier finding(s)'], ['POST', SHARED], ['PATCH', SHARED]]
+    [['POST', 'waiting: re-check of 1 earlier finding(s)'], ['POST', SHARED], ['PATCH', SHARED], ['PATCH', SHARED], ['PATCH', SHARED]]
   );
   assert.deepEqual(JSON.parse(readFileSync(join(dueOut, 'due-claude.json'), 'utf8')), []);
   assert.match(d.stdout, /^recheck_claude=false$/m);
@@ -1303,9 +1467,11 @@ test('a read that fails once the checks are known holds the check pending and ke
   const old = ledgerText([finding('claude:11')]);
   w.checkRuns[B] = [checkRun(841, 'review-gate', B, old)];
   const r = gate(w);
-  const write = onlyWrite(r);
+  const [write, kept] = overCompleted(r, 841);
   assert.deepEqual(verdict(write.body), pending('waiting: a GitHub read failed; the next gate run retries'));
-  assert.equal(write.body.output.text, old);
+  assert.deepEqual(required(w, B), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.deepEqual(readLedger(write.body.output.text), readLedger(old));
+  assert.equal(kept.body.output.text, old);
   assert.equal(r.code, 1);
   // before the checks are known, nothing is written
   const early = cleanWorld({ fail: [/check-runs/] });
@@ -1614,6 +1780,28 @@ test('a probe that fails once is not retried (one try, no waits)', () => {
   assert.deepEqual(sleeps, []);
   assert.throws(() => gh(['api', 'rate_limit']), /HTTP 502/);
   assert.equal(calls.length, 4, 'without the option the normal three tries apply');
+});
+
+test("a sweep logs one budget line at its end: what GitHub last said was left, the run's own requests, PRs gated of PRs open", () => {
+  const budgetLines = (r) => r.stderr.split('\n').filter((l) => l.startsWith('request budget'));
+  const own = (r) => r.calls.filter((c) => c.args[1] !== 'rate_limit').length;
+  const fine = gate(crowd(3, { rateRemaining: 4881, rateLimit: 5000 }), { event: sweepEvent() });
+  assert.equal(fine.code, 0, fine.stderr);
+  assert.deepEqual(budgetLines(fine), [`request budget: 4,881 of 5,000 left; this run ${own(fine)} requests; gated 3 of 3`]);
+  // a probe that can't be read says so
+  const blind = gate(crowd(3), { event: sweepEvent() });
+  assert.deepEqual(budgetLines(blind), [`request budget: unread; this run ${own(blind)} requests; gated 3 of 3`]);
+  // a budget stop gives its reason, then the line
+  const low = gate(crowd(3, { rateRemaining: 499, rateLimit: 1000 }), { event: sweepEvent() });
+  assert.deepEqual(budgetLines(low).map((l) => l.replace(/#\d+/g, '#n')), [
+    'request budget low: 499 of 1000 requests left this hour; not gating #n, #n in this run',
+    `request budget: 499 of 1,000 left; this run ${own(low)} requests; gated 1 of 3`,
+  ]);
+  // over the cap: the PRs open, not the PRs this sweep's turn holds
+  const many = gate(crowd(45, { rateRemaining: 4000, rateLimit: 5000 }), { event: sweepEvent() });
+  assert.deepEqual(budgetLines(many), [`request budget: 4,000 of 5,000 left; this run ${own(many)} requests; gated 40 of 45`]);
+  // an event run that wasn't stopped logs none
+  assert.deepEqual(budgetLines(gate(cleanWorld({ rateRemaining: 4000, rateLimit: 5000 }))), []);
 });
 
 test('an event naming one pull request makes no rate-limit call', () => {

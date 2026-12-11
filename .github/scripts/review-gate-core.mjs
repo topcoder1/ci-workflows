@@ -18,6 +18,8 @@
 // pending or failure, never success.
 
 export const LEDGER_MARKER = '<!-- review-gate-ledger v1 -->';
+// classify.mjs's classes.
+export const CLASSES = ['blocked', 'sensitive', 'standard', 'safe_test', 'safe_deps', 'safe_config', 'trivial'];
 
 const TEXT_LIMIT = 1500;
 const EVIDENCE_LIMIT = 500;
@@ -356,8 +358,8 @@ export function reopenDropped(l, descends) {
 
 // A done lane's result the gate can read: this lane's, for this PR and head; a skip,
 // whose reason rule 8 judges, or a review carrying Claude's count of findings or Codex's
-// verdict. A Codex lane must name its run and attempt, which its finding ids carry, and
-// its result must be theirs.
+// verdict, which ends in the trailer codex-verdict.mjs reads. A Codex lane must name its
+// run and attempt, which its finding ids carry, and its result must be theirs.
 function readableResult(lane, laneState, head, pr) {
   const result = laneState.result;
   if (!result || typeof result !== 'object') return false;
@@ -371,7 +373,22 @@ function readableResult(lane, laneState, head, pr) {
   if (result.outcome !== 'reviewed') return false;
   return lane === 'claude'
     ? Number.isInteger(result.claimed_count) && result.claimed_count >= 0
-    : typeof result.verdict_text === 'string' && result.verdict_text.trim() !== '';
+    : typeof result.verdict_text === 'string' && hasVerdictTrailer(result.verdict_text);
+}
+
+// codex-verdict.mjs's trailer, read as it reads one: with backticks, asterisks and
+// underscores blanked, the last non-empty line is `VERDICT: CLEAN` or `VERDICT: REGRESSION`,
+// in any case, with an optional final period. Without one Codex gave no verdict: the lane's
+// sentinel for an answer it could not extract has none, nor has an empty answer, and prose
+// without one could hold a finding in a form nothing here reads.
+// selftest/test_review_gate_codex_trailer.mjs holds this to codex-verdict.mjs's own reading.
+function hasVerdictTrailer(text) {
+  const lines = text
+    .replace(/[`*_]/g, ' ')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l !== '');
+  return lines.length > 0 && /^verdict:\s*(clean|regression)\s*\.?$/i.test(lines[lines.length - 1]);
 }
 
 function isRunNumber(n) {
@@ -398,6 +415,7 @@ function twoRuns(runs) {
 
 // The gate's result for one PR at its current head.
 export function decide(input) {
+  if (!Array.isArray(input.workflowFilesChanged)) throw new Error('decide: workflowFilesChanged is not a list');
   const head = input.headSha;
   const pr = input.ledger.pr;
   const findings = input.ledger.findings.map((f) => ({ ...f }));
@@ -433,6 +451,16 @@ export function decide(input) {
   const problem = findingsProblem(findings);
   if (problem) throw new Error(`decide: ${problem}`);
   let { conclusion, title, due } = judge(input, findings, recheckFailed);
+  // Every workflow with `checks: write` posts its check runs as GitHub Actions, the app the
+  // required check names, so a PR that adds or changes a workflow, or an action one runs, can
+  // post a `review-gate` of its own, and a green one can't be told from the gate's. Such a PR
+  // is judged as usual, so the title still shows where its reviews stand, but never passes.
+  const workflows = input.workflowFilesChanged;
+  if (conclusion === 'success' && workflows.length > 0) {
+    const more = workflows.length > 1 ? `, +${workflows.length - 1} more` : '';
+    conclusion = 'failure';
+    title = `needs Jonathan: changes workflow files (${workflows[0]}${more}); ${title}`;
+  }
   if (input.mode === 'shadow') {
     title = `shadow, would be ${conclusion ?? 'pending'}: ${title}`;
     conclusion = 'success';
@@ -468,9 +496,15 @@ function judge(input, findings, recheckFailed) {
   const readable = (lane) => state(lane) === 'done' && readableResult(lane, lanes[lane], head, pr);
   const outcome = (lane) => (readable(lane) ? lanes[lane].result.outcome : null);
   const reason = (lane) => lanes[lane].result.skip_reason;
-  // A skip a lane may report: one in its list, `bot_pr` only on a dependency-bot PR.
+  // A skip a lane may report: one in its list; `bot_pr` only on a dependency-bot PR, and
+  // `docs_only` only when the gate's own class for the PR (classify.mjs on the base rules) is
+  // trivial, as the lane's word is its model's, written while reading the PR. A class missing
+  // or unknown refuses it.
+  const riskClass = CLASSES.includes(input.riskClass) ? input.riskClass : null;
   const allowedSkip = (lane) =>
-    SKIP_REASONS[lane].includes(reason(lane)) && (reason(lane) !== 'bot_pr' || input.depBotOnly);
+    SKIP_REASONS[lane].includes(reason(lane)) &&
+    (reason(lane) !== 'bot_pr' || input.depBotOnly) &&
+    (reason(lane) !== 'docs_only' || riskClass === 'trivial');
   // Why each lane skips this PR by design, or null: Claude's `docs_only`, or `bot_pr` on a
   // dependency-bot PR; Codex not expected (its caller doesn't review the PR's class, or
   // ignores every path) and not reviewing this head, or Codex's cost gate.
@@ -503,9 +537,15 @@ function judge(input, findings, recheckFailed) {
   const waiting = LANES.find((lane) => expected[lane] && ['none', 'running'].includes(state(lane)));
   if (waiting) return result(null, `waiting: ${LANE_NAME[waiting]} review`);
   if (!codexKnown) return result('failure', 'lane error: Codex expectation unreadable');
-  // Past rule 5, an expected lane that isn't done is in `error` (or a state the gate
-  // doesn't know); a done lane, expected or not, must have left a readable result.
+  // Past rule 5, an expected lane that isn't done is in `error` (its run did not conclude
+  // success), `unreadable` (it did, with no result the gate can read) or a state the gate
+  // doesn't know; a done lane, expected or not, must have left a readable result.
   const unreadable = LANES.find((lane) => (state(lane) === 'done' ? outcome(lane) === null : expected[lane]));
+  if (unreadable && state(unreadable) === 'error') {
+    // A crash wants a re-run, but a run that failed on findings it posted fails the same way again.
+    const title = `lane error: ${LANE_NAME[unreadable]} run failed; re-run it if it crashed, or push a fix if it posted findings`;
+    return result('failure', title);
+  }
   if (unreadable) return result('failure', `lane error: ${LANE_NAME[unreadable]} left no readable result; re-run it`);
 
   // Rule 7 counts only the found ids recorded as Claude findings.
@@ -519,6 +559,11 @@ function judge(input, findings, recheckFailed) {
   }
 
   const refused = LANES.find((lane) => outcome(lane) === 'skipped' && !allowedSkip(lane));
+  if (refused === 'claude' && reason('claude') === 'docs_only') {
+    // Not "re-run it": a re-run repeats the skip.
+    const cls = riskClass ?? 'unknown';
+    return result('failure', `needs Jonathan: Claude skipped review as docs only, but the change is class ${cls}`);
+  }
   if (refused) return result('failure', `lane error: ${LANE_NAME[refused]} skipped (${named(reason(refused))})`);
 
   const needsYou = blocking.filter((f) => f.state === 'capped' || (f.state === 'open' && f.disputed)).length;
