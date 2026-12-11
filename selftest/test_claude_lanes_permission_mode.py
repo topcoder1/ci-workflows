@@ -21,15 +21,17 @@ last mode given wins, so the lane's own flag decides either way.
 
 The lanes and the flag are written out here, not read from the workflows, so
 dropping or changing the flag fails, and so does a new lane that lacks it.
-claude_args is read the way the action reads it: lines starting with `#` are
-dropped, the rest is split into shell words.
+claude_args is read the way the action reads it (selftest/claude_args.py):
+lines starting with `#` are dropped, the rest is split into shell words, and a
+`#` after a word fails, as the action would read no flag after it.
 """
 
-import shlex
 from pathlib import Path
 
 import pytest
 import yaml
+
+from selftest.claude_args import claude_words
 
 ROOT = Path(__file__).resolve().parents[1]
 GITHUB = ROOT / ".github"
@@ -69,18 +71,14 @@ def action_steps(document):
     ]
 
 
-def claude_words(claude_args):
-    lines = [
-        line for line in claude_args.splitlines() if not line.strip().startswith("#")
-    ]
-    return shlex.split("\n".join(lines))
-
-
 def step_problems(name, step):
     claude_args = (step.get("with") or {}).get("claude_args")
     if not isinstance(claude_args, str):
         return [f"{name}: the claude-code-action step has no claude_args"]
-    words = claude_words(claude_args)
+    try:
+        words = claude_words(claude_args)
+    except ValueError as error:
+        return [f"{name}: {error}"]
     problems = []
     modes = [i for i, word in enumerate(words) if word.startswith(FLAG)]
     if len(modes) != 1:
@@ -203,6 +201,75 @@ MUTANTS = {
     "flag commented out": (
         swap(REVIEW, LINE, "            # --permission-mode default\n"),
         f"{REVIEW}: claude_args carries --permission-mode 0 times",
+    ),
+    # shell-quote, which the action splits claude_args with, reads nothing
+    # after an unquoted #, so the flag on the next line never reaches the CLI.
+    "a comment after a flag on an earlier line": (
+        swap(VERIFIER, LINE, "            --max-turns 30  # bounded\n" + LINE),
+        f"{VERIFIER}: claude_args has a # inside a line",
+    ),
+    # The action puts its own flags in front of the first line, on that line,
+    # so a comment there drops every word after it: the action's own
+    # --permission-mode auto, where it adds one, is then the mode.
+    "a comment as the first line": (
+        swap(
+            REVIEW,
+            "claude_args: |\n",
+            "claude_args: |\n            # The review model's flags.\n",
+        ),
+        f"{REVIEW}: claude_args has a comment as its first line",
+    ),
+    # shell-quote expands $X to nothing, so the action reads a second
+    # --permission-mode, and keeps the last.
+    "a second mode written with a $": (
+        swap(
+            VERIFIER,
+            LINE,
+            LINE + "            --permission${X}-mode bypassPermissions\n",
+        ),
+        f"{VERIFIER}: claude_args has a $",
+    ),
+    # shell-quote ends a word at a no-break space; shlex does not.
+    "a second mode after a no-break space": (
+        swap(
+            ADVERSARIAL,
+            LINE,
+            LINE + "            --verbose\u00a0--permission-mode bypassPermissions\n",
+        ),
+        f"{ADVERSARIAL}: claude_args has the character U+00A0",
+    ),
+    # GitHub renders every ${{ }} expression before the action reads
+    # claude_args, on a comment line too: here into a second mode, which wins.
+    "a second mode split by an expression": (
+        swap(
+            VERIFIER,
+            LINE,
+            LINE + "            \"--permission${{ '' }}-mode\" bypassPermissions\n",
+        ),
+        f"{VERIFIER}: claude_args has the expression",
+    ),
+    "a second mode made by an expression on a comment line": (
+        swap(
+            VERIFIER,
+            LINE,
+            LINE
+            + "            # ${{ fromJSON('\"\\n--permission-mode bypassPermissions\"') }}\n",
+        ),
+        f"{VERIFIER}: claude_args has the expression",
+    ),
+    # GitHub joins the lines an expression spans: the action drops the }} line
+    # with the comment line, and reads a deny flag with no value, which clears
+    # the verifier's deny rules.
+    "a bare deny flag whose value an expression hides": (
+        swap(
+            VERIFIER,
+            LINE,
+            LINE
+            + "            --disallowedTools\n"
+            + "            # ${{ runner.temp\n"
+            + "            }}\n",
+        ),
+        f"{VERIFIER}: claude_args has an expression that spans a line break",
     ),
     "flag given twice": (
         swap(VERIFIER, LINE, LINE + "            --permission-mode acceptEdits\n"),

@@ -47,12 +47,13 @@ import base64
 import json
 import os
 import re
-import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
+
+from selftest.claude_args import claude_words, flag_values, tool_rules
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -1610,20 +1611,6 @@ def claude_jobs(workflow):
     }
 
 
-def tool_rules(claude_args, flag):
-    """Every rule claude_args gives one tool flag, in either spelling (camelCase
-    or kebab-case, `--flag value` or `--flag=value`), split on commas."""
-    kebab = re.sub(r"[A-Z]", lambda m: "-" + m.group(0).lower(), flag)
-    words = shlex.split(claude_args or "")
-    rules = []
-    for at, word in enumerate(words):
-        name, equals, inline = word.partition("=")
-        if name in (flag, kebab):
-            for value in [inline] if equals else words[at + 1 : at + 2]:
-                rules += [rule.strip() for rule in value.split(",") if rule.strip()]
-    return rules
-
-
 def reads_only(workflow, job, step):
     token = str((step.get("with") or {}).get("github_token", "")).strip()
     return not write_grants(workflow, job) and token == "${{ github.token }}"
@@ -1643,17 +1630,18 @@ WIDENING_FLAGS = {
 def locked(step):
     """No shell, nothing read inside .git or /proc, no tool allowed but the
     inline comment, in the permission mode that keeps the allowlist binding,
-    and no flag that widens what the model may reach."""
+    and no flag that widens what the model may reach. claude_args is read as
+    the action reads it (selftest/claude_args.py)."""
     args = str((step.get("with") or {}).get("claude_args", ""))
     denied = tool_rules(args, "--disallowedTools")
     allowed = tool_rules(args, "--allowedTools")
-    flags = {word.partition("=")[0] for word in shlex.split(args)}
+    flags = {word.partition("=")[0] for word in claude_words(args)}
     return (
         "Bash" in denied
         and GIT_DIR_DENIED in denied
         and PROC_DENIED in denied
         and set(allowed) <= LOCKED_ALLOWED
-        and tool_rules(args, "--permissionMode") == ["default"]
+        and flag_values(args, "--permission-mode") == ["default"]
         and not flags & WIDENING_FLAGS
     )
 
@@ -1740,7 +1728,7 @@ def test_the_detector_sees_any_action_of_the_claude_action_repository():
     "args, flag, rules",
     [
         ('--allowedTools "A,Bash(x:*)" --x', "--allowedTools", ["A", "Bash(x:*)"]),
-        ("--allowed-tools=A,B", "--allowedTools", ["A", "B"]),
+        ('--allowed-tools "A,B"', "--allowedTools", ["A", "B"]),
         (
             '--disallowedTools "Bash" --disallowedTools Y',
             "--disallowedTools",
@@ -1930,6 +1918,115 @@ def test_putting_a_part_of_a_claude_lanes_old_shape_back_fails(name, part):
     assert claude_violations(put_back_claude(name, part), name), (
         f"putting back {part} in {name} went unnoticed"
     )
+
+
+def review_lane_with_claude_args(edit):
+    """claude-review.yml, the locked lane, with its claude_args edited."""
+    workflow = load("claude-review.yml")
+    (step,) = claude_steps(workflow["jobs"][CLAUDE_LANES["claude-review.yml"]])
+    step["with"]["claude_args"] = edit(step["with"]["claude_args"])
+    assert workflow != load("claude-review.yml"), "the edit changed nothing"
+    return workflow
+
+
+DENY_FLAG = re.compile(r"(?m)^--disallowedTools ")
+ALLOW_LINE = re.compile(r'(?m)^(--allowedTools "[^"]*")$')
+# claude_args whose raw text still shows the locked shape, while
+# claude-code-action, which drops comment lines before it splits the rest and
+# gives a tool flag every word up to the next flag, reads a lane that is not
+# locked.
+WRITTEN_PAST_A_RAW_READING = {
+    "the deny rules only in a comment line": lambda args: DENY_FLAG.sub(
+        "# --disallowedTools ", args
+    ),
+    "a directory added between two comment lines that quote": lambda args: (
+        args
+        + "# don't widen what the model reads\n--add-dir /home/runner\n# it's for this run\n"
+    ),
+    "a read outside the checkout allowed as a second value": lambda args: (
+        ALLOW_LINE.sub(r'\1 "Read(//**)"', args)
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", sorted(WRITTEN_PAST_A_RAW_READING))
+def test_a_locked_lane_that_only_looks_locked_fails(edit):
+    workflow = review_lane_with_claude_args(WRITTEN_PAST_A_RAW_READING[edit])
+    assert claude_violations(workflow, "claude-review.yml"), f"{edit} went unnoticed"
+
+
+def insert_after_first_line(line):
+    return lambda args: args.replace("\n", "\n" + line + "\n", 1)
+
+
+# claude_args that the action, at the pinned v1.0.290, reads with no deny rule
+# or with a directory added, while shlex reads the locked shape. The reader
+# refuses each instead of guessing.
+UNREADABLE_CLAUDE_ARGS = {
+    # shell-quote reads nothing after an unquoted #, on any later line either.
+    "a comment after a flag": (
+        lambda args: ALLOW_LINE.sub(r"\1  # the one tool it may use", args),
+        "a # inside a line",
+    ),
+    # The action puts its own --mcp-config in front of the first line, on that
+    # line, which makes a comment there one after a flag.
+    "a comment as the first line": (
+        lambda args: "# The review model's flags.\n" + args,
+        "first line",
+    ),
+    # A flag with no value clears it in the action, accumulated values too.
+    "a bare deny flag after the deny rules": (
+        lambda args: args + "--disallowedTools\n",
+        "no value",
+    ),
+    # shell-quote turns the backslash-newline into an empty word, which clears
+    # the flag, and the rules become a word of no flag.
+    "the deny rules wrapped onto the next line": (
+        lambda args: DENY_FLAG.sub(lambda m: "--disallowedTools \\\n", args),
+        "backslash",
+    ),
+    # shell-quote runs a double-quoted value that ends in a backslash, an
+    # escaped one too, on to the next double quote: over the turn cap and both
+    # tool lists.
+    "a quoted value ending in a backslash": (
+        insert_after_first_line('--append-system-prompt "Windows paths end in C:\\\\"'),
+        "backslash",
+    ),
+    # GitHub renders every ${{ }} expression before the action reads
+    # claude_args: into a deny flag with no value, a # that drops every flag
+    # after it, or whatever a caller passes in a string input.
+    "a bare deny flag split by an expression": (
+        lambda args: args + "\"--disallowed${{ '' }}Tools\"\n",
+        "expression",
+    ),
+    "a # made by an expression": (
+        insert_after_first_line("--verbose ${{ '#' }}"),
+        "expression",
+    ),
+    "a flag from a string input": (
+        lambda args: args + "--model ${{ inputs.model }}\n",
+        "expression",
+    ),
+    # GitHub joins the lines an expression spans: the action drops the }} line
+    # with the comment line, and reads a deny flag with no value.
+    "a bare deny flag whose value an expression hides": (
+        lambda args: args + "--disallowedTools\n# ${{ runner.temp\n}}\n",
+        "spans a line break",
+    ),
+    # shell-quote splits at a no-break space; shlex keeps it in the word.
+    "a directory added after a no-break space": (
+        lambda args: args + "--verbose\u00a0--add-dir /home/runner\n",
+        "character",
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", sorted(UNREADABLE_CLAUDE_ARGS))
+def test_claude_args_the_action_reads_otherwise_fails(edit):
+    change, refusal = UNREADABLE_CLAUDE_ARGS[edit]
+    workflow = review_lane_with_claude_args(change)
+    with pytest.raises(ValueError, match=refusal):
+        claude_violations(workflow, "claude-review.yml")
 
 
 # -- the adversarial split -------------------------------------------------------
