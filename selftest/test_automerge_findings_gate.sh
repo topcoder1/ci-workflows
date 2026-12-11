@@ -82,7 +82,13 @@
 #       footer is what V24's review-lane case relies on
 #  V26. the four notice steps update only their OWN notice: the sticky
 #       lookup must not pick a review that quotes the marker, or the gate
-#       overwrites it and the detector then leaves its finding out
+#       overwrites it and the detector then leaves its finding out; it finds
+#       the notice by the detector's own test, CRLF line ends included
+#  V27. the detector leaves notices out only when its caller opts in, which
+#       only this workflow's detector call does: a run of an OLDER workflow
+#       version (in flight at merge, or re-run) fetches the new detector too,
+#       and its loose lookup may have turned a review into a notice, so
+#       without the opt-in the notice still counts (fail closed)
 #
 # Run from the repo root:
 #   bash selftest/test_automerge_findings_gate.sh
@@ -1215,9 +1221,9 @@ notice_fixture() {
   done
   printf '%s' "$json" > "$FXN/issue.json"
 }
-run_notice() {  # sets NRC and NOUT
+run_notice() {  # sets NRC and NOUT; runs the detector as this workflow does (V27)
   set +e
-  NOUT=$(bash "$CHECKER" --fixture "$FXN" o/r 1 2>&1); NRC=$?
+  NOUT=$(UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES=1 bash "$CHECKER" --fixture "$FXN" o/r 1 2>&1); NRC=$?
   set -e
 }
 
@@ -1419,9 +1425,11 @@ fi
 # a body the detector leaves out, so the next run on the same head could arm
 # over its finding (Codex pre-review round 2, P1). The filter is written out
 # here by hand, so the workflow cannot drift from it unnoticed, and then run
-# the way bash runs it.
+# the way bash runs it. Its first-line test is the detector's GATE_NOTICE_RE
+# for one name, so a notice with CRLF line ends (an edit in the browser) is
+# still found and updated rather than duplicated (Codex pre-review round 3).
 cat > "$T/lookup.pat" <<'EOF'
---jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id'
+--jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id'
 EOF
 n_strict=$(grep -cF -f "$T/lookup.pat" "$WF" || true)
 n_loose=$(grep -cF 'contains(\"$marker\")' "$WF" || true)
@@ -1453,9 +1461,69 @@ while IFS= read -r marker; do
     echo "✗ V26 ${marker}: the lookup picked [${picked}] — want only 7, the gate's own notice"
     v26_fail=1
   fi
+  for own in '\($m)\r\n**Auto-merge withheld.**\r\n' '\($m)'; do
+    picked=$(jq -n --arg m "$marker" "[{id: 9, user: {login: \"github-actions[bot]\"}, body: \"$own\"}]" \
+      | jq -r "$lookup_jq" | tr '\n' ' ')
+    if [ "$picked" != "9 " ]; then
+      echo "✗ V26 ${marker}: the lookup missed the gate's own notice written as [${own}] (picked [${picked}])"
+      v26_fail=1
+    fi
+  done
 done <<<"$markers"
 if [ "$v26_fail" -eq 0 ]; then
-  echo "✓ V26 the lookup picks only the gate's own notice for every marker (not a quoting review, a marker-opened review, a person, another bot, a same-line suffix, a null user or body)"
+  echo "✓ V26 the lookup picks only the gate's own notice for every marker (not a quoting review, a marker-opened review, a person, another bot, a same-line suffix, a null user or body), CRLF and marker-only notices included"
+else
+  failed=1
+fi
+
+# V27. Every run fetches the detector from main, a run of an OLDER version of
+# this workflow too: one in flight when this lands, or a re-run of one. Its
+# loose lookup may already have PATCHed a review into a notice, so the
+# detector leaves notices out only for a caller that opts in, and only this
+# workflow's detector call does (Codex pre-review round 3, P1).
+v27_fail=0
+v27_bodies=("$STICKY_1021")
+while IFS= read -r m; do
+  [ -z "$m" ] && continue
+  v27_bodies+=("$m
+**Auto-merge withheld.**
+
+$QUOTED")
+done <<<"$markers"
+for body in "${v27_bodies[@]}"; do
+  notice_fixture 2026-12-11T10:14:53Z 'github-actions[bot]' "$body"
+  for optin in unset 0 true yes; do
+    set +e
+    if [ "$optin" = unset ]; then
+      NOUT=$(env -u UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES bash "$CHECKER" --fixture "$FXN" o/r 1 2>&1); NRC=$?
+    else
+      NOUT=$(UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES="$optin" bash "$CHECKER" --fixture "$FXN" o/r 1 2>&1); NRC=$?
+    fi
+    set -e
+    if [ "$NRC" -ne 1 ]; then
+      echo "✗ V27 opt-in ${optin}: a notice opening [$(head -1 <<<"$body")] was left out (rc=$NRC) — only 1 may leave it out"
+      v27_fail=1
+    fi
+  done
+  run_notice
+  if [ "$NRC" -ne 0 ]; then
+    echo "✗ V27 opt-in 1: the notice opening [$(head -1 <<<"$body")] still counts (rc=$NRC)"
+    v27_fail=1
+  fi
+done
+n_optin=$(grep -cF 'report=$(UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES=1 "$work/unaddressed-findings.sh" "${GITHUB_REPOSITORY}" "$PR" 2>&1)' "$WF" || true)
+n_calls=$(grep -cF '"$work/unaddressed-findings.sh" "${GITHUB_REPOSITORY}"' "$WF" || true)
+if [ "$n_optin" -ne 1 ] || [ "$n_calls" -ne 1 ]; then
+  echo "✗ V27 the workflow's detector calls: $n_calls (want 1), with the opt-in: $n_optin (want 1)"
+  v27_fail=1
+fi
+n_default=$(grep -cE '^_GATE_NOTICES_SKIPPED_BY_DEFAULT=' "$CHECKER" || true)
+if [ "$n_default" -ne 1 ] || ! grep -qx '_GATE_NOTICES_SKIPPED_BY_DEFAULT=0' "$CHECKER"; then
+  echo "✗ V27 this repo's detector copy must default to counting notices: _GATE_NOTICES_SKIPPED_BY_DEFAULT=0, set once"
+  v27_fail=1
+fi
+if [ "$v27_fail" -eq 0 ]; then
+  echo "✓ V27 notices count unless the caller opts in with 1; this workflow's one detector call opts in; this copy defaults to counting"
 else
   failed=1
 fi

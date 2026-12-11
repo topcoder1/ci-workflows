@@ -6,6 +6,11 @@
 # .github/scripts/classify.mjs). Keep the two byte-identical below this header
 # block when either changes: the operator sweep and the automerge gate must
 # flag the same findings, or a PR the sweep flags will have already armed.
+# One setting differs on purpose: this copy counts the gate's own notices
+# unless its caller sets UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES=1, because a
+# run of an older claude-author-automerge.yml fetches it too (see
+# GATE_NOTICE_RE). The operator copy leaves them out by default.
+_GATE_NOTICES_SKIPPED_BY_DEFAULT=0
 #
 # bb-unaddressed-findings: detect review findings that landed AFTER the last
 # commit — i.e. nothing was pushed in response to them.
@@ -562,6 +567,18 @@ SEVERITY_RE="(\bP[012]:${_NOT_EMPTY}|(^|\n)[[:space:]]*([-*+][[:space:]]*)?(\[P[
 #     FIRST and no footer LAST would reopen this hole: give it a footer.
 # The quiet-period clock in claude-author-automerge.yml skips these notices by
 # a looser substring test; that is right for a clock and wrong here.
+# Left out ONLY when the caller says so: UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES
+# set to 1, else _GATE_NOTICES_SKIPPED_BY_DEFAULT from this file's header (1 in
+# the operator copy, 0 in the copy the gate fetches; any value but 1 counts
+# them). Every gate run fetches the detector from ci-workflows' default branch,
+# a run of an OLDER workflow version too: one already in flight when this
+# lands, or a re-run of one. Those versions find their notice by a loose
+# `contains(marker)` lookup that can PATCH a review quoting the marker into a
+# notice, and leaving that comment out would arm over the review's finding
+# (Codex pre-review round 3). Only the workflow version whose lookups test
+# what GATE_NOTICE_RE tests sets the variable, so an older one keeps counting
+# its notices: the PR stays unarmed, never armed over a finding.
+SKIP_GATE_NOTICES="${UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES:-${_GATE_NOTICES_SKIPPED_BY_DEFAULT:-0}}"
 GATE_NOTICE_RE='^<!-- claude-author-automerge:(body-gate|classifier-blocked|findings-gate|risk-tier) -->(\r?\n|$)'
 REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 
@@ -840,13 +857,15 @@ check_pr() {
                  --arg find "$FINDING_RE" --arg clean "$CLEAN_RE" \
                  --arg sev "$SEVERITY_RE" --arg rmark "$_REGRESSION_MARKER_RAW" \
                  --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
+                 --arg skipnotices "$SKIP_GATE_NOTICES" \
                  --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
-          | select((.user.login == "github-actions[bot]"
-                    and ((.body // "") | test($notice))
-                    and ((.body // "") | test($footer) | not)) | not)
+          | select($skipnotices != "1"
+                   or ((.user.login == "github-actions[bot]"
+                        and ((.body // "") | test($notice))
+                        and ((.body // "") | test($footer) | not)) | not))
           | select(((.body // "") | canon) as $body
                    | ((.body // "")) as $raw
                    | ($body | test($find; "i"))

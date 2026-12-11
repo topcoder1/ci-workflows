@@ -1462,7 +1462,7 @@ jobs:
           # so turned its finding into a notice the findings detector leaves out
           # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
           existing_all=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/comments?per_page=100" --paginate \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' || true)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' || true)
           existing=${existing_all%%$'\n'*}
           {
             echo "$marker"
@@ -2771,7 +2771,12 @@ jobs:
           chmod +x "$work/unaddressed-findings.sh"
 
           set +e
-          report=$("$work/unaddressed-findings.sh" "${GITHUB_REPOSITORY}" "$PR" 2>&1)
+          # The opt-in says this workflow's four notice lookups match only the
+          # gate's own notice (the same test as the detector's GATE_NOTICE_RE),
+          # so the detector may leave those notices out. The copy fetched from
+          # main counts them for a caller that does not say so, an older
+          # version of this workflow included (Codex pre-review round 3).
+          report=$(UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES=1 "$work/unaddressed-findings.sh" "${GITHUB_REPOSITORY}" "$PR" 2>&1)
           rc=$?
           set -e
           printf '%s\n' "$report"
@@ -2803,7 +2808,7 @@ jobs:
           # so turned its finding into a notice the findings detector leaves out
           # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
           existing=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/comments?per_page=100" --paginate \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1 || true)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1 || true)
           {
             echo "$marker"
             echo "**Auto-merge withheld — review findings arrived after the last authored commit.**"
@@ -3791,7 +3796,7 @@ jobs:
           # so turned its finding into a notice the findings detector leaves out
           # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
           existing=$(gh api "/repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1)
           {
             echo "$marker"
             if [ "$VERDICT_SOURCE" = "risk-paths" ]; then
@@ -3903,7 +3908,7 @@ jobs:
           # so turned its finding into a notice the findings detector leaves out
           # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
           existing=$(gh api "/repos/${{ github.repository }}/issues/$PR/comments" \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1)
           {
             echo "$marker"
             echo "**Auto-merge blocked — risk-tier paths touched.**"
