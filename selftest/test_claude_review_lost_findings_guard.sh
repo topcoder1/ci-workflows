@@ -226,6 +226,11 @@ static_control 'with a bare deny flag after the deny rules' "$DENY" \
 static_control 'with a bare deny flag split by an expression' "$DENY" \
   "$DENY"$'\n'$'            "--disallowed${{ \'\' }}Tools"' \
   'expression'
+# GitHub joins the lines an expression spans: the action drops the }} line
+# with the comment line, and reads a deny flag with no value.
+static_control 'with a bare deny flag whose value an expression hides' "$DENY" \
+  "$DENY"$'\n''            --disallowedTools'$'\n''            # ${{ runner.temp'$'\n''            }}' \
+  'spans a line break'
 
 # ---------------------------------------------------------------------------
 # 2. Behavioral: extract the shipped guard and run it against a gh stub

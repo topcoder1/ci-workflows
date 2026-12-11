@@ -2007,6 +2007,12 @@ UNREADABLE_CLAUDE_ARGS = {
         lambda args: args + "--model ${{ inputs.model }}\n",
         "expression",
     ),
+    # GitHub joins the lines an expression spans: the action drops the }} line
+    # with the comment line, and reads a deny flag with no value.
+    "a bare deny flag whose value an expression hides": (
+        lambda args: args + "--disallowedTools\n# ${{ runner.temp\n}}\n",
+        "spans a line break",
+    ),
     # shell-quote splits at a no-break space; shlex keeps it in the word.
     "a directory added after a no-break space": (
         lambda args: args + "--verbose\u00a0--add-dir /home/runner\n",

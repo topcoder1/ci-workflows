@@ -60,7 +60,8 @@ RULE = re.compile(r"(?:\([^)]*\)?|[^ ,(])+")
 # The ${{ }} expressions the lanes put in claude_args, each of which GitHub
 # renders to one plain word: two number inputs, which the cost selftests pin as
 # `type: number`, and a path. Any other expression can render to several words,
-# a # or a line break, so add one here only if it cannot.
+# a # or a line break, so add one here only if it cannot. Even one of these
+# joins the lines it spans, so the reader refuses one that spans a line break.
 EXPRESSIONS = {"inputs.max_turns", "inputs.max_budget_usd", "runner.temp"}
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 
@@ -80,7 +81,13 @@ def claude_words(claude_args):
     after a word, a character other than printable ASCII, a space or a tab on
     a live line, a backslash, a $ outside an expression, or a bare --."""
     for inner in EXPRESSION.findall(claude_args):
-        if inner.strip() not in EXPRESSIONS:
+        if "\n" in inner:
+            raise ValueError(
+                "claude_args has an expression that spans a line break: GitHub joins the lines it "
+                "spans as it renders it, so a line the reader takes as live can end up on a comment "
+                "line, which the action drops whole. Write each expression on one line"
+            )
+        if inner.strip(" \t") not in EXPRESSIONS:
             expression = "${{" + inner + "}}"
             raise ValueError(
                 f"claude_args has the expression {expression}: GitHub renders it before the action "

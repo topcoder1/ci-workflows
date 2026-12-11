@@ -257,6 +257,20 @@ MUTANTS = {
         ),
         f"{VERIFIER}: claude_args has the expression",
     ),
+    # GitHub joins the lines an expression spans: the action drops the }} line
+    # with the comment line, and reads a deny flag with no value, which clears
+    # the verifier's deny rules.
+    "a bare deny flag whose value an expression hides": (
+        swap(
+            VERIFIER,
+            LINE,
+            LINE
+            + "            --disallowedTools\n"
+            + "            # ${{ runner.temp\n"
+            + "            }}\n",
+        ),
+        f"{VERIFIER}: claude_args has an expression that spans a line break",
+    ),
     "flag given twice": (
         swap(VERIFIER, LINE, LINE + "            --permission-mode acceptEdits\n"),
         f"{VERIFIER}: claude_args carries --permission-mode 2 times",

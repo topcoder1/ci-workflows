@@ -93,6 +93,12 @@ def test_claude_words_drops_comment_lines_before_it_splits(claude_args, words):
         ),
         ("--model ${{ inputs.model }}", "expression"),
         ("--max-turns ${{ inputs.max_turns", "expression"),
+        # GitHub joins the lines an expression spans, here a comment line and
+        # the live line after it, which the action then drops whole.
+        (
+            "--model m\n# ${{ runner.temp\n}} --disallowedTools Bash",
+            "spans a line break",
+        ),
     ],
 )
 def test_claude_words_refuses_what_shell_quote_reads_differently(claude_args, refusal):
