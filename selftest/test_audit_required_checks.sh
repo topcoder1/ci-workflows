@@ -89,11 +89,12 @@
 #      `shadow`, no key, a commented key, a nested key, a
 #      blank file, a zero-byte file and no file add nothing. A file that
 #      cannot be read is never "not enforce": a 403 or content that is not
-#      base64 exits 3; one that does not parse, is no YAML mapping, or (k8,
-#      2026-12-10) repeats a key in any mapping or has a review_gate that is
-#      not exactly `shadow` or `enforce` (`"enforce "`, `Enforce`,
-#      `enforced`, a bare key, `[enforce]`) exits 4, each with its own
-#      message and none of the file printed; with PyYAML missing it exits 2.
+#      base64 exits 3; one that does not parse, or (k8, 2026-12-10) repeats
+#      a key in any mapping or has a review_gate that is not exactly `shadow`
+#      or `enforce` (`"enforce "`, `Enforce`, `enforced`, a bare key,
+#      `[enforce]`) exits 4, each with its own message and none of the file
+#      printed; a file that is no YAML mapping has no key, as the gate reads
+#      it (exit 0, u-list); with PyYAML missing a required review-gate exits 2.
 #      k9: a branch with no file reads the default branch's (one GET
 #      /repos/<owner>/<repo> names it; an odd answer or a 403 there exits 3),
 #      and a branch with its own file is judged by it alone. A finding
@@ -456,8 +457,8 @@ case "$path" in
     else
       f="$cdir/workflows/$name"
       [ -f "$f" ] || fail_with 404
-      jq -n --arg n "$name" --arg c "$(base64 < "$f")" \
-        '{type: "file", name: $n, encoding: "base64", content: $c}' | respond
+      jq -n --arg n "$name" --arg c "$(base64 < "$f")" --arg sha "$(git hash-object -- "$f")" \
+        '{type: "file", name: $n, encoding: "base64", content: $c, sha: $sha}' | respond
     fi ;;
   *)
     echo "shim: unexpected endpoint $2" >&2
@@ -2975,7 +2976,14 @@ for kind in symlink submodule dir -; do
     -) says="the listing gives no type" ;;
     *) says="the listing says $kind" ;;
   esac
-  if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" &&
+  if [[ $kind == - ]]; then
+    if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer a directory listing"; then
+      pass "m1: a listing entry with no type is a malformed answer (exit 3)"
+    else
+      fail "m1: a listing entry with no type should exit 3 (got $VRC)"
+      show "$T/v.out" "$T/v.err"
+    fi
+  elif [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" &&
     has "$T/v.out" "target/review-gate.yml is not a regular file ($says): .github/workflows/review-gate.yml must be a regular file" &&
     ! has "$T/v.out" "✓  review-gate"; then
     pass "m1: review-gate.yml listed as '$kind' is refused naming the path (exit 1)"
@@ -3258,8 +3266,8 @@ PY
 done
 
 # m5. The node minimum. The helper needs Object.hasOwn (16.9) and the vendored
-# yaml; the audit declares 18 as the oldest it proves (the selftest runs on
-# the node in front). Older is exit 2, naming the version found and needed.
+# yaml; the audit declares 18 as the oldest it supports (this selftest fakes
+# `node --version` to check the declared minimum, and runs on the node in front). Older is exit 2, naming the version found and needed.
 real_node=$(command -v node)
 mkdir -p "$T/oldnode"
 for v in v16.20.0 v17.9.1 v18.0.0 vPRIVATE-BODY-CANARY-version; do
@@ -3382,6 +3390,149 @@ else
   fail "m7: a malformed file answer should exit 3 (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
+
+# m8. Fix round 6 (Codex round 4, ruling R102).
+# m8a. Every review-gate requirement must be one the gate can satisfy.
+gate_rules() { # json array of required_status_checks entries (one rule) -> rules answer
+  printf '[{"type":"required_status_checks","parameters":{"required_status_checks":%s},"ruleset_source_type":"Repository","ruleset_source":"o/r","ruleset_id":1}]\n' "$1"
+}
+gate_app_case() { # case, rules answer, expected exit, expected text ("" none)
+  fake_repo "acme/m8a-$1" "$2" ci.yml gate-caller.yml
+  risk "acme/m8a-$1" "review_gate: enforce"
+  run_validator "acme/m8a-$1"
+  if [[ $VRC -eq $3 ]] && { [[ -z "$4" ]] || has "$T/v.out" "$4"; }; then
+    pass "m8a: $1: exit $3"
+  else
+    fail "m8a: $1 should exit $3 ${4:+naming '$4'} (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+gate_app_case both-apps "$(gate_rules '[{"context":"test"},{"context":"review-gate","integration_id":15368},{"context":"review-gate","integration_id":99}]')" 6 "also required pinned to another app (id 99)"
+gate_app_case pinned-and-unpinned "$(gate_rules '[{"context":"test"},{"context":"review-gate","integration_id":15368},{"context":"review-gate"}]')" 0 ""
+gate_app_case other-alone "$(gate_rules '[{"context":"test"},{"context":"review-gate","integration_id":99}]')" 6 "another app (id 99)"
+gate_app_case two-rulesets "$(jq -cn '[{type:"required_status_checks",parameters:{required_status_checks:[{context:"test"},{context:"review-gate",integration_id:15368}]},ruleset_source_type:"Repository",ruleset_source:"o/r",ruleset_id:1},{type:"required_status_checks",parameters:{required_status_checks:[{context:"review-gate",integration_id:99}]},ruleset_source_type:"Repository",ruleset_source:"o/r",ruleset_id:2}]')" 6 "another app (id 99)"
+if has "$T/v.out" "$GATE_FAIL_LINE"; then
+  pass "m8a: the fleet's FAIL line is printed"
+else
+  fail "m8a: the gate's FAIL line should print"
+fi
+
+# m8b. A failed run keeps the last digest: --out is first written once there
+# is a repo to audit, and a file this run did not write is never deleted.
+printf 'PREVIOUS DIGEST\n' > "$T/keep.md"
+cp "$T/keep.md" "$T/keep.orig"
+FRC=0
+PATH="$T/stub9:$PATH" bash "$FLEET" --repos "topcoder1/attaxion_dev asm-x/asm-y" --out "$T/keep.md" > /dev/null 2> "$T/f.err" < /dev/null || FRC=$?
+if [[ $FRC -eq 2 ]] && cmp -s "$T/keep.md" "$T/keep.orig"; then
+  pass "m8b: a run with only excluded repos exits 2 and leaves an existing --out byte for byte"
+else
+  fail "m8b: the old digest should survive a zero-repo run (got $FRC)"
+  show "$T/keep.md" "$T/f.err"
+fi
+
+# m8c. Every gh call runs under a timeout of the time left before the
+# deadline: a slow request is exit 3 near the deadline, not whenever it ends.
+mkdir -p "$T/hangbin"
+printf '#!/usr/bin/env bash\nexec /bin/sleep 20\n' > "$T/hangbin/gh"
+chmod +x "$T/hangbin/gh"
+VRC=0
+start=$(date +%s)
+AUDIT_DEADLINE=$((start + 2)) PATH="$T/hangbin:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/clean-a \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+took=$(( $(date +%s) - start ))
+if [[ $VRC -eq 3 && $took -le 5 ]] && has "$T/v.err" "not completed: the audit's deadline has passed" && api_error_only; then
+  pass "m8c: a request that outlasts the deadline is cut at it (exit 3 after ${took} s)"
+else
+  fail "m8c: a hung gh call should end near the deadline with exit 3 (got $VRC after ${took} s)"
+  show "$T/v.out" "$T/v.err"
+fi
+# The fleet names a repo whose request hit the deadline as not reached.
+mkdir -p "$T/stub10"
+cat > "$T/stub10/validate-required-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "==> Validating required status checks for $1 (branch: main)"
+echo "  API error: GET /repos/$1/rules/branches/main not completed: the audit's deadline has passed" >&2
+exit 3
+STUB
+chmod +x "$T/stub10/validate-required-checks.sh"
+FRC=0
+PATH="$T/stub10:$PATH" bash "$FLEET" --repos "acme/hung-1 acme/ok-2" --out "$T/fleet10.md" > /dev/null 2> "$T/f10.err" < /dev/null || FRC=$?
+if [[ $FRC -eq 3 ]] && has "$T/fleet10.md" "Not audited, the audit's deadline passed before they were reached: acme/hung-1" &&
+  ! has "$T/fleet10.md" "### acme/hung-1 — ERROR"; then
+  pass "m8c: a repo cut by the deadline is named as not reached, not as an API error"
+else
+  fail "m8c: acme/hung-1 should be named as not reached (got $FRC)"
+  show "$T/fleet10.md" "$T/f10.err"
+fi
+# M1: the checkpoint after each repo names the repos not started yet.
+: > "$T/stub9.log"
+rm -f "$T/fleet11.md"
+STUB_SLEEP=4 STUB_LOG="$T/stub9.log" PATH="$T/stub9:$PATH" \
+  bash "$FLEET" --repos "acme/find-1 acme/slow-2 acme/ok-3" --out "$T/fleet11.md" > /dev/null 2> "$T/f11.err" < /dev/null &
+fpid=$!
+seen=no
+for _ in $(seq 1 60); do
+  if [[ -f "$T/fleet11.md" ]] && has "$T/fleet11.md" "### acme/find-1 — FINDING"; then seen=yes; break; fi
+  sleep 0.2
+done
+if [[ $seen == yes ]] && has "$T/fleet11.md" "Not started yet: acme/slow-2, acme/ok-3"; then
+  pass "m8c: a checkpoint names the repos not started yet"
+else
+  fail "m8c: the checkpoint should list 'Not started yet: acme/slow-2, acme/ok-3' (seen $seen)"
+  show "$T/fleet11.md"
+fi
+wait "$fpid" || true
+# M4: the header counts the repos actually audited, the unreached apart.
+FRC=0
+STUB_LOG="$T/stub9.log" PATH="$T/stub9:$PATH" AUDIT_RETRY_WINDOW=3 \
+  bash "$FLEET" --repos "acme/find-1 acme/find-2 acme/ok-3 acme/ok-4" --out "$T/fleet12.md" > /dev/null 2> "$T/f12.err" < /dev/null || FRC=$?
+if grep -qE "^Fleet: [12] repos audited \(.*\), [23] not reached" "$T/fleet12.md"; then
+  pass "m8c: the digest header counts audited repos and the not reached ones apart"
+else
+  fail "m8c: the header should say 'N repos audited ..., M not reached'"
+  show "$T/fleet12.md"
+fi
+
+# m8d. Paths end the options: --out -digest.md.
+mkdir -p "$T/cwd"
+FRC=0
+(cd "$T/cwd" && PATH="$T/stub9:$PATH" STUB_LOG="$T/stub9.log" bash "$FLEET" --repos "acme/ok-1" --out -digest.md > /dev/null 2> "$T/f13.err" < /dev/null) || FRC=$?
+if [[ $FRC -eq 0 && -f "$T/cwd/-digest.md" ]] && head -1 "$T/cwd/-digest.md" | grep -q "^All 1 repos clean"; then
+  pass "m8d: --out -digest.md is a file name, not an option"
+else
+  fail "m8d: --out -digest.md should write that file (got $FRC)"
+  show "$T/f13.err"
+fi
+
+# m8e. R102: GitHub reads a symlink as type `file` and answers the target's
+# content under the LINK's blob sha. The gate caller is credited only when the
+# git blob hash of its content equals the answer's sha.
+gate_text=$(cat "$T/wf/gate-caller.yml")
+own_sha=$(git hash-object -- "$T/wf/gate-caller.yml")
+gate_answer() { # case, sha ("-": no sha key) -> that repo's review-gate.yml answer
+  fake_repo "acme/m8e-$1" "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+  risk "acme/m8e-$1" "review_gate: enforce"
+  answer "acme/m8e-$1" review-gate.yml "$(jq -nc --arg c "$(base64 < "$T/wf/gate-caller.yml")" --arg sha "$2" \
+    '{type:"file",name:"review-gate.yml",encoding:"base64",content:$c} + (if $sha == "-" then {} else {sha:$sha} end)')"
+  run_validator "acme/m8e-$1"
+}
+gate_answer own "$own_sha"
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  review-gate"; then
+  pass "m8e: a gate caller whose sha is its content's blob hash is credited (control)"
+else
+  fail "m8e: the control should be credited (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+for c in followed:513bc0be0000000000000000000000000000dead nosha:-; do
+  gate_answer "${c%%:*}" "${c#*:}"
+  if [[ $VRC -eq 1 ]] && has "$T/v.out" "target/review-gate.yml is not a regular file" &&
+    has "$T/v.out" ".github/workflows/review-gate.yml must be a regular file" && ! grep -q "API error" "$T/v.err"; then
+    pass "m8e: ${c%%:*}: content that is not the file's own is refused naming the path (exit 1)"
+  else
+    fail "m8e: ${c%%:*} should be refused, not credited and not exit 3 (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
 
 echo
 if [[ $failed -ne 0 ]]; then

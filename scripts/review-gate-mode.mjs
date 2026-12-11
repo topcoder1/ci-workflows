@@ -3,7 +3,7 @@
 // the file (one parser for all three, the vendored yaml@2 with its default
 // options). Used by validate-required-checks.sh, which needs node 18 or newer
 // for it (Object.hasOwn, 16.9, and the vendored yaml bundle; the audit's
-// selftest proves 18).
+// selftest checks the declared minimum).
 //
 //   node review-gate-mode.mjs <answer.json>
 //

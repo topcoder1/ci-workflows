@@ -105,7 +105,7 @@ set -euo pipefail
 
 REPOS=""
 OUT="/dev/stdout"
-SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+SELF_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 ALLOWLIST="$SELF_DIR/required-checks-missing-allowlist.txt"
 # How the digest names it: the repo path for the shipped file, the path as
 # given for --allowlist.
@@ -252,6 +252,15 @@ add_block() { # heading[, line]
 }
 
 UNREACHED=""
+NOT_REACHED=0
+# The repos the audit will start, in order (the excluded ones never are), and
+# how many have been started: a checkpoint names the rest.
+ELIGIBLE=()
+for repo in $REPOS; do
+  lname=$(printf '%s' "${repo#*/}" | tr '[:upper:]' '[:lower:]')
+  if [[ ! "$lname" =~ $EXCLUDE ]]; then ELIGIBLE+=("$repo"); fi
+done
+STARTED=0
 # Not for /dev/stdout or any other device: rewriting it would print the digest
 # again at every repo.
 INCREMENTAL=yes
@@ -264,12 +273,17 @@ write_partial() {
     echo "Run: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     echo "INCOMPLETE: the audit was still running when this was written; the repos below were audited so far."
     echo "A run cut short leaves this, and the repos after them were not audited."
+    pending=""
+    for (( i = STARTED; i < ${#ELIGIBLE[@]}; i++ )); do pending="${pending:+$pending, }${ELIGIBLE[$i]}"; done
+    if [[ -n "$pending" ]]; then echo "Not started yet: $pending"; fi
     echo
     echo "$DIGEST"
   } > "$OUT.partial"
-  mv "$OUT.partial" "$OUT"
+  mv -- "$OUT.partial" "$OUT"
 }
-write_partial
+# --out is first written once there is a repo to audit: a run with none exits 2
+# and leaves an existing file alone (nothing here deletes a file it did not write).
+if [[ ${#ELIGIBLE[@]} -gt 0 ]]; then write_partial; fi
 
 for repo in $REPOS; do
   lname=$(printf '%s' "${repo#*/}" | tr '[:upper:]' '[:lower:]')
@@ -278,9 +292,11 @@ for repo in $REPOS; do
     continue
   fi
   TOTAL=$((TOTAL + 1))
+  STARTED=$((STARTED + 1))
   # Past the deadline no new repo starts: it is named as not reached.
   if [[ $(date +%s) -ge $AUDIT_DEADLINE ]]; then
     UNREACHED="${UNREACHED:+$UNREACHED, }$repo"
+    NOT_REACHED=$((NOT_REACHED + 1))
     ERRORS=$((ERRORS + 1))
     ERROR_REPOS="${ERROR_REPOS:+$ERROR_REPOS, }$repo (not reached: the audit's deadline passed)"
     continue
@@ -290,6 +306,16 @@ for repo in $REPOS; do
   # header, so only its exit code says how the repo is filed.
   rc=0
   out=$("$VALIDATOR" "$repo" 2>&1) || rc=$?
+  # A request cut at the deadline (the validator's exit 3 saying so) is a repo
+  # the audit did not reach, not a GitHub API error.
+  if [[ $rc -eq 3 ]] && grep -q "the audit's deadline has passed" <<< "$out"; then
+    UNREACHED="${UNREACHED:+$UNREACHED, }$repo"
+    NOT_REACHED=$((NOT_REACHED + 1))
+    ERRORS=$((ERRORS + 1))
+    ERROR_REPOS="${ERROR_REPOS:+$ERROR_REPOS, }$repo (not reached: the audit's deadline passed)"
+    write_partial
+    continue
+  fi
   # ERROR unless proven otherwise: a code with no arm below stays an error,
   # and exits 1, 5 and 6 count only beside the validator's own verdict line.
   kind=error
@@ -402,7 +428,6 @@ if [[ -n "$SKIPPED" ]]; then
 fi
 if [[ $TOTAL -eq 0 ]]; then
   echo "audit-required-checks-fleet: no repo left to audit" >&2
-  if [[ $INCREMENTAL == yes ]]; then rm -f "$OUT"; fi # the empty digest written at the start
   exit 2
 fi
 ALLOW_NOTE=""
@@ -431,7 +456,7 @@ else
     echo "# Required-checks audit digest"
     echo
     echo "Run: $ISO_DATE"
-    echo "Fleet: $TOTAL repos audited ($CLEAN clean, $FINDINGS with findings, $MISSING with required checks missing,${GATE_NOTE_COUNT} $ERRORS could not be audited)"
+    echo "Fleet: $((TOTAL - NOT_REACHED)) repos audited ($CLEAN clean, $FINDINGS with findings, $MISSING with required checks missing,${GATE_NOTE_COUNT} $((ERRORS - NOT_REACHED)) could not be audited)$( [[ $NOT_REACHED -gt 0 ]] && echo ", $NOT_REACHED not reached" )"
     if [[ -n "$SKIP_NOTE" ]]; then echo "$SKIP_NOTE"; fi
     if [[ -n "$ALLOW_NOTE" ]]; then echo "$ALLOW_NOTE"; fi
     if [[ -n "$STALE_NOTE" ]]; then echo "$STALE_NOTE"; fi

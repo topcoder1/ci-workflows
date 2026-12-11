@@ -40,7 +40,7 @@
 #   3  GitHub API error: a call failed (401, 403, 404; a 5xx or no response
 #      on each of 3 tries) or answered something that is not the JSON it
 #      should be, or the audit's deadline (AUDIT_DEADLINE) passed before the
-#      call could start. stderr names the endpoint, the HTTP status and gh's
+#      call could start or while it ran (each gh call is cut at the deadline). stderr names the endpoint, the HTTP status and gh's
 #      message, and never the response: the fleet digest is posted in a
 #      public repo. A 404 is not "no rules": a private repo answers 404 to a
 #      token that cannot see it. The one 404 that is not an error:
@@ -126,8 +126,12 @@
 #     .github/workflows/review-gate.yml: the same content under another path
 #     is refused, naming the path, and it must be a regular file in the
 #     workflows listing (`type: file`): a symlink, submodule or directory of
-#     that name, or a listing with no type, is refused naming the path (the
-#     Contents API follows an in-repository symlink; GitHub runs none). Event lists `types` and `workflow_run.workflows`
+#     that name is refused naming the path, and never fetched (a listing
+#     entry with no type is a malformed answer, exit 3). GitHub lists an
+#     in-repository symlink as `file` and answers its read with the target's
+#     content under the link's own sha, so the content's git blob hash must
+#     equal the answer's sha too, else the caller is refused naming the path.
+#     Event lists `types` and `workflow_run.workflows`
 #     compare as sets; everything else exactly, with no key extra or missing.
 #     The block that does the comparing is self-contained, so another copy of
 #     this validator can carry the same rule. On a branch that is not the
@@ -203,6 +207,8 @@ done
 command -v gh >/dev/null || { echo "gh CLI required" >&2; exit 2; }
 command -v jq >/dev/null || { echo "jq required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 2; }
+command -v git >/dev/null || { echo "git required (it hashes the gate caller's content)" >&2; exit 2; }
+command -v perl >/dev/null || { echo "perl required (it times out each gh call at the audit's deadline)" >&2; exit 2; }
 
 echo "==> Validating required status checks for $REPO (branch: $BRANCH)"
 
@@ -254,8 +260,24 @@ api_get() { # [--allow-404] <endpoint> [extra gh api args...]
       echo "  API error: GET $endpoint not sent: the audit's deadline has passed" >&2
       exit 3
     fi
-    if API_BODY=$(gh api "$endpoint" "$@" 2> "$TMP/gh.err"); then
+    # Every call runs under a timeout of the seconds left before the deadline
+    # (at least 1), by perl's alarm (macOS bash 3.2 has no `timeout`): a slow
+    # request, and the pages --paginate fetches, end with it. perl execs gh,
+    # so a SIGALRM ends gh itself (rc 142).
+    gh_rc=0
+    if [[ -n "${AUDIT_DEADLINE:-}" ]]; then
+      left=$(( AUDIT_DEADLINE - $(date +%s) ))
+      [[ $left -ge 1 ]] || left=1
+      API_BODY=$(perl -e 'alarm shift; exec @ARGV' "$left" gh api "$endpoint" "$@" 2> "$TMP/gh.err") || gh_rc=$?
+    else
+      API_BODY=$(gh api "$endpoint" "$@" 2> "$TMP/gh.err") || gh_rc=$?
+    fi
+    if [[ $gh_rc -eq 0 ]]; then
       return 0
+    fi
+    if [[ $gh_rc -eq 142 && -n "${AUDIT_DEADLINE:-}" ]]; then
+      echo "  API error: GET $endpoint not completed: the audit's deadline has passed" >&2
+      exit 3
     fi
     status=$(grep -oE 'HTTP [0-9]{3}' "$TMP/gh.err" | tail -n 1 || true)
     case "$status" in
@@ -403,13 +425,13 @@ if [[ $RISK_FOUND -eq 1 ]]; then
   # as line breaks another way). Content that did not come back (a file over
   # 1 MB, a submodule answer, size 0 with no content) exits 3, never "no key".
   # Node is read here only: the mode is judged only when a file exists.
-  MODE_HELPER="${REVIEW_GATE_MODE_HELPER:-$(dirname "$0")/review-gate-mode.mjs}"
+  MODE_HELPER="${REVIEW_GATE_MODE_HELPER:-$(dirname -- "$0")/review-gate-mode.mjs}"
   if ! command -v node > /dev/null || [[ ! -f "$MODE_HELPER" ]]; then
-    echo "  node and $(basename "$MODE_HELPER") are required to read $RISK_LABEL for its review_gate key" >&2
+    echo "  node and $(basename -- "$MODE_HELPER") are required to read $RISK_LABEL for its review_gate key" >&2
     exit 2
   fi
   # The helper needs node 18 or newer (Object.hasOwn is 16.9; 18 is the oldest
-  # the selftest proves). An older node would fail on it and file every repo
+  # the selftest checks the declared minimum). An older node would fail on it and file every repo
   # that has a risk file as an internal error. A version string that is not a
   # version is not printed.
   node_re='^v([0-9]+)\.[0-9]+\.[0-9]+(-[A-Za-z0-9.+-]{1,40})?$'
@@ -426,7 +448,7 @@ if [[ $RISK_FOUND -eq 1 ]]; then
   # writes to stderr is shown: yaml quotes the file's text in its messages and
   # warnings, and this output is public. The words map to the messages here.
   gate_rc=0
-  GATE_MODE=$(node "$MODE_HELPER" "$TMP/risk-answer.json" < /dev/null 2> /dev/null) || gate_rc=$?
+  GATE_MODE=$(node -- "$MODE_HELPER" "$TMP/risk-answer.json" < /dev/null 2> /dev/null) || gate_rc=$?
   gate_cannot="  internal error: $RISK_LABEL"
   gate_tail=", so the audit cannot tell what the gate posts"
   case "$gate_rc:$GATE_MODE" in
@@ -463,11 +485,24 @@ if [[ "$GATE_MODE" == enforce ]]; then
     '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]
       | select(.context == $ctx and .integration_id == $id)] | length')
   if [[ "$GATE_PINNED" == 0 ]]; then GATE_BAD=1; fi
+  # Every applicable entry for the context counts, not the deduplicated name:
+  # one pinned to another app can never be satisfied by the gate's check (an
+  # unpinned one can: the gate's check satisfies it), and every PR would wait
+  # on it. The app ids are numbers, safe for the public digest.
+  GATE_OTHER_APPS=$(echo "$RULESET_DATA" | jq -r --arg ctx "$GATE_CTX" --argjson id "$GATE_INTEGRATION_ID" \
+    '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]
+      | select(.context == $ctx and .integration_id != null and .integration_id != $id)
+      | .integration_id | if type == "number" then tostring else "not a number" end] | unique | join(", ")')
+  if [[ -n "$GATE_OTHER_APPS" ]]; then GATE_BAD=1; fi
 fi
 # Printed before the FAIL line: requiring the check is one way out; during a
 # rollback (the rule goes first, then the mode, in a later PR) it would undo
 # the rollback, so the line names the other way too.
 GATE_NOTE="  review_gate is enforce in $RISK_LABEL: require review-gate in the rules for $BRANCH, pinned to GitHub Actions ($GATE_INTEGRATION_ID), or, when rolling the gate back, set review_gate to shadow or remove it"
+if [[ -n "${GATE_OTHER_APPS:-}" ]]; then
+  GATE_NOTE="  review-gate is also required pinned to another app (id $GATE_OTHER_APPS), which the gate's check can never satisfy, so every PR would wait on it: remove that requirement or pin it to GitHub Actions ($GATE_INTEGRATION_ID)
+$GATE_NOTE"
+fi
 
 # 2. List workflow files in target repo + the central ci-workflows reusable
 #    workflows. Cache contents in a temp dir so we don't hammer the API.
@@ -506,7 +541,7 @@ dump_workflows() { # repo, out_dir[, ref]
   fi
   # An array of entries, or exit 3: `.[]` over `{}` yields nothing, which
   # would read as an empty directory and so as a missing producer.
-  if ! jq -e 'type == "array" and all(.[]; type == "object")' >/dev/null 2>&1 <<< "$API_BODY" ||
+  if ! jq -e 'type == "array" and all(.[]; type == "object" and (.type | type) == "string")' >/dev/null 2>&1 <<< "$API_BODY" ||
     ! names=$(jq -r '.[] | select(.name | endswith(".yml") or endswith(".yaml")) | select(.type == "file") | .name' 2>/dev/null <<< "$API_BODY"); then
     echo "  API error: GET $endpoint did not answer a directory listing" >&2
     exit 3
@@ -531,7 +566,7 @@ dump_workflows() { # repo, out_dir[, ref]
     answer_type=$(jq -r 'if type == "array" then "dir" elif type == "object" and (.type | type) == "string" then .type else "file" end' 2>/dev/null <<< "$API_BODY" || echo file)
     if [[ "$answer_type" != file ]]; then
       jq -c --arg n "$f" --arg t "$answer_type" '.[$n] = $t' "$out_dir/.types.json" > "$out_dir/.types.tmp"
-      mv "$out_dir/.types.tmp" "$out_dir/.types.json"
+      mv -- "$out_dir/.types.tmp" "$out_dir/.types.json"
       continue
     fi
     # Base64 file content, or exit 3. A directory under that name, a file
@@ -544,6 +579,23 @@ dump_workflows() { # repo, out_dir[, ref]
       ! printf '%s\n' "$content" | base64 -d > "$out_dir/$f" 2>/dev/null; then
       echo "  API error: GET $endpoint did not answer base64 file content" >&2
       exit 3
+    fi
+    # The gate caller's content must be its own. GitHub lists an in-repository
+    # symlink as `type: file` and answers a read of it with the TARGET's
+    # content under the link blob's own `sha` (checked live, 2026-12-10, on a
+    # public repo's mode-120000 file). So the git blob hash of the decoded
+    # content, sha1("blob <len>\0" + content), must equal the answer's sha;
+    # else GitHub followed a symlink, and the file is recorded as not regular
+    # and dropped (a missing sha cannot be confirmed either). Only the gate
+    # caller: no other file's credit depends on being a regular file.
+    if [[ "$f" == review-gate.yml ]]; then
+      answer_sha=$(jq -r 'if (.sha | type) == "string" then .sha else "" end' <<< "$API_BODY")
+      own_sha=$(git hash-object --no-filters -- "$out_dir/$f")
+      if [[ -z "$answer_sha" || "$answer_sha" != "$own_sha" ]]; then
+        jq -c --arg n "$f" '.[$n] = "followed"' "$out_dir/.types.json" > "$out_dir/.types.tmp"
+        mv -- "$out_dir/.types.tmp" "$out_dir/.types.json"
+        rm -f -- "$out_dir/$f"
+      fi
     fi
   done <<< "$names"
 }
@@ -1227,7 +1279,9 @@ def workflow_text(path):
 def not_regular(kind):
     """The refusal for a gate caller that is not a regular file. The kind is
     named only from GitHub's own set, never from text of the listing."""
-    says = ("the listing says " + kind if kind in ("symlink", "submodule", "dir")
+    says = ("GitHub followed a symlink: the content read is not the file's own, its git blob hash differs from the answer's sha"
+            if kind == "followed"
+            else "the listing says " + kind if kind in ("symlink", "submodule", "dir")
             else "the listing gives no type" if not kind else "the listing gives another type")
     return (f"is not a regular file ({says}): {gt().GT_CALLER_PATH} must be a regular file, "
             "as GitHub runs no symlink, submodule or directory as a workflow")
