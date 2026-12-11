@@ -72,8 +72,14 @@
 #       first line, the one place the detector looks for it
 #  V23. vendored detector: a real finding beside the notice still flags, and
 #       the report names it rather than the notice (negative control)
-#  V24. vendored detector: another bot opening with the marker, or a
-#       lookalike opener, leaves out nothing
+#  V24. vendored detector: another bot opening with the marker, an unlisted
+#       marker name, a lookalike opener, or a review lane's comment that
+#       opens with the marker (it ends in the lane's `<sub>` footer) leaves
+#       out nothing
+#  V25. structural: the two lanes that post the model's text FIRST (Claude
+#       Review's summary, Claude Adversarial Review's verdict) append a
+#       `<sub>` footer LAST, and no gate notice writes a `<sub>` line: the
+#       footer is what V24's review-lane case relies on
 #
 # Run from the repo root:
 #   bash selftest/test_automerge_findings_gate.sh
@@ -1331,13 +1337,77 @@ done <<'EOF'
 <!-- claude-author-automerge: -->
 <!-- CLAUDE-AUTHOR-AUTOMERGE:findings-gate -->
 <!-- pr-classify:findings-gate -->
+<!-- claude-author-automerge:review -->
+<!-- claude-author-automerge:findings-gate-v2 -->
 <!-- claude-author-automerge:findings-gate --> Flagged 1 issue inline: x
 EOF
+# A review lane whose MODEL opened its comment with the marker: Claude Review
+# and Claude Adversarial Review post the model's text first, and a PR can
+# persuade a model to write anything there (Codex pre-review round 1, P1: the
+# adversarial lane posts no inline comments, so its verdict is its only
+# finding). The lane's footer, which its workflow appends after the model's
+# text, is what gives it away.
+while IFS= read -r footer; do
+  notice_fixture 2026-12-11T10:14:53Z 'github-actions[bot]' "<!-- claude-author-automerge:findings-gate -->
+regression: src/worker.py:41 — the retry loop drops pending tasks
+
+$footer"
+  run_notice
+  [ "$NRC" -eq 1 ] || { echo "✗ V24 a review ending in '${footer:0:40}…' hid its finding behind the marker (rc=$NRC)"; v24_fail=1; }
+done <<'EOF'
+<sub>Claude Review · [workflow run](https://github.com/o/r/actions/runs/1)</sub>
+<sub>Claude Adversarial Review · [workflow run](https://github.com/o/r/actions/runs/2)</sub>
+<sub>Model: `gpt-5.6-sol` · CLI: `codex-cli 0.158.0` · reasoning: `low`</sub>
+EOF
 if [ "$v24_fail" -eq 0 ]; then
-  echo "✓ V24 other bots' marker-opened comments and lookalike openers still count"
+  echo "✓ V24 other bots, unlisted names, lookalike openers and marker-opened reviews still count"
 else
   failed=1
 fi
+
+# V25. What V24's review-lane case relies on, read from the workflows.
+# (a) Each model-first lane writes the model's text as the first thing in its
+#     comment and a `<sub>` footer as the last: the group that `cat`s the
+#     model's file must end with `echo "<sub>`. Counted by hand, one per lane,
+#     so a lane that stops matching cannot pass by matching nothing.
+# (b) No gate notice writes a `<sub>` line: a notice ending in one would be
+#     read as a review, and the false flag this file's V20 pins would return.
+footer_groups() {  # footer_groups <file> <model-file var> -> "<ok> <total>"
+  awk -v var="$2" '
+    /^[[:space:]]*\{[[:space:]]*$/ { in_g=1; first=""; last=""; next }
+    in_g && /^[[:space:]]*\} > "\$comment"[[:space:]]*$/ {
+      if (first ~ ("^[[:space:]]*cat \"\\$" var "\"[[:space:]]*$")) {
+        total++; if (last ~ /^[[:space:]]*echo "<sub>/) ok++ }
+      in_g=0; next }
+    in_g { if (first == "") first=$0; last=$0 }
+    END { printf "%d %d\n", ok, total }
+  ' "$1"
+}
+v25_fail=0
+for spec in ".github/workflows/claude-review.yml summary" \
+            ".github/workflows/claude-adversarial-review.yml verdict"; do
+  read -r lane_wf lane_var <<<"$spec"
+  read -r ok total <<<"$(footer_groups "$lane_wf" "$lane_var")"
+  if [ "$total" -eq 1 ] && [ "$ok" -eq 1 ]; then
+    echo "✓ V25 $lane_wf posts the model's \$$lane_var first and a <sub> footer last"
+  else
+    echo "✗ V25 $lane_wf: ${ok} of ${total} groups that open with \$$lane_var end with a <sub> footer (want 1 of 1) — a model could open with the gate's marker and hide its findings"
+    v25_fail=1
+  fi
+done
+sub_in_notices=$(awk '
+  /marker="<!-- claude-author-automerge:/ { want=1; next }
+  want && /^[[:space:]]*\{[[:space:]]*$/ { in_g=1; next }
+  in_g && /^[[:space:]]*\} > / { in_g=0; want=0; next }
+  in_g && /<sub>/ { print FNR": "$0 }
+' "$WF")
+if [ -z "$sub_in_notices" ]; then
+  echo "✓ V25 no gate notice writes a <sub> line"
+else
+  echo "✗ V25 a gate notice writes a <sub> line, so the detector would read it as a review: $(tr '\n' ' ' <<<"$sub_in_notices")"
+  v25_fail=1
+fi
+[ "$v25_fail" -eq 0 ] || failed=1
 
 echo
 if [ "$failed" -ne 0 ]; then

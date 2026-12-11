@@ -531,20 +531,39 @@ SEVERITY_RE="(\bP[012]:${_NOT_EMPTY}|(^|\n)[[:space:]]*([-*+][[:space:]]*)?(\[P[
 # its own notice and declined to arm. A comment edit fires no workflow run, so
 # the PR stayed unarmed until an empty commit forced a fresh one.
 #
-# A top-level comment is the gate's notice when BOTH hold, and only then:
+# A top-level comment is the gate's notice when ALL THREE hold, and only then:
 #   * github-actions[bot] wrote it. Every notice step posts with github.token.
 #     The review lanes post as github-actions[bot] too, so this alone proves
 #     nothing, but a comment by claude[bot] or any other bot is never left out.
-#   * its FIRST LINE is exactly `<!-- claude-author-automerge:<name> -->`, which
-#     is how every notice step writes it (`echo "$marker"` first). Anchored at
-#     the start of the body (`^` is string-anchored in jq) and closed by the
-#     line end, so a review that quotes the marker further down, or after other
-#     text on that line, still counts. No case folding and no normalizer: the
-#     workflow prints this literal, and this test LEAVES COMMENTS OUT, which is
-#     the false-negative direction this file argues against twice already.
+#   * its FIRST LINE is exactly `<!-- claude-author-automerge:<name> -->` for
+#     one of the four names the gate writes, which is how every notice step
+#     writes it (`echo "$marker"` first). Anchored at the start of the body
+#     (`^` is string-anchored in jq) and closed by the line end, so a review
+#     that quotes the marker further down, or after other text on that line,
+#     still counts. The names are a closed set, listed rather than matched by
+#     shape: a fifth notice falls back to the ordinary tests below until it is
+#     added here (the ci-workflows selftest reads the workflow's markers and
+#     fails until it is). No case folding and no normalizer: the workflow
+#     prints this literal, and this test LEAVES COMMENTS OUT, which is the
+#     false-negative direction this file argues against twice already.
+#   * its LAST line is NOT a `<sub>...</sub>` footer. The first line is not
+#     enough, because two review lanes open their comment with the MODEL'S OWN
+#     TEXT: Claude Review posts its summary and Claude Adversarial Review its
+#     verdict as written, so a model persuaded by the PR under review to open
+#     with the marker would hide its findings, and the adversarial lane posts
+#     no inline comments to fall back on (Codex pre-review, both twins,
+#     2026-12-11). What the model cannot write is the line AFTER its text: each
+#     lane's workflow appends `<sub>Claude Review · [workflow run](...)</sub>`
+#     or `<sub>Claude Adversarial Review · ...</sub>`, and Codex's appends
+#     `<sub>Model: ...</sub>` (its comment opens with `### Codex review`
+#     anyway). None of the gate's notices writes a `<sub>` line. Same idea as
+#     claude-review.yml's own not-reviewed sticky, which carries an end marker
+#     because "no summary can end with" it. A future lane that posts model text
+#     FIRST and no footer LAST would reopen this hole: give it a footer.
 # The quiet-period clock in claude-author-automerge.yml skips these notices by
 # a looser substring test; that is right for a clock and wrong here.
-GATE_NOTICE_RE='^<!-- claude-author-automerge:[a-z-]+ -->(\r?\n|$)'
+GATE_NOTICE_RE='^<!-- claude-author-automerge:(body-gate|classifier-blocked|findings-gate|risk-tier) -->(\r?\n|$)'
+REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -820,13 +839,14 @@ check_pr() {
   late_issue=$(printf '%s' "$issue" | jq -r --arg cutoff "$cutoff" \
                  --arg find "$FINDING_RE" --arg clean "$CLEAN_RE" \
                  --arg sev "$SEVERITY_RE" --arg rmark "$_REGRESSION_MARKER_RAW" \
-                 --arg notice "$GATE_NOTICE_RE" \
+                 --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
                  --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
           | select((.user.login == "github-actions[bot]"
-                    and ((.body // "") | test($notice))) | not)
+                    and ((.body // "") | test($notice))
+                    and ((.body // "") | test($footer) | not)) | not)
           | select(((.body // "") | canon) as $body
                    | ((.body // "")) as $raw
                    | ($body | test($find; "i"))
