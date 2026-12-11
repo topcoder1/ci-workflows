@@ -1165,8 +1165,12 @@ jobs:
           verdict=$(cat /tmp/codex.answer)
           # Codex names a file by its absolute path in this checkout
           # (/home/runner/work/<repo>/<repo>/config/app.json:12); the reader
-          # wants it from the repository root (config/app.json:12).
-          verdict=${verdict//"$PWD/"/}
+          # wants it from the repository root (./config/app.json:12). The ./
+          # keeps a slash in every such name: the automerge findings gate
+          # (unaddressed-findings.sh) reads a `regression:` target as a file
+          # only when it has a slash, an extension or a line number, and a
+          # bare `Dockerfile` has none of the three.
+          verdict=${verdict//"$PWD/"/./}
           if [ -z "$verdict" ]; then
             verdict="(Codex produced no parseable verdict — see workflow logs)"
           fi

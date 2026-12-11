@@ -19,13 +19,15 @@ runner; the other stubs in selftest/ split their output the same way.
 
 Codex also names each file by its absolute path in the checkout
 (/home/runner/work/dotclaude/dotclaude/config/claude-accounts.json:101-102).
-The comment names it from the repository root.
+The comment names it from the repository root, behind a ./ that keeps the
+name looking like a file to the readers that classify findings.
 
 Every expectation here is written out, never read from the workflow, and each
 test runs the step as shipped.
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -153,7 +155,7 @@ def test_the_verdict_is_the_answer_once_with_repository_paths(tmp_path):
         "\n"
         "Review comment:\n"
         "\n"
-        "- [P2] Pin the new roster assignments in a test — config/claude-accounts.json:101-102\n"
+        "- [P2] Pin the new roster assignments in a test — ./config/claude-accounts.json:101-102\n"
         "  No test asserts that dnsinspect owns the filing lane.\n"
     ), verdict
 
@@ -176,10 +178,26 @@ def test_only_the_checkout_prefix_is_cut(tmp_path):
     )
     verdict, _, _, checkout = review(tmp_path, answer)
     assert verdict == (
-        "- [P1] Guard the lookup — src/lookup.py:7\n"
+        "- [P1] Guard the lookup — ./src/lookup.py:7\n"
         f"  {checkout}2/notes.txt, /etc/hosts and https://github.com/o/r/pull/1 stay as written,\n"
         f"  as does {checkout} with no file after it.\n"
     ), verdict
+
+
+def test_a_root_file_named_without_a_line_still_reads_as_a_file(tmp_path):
+    # The automerge findings gate reads a `regression:` line as a finding only
+    # when its target looks like a file: a slash, an extension or a line
+    # number. Codex's absolute path always had the slash; `Dockerfile` alone,
+    # with no line number, has none of the three (Codex pre-review, round 1).
+    verdict, _, _, _ = review(tmp_path, "regression: {checkout}/Dockerfile - the base image is stale")
+    gate = (ROOT / ".github" / "scripts" / "unaddressed-findings.sh").read_text()
+    marker = re.search(r"^_REGRESSION_MARKER='([^']*)'$", gate, re.M).group(1)
+    found = subprocess.run(
+        ["jq", "-n", "--arg", "re", marker, "--arg", "s", verdict, '$s | test($re; "i")'],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+    )
+    assert found.stdout.strip() == "true", verdict
+    assert verdict == "regression: ./Dockerfile - the base image is stale\n", verdict
 
 
 def test_a_turn_that_ends_without_an_answer_has_no_verdict(tmp_path):
