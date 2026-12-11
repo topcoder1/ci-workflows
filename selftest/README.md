@@ -571,7 +571,21 @@ arbitrary helper scripts; that's a different kind of repo.
   repo's workflows are read at the audited branch (the shim keeps fixtures
   per ref and refuses a ref it has none for), dotfile workflows count, a
   workflow the safe loader rejects costs only itself, and a 5xx or no
-  response is tried 3 times, 5 s then 10 s apart, a 4xx once.
+  response is tried 3 times, 5 s then 10 s apart, a 4xx once. Fix round 8
+  (Codex round 6): every child that can run long (each `gh` call, the node
+  helper, the python steps) runs under a fork-and-terminate wrapper, because
+  gh is a Go program that catches SIGALRM, so a plain alarm never stopped a
+  stalled call; the stand-ins here ignore SIGALRM the way Go does. The
+  workflow files are the entries of git's tree at the commit (mode 100644 or
+  100755: a symlinked workflow produces nothing, a directory past the 1000
+  entries of the contents listing is read, a truncated tree is exit 3);
+  required context names are compared exactly (a padded `review-gate` is a
+  requirement the gate cannot satisfy, exit 6); the gate caller is credited
+  only while `actions/workflows/review-gate.yml` answers `state: active`
+  (the fleet tokens need Actions: read); no unusual file name reaches public
+  output; every write of `--out` goes through a temp file and one `mv`; and a
+  refusal of the audited repo's configuration is filed as `CONFIGURATION`,
+  not as a crash.
 - `test_audit_required_checks_missing.sh` — the REQUIRED CHECKS MISSING
   class (2026-12-01). The validator exited 0 whenever no
   `required_status_checks` rule applied to the branch, so a fleet repo whose

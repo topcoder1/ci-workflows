@@ -456,6 +456,15 @@ case "$path" in
     else
       echo '[]'
     fi ;;
+  actions/workflows/*)
+    # The workflow's registration: `wf-state` holds its state, or an HTTP status.
+    wf_state=active
+    if [ -f "$dir/wf-state" ]; then wf_state=$(cat "$dir/wf-state"); fi
+    case "$wf_state" in
+      403 | 404) fail_with "$wf_state" ;;
+      malformed) echo '[]' | respond ;;
+      *) jq -n --arg s "$wf_state" '{id: 1, name: "Review Gate", state: $s}' | respond ;;
+    esac ;;
   commits/*)
     # The ref's commit; with `commit-moves`, the branch moves after the first
     # answer (a later request gets a commit no fixture has).
@@ -473,9 +482,9 @@ case "$path" in
     if [ -f "$cdir/tree.json" ] && [ "$tpath" = .github/workflows ]; then
       respond < "$cdir/tree.json"
     elif [ "$tpath" = .github/workflows ] && [ -d "$cdir/workflows" ]; then
-      (cd "$cdir/workflows" && for f in $(ls -A); do
-        printf '%s %s\n' "$f" "$(git hash-object -- "$f")"
-      done) | jq -R 'split(" ") | {path: .[0], mode: "100644", type: "blob", sha: .[1]}' | jq -s '{sha: "tree", tree: ., truncated: false}' | respond
+      (cd "$cdir/workflows" && ls -A | while IFS= read -r f; do
+        printf '%s\t%s\n' "$f" "$(git hash-object -- "$f")"
+      done) | jq -R 'split("\t") | {path: .[0], mode: "100644", type: "blob", sha: .[1]}' | jq -s '{sha: "tree", tree: ., truncated: false}' | respond
     else
       fail_with 404
     fi ;;
@@ -494,7 +503,8 @@ case "$path" in
     if [ -f "$cdir/listing.json" ]; then
       respond < "$cdir/listing.json"
     else
-      (cd "$cdir/workflows" && ls -A) | jq -R . | jq -s 'map({name: ., type: "file"})' | respond
+      # GitHub lists at most 1000 entries of a directory.
+      (cd "$cdir/workflows" && ls -A | head -n 1000) | jq -R . | jq -s 'map({name: ., type: "file"})' | respond
     fi ;;
   contents/.github/workflows/*)
     name="${path#contents/.github/workflows/}"
@@ -881,7 +891,7 @@ fi
 # ---------------------------------------------------------------------------
 # The Python block on its own, with its contexts file missing: an uncaught
 # exception wherever it happens must exit 4.
-awk '/^python3 - <<.PY. /{f=1; next} /^PY$/{f=0} f' "$VALIDATOR" > "$T/block.py"
+awk '/^(lim )?python3 - <<.PY. /{f=1; next} /^PY$/{f=0} f' "$VALIDATOR" > "$T/block.py"
 if ! grep -q "for ctx in contexts" "$T/block.py"; then
   fail "e: could not extract the validator's Python block"
 else
@@ -1171,7 +1181,10 @@ for name in "ci#2.yml" "ci?2.yml" "50%.yml" "{repo}.yml" ":repo.yml" "ci 2.yml";
   fake_repo "$r" "$(rules_json test)"
   cp "$T/wf/ci.yml" "$T/gh/$r/workflows/$name"
   run_validator "$r"
-  if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  test" && has "$T/v.out" "target/$name (direct match"; then
+  # A name with a character outside [A-Za-z0-9_.-] is printed as a fixed phrase.
+  shown="(a file with an unusual name)"
+  expect="target/$shown (direct match"
+  if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  test" && has "$T/v.out" "$expect"; then
     pass "i: a workflow file named '$name' is read as that file"
   else
     fail "i: the file '$name' should be read as the producer of test, exit 0 (got $VRC)"
@@ -3394,7 +3407,7 @@ done
 # too. Only a malformed answer for a real file stays exit 3.
 : > "$T/gh/calls.log"
 run_validator acme/m1-symlink
-if [[ $VRC -eq 1 ]] && ! grep -qF "workflows/review-gate.yml" "$T/gh/calls.log"; then
+if [[ $VRC -eq 1 ]] && ! grep -qF "contents/.github/workflows/review-gate.yml" "$T/gh/calls.log"; then
   pass "m7: a listed symlink is never fetched, and the caller is refused (exit 1, not 3)"
 else
   fail "m7: a non-file listing entry must not be fetched (got $VRC)"
@@ -3753,6 +3766,277 @@ if [[ $VRC -eq 3 && $took -le 6 ]]; then
   pass "m9e: with SIGALRM ignored by the parent, a hung call still ends at the deadline (${took} s)"
 else
   fail "m9e: the alarm must work under an ignored SIGALRM (got $VRC after ${took} s)"
+fi
+
+# m10. Fix round 8 (Codex round 6).
+# m10a. The deadline stops a stalled call even when it ignores SIGALRM, as a Go
+# program (gh) does. Stand-ins ignore it before they stall, so a plain alarm
+# fails them; the process they leave behind is checked.
+mkdir -p "$T/stall"
+cat > "$T/stall/gh" <<'STUB'
+#!/usr/bin/env bash
+trap '' ALRM
+echo $$ > "$STALL_PIDS"
+/bin/sleep 12 &
+echo $! >> "$STALL_PIDS"
+wait
+STUB
+chmod +x "$T/stall/gh"
+alive() { while read -r pid; do kill -0 "$pid" 2> /dev/null && return 0; done < "$1"; return 1; }
+# The deadline already past before the first call: zero calls, "not sent".
+cat > "$T/stall/count-gh" <<'STUB'
+#!/usr/bin/env bash
+echo called >> "$STALL_PIDS"
+exit 1
+STUB
+chmod +x "$T/stall/count-gh"
+mkdir -p "$T/stallbin-count"
+cp "$T/stall/count-gh" "$T/stallbin-count/gh"
+: > "$T/stall.pids"
+VRC=0
+STALL_PIDS="$T/stall.pids" AUDIT_DEADLINE=$(( $(date +%s) - 5 )) PATH="$T/stallbin-count:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/clean-a \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 3 && ! -s "$T/stall.pids" ]] && has "$T/v.err" "not sent: the audit's deadline has passed" && has "$T/v.out" "==> DEADLINE: the audit's deadline has passed"; then
+  pass "m10a: a deadline already past starts no call (exit 3, none made, not sent)"
+else
+  fail "m10a: a past deadline should make no call (got $VRC)"
+  show "$T/stall.pids" "$T/v.err"
+fi
+# In flight: a gh that ignores SIGALRM and stalls ends at the deadline.
+: > "$T/stall.pids"
+VRC=0
+start=$(date +%s)
+STALL_PIDS="$T/stall.pids" AUDIT_DEADLINE=$((start + 2)) PATH="$T/stall:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/clean-a \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+took=$(( $(date +%s) - start ))
+sleep 1
+if [[ $VRC -eq 3 && $took -le 6 ]] && has "$T/v.err" "not completed: the audit's deadline has passed" && has "$T/v.out" "==> DEADLINE:" && ! alive "$T/stall.pids"; then
+  pass "m10a: a stalled gh that ignores SIGALRM is cut at the deadline (exit 3 after ${took} s) and nothing is left running"
+else
+  fail "m10a: the stalled gh should be stopped by the deadline (got $VRC after ${took} s)"
+  show "$T/v.out" "$T/v.err" "$T/stall.pids"
+fi
+# The node helper stalled the same way.
+cat > "$T/stall-helper.mjs" <<'JS'
+process.on('SIGALRM', () => {});
+setTimeout(() => {}, 12000);
+JS
+fake_repo acme/m10-helper "$(rules_ids test:)" ci.yml
+risk acme/m10-helper "review_gate: enforce"
+VRC=0
+start=$(date +%s)
+AUDIT_DEADLINE=$((start + 4)) PATH="$T/bin:$PATH" GH_FAKE="$T/gh" REVIEW_GATE_MODE_HELPER="$T/stall-helper.mjs" bash "$VALIDATOR" acme/m10-helper \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+took=$(( $(date +%s) - start ))
+if [[ $VRC -eq 3 && $took -le 8 ]] && has "$T/v.out" "==> DEADLINE:" && ! grep -qE "==> (FAIL|OK)" "$T/v.out"; then
+  pass "m10a: a stalled node helper is cut at the deadline (exit 3 after ${took} s), never a verdict"
+else
+  fail "m10a: the stalled helper should end the run at the deadline (got $VRC after ${took} s)"
+  show "$T/v.out" "$T/v.err"
+fi
+# The python steps: a python3 that ignores SIGALRM and stalls (the caller scan
+# of a repo with no required checks, and the main step).
+mkdir -p "$T/pystall"
+real_py=$(command -v python3)
+cat > "$T/pystall/python3" <<STUB
+#!/usr/bin/env bash
+case "\${PY_STALL:-}:\$1" in
+  callers:*callers.py | main:-)
+    trap '' ALRM
+    /bin/sleep 12 &
+    wait ;;
+esac
+exec "$real_py" "\$@"
+STUB
+chmod +x "$T/pystall/python3"
+fake_repo acme/m10-callers '[]'
+printf 'name: Caller\non: [pull_request]\njobs:\n  review:\n    uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main\n' > "$T/gh/acme/m10-callers/workflows/caller.yml"
+for which in callers main; do
+  if [[ $which == callers ]]; then r=acme/m10-callers; else r=topcoder1/clean-a; fi
+  VRC=0
+  start=$(date +%s)
+  PY_STALL=$which AUDIT_DEADLINE=$((start + 4)) PATH="$T/pystall:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" "$r" \
+    > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+  took=$(( $(date +%s) - start ))
+  if [[ $VRC -eq 3 && $took -le 8 ]] && has "$T/v.out" "==> DEADLINE:"; then
+    pass "m10a: a stalled python step ($which) is cut at the deadline (exit 3 after ${took} s)"
+  else
+    fail "m10a: the stalled python step ($which) should end the run at the deadline (got $VRC after ${took} s)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+
+# m10b. The workflow files are the entries of git's tree at the commit.
+mkdir -p "$T/wf"
+fake_repo acme/m10-link-producer "$(rules_json test)" ci.yml
+jq -n --arg ci "$(git hash-object -- "$T/wf/ci.yml")" '{sha:"t",truncated:false,tree:[{path:"ci.yml",mode:"120000",type:"blob",sha:$ci}]}' > "$T/gh/acme/m10-link-producer/tree.json"
+run_validator acme/m10-link-producer
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  test" && ! has "$T/v.out" "✓  test"; then
+  pass "m10b: a symlinked workflow (tree mode 120000) is no producer, though the listing calls it a file"
+else
+  fail "m10b: a symlinked ci.yml must not produce test (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# 1,001 entries: past the contents listing's cap of 1000.
+fake_repo acme/m10-big "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+risk acme/m10-big "review_gate: enforce"
+for i in $(seq 1 1000); do : > "$T/gh/acme/m10-big/workflows/a$(printf '%04d' "$i").md"; done
+run_validator acme/m10-big
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  review-gate"; then
+  pass "m10b: a gate caller past the 1000th entry of the directory is read (the tree has them all)"
+else
+  fail "m10b: the caller after 1000 files should be found (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# A truncated tree fails closed.
+fake_repo acme/m10-trunc "$(rules_json test)" ci.yml
+jq -n --arg ci "$(git hash-object -- "$T/wf/ci.yml")" '{sha:"t",truncated:true,tree:[{path:"ci.yml",mode:"100644",type:"blob",sha:$ci}]}' > "$T/gh/acme/m10-trunc/tree.json"
+run_validator acme/m10-trunc
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer a complete directory tree"; then
+  pass "m10b: a truncated tree is exit 3, never 'no workflow produces it'"
+else
+  fail "m10b: a truncated tree should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m10c. A required context is compared exactly as GitHub returns it.
+fake_repo acme/m10-padded "$(rules_ids test: review-gate:15368 " review-gate :15368")" ci.yml gate-caller.yml
+risk acme/m10-padded "review_gate: enforce"
+run_validator acme/m10-padded
+if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && has "$T/v.out" "differs from review-gate only in blanks or case"; then
+  pass "m10c: a padded review-gate requirement, which the gate can never satisfy, is exit 6"
+else
+  fail "m10c: ' review-gate ' beside the pinned one should exit 6 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/m10-padded-test "$(rules_ids " test :")" ci.yml
+run_validator topcoder1/m10-padded-test
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗   test "; then
+  pass "m10c: a padded ordinary context is not the job named test (exit 1)"
+else
+  fail "m10c: ' test ' must not be credited by the job test (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m10d. The gate workflow must be active.
+wf_state_case() { # case, wf-state, expected exit, expected text
+  local r="acme/m10-wf-$1"
+  fake_repo "$r" "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+  risk "$r" "review_gate: enforce"
+  printf '%s\n' "$2" > "$T/gh/$r/wf-state"
+  run_validator "$r"
+  if [[ $VRC -eq $3 ]] && { [[ -z "$4" ]] || has "$T/v.out" "$4" || has "$T/v.err" "$4"; }; then
+    pass "m10d: $1: exit $3"
+  else
+    fail "m10d: $1 should exit $3 ${4:+with '$4'} (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+wf_state_case active active 0 "✓  review-gate"
+wf_state_case disabled-manually disabled_manually 1 "the workflow's state is disabled_manually"
+wf_state_case unknown-state PRIVATE-BODY-CANARY-state 1 "the workflow's state is not active"
+wf_state_case unregistered 404 1 "GitHub has not registered review-gate.yml"
+wf_state_case forbidden 403 3 "actions/workflows/review-gate.yml failed (HTTP 403)"
+wf_state_case malformed malformed 3 "did not answer a workflow"
+if ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
+  pass "m10d: an unknown state's text is never printed"
+else
+  fail "m10d: state text leaked"
+fi
+
+# m10e. No unusual file name reaches any output.
+CANARY_NAME='@private-[CANARY].yml'
+caller_yml='name: Caller
+on: [pull_request]
+jobs:
+  review:
+    uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main'
+fake_repo topcoder1/m10-names-found '[]'
+printf '%s\n' "$caller_yml" > "$T/gh/topcoder1/m10-names-found/workflows/$CANARY_NAME"
+run_validator topcoder1/m10-names-found
+if [[ $VRC -eq 5 ]] && ! grep -q "CANARY" "$T/v.out" "$T/v.err"; then
+  pass "m10e: the callers line names no unusual file name (exit 5)"
+else
+  fail "m10e: the callers line must not print an unusual name (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/m10-names-unread '[]'
+printf 'name: x\n# \377\non: [pull_request]\n' > "$T/gh/topcoder1/m10-names-unread/workflows/$CANARY_NAME"
+run_validator topcoder1/m10-names-unread
+if [[ $VRC -eq 4 ]] && ! grep -q "CANARY" "$T/v.out" "$T/v.err"; then
+  pass "m10e: the unreadable-file line names no unusual file name (exit 4)"
+else
+  fail "m10e: the unread line must not print an unusual name (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/m10-names-producer "$(rules_json test)"
+cp "$T/wf/ci.yml" "$T/gh/topcoder1/m10-names-producer/workflows/$CANARY_NAME"
+run_validator topcoder1/m10-names-producer
+if [[ $VRC -eq 0 ]] && ! grep -q "CANARY" "$T/v.out" "$T/v.err"; then
+  pass "m10e: a producer line names no unusual file name (exit 0)"
+else
+  fail "m10e: the producer line must not print an unusual name (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m10f. Every write of --out is atomic, and no temp file is left behind.
+mkdir -p "$T/mvshim" "$T/d10"
+cat > "$T/mvshim/mv" <<'STUB'
+#!/usr/bin/env bash
+n=0
+[ -f "$MV_COUNT" ] && n=$(cat "$MV_COUNT")
+echo $((n + 1)) > "$MV_COUNT"
+if [ "$((n + 1))" -eq "$MV_FAIL_AT" ]; then exit 1; fi
+exec /bin/mv "$@"
+STUB
+chmod +x "$T/mvshim/mv"
+rm -f "$T/d10/"* "$T/mv.count"
+FRC=0
+MV_COUNT="$T/mv.count" MV_FAIL_AT=3 PATH="$T/mvshim:$T/stub9:$PATH" STUB_LOG="$T/stub9.log" bash "$FLEET" --repos "acme/ok-1" --out "$T/d10/digest.md" > /dev/null 2> "$T/f.err" < /dev/null || FRC=$?
+if [[ $FRC -ne 0 ]] && has "$T/d10/digest.md" "INCOMPLETE" && [[ $(ls -A "$T/d10" | wc -l | tr -d ' ') -eq 1 ]]; then
+  pass "m10f: a final write that fails leaves the last checkpoint intact and no temp file"
+else
+  fail "m10f: the previous checkpoint should survive a failed final write (got $FRC)"
+  ls -A "$T/d10"
+  show "$T/d10/digest.md"
+fi
+rm -f "$T/d10/"* "$T/mv.count"
+FRC=0
+PATH="$T/stub9:$PATH" STUB_LOG="$T/stub9.log" bash "$FLEET" --repos "acme/ok-1 acme/find-2" --out "$T/d10/digest.md" > /dev/null 2> "$T/f.err" < /dev/null || FRC=$?
+if [[ $(ls -A "$T/d10" | wc -l | tr -d ' ') -eq 1 ]]; then
+  pass "m10f: a normal run leaves only the digest"
+else
+  fail "m10f: no temp file may remain"
+  ls -A "$T/d10"
+fi
+
+# m10g. A configuration refusal is not "validator crashed".
+mkdir -p "$T/stub12"
+cat > "$T/stub12/validate-required-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "==> Validating required status checks for $1 (branch: main)"
+case "$1" in
+  */conf-*)
+    echo "==> CONFIG: duplicate"
+    echo "  internal error: main's .github/risk-paths.yml repeats a key" >&2
+    exit 4 ;;
+  */fake-*)
+    # A line in gh's copied text (indented) is not the marker.
+    echo "    ==> CONFIG: duplicate" >&2
+    exit 4 ;;
+esac
+exit 4
+STUB
+chmod +x "$T/stub12/validate-required-checks.sh"
+FRC=0
+PATH="$T/stub12:$PATH" bash "$FLEET" --repos "acme/conf-1 acme/fake-2 acme/crash-3" --out "$T/fleet16.md" > /dev/null 2> "$T/f16.err" < /dev/null || FRC=$?
+if [[ $FRC -eq 3 ]] && has "$T/fleet16.md" "### acme/conf-1 — CONFIGURATION: .github/risk-paths.yml cannot be judged (duplicate)" &&
+  has "$T/fleet16.md" "### acme/fake-2 — ERROR: not audited (exit 4: validator crashed)" &&
+  has "$T/fleet16.md" "### acme/crash-3 — ERROR: not audited (exit 4: validator crashed)"; then
+  pass "m10g: a configuration refusal is filed as such; an exit 4 without the marker stays 'validator crashed'"
+else
+  fail "m10g: expected a CONFIGURATION block and two crashed ones (got $FRC)"
+  show "$T/fleet16.md"
 fi
 
 echo

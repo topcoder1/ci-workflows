@@ -270,12 +270,35 @@ STARTED=0
 # again at every repo.
 INCREMENTAL=yes
 case "$OUT" in /dev/*) INCREMENTAL=no ;; esac
+# Every write of --out, the checkpoints and the final digest alike, goes to a
+# file this run creates (never a predictable `$OUT.partial`, which could be
+# somebody's file) beside --out, and is moved over --out in one step: opening
+# --out itself would truncate the last checkpoint before the new text is
+# written. The temp file is removed on every way out while it still exists.
+OUT_TMP=""
+trap '[[ -z "$OUT_TMP" ]] || rm -f -- "$OUT_TMP"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT HUP
+# begin_out names where the new text is written ($WTARGET); finish_out moves
+# it into place. Both run in the main shell (never in a pipeline's subshell),
+# so the EXIT trap sees the temp file.
+begin_out() {
+  WTARGET=$OUT
+  if [[ $OUT != /dev/* ]]; then
+    OUT_TMP=$(mktemp -- "$OUT.XXXXXX")
+    WTARGET=$OUT_TMP
+  fi
+}
+finish_out() {
+  if [[ -n "$OUT_TMP" ]]; then
+    chmod -- 644 "$OUT_TMP"
+    mv -- "$OUT_TMP" "$OUT"
+    OUT_TMP=""
+  fi
+}
 write_partial() {
   if [[ $INCREMENTAL != yes ]]; then return 0; fi
-  # A file this run creates (never a predictable `$OUT.partial`, which could be
-  # somebody's file), beside --out so the rename is atomic.
-  local partial
-  partial=$(mktemp -- "$OUT.XXXXXX")
+  begin_out
   {
     echo "# Required-checks audit digest"
     echo
@@ -289,9 +312,8 @@ write_partial() {
     if [[ -n "$UNREACHED" ]]; then echo "Not reached, the audit's deadline passed: $UNREACHED"; fi
     echo
     echo "$DIGEST"
-  } > "$partial"
-  chmod -- 644 "$partial"
-  mv -- "$partial" "$OUT"
+  } > "$WTARGET"
+  finish_out
 }
 # --out is first written once there is a repo to audit: a run with none exits 2
 # and leaves an existing file alone (nothing here deletes a file it did not write).
@@ -333,6 +355,7 @@ for repo in $REPOS; do
   # ERROR unless proven otherwise: a code with no arm below stays an error,
   # and exits 1, 5 and 6 count only beside the validator's own verdict line.
   kind=error
+  cfg=""
   why="unexpected exit code"
   gate=no
   if grep -qxF "$GATE_LINE" <<< "$out"; then gate=yes; fi
@@ -368,7 +391,13 @@ for repo in $REPOS; do
       ;;
     2) why="usage error or missing tool" ;;
     3) why="GitHub API error" ;;
-    4) why="validator crashed" ;;
+    4)
+      why="validator crashed"
+      # The validator's own marker for a refusal of the repo's configuration:
+      # a fixed word, and only a line of its own (gh's copied text is indented).
+      cfg=$(grep -xE '==> CONFIG: (cr|duplicate|yaml|warning|value)' <<< "$out" | head -n 1 || true)
+      if [[ -n "$cfg" ]]; then why="configuration refused"; cfg=${cfg#==> CONFIG: }; fi
+      ;;
   esac
   # Filed under the gate as well: the gate's line beside the verdict of an
   # exit 1 or 5. Never beside an error, which is filed as that alone.
@@ -426,7 +455,11 @@ for repo in $REPOS; do
     *)
       ERRORS=$((ERRORS + 1))
       ERROR_REPOS="${ERROR_REPOS:+$ERROR_REPOS, }$repo (exit $rc: $why)"
-      add_block "ERROR: not audited (exit $rc: $why)"
+      if [[ -n "$cfg" ]]; then
+        add_block "CONFIGURATION: .github/risk-paths.yml cannot be judged ($cfg)"
+      else
+        add_block "ERROR: not audited (exit $rc: $why)"
+      fi
       ;;
   esac
   write_partial
@@ -459,12 +492,13 @@ fi
 GATE_NOTE_COUNT=""
 if [[ $GATES -gt 0 ]]; then GATE_NOTE_COUNT=" $GATES with the review gate not required,"; fi
 ISO_DATE="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+begin_out
 if [[ -z "$DIGEST" ]]; then
   {
     echo "All $TOTAL repos clean. Last run: $ISO_DATE"
     if [[ -n "$SKIP_NOTE" ]]; then echo "$SKIP_NOTE"; fi
     if [[ -n "$ALLOW_NOTE" ]]; then echo "$ALLOW_NOTE"; fi
-  } > "$OUT"
+  } > "$WTARGET"
 else
   {
     echo "# Required-checks audit digest"
@@ -476,8 +510,9 @@ else
     if [[ -n "$STALE_NOTE" ]]; then echo "$STALE_NOTE"; fi
     echo
     echo "$DIGEST"
-  } > "$OUT"
+  } > "$WTARGET"
 fi
+finish_out
 
 if [[ $FINDINGS -gt 0 ]]; then
   echo "audit-required-checks-fleet: FINDINGS in $FINDINGS repo(s), a required check that will never report on PRs: $FINDING_REPOS" >&2

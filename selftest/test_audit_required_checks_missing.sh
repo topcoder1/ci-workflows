@@ -157,6 +157,10 @@ ref=""
 case "$rest" in
   *\?ref=*) ref=$(decode "${rest#*\?ref=}") ;;
 esac
+# A tree read names its commit in the path: git/trees/<sha>:<dir>.
+case "$path" in
+  git/trees/*) ref="${path#git/trees/}"; ref="${ref%%:*}" ;;
+esac
 # A fake commit sha per ref name, and its reverse (a request whose ref is such a
 # sha reads that ref's fixtures).
 sha_of() { printf 'commit:%s' "$1" | shasum | cut -c1-40; }
@@ -173,7 +177,7 @@ if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 cdir="$dir"
 case "$path" in
-  contents | contents/*)
+  contents | contents/* | git/trees/*)
     if [ -n "$ref" ] && [ "$ref" != main ]; then
       if [ ! -d "$dir/refs/$ref" ]; then
         echo "shim: no contents fixture for ref $ref in $owner/$repo" >&2
@@ -187,6 +191,13 @@ case "$path" in
     jq -n --arg o "$owner" --arg r "$repo" '{name: $r, full_name: ($o + "/" + $r), default_branch: "main"}' ;;
   rules/branches/*)
     cat "$dir/rules.json" ;;
+  git/trees/*)
+    [ -d "$cdir/workflows" ] || fail_with 404
+    (cd "$cdir/workflows" && ls -A | while IFS= read -r f; do
+      printf '%s\t%s\n' "$f" "$(git hash-object -- "$f")"
+    done) | jq -R 'split("\t") | {path: .[0], mode: "100644", type: "blob", sha: .[1]}' | jq -s '{sha: "tree", tree: ., truncated: false}' ;;
+  actions/workflows/*)
+    jq -n '{id: 1, state: "active"}' ;;
   commits/*)
     jq -n --arg s "$(sha_of "${path#commits/}")" '{sha: $s}' ;;
   contents)
@@ -205,8 +216,8 @@ case "$path" in
   contents/.github/workflows/*)
     f="$cdir/workflows/${path#contents/.github/workflows/}"
     [ -f "$f" ] || fail_with 404
-    jq -n --arg n "${f##*/}" --arg c "$(base64 < "$f")" \
-      '{type: "file", name: $n, encoding: "base64", content: $c}' ;;
+    jq -n --arg n "${f##*/}" --arg c "$(base64 < "$f")" --arg s "$(git hash-object -- "$f")" \
+      '{type: "file", name: $n, sha: $s, encoding: "base64", content: $c}' ;;
   *)
     echo "shim: unexpected endpoint $2" >&2
     exit 97 ;;
