@@ -12,7 +12,8 @@
 //   the PR's base branch.
 // --event: the event payload, told apart by its shape: a `workflow_run` key → the run's
 //   PRs (else the PRs of its head commit); a `pull_request` key (pull_request_target) →
-//   that PR; anything else (schedule, workflow_dispatch) → every open PR, at most 100.
+//   that PR; anything else (schedule, workflow_dispatch) → the open PRs, at most 40 a run (see
+//   SWEEP_MAX_PRS), the start moving every three hours.
 //   Every event computes in full: on a new head no lane has run, so it posts pending.
 // --due-out <dir>: always writes due-claude.json and due-codex.json (Array<{pr, head_sha,
 //   findings}>, at most 20 findings per lane across the run's PRs) and prints
@@ -118,9 +119,12 @@ export function main(argv, deps = {}) {
   }
   try {
     const tmpRoot = deps.tmpRoot || process.env.RUNNER_TEMP || tmpdir();
+    const requests = { n: 0 };
     return runGate({
       ...args,
-      gh: deps.gh ?? makeGh({ tmpRoot }),
+      gh: counted(deps.gh ?? makeGh({ tmpRoot }), requests),
+      requests,
+      requestBudget: deps.requestBudget ?? RUN_BUDGET,
       now: deps.now ?? (() => new Date().toISOString()),
       log: (line) => stderr(`${line}\n`),
       out: deps.stdout ?? ((text) => process.stdout.write(text)),
@@ -133,6 +137,38 @@ export function main(argv, deps = {}) {
     stderr(`review-gate.mjs: ${e.message}\n`);
     return 1;
   }
+}
+
+// One run stays inside GITHUB_TOKEN's 1,000 requests an hour for the repository, which every
+// gate run and every other workflow of the repo shares. A sweep gates at most SWEEP_MAX_PRS
+// pull requests, from a start that moves every three hours so the later ones aren't starved;
+// before each further pull request the run reads the hour's remaining requests (that read
+// costs none) and stops below REQUEST_FLOOR, or, when it can't read them, past RUN_BUDGET
+// requests of its own (a lower bound: a paginated read counts once). What it leaves is
+// retried by the next run, and the run exits 1 to say so.
+const SWEEP_MAX_PRS = 40;
+const SWEEP_SLOT_MS = 3 * 60 * 60 * 1000;
+const REQUEST_FLOOR = 120;
+const RUN_BUDGET = 700;
+
+function counted(gh, requests) {
+  return (args, opts) => {
+    requests.n += 1;
+    return gh(args, opts);
+  };
+}
+
+// Why the run should not start another pull request, or null.
+function budgetLow(ctx) {
+  try {
+    const remaining = JSON.parse(ctx.gh(['api', 'rate_limit'])).resources?.core?.remaining;
+    if (Number.isInteger(remaining)) {
+      return remaining < REQUEST_FLOOR ? `${remaining} requests left this hour` : null;
+    }
+  } catch {
+    // unreadable: count this run's own requests instead
+  }
+  return ctx.requests.n >= ctx.requestBudget ? `this run has made ${ctx.requests.n} requests` : null;
 }
 
 function parseArgs(argv) {
@@ -237,6 +273,13 @@ function runGate(ctx) {
     const queue = pullRequests(ctx);
     for (let i = 0; i < queue.length; i += 1) {
       const number = queue[i];
+      const low = i === 0 ? null : budgetLow(ctx);
+      if (low) {
+        ok = false;
+        const left = queue.slice(i).map((n) => `#${n}`);
+        ctx.log(`request budget low: ${low}; not gating ${[...new Set(left)].join(', ')} in this run`);
+        break;
+      }
       let out;
       try {
         out = gatePullRequest(ctx, number);
@@ -284,7 +327,15 @@ function pullRequests(ctx) {
     if (!Number.isInteger(event.pull_request.number)) throw new Error('the pull_request event names no number');
     return [event.pull_request.number];
   }
-  return api(ctx, `repos/${ctx.repo}/pulls?state=open&per_page=100`).map((p) => p.number);
+  const open = api(ctx, `repos/${ctx.repo}/pulls?state=open&per_page=100`).map((p) => p.number);
+  if (open.length <= SWEEP_MAX_PRS) return open;
+  const start = Math.floor(Date.parse(ctx.now()) / SWEEP_SLOT_MS) % open.length;
+  const turn = [...open.slice(start), ...open.slice(0, start)].slice(0, SWEEP_MAX_PRS);
+  ctx.log(
+    `sweep: ${open.length} open pull requests; gating ${turn.length} this run, ` +
+      `the other ${open.length - turn.length} on the next sweeps`
+  );
+  return turn;
 }
 
 // One PR, re-read and gated at its current head. Until the head's gate checks are first

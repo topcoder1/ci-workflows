@@ -1,0 +1,200 @@
+name: Review Gate
+
+# The reusable half of the review gate: it computes the `review-gate` check (or
+# `review-gate (shadow)`, by the repo's `review_gate:` setting in the base branch's
+# .github/risk-paths.yml) for the pull requests an event names, and posts it through the
+# Checks API. The caller template in topcoder1/dotclaude (templates/ci-workflows/callers/
+# review-gate.yml) triggers it on pull_request_target, on the two review lanes finishing
+# (workflow_run), on a three-hourly sweep and by hand, and passes only `codex_classes` and
+# the two secrets.
+#
+# The caller owns concurrency (its group is the pull request's head branch, cancel-in-
+# progress off): a newer event replaces a pending run, and the surviving run recomputes
+# everything from GitHub, so nothing here depends on which event ran last. This file
+# declares no group, which would collide with the caller's.
+#
+# Base-branch code only: nothing is checked out. The scripts are fetched at run time from
+# topcoder1/ci-workflows through the contents API, all at ONE commit that `scripts_ref`
+# (default `main`; only sandbox trials set another) resolves to once per run, into a fresh
+# directory under RUNNER_TEMP; and the pull request's files are read through the API as data.
+#
+# No job here is named `review-gate` or `review-gate (shadow)`: those are the check runs the
+# script writes, and a job's check run of the same name by the same app would be read and
+# patched as a gate check.
+#
+# The two model keys are declared (so a caller written now stays the same when the re-check
+# jobs arrive) and used nowhere in this job: the job that writes checks sees neither.
+#
+# Job permissions are exactly what the caller template grants its one job; a reusable job
+# asking for more fails the whole run at startup. The job fails when the script held a PR
+# (exit 1) so the run shows red and the next run retries, but its outputs and the due
+# artifact are written first, whatever the exit.
+
+on:
+  workflow_call:
+    inputs:
+      gate_workflow:
+        description: "Repo path of the caller workflow that runs this gate. Compared with a run's path, never its name."
+        type: string
+        default: .github/workflows/review-gate.yml
+      claude_workflow:
+        description: "Repo path of the Claude review caller (its runs are the Claude lane's)."
+        type: string
+        default: .github/workflows/pr-review.yml
+      codex_workflow:
+        description: "Repo path of the Codex review caller. The gate reads its pull_request path filter at each PR's base branch."
+        type: string
+        default: .github/workflows/pr-codex-review.yml
+      codex_classes:
+        description: "The risk classes this repo's Codex caller reviews, comma-separated, from trivial, standard, sensitive, blocked. A class missing here passes without waiting for Codex."
+        type: string
+        required: true
+      scripts_ref:
+        description: "Branch, tag or commit of topcoder1/ci-workflows to fetch the gate scripts from; resolved once to a commit. Only sandbox trials set it."
+        type: string
+        default: main
+    secrets:
+      ANTHROPIC_API_KEY:
+        description: "Declared for the re-check jobs; the compute job never reads it."
+        required: false
+      OPENAI_API_KEY:
+        description: "Declared for the re-check jobs; the compute job never reads it."
+        required: false
+    outputs:
+      scripts_sha:
+        description: "The commit the gate scripts were fetched at."
+        value: ${{ jobs.compute.outputs.scripts_sha }}
+      recheck_claude:
+        description: "true when Claude findings are due a re-check."
+        value: ${{ jobs.compute.outputs.recheck_claude }}
+      recheck_codex:
+        description: "true when Codex findings are due a re-check."
+        value: ${{ jobs.compute.outputs.recheck_codex }}
+
+permissions: {}
+
+jobs:
+  compute:
+    name: review-gate compute
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    outputs:
+      scripts_sha: ${{ steps.resolve.outputs.scripts_sha }}
+      recheck_claude: ${{ steps.gate.outputs.recheck_claude }}
+      recheck_codex: ${{ steps.gate.outputs.recheck_codex }}
+    steps:
+      - name: Resolve the scripts commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS_REF: ${{ inputs.scripts_ref }}
+        run: |
+          set -euo pipefail
+          # A ref that could rewrite the API path (a `..`, `?`, `#`, a space) is refused
+          # before it reaches a URL.
+          if ! [[ "$SCRIPTS_REF" =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || [[ "$SCRIPTS_REF" == *..* ]]; then
+            echo "::error::scripts_ref is not a plain branch, tag or commit name."
+            exit 1
+          fi
+          sha=""
+          for attempt in 1 2 3; do
+            if sha="$(gh api "repos/topcoder1/ci-workflows/commits/${SCRIPTS_REF}" --jq .sha < /dev/null)"; then
+              break
+            fi
+            sha=""
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+          done
+          # Exactly a full commit, or nothing runs.
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not resolve scripts_ref '${SCRIPTS_REF}' to a 40-character commit of topcoder1/ci-workflows."
+            exit 1
+          fi
+          echo "gate scripts: ${SCRIPTS_REF} -> ${sha}"
+          echo "scripts_sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch gate scripts
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS_SHA: ${{ steps.resolve.outputs.scripts_sha }}
+        run: |
+          set -euo pipefail
+          # Every script comes from the one commit resolved above, never from a moving ref,
+          # so the four files always belong together. They go into a directory made for
+          # this run, never a checkout. classifier-deps.mjs is the committed bundle of yaml
+          # and minimatch the others import relatively; classify.mjs and the core sit beside
+          # review-gate.mjs for the same reason.
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate.XXXXXX")"
+          for s in review-gate.mjs review-gate-core.mjs classify.mjs classifier-deps.mjs; do
+            ok=""
+            for attempt in 1 2 3; do
+              if gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}?ref=${SCRIPTS_SHA}" \
+                --jq '.content' < /dev/null | base64 -d > "$dir/$s"; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            if [ -z "$ok" ] || [ ! -s "$dir/$s" ]; then
+              echo "::error::could not fetch a non-empty ${s} from topcoder1/ci-workflows at ${SCRIPTS_SHA}; refusing to run the gate."
+              exit 1
+            fi
+          done
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Compute the gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS: ${{ steps.fetch.outputs.dir }}
+          SCRIPTS_SHA: ${{ steps.resolve.outputs.scripts_sha }}
+          GATE_WORKFLOW: ${{ inputs.gate_workflow }}
+          CLAUDE_WORKFLOW: ${{ inputs.claude_workflow }}
+          CODEX_WORKFLOW: ${{ inputs.codex_workflow }}
+          CODEX_CLASSES: ${{ inputs.codex_classes }}
+        run: |
+          set -euo pipefail
+          # Inputs arrive through env and are put together by jq, never interpolated into
+          # the shell. The script reads the repo's classes from this one JSON argument.
+          config="$(jq -cn \
+            --arg gate "$GATE_WORKFLOW" --arg claude "$CLAUDE_WORKFLOW" \
+            --arg codex "$CODEX_WORKFLOW" --arg classes "$CODEX_CLASSES" \
+            '{gate_workflow: $gate, claude_workflow: $claude, codex_workflow: $codex,
+              codex_classes: ($classes | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")))}' \
+            < /dev/null)"
+          due_dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-due.XXXXXX")"
+          echo "due_dir=$due_dir" >> "$GITHUB_OUTPUT"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+          # The script prints only its two recheck_ lines on stdout, safe for GITHUB_OUTPUT,
+          # and prints them whatever its exit; keep them, and the exit, before failing.
+          set +e
+          node "$SCRIPTS/review-gate.mjs" gate \
+            --repo "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_PATH" \
+            --run-url "$run_url" --scripts-sha "$SCRIPTS_SHA" \
+            --config "$config" --due-out "$due_dir" >> "$GITHUB_OUTPUT" < /dev/null
+          rc=$?
+          set -e
+          echo "gate_rc=${rc}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the findings due a re-check
+        if: ${{ steps.gate.outputs.recheck_claude == 'true' || steps.gate.outputs.recheck_codex == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-gate-due
+          path: ${{ steps.gate.outputs.due_dir }}
+          if-no-files-found: error
+
+      - name: Fail when the gate held a pull request
+        if: ${{ steps.gate.outputs.gate_rc != '0' }}
+        env:
+          GATE_RC: ${{ steps.gate.outputs.gate_rc }}
+        run: |
+          set -euo pipefail
+          echo "::error::the gate script exited ${GATE_RC}: a pull request was held or could not be computed; the next gate run retries (see the log above)."
+          exit 1

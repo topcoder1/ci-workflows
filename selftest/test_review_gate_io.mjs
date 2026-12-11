@@ -192,6 +192,10 @@ function fakeGh(w) {
       writeFileSync(join(args[args.indexOf('-D') + 1], 'lane-result.json'), typeof content === 'string' ? content : JSON.stringify(content));
       return '';
     }
+    if (args[0] === 'api' && args[1] === 'rate_limit') {
+      if (w.rateRemaining === undefined) throw notFound('rate_limit');
+      return JSON.stringify({ resources: { core: { remaining: w.rateRemaining } } });
+    }
     assert.equal(args[0], 'api', `fake gh: unexpected call ${line}`);
     const method = args.includes('-X') ? args[args.indexOf('-X') + 1] : 'GET';
     const endpoint = args.find((a) => a.startsWith('repos/') || a === 'graphql');
@@ -278,7 +282,7 @@ function scratch() {
   return mkdtempSync(join(tmpdir(), 'review-gate-io-'));
 }
 
-function gate(w, { event = syncEvent(A, B), config = CONFIG, dueOut, rechecks } = {}) {
+function gate(w, { event = syncEvent(A, B), config = CONFIG, dueOut, rechecks, requestBudget } = {}) {
   const { gh, calls } = fakeGh(w);
   const eventPath = join(scratch(), 'event.json');
   writeFileSync(eventPath, JSON.stringify(event));
@@ -287,7 +291,7 @@ function gate(w, { event = syncEvent(A, B), config = CONFIG, dueOut, rechecks } 
   if (rechecks) argv.push('--rechecks', rechecks);
   const out = [];
   const err = [];
-  const code = main(argv, { gh, now: () => NOW, stdout: (s) => out.push(s), stderr: (s) => err.push(s), tmpRoot: scratch() });
+  const code = main(argv, { gh, requestBudget, now: () => NOW, stdout: (s) => out.push(s), stderr: (s) => err.push(s), tmpRoot: scratch() });
   return { code, calls, stdout: out.join(''), stderr: err.join('') };
 }
 
@@ -1494,4 +1498,64 @@ test('the real gh is retried three times, 5 s then 10 s apart, with stdin ignore
   assert.equal(calls[0].args[4], '--input');
   assert.deepEqual(JSON.parse(calls[0].input), { name: 'review-gate' });
   assert.equal(existsSync(calls[0].args[5]), false, 'the body file is removed');
+});
+
+// --- one run stays inside GITHUB_TOKEN's 1,000 requests an hour ---------------------------
+
+// n open pull requests, numbered 101.., each at its own head, all under enforce rules.
+function crowd(n, over = {}) {
+  const w = world({ prs: {}, open: [], ...over });
+  for (let i = 0; i < n; i += 1) {
+    const number = 101 + i;
+    w.prs[number] = pr(number, (0x10000 + i).toString(16).padStart(40, '0'));
+    w.open.push(number);
+  }
+  return w;
+}
+
+test('a sweep gates at most 40 pull requests, starting from a point that moves every three hours, and says so', () => {
+  const r = gate(crowd(45), { event: sweepEvent() });
+  assert.equal(r.code, 0, r.stderr);
+  // 2026-12-10 18:00 UTC is slot 166382 of 3 h; 166382 mod 45 = 17, so the list starts at its 18th PR.
+  const first = writes(r).map((x) => x.body.head_sha);
+  const heads = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => (0x10000 + from - 101 + i).toString(16).padStart(40, '0'));
+  assert.deepEqual(first, [...heads(118, 145), ...heads(101, 112)]);
+  assert.match(r.stderr, /sweep: 45 open pull requests; gating 40 this run, the other 5 on the next sweeps/);
+});
+
+test('a sweep under the cap gates every open pull request and does not mention a cap', () => {
+  const r = gate(crowd(3), { event: sweepEvent() });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(writes(r).length, 3);
+  assert.doesNotMatch(r.stderr, /sweep:/);
+});
+
+test('the run stops starting pull requests when GitHub says the hour\'s requests are nearly spent, and exits 1', () => {
+  const w = crowd(3, { rateRemaining: 119 });
+  const r = gate(w, { event: sweepEvent() });
+  assert.equal(r.code, 1, 'a pull request not gated is retried by the next run');
+  assert.equal(writes(r).length, 1, 'the first pull request is always gated');
+  assert.match(r.stderr, /request budget low: 119 requests left this hour; not gating #102, #103 in this run/);
+});
+
+test('with enough requests left every queued pull request is gated', () => {
+  const r = gate(crowd(3, { rateRemaining: 120 }), { event: sweepEvent() });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(writes(r).length, 3);
+});
+
+test('when the rate limit can\'t be read, the run counts its own requests against a budget', () => {
+  const w = crowd(3);
+  const r = gate(w, { event: sweepEvent(), requestBudget: 10 });
+  assert.equal(r.code, 1);
+  assert.equal(writes(r).length, 1);
+  assert.match(r.stderr, /request budget low: this run has made \d+ requests; not gating #102, #103 in this run/);
+  const free = gate(crowd(3), { event: sweepEvent() });
+  assert.equal(free.code, 0, 'the default budget is far above three pull requests');
+});
+
+test('an event naming one pull request makes no rate-limit call', () => {
+  const r = gate(cleanWorld({ rateRemaining: 0 }));
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.calls.some((c) => c.args[1] === 'rate_limit'), false);
 });
