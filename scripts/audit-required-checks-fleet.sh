@@ -296,8 +296,24 @@ finish_out() {
     OUT_TMP=""
   fi
 }
+# The notes under the digest's header, built from what is established so far:
+# one function for every checkpoint and the final digest, so a run cut short
+# keeps every finding it had (the stale entries included).
+build_notes() {
+  SKIP_NOTE=""
+  ALLOW_NOTE=""
+  STALE_NOTE=""
+  if [[ -n "$SKIPPED" ]]; then SKIP_NOTE="Skipped by name ($EXCLUDE): $SKIPPED."; fi
+  if [[ -n "$ALLOWED_REPOS" ]]; then ALLOW_NOTE="Allowed without required checks ($ALLOWLIST_SHOWN): $ALLOWED_REPOS."; fi
+  # Stale entries count their repos as clean, so the summary line alone would
+  # read as a clean run that failed.
+  if [[ -n "$STALE_REPOS" ]]; then
+    STALE_NOTE="Stale allowlist entries, which fail this run until their lines are deleted from $ALLOWLIST_SHOWN: $STALE_REPOS."
+  fi
+}
 write_partial() {
   if [[ $INCREMENTAL != yes ]]; then return 0; fi
+  build_notes
   begin_out
   {
     echo "# Required-checks audit digest"
@@ -308,6 +324,9 @@ write_partial() {
     pending=""
     for (( i = STARTED; i < ${#ELIGIBLE[@]}; i++ )); do pending="${pending:+$pending, }${ELIGIBLE[$i]}"; done
     if [[ -n "$pending" ]]; then echo "Not started yet: $pending"; fi
+    if [[ -n "$SKIP_NOTE" ]]; then echo "$SKIP_NOTE"; fi
+    if [[ -n "$ALLOW_NOTE" ]]; then echo "$ALLOW_NOTE"; fi
+    if [[ -n "$STALE_NOTE" ]]; then echo "$STALE_NOTE"; fi
     echo
     if [[ -n "$UNREACHED" ]]; then echo "Not reached, the audit's deadline passed: $UNREACHED"; fi
     echo
@@ -468,26 +487,13 @@ if [[ -n "$UNREACHED" ]]; then
   DIGEST="$DIGEST"$'\n'"### Not audited — the audit's deadline passed"$'\n\n'"Not audited, the audit's deadline passed before they were reached: $UNREACHED"$'\n'
 fi
 
-SKIP_NOTE=""
-if [[ -n "$SKIPPED" ]]; then
-  SKIP_NOTE="Skipped by name ($EXCLUDE): $SKIPPED."
-  echo "audit-required-checks-fleet: $SKIP_NOTE" >&2
-fi
+build_notes
+if [[ -n "$SKIP_NOTE" ]]; then echo "audit-required-checks-fleet: $SKIP_NOTE" >&2; fi
 if [[ $TOTAL -eq 0 ]]; then
   echo "audit-required-checks-fleet: no repo left to audit" >&2
   exit 2
 fi
-ALLOW_NOTE=""
-if [[ -n "$ALLOWED_REPOS" ]]; then
-  ALLOW_NOTE="Allowed without required checks ($ALLOWLIST_SHOWN): $ALLOWED_REPOS."
-  echo "audit-required-checks-fleet: $ALLOW_NOTE" >&2
-fi
-# Stale entries count their repos as clean, so the summary line alone would
-# read as a clean run that failed.
-STALE_NOTE=""
-if [[ -n "$STALE_REPOS" ]]; then
-  STALE_NOTE="Stale allowlist entries, which fail this run until their lines are deleted from $ALLOWLIST_SHOWN: $STALE_REPOS."
-fi
+if [[ -n "$ALLOW_NOTE" ]]; then echo "audit-required-checks-fleet: $ALLOW_NOTE" >&2; fi
 
 GATE_NOTE_COUNT=""
 if [[ $GATES -gt 0 ]]; then GATE_NOTE_COUNT=" $GATES with the review gate not required,"; fi

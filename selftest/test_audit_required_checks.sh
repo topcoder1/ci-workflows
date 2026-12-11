@@ -328,7 +328,11 @@ fail_with() { # status -> gh's stdout and stderr for that failure, rc=1
       echo "gh: Not Found (HTTP 404)" >&2 ;;
     500 | 502 | 503)
       echo '{"message":"Server Error"}'
-      echo "gh: Server Error (HTTP $1)" >&2 ;;
+      if [ -f "$dir/urlerr" ]; then
+        echo "gh: Get \"https://api.github.com/${url#/}\": Server Error (HTTP $1)" >&2
+      else
+        echo "gh: Server Error (HTTP $1)" >&2
+      fi ;;
     none)
       echo "error connecting to api.github.com" >&2 ;;
     *)
@@ -508,13 +512,18 @@ case "$path" in
     fi ;;
   contents/.github/workflows/*)
     name="${path#contents/.github/workflows/}"
-    if [ -f "$cdir/answers/$name" ]; then
+    # answers-h/<sha1 of the name, 16 hex>: for names that differ by case only,
+    # which one file name cannot hold on a case-insensitive volume.
+    hname=$(printf '%s' "$name" | shasum | cut -c1-16)
+    if [ -f "$cdir/answers-h/$hname" ]; then
+      respond < "$cdir/answers-h/$hname"
+    elif [ -f "$cdir/answers/$name" ]; then
       respond < "$cdir/answers/$name"
     else
       f="$cdir/workflows/$name"
       [ -f "$f" ] || fail_with 404
-      jq -n --arg n "$name" --arg c "$(base64 < "$f")" --arg sha "$(git hash-object -- "$f")" \
-        '{type: "file", name: $n, encoding: "base64", content: $c, sha: $sha}' | respond
+      jq -n --arg n "$name" --arg c "$(base64 < "$f")" --arg sha "$(git hash-object -- "$f")" --argjson size "$(wc -c < "$f" | tr -d ' ')" \
+        '{type: "file", name: $n, encoding: "base64", content: $c, sha: $sha, size: $size}' | respond
     fi ;;
   *)
     echo "shim: unexpected endpoint $2" >&2
@@ -1212,19 +1221,20 @@ for branch in "release#2" "rel%41se"; do
   fi
 done
 
-# An API error names the endpoint as it was sent: a file read that fails, a
-# file answer that is not base64 content, and a rules answer that is not a
-# list, for a branch whose `/` is sent as it is.
+# The endpoint is sent percent-encoded, and printed with a workflow file name
+# only when the name is plain (a fixed phrase otherwise): a file read that
+# fails, a file answer that is not base64 content, and a rules answer that is
+# not a list, for a branch whose `/` is sent as it is.
 fake_repo topcoder1/sent "$(rules_json test)"
 cp "$T/wf/ci.yml" "$T/gh/topcoder1/sent/workflows/ci#2.yml"
 echo "contents/.github/workflows/ci%232.yml?ref=$SHA_MAIN 404" > "$T/gh/topcoder1/sent/fail"
 run_validator topcoder1/sent
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/sent/contents/.github/workflows/ci%232.yml?ref=$SHA_MAIN failed (HTTP 404)" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/sent/contents/.github/workflows/(a file with an unusual name)?ref=$SHA_MAIN failed (HTTP 404)" &&
   api_error_only; then
-  pass "i: a failed read of 'ci#2.yml' names its endpoint as sent"
+  pass "i: a failed read of 'ci#2.yml' names its endpoint with the fixed phrase for the name"
 else
-  fail "i: the 404 on 'ci#2.yml' should name .../ci%232.yml?ref=$SHA_MAIN (got $VRC)"
+  fail "i: the 404 on 'ci#2.yml' should name .../(a file with an unusual name)?ref=$SHA_MAIN (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 fake_repo topcoder1/sent2 "$(rules_json test)"
@@ -1232,11 +1242,11 @@ cp "$T/wf/ci.yml" "$T/gh/topcoder1/sent2/workflows/ci#2.yml"
 answer topcoder1/sent2 "ci#2.yml" '{"type":"file","name":"ci#2.yml","encoding":"base64","content":"PRIVATE-BODY-CANARY not base64!"}'
 run_validator topcoder1/sent2
 if [[ $VRC -eq 3 ]] &&
-  has "$T/v.err" "API error: GET /repos/topcoder1/sent2/contents/.github/workflows/ci%232.yml?ref=$SHA_MAIN did not answer base64 file content" &&
+  has "$T/v.err" "API error: GET /repos/topcoder1/sent2/contents/.github/workflows/(a file with an unusual name)?ref=$SHA_MAIN did not answer base64 file content" &&
   api_error_only && no_body_bytes; then
-  pass "i: a 'ci#2.yml' answer that is not base64 content names its endpoint as sent"
+  pass "i: a 'ci#2.yml' answer that is not base64 content names its endpoint with the fixed phrase"
 else
-  fail "i: the bad answer for 'ci#2.yml' should name .../ci%232.yml?ref=$SHA_MAIN (got $VRC)"
+  fail "i: the bad answer for 'ci#2.yml' should name .../(a file with an unusual name)?ref=$SHA_MAIN (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
 fake_repo topcoder1/sent3 '[]' ci.yml
@@ -2547,7 +2557,7 @@ for shape in 'big:{"type":"file","name":"risk-paths.yml","size":2000000,"encodin
   # The gate needs `encoding: base64` and a string content, else the content
   # did not come back; a base64 answer with no content for a size that is not 0 says so.
   want="did not answer base64 file content"
-  if [[ $name != big ]]; then want="answered no content for a file whose size is not 0"; fi
+  if [[ $name != big ]]; then want="answered content that is not as many bytes as its stated size"; fi
   if [[ $VRC -eq 3 ]] && api_error_only &&
     has "$T/v.err" "API error: GET /repos/acme/u-$name/contents/.github/risk-paths.yml?ref=$SHA_MAIN $want"; then
     pass "k5: a risk-paths.yml answered with no content but no size of 0 ($name) exits 3"
@@ -2573,7 +2583,7 @@ fi
 enc() { printf '%b' "$1" | base64 | tr -d '\n'; }
 risk_exact() { # case, risk file content (printf %b), expected exit, expected text on stdout or stderr
   fake_repo "acme/x-$1" "$(rules_ids test:)" ci.yml
-  answer "acme/x-$1" risk-paths.yml "{\"type\":\"file\",\"name\":\"risk-paths.yml\",\"size\":9,\"encoding\":\"base64\",\"content\":\"$(enc "$2")\"}"
+  answer "acme/x-$1" risk-paths.yml "{\"type\":\"file\",\"name\":\"risk-paths.yml\",\"size\":$(printf '%b' "$2" | wc -c | tr -d ' '),\"encoding\":\"base64\",\"content\":\"$(enc "$2")\"}"
   run_validator "acme/x-$1"
   if [[ $VRC -eq $3 ]] && { has "$T/v.out" "$4" || has "$T/v.err" "$4"; } && ! grep -q "Traceback" "$T/v.err"; then
     pass "k5: $1: exit $3 ($4)"
@@ -3184,7 +3194,7 @@ else
   show "$T/v.out" "$T/v.err"
 fi
 # The helper itself exits 4, and prints no YAML text on either stream.
-printf '%s' "$(jq -n --arg c "$(printf 'review_gate: enforce\n? [PRIVATE-BODY-CANARY-key]\n: x\n' | base64 | tr -d '\n')" '{type:"file",encoding:"base64",size:9,content:$c}')" > "$T/m3-answer.json"
+printf '%s' "$(jq -n --arg c "$(printf 'review_gate: enforce\n? [PRIVATE-BODY-CANARY-key]\n: x\n' | base64 | tr -d '\n')" --argjson z "$(printf 'review_gate: enforce\n? [PRIVATE-BODY-CANARY-key]\n: x\n' | wc -c | tr -d ' ')" '{type:"file",encoding:"base64",size:$z,content:$c}')" > "$T/m3-answer.json"
 hrc=0
 node "$PWD/scripts/review-gate-mode.mjs" "$T/m3-answer.json" "main's .github/risk-paths.yml" /endpoint > "$T/h.out" 2> "$T/h.err" < /dev/null || hrc=$?
 if [[ $hrc -eq 4 ]] && ! grep -q "PRIVATE-BODY-CANARY" "$T/h.out" "$T/h.err"; then
@@ -3575,8 +3585,8 @@ own_sha=$(git hash-object -- "$T/wf/gate-caller.yml")
 gate_answer() { # case, sha ("-": no sha key) -> that repo's review-gate.yml answer
   fake_repo "acme/m8e-$1" "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
   risk "acme/m8e-$1" "review_gate: enforce"
-  answer "acme/m8e-$1" review-gate.yml "$(jq -nc --arg c "$(base64 < "$T/wf/gate-caller.yml")" --arg sha "$2" \
-    '{type:"file",name:"review-gate.yml",encoding:"base64",content:$c} + (if $sha == "-" then {} else {sha:$sha} end)')"
+  answer "acme/m8e-$1" review-gate.yml "$(jq -nc --arg c "$(base64 < "$T/wf/gate-caller.yml")" --arg sha "$2" --argjson z "$(wc -c < "$T/wf/gate-caller.yml" | tr -d ' ')" \
+    '{type:"file",name:"review-gate.yml",encoding:"base64",content:$c,size:$z} + (if $sha == "-" then {} else {sha:$sha} end)')"
   run_validator "acme/m8e-$1"
 }
 gate_answer own "$own_sha"
@@ -4037,6 +4047,343 @@ if [[ $FRC -eq 3 ]] && has "$T/fleet16.md" "### acme/conf-1 — CONFIGURATION: .
 else
   fail "m10g: expected a CONFIGURATION block and two crashed ones (got $FRC)"
   show "$T/fleet16.md"
+fi
+
+# m11. Fix round 9 (Codex round 7, re-review 8).
+# m11a. One lookalike rule. A name that is review-gate but for what surrounds
+# it, or for letter case, is a requirement the gate cannot satisfy: flagged
+# (exit 6) and never dropped silently. Python's strip/lower and jq's trimming
+# once disagreed (\x1c-\x1f are blanks to Python only).
+lookalike_case() { # case, context as a JSON string body (escapes allowed)
+  local r="acme/m11a-$1"
+  fake_repo "$r" "$(rules_ids test: review-gate:15368 "$2:")" ci.yml gate-caller.yml
+  risk "$r" "review_gate: enforce"
+  run_validator "$r"
+  if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && has "$T/v.out" "differs from review-gate only in blanks or case"; then
+    pass "m11a: $1: flagged (exit 6)"
+  elif [[ $VRC -eq 1 ]] && has "$T/v.out" "✗"; then
+    pass "m11a: $1: kept and reported as a context with no producer (exit 1)"
+  else
+    fail "m11a: $1 must be flagged or reported, never dropped (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+lookalike_case x1c '\u001creview-gate'
+lookalike_case x1f 'review-gate\u001f'
+lookalike_case x85 '\u0085review-gate'
+lookalike_case xa0 ' review-gate '
+lookalike_case ideographic '　review-gate'
+lookalike_case turkish-i 'revİew-gate'
+lookalike_case kelvin-tail 'review-gateK'
+lookalike_case blanks ' review-gate '
+lookalike_case caps 'Review-Gate'
+
+# m11b. Context names are JSON from the API's answer to every consumer.
+mkdir -p "$T/wf"
+cat > "$T/wf/m11-two.yml" <<'YML'
+name: Two
+on:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+YML
+cat > "$T/wf/m11-dashn.yml" <<'YML'
+name: Dash
+on:
+  pull_request:
+jobs:
+  -n:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+YML
+for sep in '\n' '\r'; do
+  r="acme/m11b-sep${sep#\\}"
+  fake_repo "$r" "$(rules_ids "test${sep}lint:")" m11-two.yml
+  run_validator "$r"
+  if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗" && ! has "$T/v.out" "✓"; then
+    pass "m11b: one context 'test${sep}lint' is no job test plus a job lint (exit 1)"
+  else
+    fail "m11b: 'test${sep}lint' must not be credited by two jobs (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+fake_repo acme/m11b-dash "$(rules_ids -n:)" m11-dashn.yml
+run_validator acme/m11b-dash
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "found 1 required context(s):" && has "$T/v.out" "    - -n"; then
+  pass "m11b: a context named -n is counted and printed"
+else
+  fail "m11b: a context named -n should be counted and printed (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/m11b-esc "$(rules_ids 'a\u001b[31mred\nforged line:' 'x\n==> FAIL:')" ci.yml
+run_validator acme/m11b-esc
+if [[ $VRC -eq 1 ]] && ! grep -q $'\x1b' "$T/v.out" "$T/v.err" && ! grep -q '^forged line' "$T/v.out" &&
+  ! grep -qx '==> FAIL' "$T/v.out" && has "$T/v.out" '"a\u001b[31mred\nforged line"'; then
+  pass "m11b: a name with ESC and a newline is printed escaped, on one line, forging no marker"
+else
+  fail "m11b: a name with control characters must print as an escaped JSON string (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m11c. Every checkpoint carries every finding so far, the stale list included.
+mkdir -p "$T/stub12c"
+cat > "$T/stub12c/validate-required-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "==> Validating required status checks for $1 (branch: main)"
+case "$1" in
+  */stale-*)
+    echo "    ✗  foo / bar"
+    echo "==> FAIL: one or more required contexts will never report on PRs."
+    exit 1 ;;
+  */slow-*) /bin/sleep 4 ;;
+esac
+exit 0
+STUB
+chmod +x "$T/stub12c/validate-required-checks.sh"
+printf 'acme/stale-1 a reason\n' > "$T/allow12c.txt"
+rm -f "$T/fleet17.md"
+PATH="$T/stub12c:$PATH" bash "$FLEET" --repos "acme/stale-1 acme/slow-2" --allowlist "$T/allow12c.txt" --out "$T/fleet17.md" > /dev/null 2> "$T/f17.err" < /dev/null &
+fpid=$!
+seen=no
+for _ in $(seq 1 30); do
+  if [[ -f "$T/fleet17.md" ]] && grep -q "INCOMPLETE" "$T/fleet17.md" && grep -q "^### acme/stale-1" "$T/fleet17.md"; then
+    if grep -q "^Stale allowlist entries" "$T/fleet17.md"; then seen=yes; fi
+    break
+  fi
+  sleep 0.2
+done
+wait "$fpid" || true
+if [[ $seen == yes ]]; then
+  pass "m11c: a checkpoint names the stale allowlist entry already established"
+else
+  fail "m11c: the checkpoint should carry the stale-entry line while slow-2 runs"
+  show "$T/fleet17.md"
+fi
+
+# m11d. A field the verdict depends on is there, with the right type.
+treejson() { # repo, truncated JSON ("-": omit)
+  local ci
+  ci=$(git hash-object -- "$T/gh/$1/workflows/ci.yml")
+  jq -n --arg ci "$ci" --arg t "$2" '{sha: "t", tree: [{path: "ci.yml", mode: "100644", type: "blob", sha: $ci}]}
+    + (if $t == "-" then {} else {truncated: ($t | fromjson)} end)' > "$T/gh/$1/tree.json"
+}
+for t in '-' '"false"' 'null' '0'; do
+  r="acme/m11d-trunc$(printf '%s' "$t" | tr -dc 'a-z0-9-')"
+  fake_repo "$r" "$(rules_json test)" ci.yml
+  treejson "$r" "$t"
+  run_validator "$r"
+  if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer a directory tree"; then
+    pass "m11d: a tree answer with truncated = $t is exit 3"
+  else
+    fail "m11d: truncated = $t must be exit 3 (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+fake_repo acme/m11d-notype "$(rules_json test)" ci.yml
+answer acme/m11d-notype ci.yml "$(jq -n --arg c "$(base64 < "$T/wf/ci.yml")" --argjson z "$(wc -c < "$T/wf/ci.yml" | tr -d ' ')" --arg s "$(git hash-object -- "$T/wf/ci.yml")" '{name: "ci.yml", encoding: "base64", content: $c, size: $z, sha: $s}')"
+run_validator acme/m11d-notype
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer base64 file content"; then
+  pass "m11d: a contents answer with no type is exit 3, never a file"
+else
+  fail "m11d: an answer with no type must be exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m11e. The decoded bytes are as many as the answer's integer size.
+size_case() { # case, content, size (JSON), expected exit
+  local r="acme/m11e-$1"
+  fake_repo "$r" "$(rules_json test)" ci.yml
+  answer "$r" ci.yml "$(jq -n --arg c "$2" --arg s "$(git hash-object -- "$T/wf/ci.yml")" --argjson z "$3" '{type: "file", name: "ci.yml", encoding: "base64", content: $c, size: $z, sha: $s}')"
+  run_validator "$r"
+  if [[ $VRC -eq $4 ]] && { [[ $4 -eq 0 ]] || { has "$T/v.err" "of its stated size" && has "$T/v.err" "/contents/.github/workflows/ci.yml?ref="; }; }; then
+    pass "m11e: $1: exit $4"
+  else
+    fail "m11e: $1 should exit $4 (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+size_case empty-content "" 120 3
+size_case short-content "$(head -c 119 "$T/wf/ci.yml" | base64)" 120 3
+size_case size-missing "$(base64 < "$T/wf/ci.yml")" null 3
+size_case size-string "$(base64 < "$T/wf/ci.yml")" '"120"' 3
+size_case whole "$(base64 < "$T/wf/ci.yml")" "$(wc -c < "$T/wf/ci.yml" | tr -d ' ')" 0
+# A real empty file: size 0, empty content, still reads as empty.
+fake_repo acme/m11e-empty-file "$(rules_json test)" ci.yml
+: > "$T/gh/acme/m11e-empty-file/workflows/empty.yml"
+cp "$T/wf/ci.yml" "$T/gh/acme/m11e-empty-file/workflows/other.yml"
+run_validator acme/m11e-empty-file
+if [[ $VRC -eq 0 ]]; then
+  pass "m11e: a real empty file (size 0, empty content) still reads as empty"
+else
+  fail "m11e: a real empty file should read as empty (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m11f. No workflow file name in any printed endpoint, encoded or not.
+fake_repo acme/m11f-canary "$(rules_json test)" ci.yml
+cp "$T/wf/ci.yml" "$T/gh/acme/m11f-canary/workflows/@PRIVATE-CANARY.yml"
+touch "$T/gh/acme/m11f-canary/urlerr"
+printf 'contents/.github/workflows/%%40PRIVATE-CANARY.yml?ref=%s 502 2\ncontents/.github/workflows/%%40PRIVATE-CANARY.yml?ref=%s 500 1\n' "$SHA_MAIN" "$SHA_MAIN" > "$T/gh/acme/m11f-canary/fail"
+rm -f "$T/m11f.md"
+PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$FLEET" --repos "acme/m11f-canary" --out "$T/m11f.md" > "$T/m11f.out" 2> "$T/m11f.err" < /dev/null || true
+if ! grep -qiE "PRIVATE-CANARY|%40" "$T/m11f.out" "$T/m11f.err" "$T/m11f.md" && grep -q "(a file with an unusual name)" "$T/m11f.md"; then
+  pass "m11f: neither a name nor its encoding reaches stdout, stderr or --out (retry and error lines)"
+else
+  fail "m11f: the canary file name must not appear anywhere"
+  show "$T/m11f.md" "$T/m11f.err"
+fi
+rm -f "$T"/gh/acme/m11f-canary/.failed-*
+printf 'contents/.github/workflows/%%40PRIVATE-CANARY.yml?ref=%s 502 1\n' "$SHA_MAIN" > "$T/gh/acme/m11f-canary/fail"
+run_validator acme/m11f-canary
+if [[ $VRC -eq 0 ]] && ! grep -qiE "PRIVATE-CANARY|%40" "$T/v.out" "$T/v.err" && has "$T/v.err" "API retry: GET /repos/acme/m11f-canary/contents/.github/workflows/(a file with an unusual name)?ref="; then
+  pass "m11f: the retry line shows the fixed phrase"
+else
+  fail "m11f: the retry line must not name the file (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/m11f-plain "$(rules_json test)" ci.yml
+printf 'contents/.github/workflows/ci.yml?ref=%s 502 1\n' "$SHA_MAIN" > "$T/gh/acme/m11f-plain/fail"
+run_validator acme/m11f-plain
+if [[ $VRC -eq 0 ]] && has "$T/v.err" "API retry: GET /repos/acme/m11f-plain/contents/.github/workflows/ci.yml?ref="; then
+  pass "m11f: a plain name is still shown"
+else
+  fail "m11f: a plain name should be shown (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m11g. Nothing sized by the repo goes on a command line or in the environment:
+# a shim around jq, node and python3 fails on any argument or environment
+# string over 131072 bytes (Linux's per-string limit), so macOS, which has no
+# such limit, fails it too.
+mkdir -p "$T/limshim"
+for tool in jq node python3; do
+  real=$(command -v "$tool")
+  cat > "$T/limshim/$tool" <<STUB
+#!/usr/bin/env bash
+export LC_ALL=C
+for a in "\$@"; do
+  if [ "\${#a}" -gt 131072 ]; then echo "$tool: argument of \${#a} bytes" >> "\$LIMLOG"; exit 99; fi
+done
+while IFS= read -r line; do
+  if [ "\${#line}" -gt 131072 ]; then echo "$tool: environment string of \${#line} bytes" >> "\$LIMLOG"; exit 99; fi
+done < <(env)
+exec "$real" "\$@"
+STUB
+  chmod +x "$T/limshim/$tool"
+done
+fake_repo acme/m11g-big "$(rules_json test)"
+for i in $(seq 1 500); do
+  nm="$(printf '%03d' "$i")$(printf 'x%.0s' $(seq 1 248)).yml"
+  cp "$T/wf/ci.yml" "$T/gh/acme/m11g-big/workflows/$nm"
+done
+: > "$T/limlog"
+VRC=0
+LIMLOG="$T/limlog" PATH="$T/limshim:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" acme/m11g-big > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 0 && ! -s "$T/limlog" ]]; then
+  pass "m11g: 500 workflow names of 255 bytes: no argument or environment string over 131072 bytes (exit 0)"
+else
+  fail "m11g: a big listing must reach jq, node and python through files or stdin (got $VRC)"
+  show "$T/limlog" "$T/v.err"
+fi
+
+# m11h. Cache files carry names the validator makes: two repo names that differ
+# by case only (one file on a case-insensitive volume) are judged apart.
+fake_repo acme/m11h-case "$(rules_ids test: review-gate:15368)" ci.yml
+risk acme/m11h-case "review_gate: enforce"
+mkdir -p "$T/gh/acme/m11h-case/answers-h"
+caller_body="$T/wf/gate-caller.yml"
+other_body="$T/wf/ci.yml"
+hans() { # file, name -> the contents answer, under the hashed answer name
+  jq -n --arg n "$2" --arg c "$(base64 < "$1")" --arg s "$(git hash-object -- "$1")" --argjson z "$(wc -c < "$1" | tr -d ' ')" \
+    '{type: "file", name: $n, encoding: "base64", content: $c, sha: $s, size: $z}' \
+    > "$T/gh/acme/m11h-case/answers-h/$(printf '%s' "$2" | shasum | cut -c1-16)"
+}
+hans "$other_body" review-gate.yml
+hans "$caller_body" Review-Gate.yml
+hans "$other_body" ci.yml
+rm -f "$T/gh/acme/m11h-case/workflows/review-gate.yml" "$T/gh/acme/m11h-case/workflows/Review-Gate.yml"
+jq -n --arg o "$(git hash-object -- "$other_body")" --arg g "$(git hash-object -- "$caller_body")" \
+  '{sha: "t", truncated: false, tree: [
+     {path: "ci.yml", mode: "100644", type: "blob", sha: $o},
+     {path: "review-gate.yml", mode: "100644", type: "blob", sha: $o},
+     {path: "Review-Gate.yml", mode: "100644", type: "blob", sha: $g}]}' > "$T/gh/acme/m11h-case/tree.json"
+printf '[{"name":"ci.yml","type":"file"},{"name":"review-gate.yml","type":"file"},{"name":"Review-Gate.yml","type":"file"}]\n' > "$T/gh/acme/m11h-case/listing.json"
+run_validator acme/m11h-case
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" && ! has "$T/v.out" "✓  review-gate"; then
+  pass "m11h: Review-Gate.yml and review-gate.yml are judged apart (not credited)"
+else
+  fail "m11h: a caller body under Review-Gate.yml must not be credited as review-gate.yml (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m11i. lim passes a stop on to its child, which is in a group of its own.
+mkdir -p "$T/stopbin"
+cat > "$T/stopbin/gh" <<'STUB'
+#!/usr/bin/env bash
+trap '' ALRM
+echo $$ > "$STALL_PIDS"
+/bin/sleep 30 &
+echo $! >> "$STALL_PIDS"
+wait
+STUB
+chmod +x "$T/stopbin/gh"
+: > "$T/stop.pids"
+STALL_PIDS="$T/stop.pids" AUDIT_DEADLINE=$(( $(date +%s) + 60 )) PATH="$T/stopbin:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/clean-a > /dev/null 2> /dev/null < /dev/null &
+vpid=$!
+for _ in $(seq 1 50); do
+  [[ $(wc -l < "$T/stop.pids" | tr -d ' ') -ge 2 ]] && break
+  sleep 0.1
+done
+kill -TERM "$vpid" 2> /dev/null || true
+sleep 1.5
+if ! alive "$T/stop.pids" && [[ $(wc -l < "$T/stop.pids" | tr -d ' ') -ge 2 ]]; then
+  pass "m11i: a TERM to the validator takes its child and grandchild with it within 1.5 s"
+else
+  fail "m11i: the stalled child must be gone after a TERM to the validator"
+  show "$T/stop.pids"
+fi
+wait "$vpid" 2> /dev/null || true
+while read -r pid; do kill -KILL "$pid" 2> /dev/null || true; done < "$T/stop.pids"
+
+# m11j. The gate workflow's state call: permissions, and only when it can matter.
+if python3 - "$WORKFLOW" <<'PY'
+import sys, yaml
+wf = yaml.safe_load(open(sys.argv[1]))
+want = {"contents": "read", "issues": "write", "actions": "read"}
+ok = wf["permissions"] == {"contents": "read", "issues": "write"}
+for job in ("audit-topcoder1", "audit-whois-api-llc"):
+    ok = ok and wf["jobs"][job].get("permissions") == want
+ok = ok and "permissions" not in wf["jobs"]["digest"]
+sys.exit(0 if ok else 1)
+PY
+then
+  pass "m11j: the two audit jobs grant actions: read beside the same contents and issues; nothing else changes"
+else
+  fail "m11j: the audit jobs should grant actions: read (and only that more)"
+fi
+: > "$T/gh/calls.log"
+run_validator acme/gate-nocaller
+if grep -q 'actions/workflows' "$T/gh/calls.log"; then
+  fail "m11j: a gate that already has a finding should make no state call"
+  show "$T/gh/calls.log"
+else
+  pass "m11j: a gate with another finding makes no state call"
+fi
+: > "$T/gh/calls.log"
+run_validator acme/gate-ok
+if [[ $VRC -eq 0 ]] && [[ $(grep -c 'actions/workflows' "$T/gh/calls.log" || true) -eq 1 ]]; then
+  pass "m11j: a gate that would be credited asks for the state once"
+else
+  fail "m11j: a creditable gate should make one state call (got $VRC)"
+  show "$T/gh/calls.log" "$T/v.out"
 fi
 
 echo

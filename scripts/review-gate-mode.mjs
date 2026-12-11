@@ -17,7 +17,8 @@
 //              `content`  anything but `encoding: base64` and a string
 //                         `content` that is whole base64 (a submodule answer,
 //                         or a file over 1 MB, is such an answer)
-//              `empty`    empty content for a size that is not 0
+//              `size`     decoded content whose byte count is not the
+//                         answer's integer `size` (missing, or not a count)
 //   exit 4   the file cannot be judged:
 //              `cr`        a carriage return that is not part of a line break
 //                          (classify.mjs refuses it)
@@ -52,10 +53,14 @@ const packed = file.content.replace(/\s/g, '');
 if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(packed)) {
   stop(3, 'content');
 }
-if (packed === '' && file.size !== 0) {
-  stop(3, 'empty');
+// The decoded bytes must be as many as the answer's own integer `size` says
+// (one rule for every content reader here): an empty or short `content`
+// beside a larger size is an answer that did not bring the file.
+const bytes = Buffer.from(packed, 'base64');
+if (!Number.isSafeInteger(file.size) || file.size < 0 || bytes.length !== file.size) {
+  stop(3, 'size');
 }
-const source = Buffer.from(packed, 'base64').toString('utf8');
+const source = bytes.toString('utf8');
 if (/\r(?!\n)/.test(source)) stop(4, 'cr');
 
 // yaml reports one warning only through process.emitWarning (see classify.mjs):

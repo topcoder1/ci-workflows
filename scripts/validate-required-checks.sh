@@ -220,6 +220,21 @@ echo "==> Validating required status checks for $REPO (branch: $BRANCH)"
 # Scratch space: workflow contents, and gh's stderr from the last API call.
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+# A stop (INT, TERM, HUP) reaches the child `lim` runs in a group of its own:
+# bash defers a trap while it waits on a foreground child (and on $(...)), so
+# `lim` waits on its child with `wait`, which a trapped signal interrupts, and
+# this handler passes the stop on and leaves with 128 plus the signal.
+LIM_PID=""
+on_signal() {
+  if [[ -n "$LIM_PID" ]]; then
+    kill -TERM "$LIM_PID" 2> /dev/null || true
+    wait "$LIM_PID" 2> /dev/null || true
+  fi
+  exit "$1"
+}
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
 
 # Every GitHub read goes through api_get, which fails CLOSED. `gh api` prints
 # an HTTP error's JSON body to STDOUT and exits 1, even with --jq (gh 2.97.0:
@@ -261,19 +276,46 @@ deadline_stop() {
 # before AUDIT_DEADLINE (at least 1), and stops it when they run out: exit 142.
 # A plain `alarm` cannot do this: gh is a Go program, and Go catches SIGALRM
 # and carries on, so a stalled gh outlived its alarm. So the command runs as a
-# child in a process group of its own, and the alarm handler terminates the
-# whole group (TERM, then KILL half a second later) and exits 142. The child
-# keeps stdin, stdout and stderr; its own exit status is passed on (a child
-# killed by a signal is 128 plus it, as bash reports). perl, not `timeout`,
-# because macOS bash 3.2 has none. With no AUDIT_DEADLINE the command just runs.
+# child in a process group of its own, and the wrapper terminates the whole
+# group (TERM, then KILL when it is still alive half a second later). The
+# wrapper does the same, and exits 128 plus the signal, when it is sent INT,
+# TERM or HUP, and when the validator itself is gone (the child's group is not
+# the validator's, so a kill of the validator's own group or pid would never
+# reach it): it looks for the validator's pid ($$) every 0.1 s. The child keeps
+# stdin, stdout and stderr; its own exit status is passed on (a child killed by
+# a signal is 128 plus it, as bash reports). perl, not `timeout`, because
+# macOS bash 3.2 has none. With no AUDIT_DEADLINE there is no alarm.
 lim() {
-  if [[ -z "${AUDIT_DEADLINE:-}" ]]; then
-    "$@"
-    return
+  local left=0
+  if [[ -n "${AUDIT_DEADLINE:-}" ]]; then
+    left=$(( AUDIT_DEADLINE - $(date +%s) ))
+    [[ $left -ge 1 ]] || left=1
   fi
-  local left=$(( AUDIT_DEADLINE - $(date +%s) ))
-  [[ $left -ge 1 ]] || left=1
-  perl -e 'my $t = shift; my $pid = fork; if (!defined $pid) { exit 127 } if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 } $SIG{ALRM} = sub { kill "TERM", -$pid; select(undef, undef, undef, 0.5); kill "KILL", -$pid; exit 142 }; alarm $t; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$left" "$@"
+  perl -e 'use POSIX ":sys_wait_h"; my ($t, $owner) = (shift, shift); my $pid = fork; exit 127 unless defined $pid; if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 } my $stop = sub { my ($code) = @_; kill "TERM", -$pid; for (1 .. 10) { select(undef, undef, undef, 0.05); waitpid($pid, WNOHANG); last unless kill(0, -$pid) } kill "KILL", -$pid; exit $code }; $SIG{ALRM} = sub { $stop->(142) }; $SIG{INT} = sub { $stop->(130) }; $SIG{HUP} = sub { $stop->(129) }; $SIG{TERM} = sub { $stop->(143) }; alarm $t if $t; while (1) { if (waitpid($pid, WNOHANG) == $pid) { my $s = $?; exit($s & 127 ? 128 + ($s & 127) : $s >> 8) } $stop->(143) unless kill(0, $owner); select(undef, undef, undef, 0.1) }' "$left" "$$" "$@" <&0 &
+  LIM_PID=$!
+  local rc=0
+  wait "$LIM_PID" || rc=$?
+  LIM_PID=""
+  return "$rc"
+}
+# shown_endpoint <endpoint>: the endpoint as it may be printed. A workflow
+# file name is the audited repo's own text, and percent-encoding hides
+# nothing, so it is shown only when it passes the plain-name filter (an
+# encoded plain name is itself, since @uri leaves exactly [A-Za-z0-9_.~-]
+# alone); anything else is the fixed phrase. Every line that prints an
+# endpoint goes through it.
+shown_endpoint() {
+  local e="$1" head tail name rest=""
+  case "$e" in
+    */contents/.github/workflows/*)
+      head="${e%%/contents/.github/workflows/*}/contents/.github/workflows/"
+      tail="${e#*/contents/.github/workflows/}"
+      name="${tail%%\?*}"
+      if [[ "$tail" == *\?* ]]; then rest="?${tail#*\?}"; fi
+      if [[ ! "$name" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then name="(a file with an unusual name)"; fi
+      printf '%s%s%s' "$head" "$name" "$rest" ;;
+    *) printf '%s' "$e" ;;
+  esac
 }
 API_BODY=""
 RETRIES_LEFT="${AUDIT_RETRY_BUDGET:-6}"
@@ -290,17 +332,20 @@ api_get() { # [--allow-404] <endpoint> [extra gh api args...]
     # whatever it would have been, so a slow API cannot carry the run past
     # its timeout before the fleet writes its digest.
     if [[ -n "${AUDIT_DEADLINE:-}" ]] && [[ $(date +%s) -ge $AUDIT_DEADLINE ]]; then
-      deadline_stop "GET $endpoint" "not sent"
+      deadline_stop "GET $(shown_endpoint "$endpoint")" "not sent"
     fi
     # Every call runs under lim, the seconds left before the deadline: a slow
     # request, and the pages --paginate fetches, end with it.
     gh_rc=0
-    API_BODY=$(lim gh api "$endpoint" "$@" 2> "$TMP/gh.err") || gh_rc=$?
+    # lim is called in this shell (output to a file), never inside $(...), so a
+    # stop sent to the validator reaches it.
+    lim gh api "$endpoint" "$@" > "$TMP/gh.out" 2> "$TMP/gh.err" || gh_rc=$?
+    API_BODY=$(cat "$TMP/gh.out")
     if [[ $gh_rc -eq 0 ]]; then
       return 0
     fi
     if [[ $gh_rc -eq 142 && -n "${AUDIT_DEADLINE:-}" ]]; then
-      deadline_stop "GET $endpoint" "not completed"
+      deadline_stop "GET $(shown_endpoint "$endpoint")" "not completed"
     fi
     status=$(grep -oE 'HTTP [0-9]{3}' "$TMP/gh.err" | tail -n 1 || true)
     case "$status" in
@@ -316,15 +361,28 @@ api_get() { # [--allow-404] <endpoint> [extra gh api args...]
         break
       fi
       RETRIES_LEFT=$((RETRIES_LEFT - 1))
-      echo "  API retry: GET $endpoint failed (${status:-no HTTP status}); trying again in $((try * 5)) s" >&2
-      sleep $((try * 5))
+      echo "  API retry: GET $(shown_endpoint "$endpoint") failed (${status:-no HTTP status}); trying again in $((try * 5)) s" >&2
+      sleep $((try * 5)) &
+      LIM_PID=$!
+      wait "$LIM_PID" || true
+      LIM_PID=""
     fi
   done
   if [[ -n "$allow_404" && "$status" == "HTTP 404" ]]; then
     return 1
   fi
-  echo "  API error: GET $endpoint failed (${status:-no HTTP status})" >&2
-  sed 's/^/    /' "$TMP/gh.err" >&2
+  echo "  API error: GET $(shown_endpoint "$endpoint") failed (${status:-no HTTP status})" >&2
+  # gh may quote the URL it was given: the workflow file name in it goes too.
+  err_text=$(cat "$TMP/gh.err")
+  case "$endpoint" in
+    */contents/.github/workflows/*)
+      enc_name="${endpoint#*/contents/.github/workflows/}"
+      enc_name="${enc_name%%\?*}"
+      if [[ -n "$enc_name" && ! "$enc_name" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then
+        err_text="${err_text//"$enc_name"/(a file with an unusual name)}"
+      fi ;;
+  esac
+  printf '%s\n' "$err_text" | sed 's/^/    /' >&2
   if [[ "$status" == "HTTP 404" ]]; then
     echo "    (a 404 is also what a private repo answers to a token that cannot see it)" >&2
   fi
@@ -408,13 +466,12 @@ if ! RULESET_DATA=$(jq -cs 'if all(.[]; type == "array") then add else error("a 
   echo "  API error: GET $RULES_ENDPOINT did not answer a valid list of rules" >&2
   exit 3
 fi
-CONTEXTS=$(echo "$RULESET_DATA" | jq -r \
-  --arg glob "$RULESET_NAME_GLOB" \
-  '.[]
-   | select(.type=="required_status_checks")
-   | select((.ruleset_source_type // "") | ascii_downcase == "repository" or true)
-   | .parameters.required_status_checks[]?.context' \
-  | sort -u)
+# The required contexts stay a JSON array from here to every consumer (the
+# count, the printed list, the Python step): as text, one name per line, a name
+# with a newline or a lone CR would read as two, and `echo` would swallow a name
+# like `-n`.
+CONTEXTS_JSON=$(jq -c '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context] | unique' <<< "$RULESET_DATA")
+CTX_N=$(jq 'length' <<< "$CONTEXTS_JSON")
 
 # The review gate. A repo opts in through its BASE branch's
 # .github/risk-paths.yml key `review_gate:`, read exactly as the gate reads
@@ -493,7 +550,8 @@ if [[ $RISK_FOUND -eq 1 ]]; then
   # writes to stderr is shown: yaml quotes the file's text in its messages and
   # warnings, and this output is public. The words map to the messages here.
   gate_rc=0
-  GATE_MODE=$(lim node -- "$MODE_HELPER" "$TMP/risk-answer.json" < /dev/null 2> /dev/null) || gate_rc=$?
+  lim node -- "$MODE_HELPER" "$TMP/risk-answer.json" < /dev/null > "$TMP/gate.out" 2> /dev/null || gate_rc=$?
+  GATE_MODE=$(cat "$TMP/gate.out")
   gate_cannot="  internal error: $RISK_LABEL"
   gate_tail=", so the audit cannot tell what the gate posts"
   # config_stop <word>: an expected refusal of the audited repo's own
@@ -510,8 +568,8 @@ if [[ $RISK_FOUND -eq 1 ]]; then
     3:content)
       echo "  API error: GET $RISK_ENDPOINT did not answer base64 file content" >&2
       exit 3 ;;
-    3:empty)
-      echo "  API error: GET $RISK_ENDPOINT answered no content for a file whose size is not 0 (a file over 1 MB comes back without it)" >&2
+    3:size)
+      echo "  API error: GET $RISK_ENDPOINT answered content that is not as many bytes as its stated size (a file over 1 MB comes back without content)" >&2
       exit 3 ;;
     4:cr)
       echo "$gate_cannot has a carriage return that is not part of a line break, which the gate refuses$gate_tail" >&2
@@ -534,6 +592,8 @@ if [[ $RISK_FOUND -eq 1 ]]; then
   esac
 fi
 GATE_BAD=0
+gate_required() { jq -e --arg c "$GATE_CTX" 'any(.[]; . == $c)' > /dev/null 2>&1 <<< "$CONTEXTS_JSON"; }
+echo '[]' > "$TMP/lookalikes.json"
 if [[ "$GATE_MODE" == enforce ]]; then
   GATE_PINNED=$(echo "$RULESET_DATA" | jq -r --arg ctx "$GATE_CTX" --argjson id "$GATE_INTEGRATION_ID" \
     '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]
@@ -548,12 +608,16 @@ if [[ "$GATE_MODE" == enforce ]]; then
       | select(.context == $ctx and .integration_id != null and .integration_id != $id)
       | .integration_id | if type == "number" then tostring else "not a number" end] | unique | join(", ")')
   if [[ -n "$GATE_OTHER_APPS" ]]; then GATE_BAD=1; fi
-  # A required name that is review-gate but for blanks or letter case is one
-  # the gate never posts (GitHub compares names exactly), so every PR would
-  # wait on it, and it must not be read as the gate's own requirement.
-  GATE_LOOKALIKE=$(echo "$RULESET_DATA" | jq -r --arg ctx "$GATE_CTX" \
-    '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]
-      | select(.context != $ctx and (.context | gsub("^\\s+|\\s+$"; "") | ascii_downcase) == $ctx)] | length')
+  # A required name that is review-gate but for what surrounds it (blanks, any
+  # control or other non-alphanumeric character) or for letter case is one the
+  # gate never posts (GitHub compares names exactly), so every PR would wait on
+  # it, and it must not be read as the gate's own requirement. ONE predicate,
+  # here, makes the set; GATE_BAD and the Python step's filter both use it.
+  echo "$RULESET_DATA" | jq -c --arg ctx "$GATE_CTX" \
+    '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context
+      | select(. != $ctx and ((gsub("^[^A-Za-z0-9]+|[^A-Za-z0-9]+$"; "") | ascii_downcase) == $ctx))] | unique' \
+    > "$TMP/lookalikes.json"
+  GATE_LOOKALIKE=$(jq 'length' "$TMP/lookalikes.json")
   if [[ "$GATE_LOOKALIKE" != 0 ]]; then GATE_BAD=1; fi
 fi
 # Printed before the FAIL line: requiring the check is one way out; during a
@@ -581,6 +645,12 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
   local repo="$1"
   local out_dir="$2"
   mkdir -p "$out_dir"
+  # The cache files carry names this script makes (f1.yml, f2.yml...), never the
+  # repo's: on a case- or normalization-insensitive volume (macOS's default),
+  # `Review-Gate.yml` and `review-gate.yml` would share one file. The repo's
+  # own name travels as data beside them, in .names.json.
+  echo '{}' > "$out_dir/.names.json"
+  local cache_n=0 cache
   local names f content endpoint q="" at=""
   if [[ -n "${3:-}" ]]; then
     q="?ref=$3"
@@ -608,7 +678,7 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
   # would read as an empty directory and so as a missing producer.
   if ! jq -e 'type == "array" and all(.[]; type == "object" and (.type | type) == "string")' >/dev/null 2>&1 <<< "$API_BODY" ||
     ! names=$(jq -r '.[] | select(.name | endswith(".yml") or endswith(".yaml")) | select(.type == "file") | .name' 2>/dev/null <<< "$API_BODY"); then
-    echo "  API error: GET $endpoint did not answer a directory listing" >&2
+    echo "  API error: GET $(shown_endpoint "$endpoint") did not answer a directory listing" >&2
     exit 3
   fi
   mark_type() { # name, kind: record why a workflow file is no regular file
@@ -634,12 +704,13 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
     # entry too: the tree is the authority for which files exist, never a
     # reason to credit one the listing calls anything but a file.
     if ! jq -e 'type == "array" and all(.[]; type == "object" and (.type | type) == "string")' >/dev/null 2>&1 <<< "$API_BODY"; then
-      echo "  API error: GET $endpoint did not answer a directory listing" >&2
+      echo "  API error: GET $(shown_endpoint "$endpoint") did not answer a directory listing" >&2
       exit 3
     fi
     listed_gate=no
     if jq -e 'any(.[]; .name == "review-gate.yml")' > /dev/null 2>&1 <<< "$API_BODY"; then listed_gate=yes; fi
-    listing_types=$(jq -c 'map(select(.name | endswith(".yml") or endswith(".yaml")) | {key: .name, value: .type}) | from_entries' <<< "$API_BODY")
+    # Through a file, never an argument: it grows with the repo's directory.
+    jq -c 'map(select(.name | endswith(".yml") or endswith(".yaml")) | {key: .name, value: .type}) | from_entries' <<< "$API_BODY" > "$out_dir/.listing-types.json"
     tree_endpoint="/repos/$repo/git/trees/$3%3A.github/workflows"
     api_get "$tree_endpoint"
     if ! jq -e 'type == "object" and (.tree | type) == "array"
@@ -648,7 +719,13 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
       echo "  API error: GET $tree_endpoint did not answer a directory tree" >&2
       exit 3
     fi
-    if ! jq -e '.truncated != true' > /dev/null 2>&1 <<< "$API_BODY"; then
+    # `truncated` must be there, as a boolean: a missing one read as "not
+    # truncated" would turn an answer with no tree into an empty directory.
+    if ! jq -e '.truncated | type == "boolean"' > /dev/null 2>&1 <<< "$API_BODY"; then
+      echo "  API error: GET $tree_endpoint did not answer a directory tree" >&2
+      exit 3
+    fi
+    if ! jq -e '.truncated == false' > /dev/null 2>&1 <<< "$API_BODY"; then
       echo "  API error: GET $tree_endpoint did not answer a complete directory tree" >&2
       exit 3
     fi
@@ -657,8 +734,8 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
         | {key: .path, value: (if (.mode == "100644" or .mode == "100755") and .type == "blob" then "file"
             elif .mode == "120000" then "tree-symlink" elif .mode == "160000" then "tree-submodule"
             elif .mode == "040000" then "tree-dir" else "tree-mode" end)}] | from_entries
-        | with_entries(if .value == "file" and ($l[.key] // "file") != "file" then .value = $l[.key] else . end)' \
-      --argjson l "$listing_types" "$tree_file" > "$out_dir/.types.json"
+        | with_entries(if .value == "file" and ($l[0][.key] // "file") != "file" then .value = $l[0][.key] else . end)' \
+      --slurpfile l "$out_dir/.listing-types.json" "$tree_file" > "$out_dir/.types.json"
     if [[ $listed_gate == yes ]] && ! jq -e 'has("review-gate.yml")' > /dev/null 2>&1 < "$out_dir/.types.json"; then
       mark_type review-gate.yml tree-missing
     fi
@@ -668,7 +745,7 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
     # would read as an empty directory and so as a missing producer.
     if ! jq -e 'type == "array" and all(.[]; type == "object" and (.type | type) == "string")' >/dev/null 2>&1 <<< "$API_BODY" ||
       ! names=$(jq -r '.[] | select(.name | endswith(".yml") or endswith(".yaml")) | select(.type == "file") | .name' 2>/dev/null <<< "$API_BODY"); then
-      echo "  API error: GET $endpoint did not answer a directory listing" >&2
+      echo "  API error: GET $(shown_endpoint "$endpoint") did not answer a directory listing" >&2
       exit 3
     fi
     jq -c 'map(select(.name | endswith(".yml") or endswith(".yaml")) | {key: .name, value: (.type | if type == "string" then . else "" end)}) | from_entries' \
@@ -680,7 +757,12 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
     [[ -z "$f" ]] && continue
     endpoint="/repos/$repo/contents/.github/workflows/$(uri "$f")$q"
     api_get "$endpoint"
-    answer_type=$(jq -r 'if type == "array" then "dir" elif type == "object" and (.type | type) == "string" then .type else "file" end' 2>/dev/null <<< "$API_BODY" || echo file)
+    answer_type=$(jq -r 'if type == "array" then "dir" elif type == "object" and (.type | type) == "string" then .type else "none" end' 2>/dev/null <<< "$API_BODY" || echo none)
+    if [[ "$answer_type" == none ]]; then
+      # An object with no `type`: not an answer that says what it is.
+      echo "  API error: GET $(shown_endpoint "$endpoint") did not answer base64 file content" >&2
+      exit 3
+    fi
     if [[ "$answer_type" != file ]]; then
       mark_type "$f" "$answer_type"
       continue
@@ -691,18 +773,30 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
     # missing producer: macOS base64 -d exits 0 and writes nothing for `A` or
     # `====`. So the content must be whole 4-character groups, padded only at
     # the end, once GitHub's line breaks are dropped.
-    if ! content=$(jq -er 'select(type == "object" and .encoding == "base64" and (.content | type) == "string" and (.content | gsub("\\s"; "") | test("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"))) | .content' 2>/dev/null <<< "$API_BODY") ||
-      ! printf '%s\n' "$content" | base64 -d > "$out_dir/$f" 2>/dev/null; then
-      echo "  API error: GET $endpoint did not answer base64 file content" >&2
+    cache_n=$((cache_n + 1))
+    cache="$out_dir/f$cache_n.yml"
+    if ! content=$(jq -er 'select(type == "object" and .type == "file" and .encoding == "base64" and (.content | type) == "string" and (.content | gsub("\\s"; "") | test("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"))) | .content' 2>/dev/null <<< "$API_BODY") ||
+      ! printf '%s\n' "$content" | base64 -d > "$cache" 2>/dev/null; then
+      echo "  API error: GET $(shown_endpoint "$endpoint") did not answer base64 file content" >&2
       exit 3
     fi
+    # The decoded bytes must be as many as the answer's own integer `size`
+    # (one rule for every content reader): an empty or short `content` beside
+    # a larger size is no file, and would read as an empty workflow.
+    stated=$(jq -r 'if (.size | type) == "number" and .size >= 0 and (.size | floor) == .size then .size else "" end' <<< "$API_BODY")
+    if [[ -z "$stated" || "$stated" != "$(wc -c < "$cache" | tr -d ' ')" ]]; then
+      echo "  API error: GET $(shown_endpoint "$endpoint") did not answer base64 file content of its stated size" >&2
+      exit 3
+    fi
+    jq -c --arg k "f$cache_n.yml" --arg v "$f" '.[$k] = $v' "$out_dir/.names.json" > "$out_dir/.names.tmp"
+    mv -- "$out_dir/.names.tmp" "$out_dir/.names.json"
     # The content answer must be the tree entry's blob.
     if [[ -s "$tree_file" ]]; then
       tree_sha=$(jq -r --arg n "$f" '[.tree[] | select(.path == $n)][0].sha // ""' "$tree_file")
       answer_sha=$(jq -r 'if (.sha | type) == "string" then .sha else "" end' <<< "$API_BODY")
       if [[ "$answer_sha" != "$tree_sha" ]]; then
         mark_type "$f" mismatch
-        rm -f -- "$out_dir/$f"
+        rm -f -- "$cache"
       fi
     fi
   done <<< "$names"
@@ -720,7 +814,7 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
 # Exit 6 there hid MISSING, and its remedy, a rule for review-gate, would
 # have switched MISSING off for good, since a rule then applies. So 6 alone
 # means no workflow calls a ci-workflows reusable, and so no gate caller.
-if [[ -z "$CONTEXTS" ]]; then
+if [[ "$CTX_N" -eq 0 ]]; then
   echo "  no required_status_checks rule on $BRANCH"
   dump_workflows "$REPO" "$TMP/target" "$BRANCH_SHA" "$BRANCH"
   # Each workflow is read as YAML, so a call in any form GitHub reads counts
@@ -737,7 +831,7 @@ if [[ -z "$CONTEXTS" ]]; then
   # script goes in a file, not a here-document inside $(...), whose quotes
   # bash 3.2's parser can misread.
   cat > "$TMP/callers.py" <<'PY'
-import os, re, sys
+import json, os, re, sys
 
 # [ \t], not \s: under re.M, `^\s*` runs on across blank lines, which made
 # the scan quadratic in a run of them.
@@ -762,13 +856,20 @@ def calls(text):
     return LINE.search(text) is not None
 
 d = sys.argv[1]
-# Dotfiles too: GitHub runs a .yml in .github/workflows whatever its name.
+# The files are cached under names the validator made; the repo's own name
+# for each is in .names.json. Dotfiles too: GitHub runs a .yml in
+# .github/workflows whatever its name.
+with open(os.path.join(d, ".names.json"), encoding="utf-8") as fh:
+    names = json.load(fh)
 found, unread = [], []
-for name in sorted(os.listdir(d)):
+for cached in sorted(names):
+    name = names[cached]
+    if not os.path.isfile(os.path.join(d, cached)):
+        continue
     # Strict: invalid UTF-8 is a file GitHub rejects, never silently repaired
     # into text that reads as a caller (or as no caller).
     try:
-        with open(os.path.join(d, name), encoding="utf-8") as fh:
+        with open(os.path.join(d, cached), encoding="utf-8") as fh:
             verdict = calls(fh.read())
     except UnicodeDecodeError:
         verdict = None
@@ -789,7 +890,8 @@ print(", ".join(shown(n) for n in found))
 PY
   # Its exit code, read here: the ERR trap would turn a 2 into a 4.
   scan_rc=0
-  CALLERS=$(lim python3 "$TMP/callers.py" "$TMP/target") || scan_rc=$?
+  lim python3 "$TMP/callers.py" "$TMP/target" > "$TMP/callers.out" || scan_rc=$?
+  CALLERS=$(cat "$TMP/callers.out")
   case "$scan_rc" in
     0) ;;
     142) deadline_stop "the caller scan" "not completed" ;;
@@ -819,9 +921,10 @@ PY
   exit 5
 fi
 
-CTX_COUNT=$(echo "$CONTEXTS" | wc -l | tr -d ' ')
-echo "  found $CTX_COUNT required context(s):"
-echo "$CONTEXTS" | sed 's/^/    - /'
+echo "  found $CTX_N required context(s):"
+# A name with a control character is printed as a JSON string, so none can
+# start a line of its own or forge a marker line.
+jq -r '.[] | if test("[\u0001-\u001f\u007f-\u009f\u2028\u2029]") or index("\u0000") then tojson else . end' <<< "$CONTEXTS_JSON" | sed 's/^/    - /'
 echo
 
 dump_workflows "$REPO" "$TMP/target" "$BRANCH_SHA" "$BRANCH"
@@ -830,7 +933,7 @@ dump_workflows "topcoder1/ci-workflows" "$TMP/central"
 # conforming caller on the default branch too: workflow_run and schedule run
 # the default branch's copy of a workflow. Read only when it can decide: under
 # any other mode the gate posts no review-gate, whatever the callers.
-if [[ "$GATE_MODE" == enforce ]] && grep -qxF "$GATE_CTX" <<< "$CONTEXTS"; then
+if [[ "$GATE_MODE" == enforce ]] && gate_required; then
   default_branch
   if [[ "$DEFAULT_BRANCH" != "$BRANCH" ]]; then
     if [[ -z "$DEFAULT_SHA" ]]; then
@@ -847,9 +950,13 @@ fi
 # state is one fixed word on public output, never the answer's own text. A 404
 # is a workflow GitHub has not registered (it reads the default branch); any
 # other failure is exit 3 (this call needs a token with Actions: read).
+# The call is made only when the caller would otherwise be credited (the
+# Python step exits 70 then): a repo whose gate already has a finding needs
+# no call, and so no Actions: read.
 GATE_WF_STATE=""
-if [[ "$GATE_MODE" == enforce ]] && grep -qxF "$GATE_CTX" <<< "$CONTEXTS"; then
-  wf_endpoint="/repos/$REPO/actions/workflows/review-gate.yml"
+if [[ "$GATE_MODE" == enforce ]] && gate_required; then GATE_WF_STATE="?"; fi
+gate_state() {
+  local wf_endpoint="/repos/$REPO/actions/workflows/review-gate.yml"
   if api_get --allow-404 "$wf_endpoint"; then
     if ! jq -e 'type == "object" and (.state | type) == "string"' > /dev/null 2>&1 <<< "$API_BODY"; then
       echo "  API error: GET $wf_endpoint did not answer a workflow" >&2
@@ -863,15 +970,16 @@ if [[ "$GATE_MODE" == enforce ]] && grep -qxF "$GATE_CTX" <<< "$CONTEXTS"; then
   else
     GATE_WF_STATE=unregistered
   fi
-fi
+}
 
 # 3. For each context, parse YAML and look for a (workflow_name, job_name) match.
 #    Done in Python because shell-level YAML parsing is masochism.
 # shellcheck disable=SC2090 # GATE_NOTE and RISK_LABEL are display text, printed as they are
 export TMP CONTEXTS_FILE STRICT GATE_CTX GATE_REUSABLE GATE_BAD GATE_FAIL GATE_NOTE \
   GATE_MODE RISK_FOUND RISK_LABEL BRANCH DEFAULT_BRANCH GATE_WF_STATE
-CONTEXTS_FILE="$TMP/contexts.txt"
-echo "$CONTEXTS" > "$CONTEXTS_FILE"
+CONTEXTS_FILE="$TMP/contexts.json"
+printf '%s\n' "$CONTEXTS_JSON" > "$CONTEXTS_FILE"
+export LOOKALIKES_FILE="$TMP/lookalikes.json"
 
 # The review-gate caller template and how a workflow is compared with it: a
 # self-contained block (it needs only re and PyYAML), written to a file and
@@ -1194,6 +1302,7 @@ def gt_calls_reusable(doc):
 GATE_TEMPLATE_PY
 
 EXIT=0
+run_main() {
 lim python3 - <<'PY' && RC=$? || RC=$?
 import json, os, sys, re, traceback
 
@@ -1213,16 +1322,19 @@ except ImportError:
     print("  ! python3-yaml not installed; falling back to regex parser", file=sys.stderr)
     yaml = None
 
-# Exactly as GitHub returns each name: only the line terminator the file adds
-# is dropped, never blanks, which are part of a name the gate cannot post.
-contexts = [l.rstrip("\n") for l in open(os.environ["CONTEXTS_FILE"]) if l.rstrip("\n") != ""]
+# Exactly as GitHub returns each name, as a JSON array: never split into lines
+# and never trimmed, since blanks and line breaks are part of a name.
+with open(os.environ["CONTEXTS_FILE"], encoding="utf-8") as fh:
+    contexts = [c for c in json.load(fh) if isinstance(c, str) and c != ""]
 strict = os.environ.get("STRICT") == "1"
 tmp = os.environ["TMP"]
 gate_ctx = os.environ["GATE_CTX"]
-if os.environ.get("GATE_MODE") == "enforce":
-    # A name that is review-gate but for blanks or case is reported once, by
-    # the gate's own note (GATE_BAD), not as a context with no producer.
-    contexts = [c for c in contexts if c == gate_ctx or c.strip().lower() != gate_ctx]
+# The lookalikes of the gate's name are the set the validator's one predicate
+# made (GATE_BAD already counts them); each is reported once, by the gate's own
+# note, never as a context with no producer.
+with open(os.environ["LOOKALIKES_FILE"], encoding="utf-8") as fh:
+    lookalikes = set(json.load(fh))
+contexts = [c for c in contexts if c not in lookalikes]
 gate_reusable = os.environ["GATE_REUSABLE"]
 gate_bad = os.environ["GATE_BAD"] == "1"
 gate_fail = os.environ["GATE_FAIL"]
@@ -1272,7 +1384,7 @@ def _parse_workflow(path):
         # loaders read YAML 1.1 and raise on `name: 2026-02-30` (a timestamp
         # that is no date), which GitHub accepts. Anchors stay allowed here.
         doc = yaml.load(txt, Loader=gt().GtLoader) or {}
-        wname = doc.get('name', os.path.basename(path).rsplit('.', 1)[0])
+        wname = doc.get('name', repo_name(path).rsplit('.', 1)[0])
         on = doc.get('on') or doc.get(True) or {}  # PyYAML quirk: `on:` can parse to True
         if isinstance(on, str):
             on_keys = {on}
@@ -1342,6 +1454,24 @@ def _parse_workflow(path):
         job_ids.add(jm.group(1))
     return wname, jobs, job_ids, on_keys
 
+_names = {}
+def repo_name(path):
+    """The repo's own name for a cached workflow file (the cache files are
+    named by the validator, never by the repo)."""
+    d = os.path.dirname(path)
+    if d not in _names:
+        try:
+            with open(os.path.join(d, ".names.json"), encoding="utf-8") as fh:
+                _names[d] = json.load(fh)
+        except Exception:
+            _names[d] = {}
+    return _names[d].get(os.path.basename(path), os.path.basename(path))
+
+def esc(text):
+    """A context name (or part of one) for output: control characters make it
+    a JSON string, so none can start a line of its own."""
+    return json.dumps(text, ensure_ascii=False) if re.search("[\x00-\x1f\x7f-\x9f\u2028\u2029]", text) else text
+
 def workflow_files(sub):
     """The workflow files dumped under $TMP/<sub>, sorted by name. Dotfiles
     too: GitHub runs a .yml in .github/workflows whatever its name, and a
@@ -1358,11 +1488,11 @@ for src in ("target", "central"):
     for f in workflow_files(src):
         wname, jobs, job_ids, on_keys = parse_workflow(f)
         if parse_failed and src == "target":
-            base = os.path.basename(f)
+            base = repo_name(f)
             unreadable.append(base if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", base) else "(a file with an unusual name)")
         # Printed in verdict lines: a plain name or a fixed phrase, never the
         # repo's own text.
-        base = os.path.basename(f)
+        base = repo_name(f)
         index.append((wname, jobs, job_ids, on_keys, src,
                       base if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", base) else "(a file with an unusual name)"))
 
@@ -1470,7 +1600,7 @@ def gate_callers(sub):
         # The file's name reaches the output only if it is plain: a name is
         # the audited repo's text (a newline and `::` make a workflow command,
         # `@x` a mention).
-        name = os.path.basename(f)
+        name = repo_name(f)
         shown = name if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) else "(a file with an unusual name)"
         try:
             with open(f, "rb") as fh:
@@ -1539,6 +1669,10 @@ def gate_verdict():
                     "\n        (never name a job review-gate)", False)
         return (bad + gate_refusal("target", *refused[0]), False)
     wf_state = os.environ.get("GATE_WF_STATE", "")
+    if wf_state == "?":
+        # The caller would be credited: only now does the state matter, and the
+        # validator asks GitHub for it (exit 70) and runs this step again.
+        sys.exit(70)
     if wf_state == "unregistered":
         return (bad + f"GitHub has not registered review-gate.yml as a workflow (it reads the default branch), "
                 "so nothing runs it", False)
@@ -1566,6 +1700,7 @@ fail = False
 warn = False
 
 for ctx in contexts:
+    cs = esc(ctx)
     if ctx == gate_ctx:
         line, produced = gate_verdict()
         verdict_lines.append(line)
@@ -1574,7 +1709,7 @@ for ctx in contexts:
     # The gate posts the shadow check only while review_gate is shadow, and
     # stops at enforce: a rule that requires it then holds every PR.
     if ctx == SHADOW_CTX:
-        verdict_lines.append(f"    ✗  {ctx}\n        never require the shadow check; the gate stops posting it at enforce,"
+        verdict_lines.append(f"    ✗  {cs}\n        never require the shadow check; the gate stops posting it at enforce,"
                              " and every PR then waits on it")
         fail = True
         continue
@@ -1622,13 +1757,13 @@ for ctx in contexts:
     # naming it. An external-looking check is only ever a warning.
     if not matches:
         if any(k in ctx.lower() for k in KNOWN_EXTERNAL):
-            verdict_lines.append(f"    ⚠  {ctx}\n        (no workflow file found locally — looks external; pass --strict to fail on this)")
+            verdict_lines.append(f"    ⚠  {cs}\n        (no workflow file found locally — looks external; pass --strict to fail on this)")
             warn = True
         elif unreadable:
             undecidable = True
         else:
-            verdict_lines.append(f"    ✗  {ctx}\n        no caller workflow has a job id '{head}'" if head else
-                                 f"    ✗  {ctx}\n        no workflow contains a job named '{tail}'")
+            verdict_lines.append(f"    ✗  {cs}\n        no caller workflow has a job id '{esc(head)}'" if head else
+                                 f"    ✗  {cs}\n        no workflow contains a job named '{esc(tail)}'")
             fail = True
         continue
 
@@ -1639,7 +1774,7 @@ for ctx in contexts:
     if not pr_matches:
         on_summary = ", ".join(sorted(set(t for m in matches for t in m[1])) or ["<no triggers>"])
         verdict_lines.append(
-            f"    ✗  {ctx}\n        matched in {matches[0][2]}/{matches[0][3]}, but workflow's on: only fires for {{{on_summary}}}"
+            f"    ✗  {cs}\n        matched in {matches[0][2]}/{matches[0][3]}, but workflow's on: only fires for {{{on_summary}}}"
             f"\n        (required-status will never report on PRs — this is the 'phantom check' bug)"
         )
         fail = True
@@ -1658,14 +1793,14 @@ for ctx in contexts:
     if not runnable_pr_matches:
         m = excluded_pr_matches[0]
         verdict_lines.append(
-            f"    ✗  {ctx}\n        matched in {m[2]}/{m[3]}, workflow on: pull_request — but the matched job is gated by an `if:` that excludes PRs"
+            f"    ✗  {cs}\n        matched in {m[2]}/{m[3]}, workflow on: pull_request — but the matched job is gated by an `if:` that excludes PRs"
             f"\n        ({m[4]})"
             f"\n        (required-status will never report on PRs — this is the 'phantom check' bug, job-level variant)"
         )
         fail = True
     else:
         m = runnable_pr_matches[0]
-        verdict_lines.append(f"    ✓  {ctx}\n        {m[2]}/{m[3]} ({m[0]} match, triggers: {', '.join(sorted(m[1]))})")
+        verdict_lines.append(f"    ✓  {cs}\n        {m[2]}/{m[3]} ({m[0]} match, triggers: {', '.join(sorted(m[1]))})")
 
 if undecidable:
     # A workflow the audit cannot load might be the producer, so neither a
@@ -1694,6 +1829,11 @@ if gate_bad:
     sys.exit(6)
 print("==> OK: every required context has a pull_request-triggered producer.")
 PY
-
+}
+run_main
+if [[ $RC -eq 70 ]]; then
+  gate_state
+  run_main
+fi
 if [[ $RC -eq 142 ]]; then deadline_stop "the check of the required contexts" "not completed"; fi
 exit $RC

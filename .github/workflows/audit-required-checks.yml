@@ -54,6 +54,13 @@ jobs:
   audit-topcoder1:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The validator reads each enforcing repo's review-gate workflow state
+    # (actions/workflows/review-gate.yml): a job-level block replaces the
+    # workflow's, so it repeats those two and adds actions: read.
+    permissions:
+      contents: read
+      issues: write
+      actions: read
     outputs:
       digest_path: per-org-digest-topcoder1.md
     steps:
@@ -121,6 +128,13 @@ jobs:
   audit-whois-api-llc:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The validator reads each enforcing repo's review-gate workflow state
+    # (actions/workflows/review-gate.yml): a job-level block replaces the
+    # workflow's, so it repeats those two and adds actions: read.
+    permissions:
+      contents: read
+      issues: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
 

@@ -216,8 +216,8 @@ case "$path" in
   contents/.github/workflows/*)
     f="$cdir/workflows/${path#contents/.github/workflows/}"
     [ -f "$f" ] || fail_with 404
-    jq -n --arg n "${f##*/}" --arg c "$(base64 < "$f")" --arg s "$(git hash-object -- "$f")" \
-      '{type: "file", name: $n, sha: $s, encoding: "base64", content: $c}' ;;
+    jq -n --arg n "${f##*/}" --arg c "$(base64 < "$f")" --arg s "$(git hash-object -- "$f")" --argjson z "$(wc -c < "$f" | tr -d ' ')" \
+      '{type: "file", name: $n, sha: $s, size: $z, encoding: "base64", content: $c}' ;;
   *)
     echo "shim: unexpected endpoint $2" >&2
     exit 97 ;;
@@ -641,7 +641,9 @@ if ! grep -q "def calls" "$T/callers.py"; then
   fail "v8: could not extract the validator's caller scan"
 else
   mkdir -p "$T/blankscan"
-  cp "$T/gh/topcoder1/blanklines/workflows/blank.yml" "$T/blankscan/"
+  # The scan reads files the validator cached under names of its own.
+  cp "$T/gh/topcoder1/blanklines/workflows/blank.yml" "$T/blankscan/f1.yml"
+  printf '{"f1.yml":"blank.yml"}\n' > "$T/blankscan/.names.json"
   SRC=0
   started=$(date +%s)
   python3 "$T/callers.py" "$T/blankscan" > "$T/scan.out" 2> "$T/scan.err" || SRC=$?
