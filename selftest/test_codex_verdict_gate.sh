@@ -16,7 +16,8 @@
 #      default-on gate would start blocking their merges.
 #   2. Under enforcement it fails on evidence of a FINDING — a `regression:`
 #      line or a `VERDICT: REGRESSION` trailer — plus on no output at all
-#      and on Codex's own notice that its review was interrupted.
+#      and on the text Codex writes in place of a review it never finished
+#      or that came back empty.
 #      Requiring the trailer was tried and failed the first real PR it ran
 #      on (domain-rank#82, below): the model ignores the instruction, and a
 #      clean review went red. Requiring a recognizable CLEAN phrase failed
@@ -184,17 +185,19 @@ rc=$?
 set -e
 check "missing verdict file fails closed" "1" "$rc"
 
-# Codex's own notice that its review never finished. codex-cli 0.158.0
-# answers with this fixed text when its review task ends without a review
+# Codex's own text in place of a review. codex-cli 0.158.0 answers with one
+# of two fixed texts when its review produced nothing
 # (codex-rs/core/src/tasks/review.rs, exit_review_mode), and the turn around
-# it still completes, so the CLI exits 0 with the notice as its whole answer.
-# That is a review that did not happen, in words: it fails closed like an
-# empty verdict.
+# it still completes, so the CLI can exit 0 with that text as its whole
+# answer. That is a review that did not happen, in words: it fails closed
+# like an empty verdict, and like one it fails the job only where a caller
+# enforces.
 interrupted='Review was interrupted. Please re-run /review and wait for it to complete.'
 # As codex-review.yml writes it since December 2026: the answer alone.
 check "Codex's interrupted-review notice fails closed" "1 no_verdict" \
   "$(run true "$interrupted
 ")"
+check "the notice is report-only by default" "0 no_verdict" "$(run false "$interrupted")"
 # As older YAML cut it from Codex's merged output (every version of the
 # workflow fetches the classifier from main): the notice under its `codex`
 # heading, the CLI's token count, then the copy Codex printed on stdout.
@@ -213,6 +216,27 @@ VERDICT: CLEAN')"
 check "the notice quoted inside a sentence is unaffected" "0 clean" \
   "$(run true "The classifier now reads \"$interrupted\" as no verdict.
 VERDICT: CLEAN")"
+# A finding outranks the notice, as it outranks a CLEAN trailer: the comment
+# step's lost-comment branch exits 0 on no_verdict, so a notice beside a
+# finding must not hide it (the strict-mode twin is below).
+check "a finding outranks the notice" "1 regression" \
+  "$(run true "regression: src/auth.py:12 - the new token check is never asserted
+$interrupted")"
+# ACCEPTED COST, deliberately. Any line counts, not only the first: older
+# YAML put the CLI's own lines around the notice, and a CLI that prints a
+# line before it must not turn a review that never happened into a pass. So
+# a review with no finding that quotes the notice on a line of its own reads
+# no_verdict.
+check "the notice quoted on a line of its own reads no_verdict (accepted cost)" "1 no_verdict" \
+  "$(run true "The classifier now reads this line as no verdict:
+$interrupted
+VERDICT: CLEAN")"
+# Codex's other fixed text: its rendering of a review that came back with no
+# explanation and no findings (codex-rs/protocol/src/review_format.rs). The
+# rendering drops the review's own overall-correctness field, so the text
+# vouches for nothing.
+check "Codex's empty-review fallback fails closed" "1 no_verdict" \
+  "$(run true 'Reviewer failed to output a response.')"
 
 # --- Mixed verdict: findings win -------------------------------------------
 # If Codex hedges with both phrasings, the finding must decide. Otherwise a
@@ -325,6 +349,12 @@ check "strict: clean trailer verdict stays clean" "0 clean" \
 VERDICT: CLEAN')"
 check "strict: no-verdict sentinel still classifies no_verdict" "1 no_verdict" \
   "$(run_strict true '(Codex produced no parseable verdict — see workflow logs)')"
+# The lost-comment branch's own settings (report-only, strict): a finding
+# beside Codex's interrupted-review notice must still read regression, or
+# that branch exits 0 with the finding never posted.
+check "strict: a finding outranks the interrupted-review notice" "0 regression" \
+  "$(run_strict false "regression: src/auth.py:12 - the new token check is never asserted
+$interrupted")"
 
 # ===========================================================================
 # PARITY SWEEP: strict mode must over-approximate the automerge findings

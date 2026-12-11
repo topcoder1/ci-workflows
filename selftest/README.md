@@ -137,12 +137,9 @@ arbitrary helper scripts; that's a different kind of repo.
   other 26 consumers — enforcement happens only on the literal
   `FAIL_ON_REGRESSION=true`, and under enforcement it fails on evidence of a
   finding (a `regression:` line or a `VERDICT: REGRESSION` trailer) plus on no
-  output at all and on Codex's own notice that its review was interrupted,
-  which codex-cli 0.158.0 can answer with while exiting 0; a review that only
-  mentions an interruption classifies as before. Requiring the trailer was
-  tried and failed the first real PR it ran on (domain-rank#82): the model
-  ignores the instruction and a clean review went red. Requiring a
-  recognizable CLEAN phrase failed the same way.
+  output at all. Requiring the trailer was tried and failed the first real PR
+  it ran on (domain-rank#82): the model ignores the instruction and a clean
+  review went red. Requiring a recognizable CLEAN phrase failed the same way.
   The accepted cost — asserted explicitly — is that a finding phrased outside
   both forms is missed. A finding it prints reaches the log with the
   runner's legacy `##[` command prefix broken: the comment job that runs it

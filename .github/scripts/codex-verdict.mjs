@@ -117,26 +117,38 @@ const lastLine = contentLines.length ? contentLines[contentLines.length - 1] : '
 const trailerMatch = lastLine.match(/^verdict:\s*(clean|regression)\s*\.?$/i);
 const trailer = trailerMatch ? trailerMatch[1].toLowerCase() : null;
 
-// codex-review.yml writes this exact sentinel when its awk extraction comes
-// up empty.
+// codex-review.yml writes this exact sentinel when Codex's answer comes back
+// empty (its awk extraction did, before December 2026).
 const NO_VERDICT_SENTINEL = /codex produced no parseable verdict/;
 
-// Codex's own answer when its review never finished. codex-cli 0.158.0
-// writes this fixed text when its review task ends without a review (the
-// task aborted, its events stopped, or it completed with no message:
-// codex-rs/core/src/tasks/review.rs, exit_review_mode), and the turn around
-// it still completes, so the CLI can exit 0 with the notice as its whole
-// answer. Matched on Codex's exact words as a whole line: a review that
-// mentions an interruption in its own prose, or quotes the notice inside a
-// sentence, classifies as before. A line and not the whole verdict, because
+// Codex's own text in place of a review. codex-cli 0.158.0 answers with one
+// of these fixed texts when its review produced nothing, and the turn around
+// it still completes, so the CLI can exit 0 with that text as its whole
+// answer (codex-rs/core/src/tasks/review.rs, exit_review_mode):
+//   - the interrupted notice, when its review task ends without a review:
+//     the task failed to start, aborted, its events stopped, or it
+//     completed with no message or an empty one;
+//   - the fallback (codex-rs/protocol/src/review_format.rs), when the reply
+//     parsed as Codex's review format with no explanation and no findings.
+//     Rendering drops the reply's overall-correctness field, so the text
+//     vouches for nothing.
+// codex-review.yml pins the CLI, and a bump re-checks these words. Matched
+// on Codex's exact words as a whole line: a review that mentions an
+// interruption in its own prose, or quotes a notice inside a sentence,
+// classifies as before. Any line, not the whole verdict nor its first line:
 // codex-review.yml before December 2026 handed the answer over twice, with
-// the CLI's own lines between the copies, and every version of the workflow
-// fetches this script from main. Accepted cost: a review that quotes the
-// notice on a line of its own reads no_verdict, which fails closed and loud.
-const INTERRUPTED_NOTICE =
-  'review was interrupted. please re-run /review and wait for it to complete.';
-const interrupted = contentLines.some(
-  (l) => l.replace(/\s+/g, ' ').toLowerCase() === INTERRUPTED_NOTICE
+// the CLI's own lines between the copies, every version of the workflow
+// fetches this script from main, and a CLI that prints a line before the
+// text must not turn a review that never happened into a pass. Accepted
+// cost: a review with no finding that quotes a notice on a line of its own
+// reads no_verdict. Where a caller enforces, that fails the check, and a
+// re-run clears it only if Codex answers differently.
+const NO_REVIEW_NOTICES = new Set([
+  'review was interrupted. please re-run /review and wait for it to complete.',
+  'reviewer failed to output a response.',
+]);
+const noReviewNotice = contentLines.some((l) =>
+  NO_REVIEW_NOTICES.has(l.replace(/\s+/g, ' ').toLowerCase())
 );
 
 // STRICT_FINDINGS — used ONLY by codex-review.yml's comment step, when the
@@ -212,7 +224,8 @@ const strictHits = strict
 //   - `regression:` findings. Three for three on real findings.
 //   - an explicit `VERDICT: REGRESSION` trailer, when the model does comply.
 //   - no output at all, which means the review did not happen.
-//   - Codex's own notice that its review was interrupted, which says so.
+//   - Codex's own text in place of a review that never finished or came
+//     back empty, which says so.
 //
 // Residual risk, accepted and documented: a finding phrased outside BOTH
 // forms is missed. That is a miss, and the review comment still puts it in
@@ -221,11 +234,13 @@ const strictHits = strict
 let state;
 if (findings.length > 0 || trailer === 'regression' || strictHits.length > 0) {
   // Findings outrank a CLEAN trailer: the trailer may not retract its own
-  // evidence. Strict-mode signals count as findings by the same rule.
+  // evidence. Strict-mode signals count as findings by the same rule, and
+  // findings outrank Codex's no-review text too, which keeps a finding beside
+  // it out of the lost-comment branch's exit 0 on no_verdict.
   state = 'regression';
-} else if (text === '' || NO_VERDICT_SENTINEL.test(text) || interrupted) {
+} else if (text === '' || NO_VERDICT_SENTINEL.test(text) || noReviewNotice) {
   // A review that produced nothing must never read as "nothing found", and
-  // Codex's interruption notice says the same in words.
+  // Codex's no-review text says the same in words.
   state = 'no_verdict';
 } else {
   state = 'clean';
@@ -365,7 +380,7 @@ const summary = {
       : '') +
     '.',
   no_verdict:
-    'Codex produced no verdict — the review did not happen or did not finish, so nothing is vouched for.'
+    'Codex produced no verdict — the review did not happen, did not finish or came back empty, so nothing is vouched for.'
 }[state];
 
 if (process.env.GITHUB_OUTPUT) {
