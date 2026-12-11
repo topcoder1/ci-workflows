@@ -367,6 +367,83 @@ test("an item's explanation keeps lines that only mention a regression, a verdic
   );
 });
 
+test("quoted code keeps an item's explanation whole: inside a fence only the indentation test applies", () => {
+  const read = (lines) => parseCodexItems(lines.join('\n')).items.map((item) => item.detail);
+  // a `# ` comment in a fenced shell snippet
+  assert.deepEqual(
+    read([
+      '- [P1] The retry wrapper swallows the exit status — scripts/sync.sh:12-14',
+      '  The loop ends on `|| true`, so a failed copy still reports success:',
+      '  ```bash',
+      '  # copy every shard, then verify',
+      '  for f in shards/*; do cp "$f" "$dst" || true; done',
+      '  ```',
+      '  Drop `|| true` and check `$?` after the loop; the verify step never sees the failure.',
+    ]),
+    [
+      [
+        'The loop ends on `|| true`, so a failed copy still reports success:',
+        '```bash',
+        '# copy every shard, then verify',
+        'for f in shards/*; do cp "$f" "$dst" || true; done',
+        '```',
+        'Drop `|| true` and check `$?` after the loop; the verify step never sees the failure.',
+      ].join('\n'),
+    ]
+  );
+  // a tilde fence: a blank line and heading-like lines inside it, and a line of backticks,
+  // which closes only a fence of backticks
+  assert.deepEqual(
+    read([
+      '- [P2] The loader applies the override too late — src/config.py:40-44',
+      '  The defaults are frozen first:',
+      '  ~~~python',
+      '  # freeze the defaults',
+      '',
+      '  ```',
+      '  ## then read the override',
+      '  ~~~',
+      '  Read the override before freezing.',
+      '- [P3] Name the constant — src/config.py:3',
+    ]),
+    [
+      'The defaults are frozen first:\n~~~python\n# freeze the defaults\n\n```\n## then read the override\n~~~\nRead the override before freezing.',
+      '',
+    ]
+  );
+  // a fence of four backticks closes only on four or more; a fence line with more on it
+  // closes none
+  assert.deepEqual(
+    read(['- [P2] Quote the example — docs/a.md:3', '  ````md', '  ```', '  # Usage', '  ```', '  ````', '  As shown.']),
+    ['````md\n```\n# Usage\n```\n````\nAs shown.']
+  );
+  assert.deepEqual(
+    read(['- [P2] Show both snippets — docs/b.md:7', '  ```', '  ```bash', '  # still quoted', '  ```', '  After.']),
+    ['```\n```bash\n# still quoted\n```\nAfter.']
+  );
+  // a fence never closed ends with its item: a line no deeper than the bullet ends it, as outside one
+  assert.deepEqual(
+    read([
+      '- [P1] The cleanup runs before the upload — ci/cleanup.sh:3-5',
+      '  The cache is gone by then:',
+      '  ```sh',
+      '  # remove the build cache',
+      '  rm -f cache.tar',
+      '- [P2] Keep the log — ci/cleanup.sh:9',
+      '  ```yaml',
+      '  # the job keeps no log',
+      'The rest of the change is fine.',
+      '  Indented under the summary.',
+    ]),
+    ['The cache is gone by then:\n```sh\n# remove the build cache\nrm -f cache.tar', '```yaml\n# the job keeps no log']
+  );
+  // once the fence closes, a heading ends the explanation again, as it does outside a fence
+  assert.deepEqual(
+    read(['- [P1] Validate first — a.py:1', '  Quoted:', '  ```', '  # inside', '  ```', '  ## Notes', '  More text.']),
+    ['Quoted:\n```\n# inside\n```']
+  );
+});
+
 test("an item's explanation is cut to 2000 characters (code points), its cut mark inside the limit", () => {
   const read = (body) => parseCodexItems(`- [P1] Stop retrying — src/app.py:40\n  ${body}`).items[0].detail;
   assert.equal(read('x'.repeat(2000)), 'x'.repeat(2000));
@@ -796,6 +873,23 @@ test("decide keeps a finding's detail in the ledger and in its due entry; one po
       ['codex:c55:0', 'The loop retries every status.'],
     ]
   );
+});
+
+test("a finding already recorded takes only its explanation from this run's reading; its identity and state stay as recorded", () => {
+  // The ledger's copies, their explanations cut to fit a check run (review-gate.mjs), one
+  // closed and one open; this run reads the review again, whole. The comment was edited since:
+  // the same item reads with another title line, place and priority.
+  const why = 'The loop retries every status, so a rejected request goes out five times.';
+  const closed = codexFinding({ id: 'codex:c55:0', first_head: A, state: 'closed', closed_head: A, evidence: 'fixed', rechecks: 1, last_rechecked_head: A, detail: 'The loop retri…' });
+  const open = codexFinding({ id: 'codex:c56:0', first_head: A, detail: 'The loop retri…' });
+  const reread = (id) => codexFinding({ id, first_head: null, prio: 2, text: 'Another title line — src/b.py:1', where: 'src/b.py:1', detail: why });
+  const out = decide(input({ posted: [reread('codex:c55:0'), reread('codex:c56:0')], ledger: ledger([closed, open]) }));
+  assert.deepEqual(out.ledger.findings, [
+    { ...closed, detail: why },
+    { ...open, detail: why },
+  ]);
+  assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
+  assert.deepEqual(out.due.codex, [{ ...open, detail: why }]);
 });
 
 test('mergeLedgers keeps an id present only in an older ledger', () => {

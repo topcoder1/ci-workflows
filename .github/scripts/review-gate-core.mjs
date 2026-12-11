@@ -53,10 +53,15 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // under the bullet: the summary after the last item, a second copy of the review, a log
 // line, the lane's footer. However indented, it ends before a line that starts
 // another item, a heading, a `regression:` line or the `VERDICT:` trailer, the closing parts
-// the lane's prompt asks for (codex-review.yml). Common indentation removed, joined with LF,
-// cut to DETAIL_LIMIT; '' when there is none.
+// the lane's prompt asks for (codex-review.yml), except inside a fenced code block: there
+// only the indentation ends it, so quoted code keeps its `# ` comments, and a fence left open
+// still ends with the item. A fence opens on a line that starts with three or more backticks
+// or tildes, and closes on a line of the same character, at least as many and nothing else,
+// as in CommonMark. Common indentation removed, joined with LF, cut to DETAIL_LIMIT; '' when
+// there is none.
 const ITEM_START = /^[ \t]*[-*+][ \t]*\[P[0-3]\]/;
 const HEADING = /^[ \t]*#{1,6}(?:[ \t]|$)/;
+const FENCE = /^(`{3,}|~{3,})/;
 // The trailer as codex-verdict.mjs reads one: the line with its `*`, `_` and `` ` `` blanked, trimmed.
 const TRAILER = /^verdict:\s*(?:clean|regression)\s*\.?$/i;
 // An explanation's length in characters (code points), its cut mark included. The re-check
@@ -144,6 +149,8 @@ export function parseCodexItems(text) {
 // after the match one at a time, so a review of many items is read through once.
 function itemDetail(body, m) {
   const lines = [];
+  // the open fence's marker, null outside one
+  let fence = null;
   for (let end = m.index + m[0].length; end < body.length; ) {
     const next = body.indexOf('\n', end + 1);
     const line = body.slice(end + 1, next < 0 ? body.length : next);
@@ -153,8 +160,15 @@ function itemDetail(body, m) {
       continue;
     }
     const under = line.startsWith(m[1]) && /^[ \t]/.test(line.slice(m[1].length));
-    const trailer = TRAILER.test(line.replace(/[`*_]/g, ' ').trim());
-    if (!under || ITEM_START.test(line) || HEADING.test(line) || markedParts(line).length > 0 || trailer) break;
+    if (!under) break;
+    const marker = line.trim().match(FENCE)?.[1] ?? null;
+    if (fence !== null) {
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = null;
+    } else {
+      const trailer = TRAILER.test(line.replace(/[`*_]/g, ' ').trim());
+      if (ITEM_START.test(line) || HEADING.test(line) || markedParts(line).length > 0 || trailer) break;
+      fence = marker;
+    }
     lines.push(line);
   }
   const first = lines.findIndex((line) => line !== '');
@@ -495,8 +509,15 @@ export function decide(input) {
   const pr = input.ledger.pr;
   const findings = input.ledger.findings.map((f) => ({ ...f }));
   const at = new Map(findings.map((f, i) => [f.id, i]));
+  // A finding already recorded keeps its identity and state; only its explanation comes from
+  // this run's reading of the review, whole: the ledger's copy may have been cut to fit its
+  // check run (review-gate.mjs, ledgerText).
   const record = (f) => {
-    if (at.has(f.id)) return;
+    const i = at.get(f.id);
+    if (i !== undefined) {
+      findings[i] = { ...findings[i], detail: f.detail };
+      return;
+    }
     at.set(f.id, findings.length);
     findings.push(f);
   };

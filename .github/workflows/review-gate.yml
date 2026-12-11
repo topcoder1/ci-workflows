@@ -61,9 +61,23 @@ name: Review Gate
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
-#   wrote the head while this one read it, so a success read before a newer result never
-#   covers it. The reverse is accepted: a result that is not a success, read before a newer
-#   success was written, shows until the gate's next run.
+#   wrote the head, or the pull request's head, draft flag or base changed, while this one
+#   read it. A review lane's re-run copies the gate's check runs on the head, and a copy is
+#   the newest, so no older run may keep a stale pass for it to copy: each gate run lists the
+#   head's runs again after it writes (a success in shadow mode, which never fails a pull
+#   request, doesn't), and at least one of the two sees the other's write. A success that
+#   then finds a newer run withdraws its pass (failure, "superseded"); a result that is not
+#   a success marks every other run still showing a pass the same way. Neither can tell a
+#   fresh pass from a stale one or a copy, so a pass written in that moment is withdrawn
+#   too: the pull request waits for the gate's next run (fail closed). A stale pass can
+#   still become the newest run, until the gate's next run, through:
+#   - a lane re-run's copy made in the instant between a gate run's last listing and the marks
+#     that follow it;
+#   - a write or a listing that keeps failing (the gate run then fails, exit 1);
+#   - a listing that misses a check run GitHub just created: the gate assumes a listing shows
+#     every run created before it, which GitHub doesn't document.
+#   The reverse is accepted: a result that is not a success, read before a newer success was
+#   written, shows until the gate's next run.
 # - While a review lane re-runs, the pull request can show `review-gate` as failure,
 #   "superseded" (the re-run copies the gate's older check runs, and a copy is the newest)
 #   until the gate runs again, when the re-run finishes.
