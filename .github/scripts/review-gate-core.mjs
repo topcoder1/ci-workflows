@@ -30,6 +30,8 @@ const LANES = ['claude', 'codex'];
 const LANE_NAME = { claude: 'Claude', codex: 'Codex' };
 // The skips each lane may report; any other skip is a lane error.
 const SKIP_REASONS = { claude: ['docs_only', 'bot_pr'], codex: ['cost_gate_small', 'cost_gate_docs_tests'] };
+// The conclusions of a lane run that failed; any other but success is named in rule 6's title.
+const RUN_FAILED = ['failure', 'timed_out', 'cancelled', 'startup_failure'];
 
 // A Codex item as the dotclaude merge guard reads one (hooks/guard_merge_findings.py,
 // _CODEX_ITEM), widened to [P0]-[P3]: a `-`, `*` or `+` bullet holding `[Pn]`, with its
@@ -455,11 +457,12 @@ export function decide(input) {
   // required check names, so a PR that adds or changes a workflow, or an action one runs, can
   // post a `review-gate` of its own, and a green one can't be told from the gate's. Such a PR
   // is judged as usual, so the title still shows where its reviews stand, but never passes.
+  // The path is the PR's, so it is JSON-quoted, as rule 3b's is.
   const workflows = input.workflowFilesChanged;
   if (conclusion === 'success' && workflows.length > 0) {
     const more = workflows.length > 1 ? `, +${workflows.length - 1} more` : '';
     conclusion = 'failure';
-    title = `needs Jonathan: changes workflow files (${workflows[0]}${more}); ${title}`;
+    title = `needs Jonathan: changes workflow files (${JSON.stringify(workflows[0])}${more}); ${title}`;
   }
   if (input.mode === 'shadow') {
     title = `shadow, would be ${conclusion ?? 'pending'}: ${title}`;
@@ -517,11 +520,12 @@ function judge(input, findings, recheckFailed) {
   };
   // Rule 3b: a skip by design passes only when no changed path is always-review. Decided
   // at once, never pending: a Codex that isn't expected never runs, so waiting for it would
-  // wait forever.
+  // wait forever. The path is the PR's, so it is JSON-quoted, as the re-check quotes places:
+  // one written as markdown or an instruction stays one quoted string.
   const skipping = LANES.find((lane) => byDesign[lane] !== null);
   if (hits.length > 0 && skipping) {
     const why = `${LANE_NAME[skipping]} skips this pull request (${byDesign[skipping]})`;
-    return result('failure', `needs Jonathan: ${why} but ${hits[0]} is always-review`);
+    return result('failure', `needs Jonathan: ${why} but ${JSON.stringify(hits[0])} is always-review`);
   }
 
   const due = {};
@@ -537,12 +541,19 @@ function judge(input, findings, recheckFailed) {
   if (waiting) return result(null, `waiting: ${LANE_NAME[waiting]} review`);
   if (!codexKnown) return result('failure', 'lane error: Codex expectation unreadable');
   // Past rule 5, an expected lane that isn't done is in `error` (its run did not conclude
-  // success), `unreadable` (it did, with no result the gate can read) or a state the gate
-  // doesn't know; a done lane, expected or not, must have left a readable result.
+  // success; `conclusion` is GitHub's word for how it ended), `unreadable` (it did, with no
+  // result the gate can read) or a state the gate doesn't know; a done lane, expected or not,
+  // must have left a readable result.
   const unreadable = LANES.find((lane) => (state(lane) === 'done' ? outcome(lane) === null : expected[lane]));
   if (unreadable && state(unreadable) === 'error') {
-    // A crash wants a re-run, but a run that failed on findings it posted fails the same way again.
-    const title = `lane error: ${LANE_NAME[unreadable]} run failed; re-run it if it crashed, or push a fix if it posted findings`;
+    const ended = lanes[unreadable].conclusion;
+    // A crash wants a re-run, but a run that failed on findings it posted fails the same way
+    // again. A run that ended another way (skipped, neutral, action_required, stale) failed at
+    // nothing, so its title names how it ended. No conclusion given reads as failed.
+    const title =
+      typeof ended !== 'string' || RUN_FAILED.includes(ended)
+        ? `lane error: ${LANE_NAME[unreadable]} run failed; re-run it if it crashed, or push a fix if it posted findings`
+        : `lane error: ${LANE_NAME[unreadable]} run concluded ${ended}, not success; see the run`;
     return result('failure', title);
   }
   if (unreadable) return result('failure', `lane error: ${LANE_NAME[unreadable]} left no readable result; re-run it`);

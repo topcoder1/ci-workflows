@@ -60,8 +60,9 @@ const GATE_NAMES = Object.values(CHECK_NAME);
 const ACTIONS_APP = 15368;
 const RULES_PATH = '.github/risk-paths.yml';
 const CLASSIFY = fileURLToPath(new URL('./classify.mjs', import.meta.url));
-// Where GitHub reads workflows, and actions a workflow may run from the repository.
-const WORKFLOW_DIRS = ['.github/workflows/', '.github/actions/'];
+// Where GitHub reads workflows, and actions a workflow may run from the repository. A changed
+// path inside either counts, and so does the folder's own path: a file or link put in its place.
+const WORKFLOW_DIRS = ['.github/workflows', '.github/actions'];
 const LANES = ['claude', 'codex'];
 // The Checks API documents at most 65,535 characters for output.summary and output.text,
 // counted here in UTF-8 bytes, never fewer than characters. It documents no maximum for
@@ -94,6 +95,11 @@ const FRESH = '1970-01-01T00:00:00.000Z';
 const TRIES = 3;
 const AGAIN = Symbol('again');
 const READ_FAILED = 'waiting: a GitHub read failed; the next gate run retries';
+// What a completed run shows once a pending result supersedes it (finish).
+const SUPERSEDED = "superseded: the gate's newest run on this commit has the current result";
+const SUPERSEDED_WHY =
+  "This run held an earlier result. It shows failure so that a copy of it, which a review lane's re-run makes, " +
+  'never shows an old success; the gate runs again when the re-run finishes.';
 const SHA = /^[0-9a-f]{40}$/;
 const FORCE_PUSHES = `query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -356,7 +362,6 @@ function runGate(ctx) {
         ctx.log(`request budget low: ${low}; not gating ${left.map((n) => `#${n}`).join(', ')} in this run`);
         continue;
       }
-      gated.add(number);
       let out;
       try {
         out = gatePullRequest(ctx, number);
@@ -365,6 +370,9 @@ function runGate(ctx) {
         ctx.log(`PR #${number}: ${e.message}`);
         continue;
       }
+      // Gated once a result is written for it: not when its gating threw, nor when it was
+      // found closed or with the gate off (no head).
+      if (out.head) gated.add(number);
       if (!out.ok) ok = false;
       last.set(number, out);
       // A shared head names the other open PRs on it. Each joins the end of the queue as a
@@ -527,9 +535,13 @@ function gateHead(s) {
     if (e instanceof Unreadable) return unreadable(e);
     if (e instanceof LaneError) return finish(s, own(s, 'failure', e.message, e.cause?.message ?? ''), true);
     if (e instanceof Gone) {
-      // Still a hold: findings recorded on that commit may be open. No retry brings it back.
+      // Still a hold: findings recorded on that commit may be open. No retry brings it back,
+      // and the walk meets it again on every later head of this PR.
       const what = `earlier commit ${e.sha.slice(0, 7)} no longer resolves on GitHub, so its findings can't be read`;
-      return hold(s, `waiting: ${what}; every gate run holds here until a person steps in`, e);
+      const out =
+        'Ways out: open a new pull request for this branch (the findings recorded on this one start over there), ' +
+        'or merge as an admin.';
+      return hold(s, `waiting: ${what}; every gate run holds here until a person steps in`, e, out);
     }
     return hold(s, READ_FAILED, e);
   }
@@ -554,11 +566,12 @@ function gateHead(s) {
     return e instanceof Unreadable ? unreadable(e) : hold(s, READ_FAILED, e);
   }
   // A PR found closed or moved off the head may be back on it by now (reopened, or pushed
-  // back), and its check runs here are about to show this PR's result, the one that can pass:
-  // each is read again just before, and one back on the head sends the PR to fresh reads,
-  // which find the head shared.
+  // back), and its check runs here are about to show this PR's result. When that is a
+  // success, the one that can pass, each is read again just before, and one back on the head
+  // sends the PR to fresh reads, which find the head shared. A failure or a pending result
+  // passes nothing, so it is written without those reads.
   try {
-    if (s.departed.some((n) => backOnHead(s, n))) return AGAIN;
+    if (computed.result.conclusion === 'success' && s.departed.some((n) => backOnHead(s, n))) return AGAIN;
   } catch (e) {
     return hold(s, READ_FAILED, e);
   }
@@ -624,7 +637,8 @@ function gateInput(s) {
   }
   const watched = [...new Set([ctx.config.gate_workflow, ctx.config.claude_workflow, ctx.config.codex_workflow])];
   // Any other workflow or action file the PR adds, changes, deletes or renames away.
-  const workflowFiles = paths.filter((p) => WORKFLOW_DIRS.some((dir) => p.startsWith(dir)) && !watched.includes(p));
+  const inWorkflowDir = (p) => WORKFLOW_DIRS.some((dir) => p === dir || p.startsWith(`${dir}/`));
+  const workflowFiles = paths.filter((p) => inWorkflowDir(p) && !watched.includes(p));
   const lanes = laneStates(s);
   const posted = postedFindings(s);
   const { run: _claudeRun, ...claude } = withFound(lanes.claude, posted, head);
@@ -906,11 +920,11 @@ function laneStates(s) {
 }
 
 // A finished run is `done` only with its lane result: this lane's, for this PR, head,
-// run and attempt, and not an error. A run that did not conclude success is in `error`; one
-// that did, with no such result, is `unreadable`.
+// run and attempt, and not an error. A run that did not conclude success is in `error`, with
+// its conclusion; one that did, with no such result, is `unreadable`.
 function laneState(s, lane, run) {
   if (run.status !== 'completed') return { state: 'running' };
-  if (run.conclusion !== 'success') return { state: 'error' };
+  if (run.conclusion !== 'success') return { state: 'error', conclusion: run.conclusion };
   const { ctx } = s;
   const name = `review-gate-lane-${lane}`;
   const listing = api(ctx, `repos/${ctx.repo}/actions/runs/${run.id}/artifacts?name=${name}&per_page=100`);
@@ -1208,10 +1222,12 @@ function own(s, conclusion, title, detail = '') {
   };
 }
 
-// Pending, and nothing new in the ledger: the next gate run retries.
-function hold(s, title, error) {
+// Pending, and nothing new in the ledger: the next gate run retries. `next`, when given, is
+// what a person can do, shown before the error.
+function hold(s, title, error, next = '') {
   if (error) s.ctx.log(`PR #${s.number}: ${error.message}`);
-  return { ...finish(s, own(s, null, title, error?.message ?? ''), true), ok: false };
+  const detail = [next, error?.message ?? ''].filter((part) => part !== '').join('\n\n');
+  return { ...finish(s, own(s, null, title, detail), true), ok: false };
 }
 
 // The check runs with the mode's name on the head show this result: this PR's runs, any run
@@ -1219,11 +1235,20 @@ function hold(s, title, error) {
 // sharing it, which keep their ledgers; never another open PR's run otherwise, or one not
 // looked up. With no run of this PR, one is created. GitHub's required check reads the
 // newest run created on the head, and GitHub keeps a completed run completed, whatever a
-// PATCH says: a pending result also creates a run in progress when the newest of the runs it
-// writes has completed, and the older runs keep their conclusions. `keep`: no new ledger, so
-// each run keeps its own text, listed again just before (another gate run may have posted a
-// newer one), and a new run carries the one this run read. The summary ends with the gate
-// run's link: GitHub ignores the details_url of a run a GITHUB_TOKEN writes, so none is sent.
+// PATCH says. So a run is created too when the newest of the runs this writes has completed
+// and the result is
+// - pending; or
+// - a failure, and that run's conclusion is another. Another gate run writing a success from
+//   a listing it made before these writes then reaches only older runs. A success creates no
+//   run, so the reverse stays, failing closed: a failure written from an older listing can
+//   cover a newer success until the next gate run.
+// On a pending result the older runs that have completed show failure, superseded: a review
+// lane's re-run copies the gate's runs on the head into its own check suite, conclusions
+// included, and a copy is the newest run until the gate runs again, when the re-run finishes.
+// `keep`: no new ledger, so each run keeps its own text, listed again just before (another
+// gate run may have posted a newer one), and a new run carries the one this run read. The
+// summary ends with the gate run's link: GitHub ignores the details_url of a run a
+// GITHUB_TOKEN writes, so none is sent.
 function finish(s, result, keep, due) {
   const { ctx } = s;
   if (keep) {
@@ -1238,20 +1263,27 @@ function finish(s, result, keep, due) {
     title: cut(result.title, TITLE_LIMIT),
     summary: cut(result.summary, OUTPUT_LIMIT - bytes(tail)) + tail,
   };
-  const state =
-    result.conclusion === null ? { status: 'in_progress' } : { status: 'completed', conclusion: result.conclusion };
-  const withText = (text) => (typeof text === 'string' && bytes(text) <= OUTPUT_LIMIT ? { ...output, text } : output);
+  const superseded = { title: SUPERSEDED, summary: `${SUPERSEDED}\n\n${SUPERSEDED_WHY}${tail}` };
+  const pending = result.conclusion === null;
+  const state = pending ? { status: 'in_progress' } : { status: 'completed', conclusion: result.conclusion };
+  const withText = (text, shown = output) =>
+    typeof text === 'string' && bytes(text) <= OUTPUT_LIMIT ? { ...shown, text } : shown;
   const named = s.headRuns.filter((r) => r.name === s.name);
   const mine = named.filter((r) => [null, s.number].includes(ledgerOwner(r)));
   const others = named.filter((r) => [...(s.departed ?? []), ...(s.sharing ?? [])].includes(ledgerOwner(r)));
   const newest = [...mine, ...others].reduce((n, r) => (n === null || r.id > n.id ? r : n), null);
-  const running = ['queued', 'in_progress'].includes(newest?.status);
-  if (mine.length === 0 || (result.conclusion === null && !running)) {
+  const behind = pending
+    ? !['queued', 'in_progress'].includes(newest?.status)
+    : result.conclusion !== 'success' && newest?.status === 'completed' && newest.conclusion !== result.conclusion;
+  if (mine.length === 0 || behind) {
     const body = { name: s.name, head_sha: s.head, ...state, output: withText(keep ? s.carried : result.text) };
     ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/check-runs`], { body });
   }
   const patch = (run, text) => {
-    const body = { ...state, output: withText(text) };
+    const body =
+      pending && run.status === 'completed'
+        ? { status: 'completed', conclusion: 'failure', output: withText(text, superseded) }
+        : { ...state, output: withText(text) };
     ctx.gh(['api', '-X', 'PATCH', `repos/${ctx.repo}/check-runs/${run.id}`], { body });
   };
   for (const run of mine) patch(run, keep ? run.output?.text : result.text);

@@ -787,7 +787,7 @@ test('rule 3: a dependency-bot PR on an always-review path or with a finding ope
     verdict(decide(input({ depBotOnly: true, lanes: { claude: skipped('claude', 'bot_pr'), codex: { state: 'none' } }, ...over })));
   assert.deepEqual(bot({ alwaysReviewHit: ['src/auth/login.py'] }), {
     conclusion: 'failure',
-    title: 'needs Jonathan: Claude skips this pull request (bot_pr) but src/auth/login.py is always-review',
+    title: 'needs Jonathan: Claude skips this pull request (bot_pr) but "src/auth/login.py" is always-review',
   });
   assert.deepEqual(bot({ ledger: ledger([finding()]) }), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
   const capped = finding({ state: 'capped', rechecks: 5, last_rechecked_head: A });
@@ -801,7 +801,7 @@ test('rule 3b: a lane that skips by design while a changed path is always-review
   const hit = { alwaysReviewHit: ['src/auth/login.py', 'src/auth/token.py'] };
   const needs = (lane, reason) => ({
     conclusion: 'failure',
-    title: `needs Jonathan: ${lane} skips this pull request (${reason}) but src/auth/login.py is always-review`,
+    title: `needs Jonathan: ${lane} skips this pull request (${reason}) but "src/auth/login.py" is always-review`,
   });
   const classSkip = { expected: false, reason: 'class trivial is not reviewed by Codex' };
   // Codex not expected (its caller skips the class or ignores every path): decided at once,
@@ -838,7 +838,13 @@ test('rule 3b: a lane that skips by design while a changed path is always-review
   // shadow mode names it
   assert.deepEqual(verdict(decide(input({ ...docs, mode: 'shadow', lanes: { claude: skipped('claude', 'docs_only'), codex: codexReviewed() } }))), {
     conclusion: 'success',
-    title: 'shadow, would be failure: needs Jonathan: Claude skips this pull request (docs_only) but src/auth/login.py is always-review',
+    title: 'shadow, would be failure: needs Jonathan: Claude skips this pull request (docs_only) but "src/auth/login.py" is always-review',
+  });
+  // the path comes from the pull request, so it is JSON-quoted: one written as markdown stays one quoted string
+  const odd = { alwaysReviewHit: ['config/a "b" `c`.yml'] };
+  assert.deepEqual(verdict(decide(input({ ...odd, lanes: { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_small') } }))), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: Codex skips this pull request (cost_gate_small) but "config/a \\"b\\" `c`.yml" is always-review',
   });
 });
 
@@ -862,7 +868,7 @@ test('rule 3b: a Codex lane that is done but left no readable result is no skip,
   // a Codex that is not expected and has not run, or ran and failed or left nothing, still skips by design
   const skips = {
     conclusion: 'failure',
-    title: 'needs Jonathan: Codex skips this pull request (class trivial is not reviewed by Codex) but src/auth/login.py is always-review',
+    title: 'needs Jonathan: Codex skips this pull request (class trivial is not reviewed by Codex) but "src/auth/login.py" is always-review',
   };
   for (const state of ['none', 'error', 'unreadable']) assert.deepEqual(judged({ state }), skips, state);
   assert.deepEqual(judged(skipped('codex', 'cost_gate_small')), skips);
@@ -945,6 +951,17 @@ test('rule 6: an expected lane whose run failed, or that left no readable result
   // a run that did not conclude success: a re-run repeats a run that failed on its own findings
   assert.deepEqual(verdict(decide(lanes(claudeReviewed(), { state: 'error' }))), failed('Codex'));
   assert.deepEqual(verdict(decide(lanes({ state: 'error' }, codexReviewed()))), failed('Claude'));
+  for (const conclusion of ['failure', 'timed_out', 'cancelled', 'startup_failure']) {
+    assert.deepEqual(verdict(decide(lanes(claudeReviewed(), { state: 'error', conclusion }))), failed('Codex'), conclusion);
+  }
+  // any other conclusion is named: nothing failed, and no result came
+  for (const conclusion of ['skipped', 'neutral', 'action_required', 'stale']) {
+    assert.deepEqual(
+      verdict(decide(lanes({ state: 'error', conclusion }, codexReviewed()))),
+      { conclusion: 'failure', title: `lane error: Claude run concluded ${conclusion}, not success; see the run` },
+      conclusion
+    );
+  }
   // a run that concluded success but left nothing the gate can read, or a state the gate doesn't know
   assert.deepEqual(verdict(decide(lanes(claudeReviewed(), { state: 'unreadable' }))), title('Codex'));
   assert.deepEqual(verdict(decide(lanes({ state: 'queued' }, codexReviewed()))), title('Claude'));
@@ -1247,22 +1264,27 @@ test('a PR that changes other workflow or action files never passes: a would-be 
   const out = judged({});
   assert.deepEqual(verdict(out), {
     conclusion: 'failure',
-    title: 'needs Jonathan: changes workflow files (.github/workflows/new.yml); clean: both reviews cleared bbbbbbb',
+    title: 'needs Jonathan: changes workflow files (".github/workflows/new.yml"); clean: both reviews cleared bbbbbbb',
   });
   assert.ok(out.summary.startsWith(`${out.title}\n`), out.summary);
+  // the path comes from the pull request, so it is JSON-quoted
+  assert.deepEqual(verdict(judged({ workflowFilesChanged: ['.github/actions/a "b"/*x*.yml'] })), {
+    conclusion: 'failure',
+    title: 'needs Jonathan: changes workflow files (".github/actions/a \\"b\\"/*x*.yml"); clean: both reviews cleared bbbbbbb',
+  });
   const three = ['.github/workflows/a.yml', '.github/actions/x/action.yml', '.github/workflows/b.yml'];
   assert.deepEqual(verdict(judged({ workflowFilesChanged: three })), {
     conclusion: 'failure',
-    title: 'needs Jonathan: changes workflow files (.github/workflows/a.yml, +2 more); clean: both reviews cleared bbbbbbb',
+    title: 'needs Jonathan: changes workflow files (".github/workflows/a.yml", +2 more); clean: both reviews cleared bbbbbbb',
   });
   // every success: a skip by design, the dependency-bot pass
   assert.deepEqual(verdict(judged({ codexExpected: { expected: false, reason: 'not run for class trivial' }, lanes: { claude: claudeReviewed(), codex: { state: 'none' } } })), {
     conclusion: 'failure',
-    title: 'needs Jonathan: changes workflow files (.github/workflows/new.yml); skipped by design: Codex: not run for class trivial',
+    title: 'needs Jonathan: changes workflow files (".github/workflows/new.yml"); skipped by design: Codex: not run for class trivial',
   });
   assert.deepEqual(verdict(judged({ depBotOnly: true, lanes: {} })), {
     conclusion: 'failure',
-    title: 'needs Jonathan: changes workflow files (.github/workflows/new.yml); skipped by design: dependency bot',
+    title: 'needs Jonathan: changes workflow files (".github/workflows/new.yml"); skipped by design: dependency bot',
   });
   // pending and failure stay as they are
   assert.deepEqual(verdict(judged({ draft: true })), { conclusion: null, title: 'waiting: draft' });
@@ -1270,7 +1292,7 @@ test('a PR that changes other workflow or action files never passes: a would-be 
   // shadow mode names the failure it would be
   assert.deepEqual(verdict(judged({ mode: 'shadow' })), {
     conclusion: 'success',
-    title: 'shadow, would be failure: needs Jonathan: changes workflow files (.github/workflows/new.yml); clean: both reviews cleared bbbbbbb',
+    title: 'shadow, would be failure: needs Jonathan: changes workflow files (".github/workflows/new.yml"); clean: both reviews cleared bbbbbbb',
   });
   // a list the caller didn't give fails the run (held), never a pass
   assert.throws(() => decide(input({ workflowFilesChanged: undefined })), /workflowFilesChanged/);

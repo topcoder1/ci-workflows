@@ -34,17 +34,35 @@ name: Review Gate
 #
 # Known limits, for a repo that turns the gate on:
 # - Any workflow with `checks: write` posts its check runs as GitHub Actions, the app the
-#   required check names. A pull request that adds or changes a workflow or an action
-#   (.github/workflows/, .github/actions/) never passes the gate: it needs Jonathan, even a
-#   dependency bot's version bump. A workflow already on the base branch that has
-#   `checks: write` and runs the pull request's code can still post a `review-gate` of its
-#   own; the gate can't stop that.
+#   required check names, and the required check reads the newest `review-gate` on the head,
+#   whoever posted it:
+#   - A pull request that adds or changes a workflow or an action (.github/workflows/,
+#     .github/actions/) never passes the gate: it needs Jonathan, even a dependency bot's
+#     version bump. But from a branch of this repository, a workflow the pull request adds
+#     or changes runs on the pull request's own events and can post a newer `review-gate`
+#     after the gate's last write; the required check reads that one until the gate's next
+#     run.
+#   - A workflow already on the base branch that has `checks: write` and runs the pull
+#     request's code can post one too.
+#   A code owner's review required for `.github/` closes the first. Posting the gate's check
+#   from a dedicated GitHub App, and requiring that app's check, closes both.
 # - Claude's `docs_only` skip passes only when classify.mjs, on the base branch's rules,
 #   puts the change in class `trivial`. A repo whose rules have no `trivial:` globs gets
 #   "needs Jonathan" on every such skip.
 # - Keep the Codex caller's `fail_on_regression: false`: the gate does the blocking. A Codex
 #   run that fails reads as a lane error, and one that fails on findings it posted fails the
 #   same way on a re-run.
+# - A Codex run on a change the gate doesn't expect Codex to review (by `codex_classes` and
+#   the Codex caller's path filter) that posts a review without the VERDICT trailer fails
+#   the pull request as a lane error.
+# - A GitHub read that fails while the gate judges a head it had passed holds that head
+#   pending until the gate's next run (fail closed): up to three hours when only the sweep
+#   follows, and the pull request can't merge meanwhile.
+# - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
+#   from two branches on one commit): a failure that finds the newest run completed with
+#   another conclusion posts a new run, so a success written from an older listing can't
+#   cover it. The reverse stays: a failure written from an older listing can cover a newer
+#   success until the gate's next run.
 
 on:
   workflow_call:
