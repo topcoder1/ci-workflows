@@ -31,6 +31,41 @@
 #      the carve-out this workflow exists to provide must not regress.
 #   6. The tier-2 pattern list has not drifted from claude-author-
 #      automerge.yml's `patterns=` block.
+#   7. Only a PERSON's bypass label releases (CI security review,
+#      2026-12-08): the newest timeline event that added or removed the
+#      label must be an add by an account of type User. Applied by a GitHub
+#      App or github-actions[bot] (type Bot), with no actor, re-added by a
+#      bot after a person's add, with the deciding event on page 2 of the
+#      timeline, or with a timeline that cannot be read, it releases
+#      nothing, and a standing arm is revoked. Any account with issues
+#      write can apply a label, so a release the PR's own author can apply
+#      releases nothing.
+#   8. Codex round 1 (2026-12-08), through safe-paths' copy of the shared
+#      definitions: only for the head the person saw (an add older than the
+#      head's push, before a force push the timeline shows, or with the
+#      push time unreadable releases nothing); label names in any case (a
+#      bot's re-add under another case holds); same-second ties by event id
+#      (a person's re-add whose id is last releases); the timeline read
+#      bounded to 30 pages of 100 (a longer one holds); a reply of the
+#      wrong shape holds. Unless a case says otherwise, the head was pushed
+#      at 08:00, before every label event.
+#   9. Codex round 2 (2026-12-08): only server times count, and each must
+#      be a UTC time in GitHub's form. An empty or malformed push time holds
+#      (an empty one used to skip the check and release); a commit dated
+#      after the add, 2030 included, releases (a commit's date is its
+#      maker's, and used to make every approval stale).
+#  10. Codex round 3 (2026-12-08): the run's own trigger. When a labeled
+#      event for the bypass label started the run, the newest touch the
+#      timeline shows must be that event, by that type of account: started
+#      by a bot's add (in any case) while the timeline shows only a person's
+#      earlier add, it holds; started by a person's add it shows, or by a
+#      bot's add of another label, it releases.
+#  11. Codex round 7 (2026-12-09): the read ends only on a page whose Link
+#      header names no next page. A bot's re-add past a short page holds (a
+#      comment there releases); a short page 30 that still has a next page,
+#      a full page 2 with no Link header, a Link header that does not parse
+#      or a next page that skips one, and a label event with an empty label
+#      name hold; exactly 100 events with no Link header release.
 #
 # The classify block is EXTRACTED from the workflow YAML and executed, so
 # this exercises the shipped bash rather than a mirrored copy that can drift.
@@ -58,17 +93,59 @@ if ! grep -q 'risk_tier_overrides=' "$T/classify.sh"; then
   exit 1
 fi
 
-# Stub `gh`: the shipped block makes FOUR distinct calls — the changed-file
-# listing (.filename), the rename sources (.previous_filename), the live
-# label read (.labels[].name) and, for the STANDING-ARM CHECK, the live
-# arm-state read (.auto_merge). Discriminate on the --jq expression so each
-# returns its own fixture; a stub returning one list for all of them would
-# make the bypass-label, rename and standing-arm cases pass vacuously.
+# Stub `gh`: the shipped block makes SEVEN distinct calls — the head read
+# (.head.sha), the changed-file listing (.filename), the rename sources
+# (.previous_filename), the live label read (.labels[].name), the timeline
+# read that says who applied the bypass label (its URL; no --jq; a `page=N`
+# call gets the Nth page), the head branch's activity log that says when
+# the head was pushed (its URL) and, for the STANDING-ARM CHECK, the live
+# arm-state read (.auto_merge). Discriminate on the --jq expression or URL
+# so each returns its own fixture; a stub returning one list for all of
+# them would make the bypass-label, rename and standing-arm cases pass
+# vacuously.
 mkdir -p "$T/bin"
 cat > "$T/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 for a in "$@"; do
   case "$a" in
+    */timeline*)
+      [ "$(cat "$FAKE_TIMELINE")" = "unreadable" ] && { echo "gh: HTTP 502" >&2; exit 1; }
+      p=$(printf '%s\n' "$a" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')
+      if [ -z "$p" ]; then
+        cat "$FAKE_TIMELINE"
+        exit 0
+      fi
+      # The file holds one JSON array per page; page p is the pth.
+      if pages=$(jq -c . "$FAKE_TIMELINE" 2>/dev/null); then
+        last=$(printf '%s\n' "$pages" | grep -c .)
+        body=$(printf '%s\n' "$pages" | sed -n "${p}p")
+        if [ -z "$body" ] && [ "$p" -gt 1 ]; then body='[]'; fi
+      else
+        last=1 body=""
+        if [ "$p" -eq 1 ]; then body=$(cat "$FAKE_TIMELINE"); fi
+      fi
+      if [[ " $* " != *" --include "* ]]; then
+        [ -z "$body" ] || printf '%s\n' "$body"
+        exit 0
+      fi
+      # GitHub's reply with its headers: a Link header on every page of a
+      # list that spans pages, naming the next page while there is one, and
+      # none on a list of one page. $FAKE_LINKS/<page> replaces it (empty:
+      # none).
+      i=$(printf '%s\n' "$a" | sed -n 's|.*issues/\([0-9][0-9]*\)/timeline.*|\1|p')
+      u="https://api.github.com/repositories/1/issues/$i/timeline?per_page=100&page"
+      link=""
+      if [ "$p" -lt "$last" ]; then link="<$u=$((p + 1))>; rel=\"next\", <$u=$last>; rel=\"last\""; fi
+      if [ "$p" -gt 1 ]; then link="${link:+$link, }<$u=$((p - 1))>; rel=\"prev\", <$u=1>; rel=\"first\""; fi
+      if [ -n "${FAKE_LINKS:-}" ] && [ -f "$FAKE_LINKS/$p" ]; then link=$(cat "$FAKE_LINKS/$p"); fi
+      printf 'HTTP/2.0 200 OK\nContent-Type: application/json; charset=utf-8\r\n'
+      if [ -n "$link" ]; then printf 'Link: %s\r\n' "$link"; fi
+      printf '\r\n%s' "$body"
+      exit 0 ;;
+    */activity\?*)
+      [ "$(cat "$FAKE_ACTIVITY")" = "unreadable" ] && { echo "gh: HTTP 502" >&2; exit 1; }
+      cat "$FAKE_ACTIVITY"; exit 0 ;;
+    .head.sha) echo "$FAKE_HEAD"; exit 0 ;;
     *previous_filename*) cat "$FAKE_RENAMES"; exit 0 ;;
     *labels*)            cat "$FAKE_LABELS";  exit 0 ;;
     *auto_merge*)
@@ -81,15 +158,30 @@ STUB
 chmod +x "$T/bin/gh"
 export PATH="$T/bin:$PATH"
 
-export GH_TOKEN=stub REPO=owner/repo PR=1 EXTRA_GLOBS="" BYPASS_LABEL="auto-merge-approved"
+export GH_TOKEN=stub REPO=owner/repo PR=1 EXTRA_GLOBS="" BYPASS_LABEL="auto-merge-approved" \
+  HEAD_REPO=owner/repo HEAD_REF=claude/x FAKE_HEAD=0123456789abcdef0123456789abcdef01234567
 
 # Reset after every run_case so they never leak between cases. ARMED is what
 # the arm-state read answers (none | armed | unreadable); AUTHOR feeds
-# PR_AUTHOR.
+# PR_AUTHOR. TIMELINE is what the timeline read answers (its pages, one
+# JSON array each, every page but the last filled to 100 events as GitHub
+# fills them; or `unreadable`); left empty, it answers that a person (type
+# User) applied every label in LABELS at 09:00. PUSHED is when the head
+# branch's activity log says the head was pushed (default 08:00), or
+# `unreadable`. TRIGGER is the event that started the run, as
+# "<action>|<label>|<sender type>" (default: a push, not a label event).
+# PAD=0 leaves TIMELINE's pages as given, short ones too. LINKS replaces
+# the Link header GitHub sends with a page, one "<page>=<header>" a line
+# (an empty header: none).
 RENAMED_FROM=""
 LABELS=""
 ARMED="none"
 AUTHOR="octo-human"
+TIMELINE=""
+PUSHED="2026-12-01T08:00:00Z"
+TRIGGER="synchronize||Bot"
+PAD=1
+LINKS=""
 
 # run_case <name> <expected all_safe> <expected reason|none|-> <file>...
 #
@@ -109,13 +201,51 @@ run_case() {
   export FAKE_RENAMES="$T/renames.txt"
   printf '%s' "$LABELS" > "$T/labels.txt"
   export FAKE_LABELS="$T/labels.txt"
+  if [ -n "$TIMELINE" ]; then
+    printf '%s\n' "$TIMELINE" > "$T/timeline.json"
+    if [ "$PAD" = 1 ] && jq -c -s '(length - 1) as $last | to_entries[]
+        | if .key < $last
+          then [range(100 - (.value | length))
+                | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]
+               + .value
+          else .value end' "$T/timeline.json" > "$T/timeline.padded" 2>/dev/null; then
+      mv "$T/timeline.padded" "$T/timeline.json"
+    fi
+  else
+    printf '%s\n' "$LABELS" | jq -Rn '[inputs | select(length > 0)
+      | {event: "labeled", label: {name: .}, created_at: "2026-12-01T09:00:00Z",
+         actor: {login: "octo-human", type: "User"}}]' > "$T/timeline.json"
+  fi
+  export FAKE_TIMELINE="$T/timeline.json"
+  mkdir -p "$T/links"
+  rm -f "$T"/links/*
+  if [ -n "$LINKS" ]; then
+    printf '%s\n' "$LINKS" | while IFS='=' read -r page header; do printf '%s' "$header" > "$T/links/$page"; done
+  fi
+  export FAKE_LINKS="$T/links"
+  if [ "$PUSHED" = "unreadable" ]; then
+    echo unreadable > "$T/activity.json"
+  else
+    jq -cn --arg a "$FAKE_HEAD" --arg t "$PUSHED" \
+      '[{after: $a, timestamp: $t, activity_type: "push", ref: "refs/heads/claude/x"}]' > "$T/activity.json"
+  fi
+  export FAKE_ACTIVITY="$T/activity.json"
   printf '%s' "$ARMED" > "$T/arm.txt"
   export FAKE_ARM="$T/arm.txt"
   export PR_AUTHOR="$AUTHOR"
+  TRIGGER_ACTION=${TRIGGER%%|*}
+  TRIGGER_LABEL=${TRIGGER#*|}; TRIGGER_LABEL=${TRIGGER_LABEL%|*}
+  TRIGGER_SENDER_TYPE=${TRIGGER##*|}
+  export TRIGGER_ACTION TRIGGER_LABEL TRIGGER_SENDER_TYPE
   RENAMED_FROM=""
   LABELS=""
   ARMED="none"
   AUTHOR="octo-human"
+  TIMELINE=""
+  PUSHED="2026-12-01T08:00:00Z"
+  TRIGGER="synchronize||Bot"
+  PAD=1
+  LINKS=""
   : > "$T/gh_output"
   export GITHUB_OUTPUT="$T/gh_output"
 
@@ -275,6 +405,157 @@ run_case "bypass-releases-gitattributes" 1 none "docs/.gitattributes"
 # .gitmodules is tier-2 as well, for the same reason. This pins its TIER.
 LABELS="auto-merge-approved"
 run_case "bypass-releases-gitmodules" 1 none "docs/.gitmodules"
+
+# 2b. Only a PERSON's label releases. The cases above answer that a person
+#     applied every label; these serve their own timeline. A GitHub App
+#     (the unattended builder) or a workflow token can apply the label too,
+#     so neither may release the hold on the PR it wrote.
+SPEC="web/tests/e2e/auth/signup.spec.ts"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}}]'
+run_case "bypass-by-person-releases" 1 none "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]'
+run_case "bypass-by-github-app-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"github-actions[bot]","type":"Bot"}}]'
+run_case "bypass-by-github-actions-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":null}]'
+run_case "bypass-with-no-actor-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="unreadable"
+run_case "bypass-timeline-api-error-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='<html>upstream gateway error</html>'
+run_case "bypass-timeline-garbage-holds" 0 risk-tier-hold "$SPEC"
+# Removed and re-added: the newest add decides, not the first.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]'
+run_case "bypass-re-added-by-bot-holds" 0 risk-tier-hold "$SPEC"
+# The deciding event on page 2 of the per-page arrays `gh api --paginate`
+# prints, both ways round.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"}}]
+[{"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]'
+run_case "bypass-bot-re-add-on-page-2-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]
+[{"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"}},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T11:00:00Z","actor":{"login":"topcoder1","type":"User"}}]'
+run_case "bypass-person-re-add-on-page-2-releases" 1 none "$SPEC"
+# 2c. Codex round 1 (2026-12-08), through safe-paths' copy of the shared
+#     definitions. Bound to the head the person saw: a push after the add
+#     needs a fresh add, and the push time comes from the head branch's
+#     activity log (a commit's own date is set by whoever made it).
+LABELS="auto-merge-approved"; PUSHED="2026-12-01T09:30:00Z"
+run_case "bypass-older-than-the-head-push-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; PUSHED="unreadable"
+run_case "bypass-push-time-unreadable-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"head_ref_force_pushed","created_at":"2026-12-01T09:10:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2}]'
+run_case "bypass-before-a-force-push-holds" 0 risk-tier-hold "$SPEC"
+# Label names are case-insensitive: a bot's re-add under another case.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"labeled","label":{"name":"Auto-Merge-Approved"},"created_at":"2026-12-01T09:20:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2}]'
+run_case "bypass-bot-re-add-in-another-case-holds" 0 risk-tier-hold "$SPEC"
+# A same-second tie ordered by event ids: the person's re-add is last.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T10:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":3}]'
+run_case "bypass-same-second-re-add-ordered-by-id-releases" 1 none "$SPEC"
+# The timeline read is bounded: past 30 pages of 100 it reads as unreadable.
+LABELS="auto-merge-approved"
+TIMELINE="$(jq -cn 'range(30) | [range(100) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]')
+[{\"event\":\"labeled\",\"label\":{\"name\":\"auto-merge-approved\"},\"created_at\":\"2026-12-01T09:00:00Z\",\"actor\":{\"login\":\"topcoder1\",\"type\":\"User\"},\"id\":1}]"
+run_case "bypass-on-page-31-holds" 0 risk-tier-hold "$SPEC"
+# A successful reply of the wrong shape is no answer.
+LABELS="auto-merge-approved"; TIMELINE="null"
+run_case "bypass-timeline-null-holds" 0 risk-tier-hold "$SPEC"
+# 2d. Codex round 2 (2026-12-08). Every time read must be a UTC time in
+#     GitHub's form, and an empty push time is never "no time, so no check".
+LABELS="auto-merge-approved"; PUSHED=""
+run_case "bypass-push-time-empty-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; PUSHED="2026-12-01 08:00:00"
+run_case "bypass-push-time-not-utc-holds" 0 risk-tier-hold "$SPEC"
+# Only server times count: a commit dated after the person's add (here in
+# 2030), but pushed at 08:00, before it, does not make the approval stale.
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"committed","sha":"2222222222222222222222222222222222222222","author":{"date":"2030-01-01T00:00:00Z"},"committer":{"date":"2030-01-01T00:00:00Z"}}]'
+run_case "bypass-future-dated-commit-releases" 1 none "$SPEC"
+# 2e. Codex round 3 (2026-12-08). A run a labeled event for the bypass label
+#     started (a caller may subscribe to `labeled`) checks the timeline
+#     against it: one that shows only a person's earlier add, not the bot's
+#     add that started the run, is stale. The default timeline is a person's
+#     add at 09:00.
+LABELS="auto-merge-approved"; TRIGGER="labeled|auto-merge-approved|Bot"
+run_case "bypass-trigger-a-bots-add-the-timeline-lacks-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; TRIGGER="labeled|Auto-Merge-Approved|Bot"
+run_case "bypass-trigger-in-another-case-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; TRIGGER="labeled|auto-merge-approved|User"
+run_case "bypass-trigger-the-persons-add-releases" 1 none "$SPEC"
+LABELS="auto-merge-approved"; TRIGGER="labeled|documentation|Bot"
+run_case "bypass-trigger-another-label-releases" 1 none "$SPEC"
+
+# 2f. Codex round 7 (2026-12-09). A read ends only where GitHub says the
+#     list ends: the read stopped at the first page of fewer than 100
+#     entries, but a short page can have a page after it (GitHub can drop,
+#     after paging, entries the token cannot see), so a bot's newer change
+#     there went unread. It now follows the Link header's next page, at most
+#     30 pages, and fails closed when page 30 still has a next page, when a
+#     page after the first has no Link header, when the header does not
+#     parse, or when its next page is not the page after. A page with no next
+#     page ends the read, full or not. An empty label name is no name.
+PERSON_ADD='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1}]'
+BOT_READD='[{"event":"unlabeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:30:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2},
+ {"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:31:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":3}]'
+FILLER="$(jq -cn '[range(100) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]')"
+LABELS="auto-merge-approved"; PAD=0
+TIMELINE="$PERSON_ADD
+$BOT_READD"
+run_case "bypass-bot-re-add-past-a-short-page-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"; PAD=0
+TIMELINE="$PERSON_ADD
+[{\"event\":\"commented\",\"created_at\":\"2026-12-01T09:30:00Z\",\"actor\":{\"login\":\"reviewer\",\"type\":\"User\"}}]"
+run_case "bypass-short-page-then-a-comment-releases" 1 none "$SPEC"
+LABELS="auto-merge-approved"; PAD=0
+TIMELINE="$(jq -cn 'range(29) | [range(100) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}]')
+$PERSON_ADD
+$BOT_READD"
+run_case "bypass-short-page-30-with-a-next-page-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="$FILLER
+$FILLER
+$PERSON_ADD"; LINKS="2="
+run_case "bypass-page-2-without-a-link-header-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="$FILLER
+$PERSON_ADD"; LINKS="1=garbage"
+run_case "bypass-link-header-that-does-not-parse-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="$FILLER
+$PERSON_ADD"; LINKS='1=<https://api.github.com/repositories/1/issues/1/timeline?per_page=100&page=3>; rel="next"'
+run_case "bypass-next-page-that-skips-one-holds" 0 risk-tier-hold "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE="$(jq -cn --argjson a "$PERSON_ADD" '[range(99) | {event: "commented", created_at: "2026-01-01T00:00:00Z", actor: {login: "reviewer", type: "User"}}] + $a')"
+run_case "bypass-one-full-page-without-a-link-header-releases" 1 none "$SPEC"
+LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"topcoder1","type":"User"},"id":1},
+ {"event":"unlabeled","label":{"name":""},"created_at":"2026-12-01T09:30:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"},"id":2}]'
+run_case "bypass-empty-label-name-holds" 0 risk-tier-hold "$SPEC"
+
+# A bot's label does not keep a standing arm either: the STANDING-ARM CHECK
+# still revokes it.
+ARMED="armed"; LABELS="auto-merge-approved"
+TIMELINE='[{"event":"labeled","label":{"name":"auto-merge-approved"},"created_at":"2026-12-01T09:00:00Z","actor":{"login":"claude-builder[bot]","type":"Bot"}}]'
+run_case "armed-auth-source-bot-label-standing-arm" 0 standing-arm-risk-tier "src/auth/login.ts"
 
 # 3. Tier 1 is absolute — the label does not release customer-facing legal
 #    wording. A label click is not evidence anyone read the clause.

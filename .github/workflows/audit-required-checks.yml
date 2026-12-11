@@ -6,9 +6,14 @@ name: Audit required checks
 # incident — proactively rather than at the moment a PR is blocked.
 #
 # Output: a single weekly digest issue, opened only when at least one repo
-# has a FINDING (a required check that will never report on PRs) or an ERROR
-# (the audit could not check it, e.g. a GitHub API error). Either one also
-# fails that org's job, so the run goes red; the digest words the two
+# has a FINDING (a required check that will never report on PRs), REQUIRED
+# CHECKS MISSING (it runs the fleet's CI with no required check, so its PRs
+# merge ungated; scripts/required-checks-missing-allowlist.txt names the
+# repos allowed that, and a stale entry there is filed the same way), REVIEW
+# GATE NOT REQUIRED (the repo's base risk-paths.yml says `review_gate: enforce`
+# but its rules do not require `review-gate` pinned to GitHub Actions, 15368) or an
+# ERROR (the audit could not check it, e.g. a GitHub API error). Any of them
+# also fails that org's job, so the run goes red; the digest words each
 # differently. If every repo is clean, the workflow exits silently (no issue
 # created/updated; no notification noise). Attaxion repos are skipped by name
 # (scripts/audit-required-checks-fleet.sh).
@@ -49,12 +54,41 @@ jobs:
   audit-topcoder1:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The validator reads each enforcing repo's review-gate workflow state
+    # (actions/workflows/review-gate.yml): a job-level block replaces the
+    # workflow's, so it repeats those two and adds actions: read.
+    permissions:
+      contents: read
+      issues: write
+      actions: read
     outputs:
       digest_path: per-org-digest-topcoder1.md
     steps:
       - uses: actions/checkout@v7
 
+      # The validator needs PyYAML (the workflows it judges) and node (the
+      # review gate's own YAML reader, scripts/review-gate-mode.mjs). Neither
+      # is declared by the runner image: install PyYAML pinned into a venv
+      # (ubuntu-24.04's python3 is externally managed, PEP 668, so a bare
+      # `pip install` fails) and fail the job here, loudly, if either is
+      # missing, rather than file every repo as an ERROR.
+      - name: Install audit dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/audit-venv"
+          "$RUNNER_TEMP/audit-venv/bin/pip" install --quiet "PyYAML==6.0.3"
+          echo "$RUNNER_TEMP/audit-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/audit-venv/bin/python3" -c 'import yaml; print("PyYAML", yaml.__version__)'
+          command -v node >/dev/null || { echo "node is required by scripts/review-gate-mode.mjs" >&2; exit 1; }
+          node --version
+          node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)' \
+            || { echo "scripts/review-gate-mode.mjs needs node 18 or newer" >&2; exit 1; }
+
+      # A step timeout below the job's, so a slow run ends here and the
+      # upload after it still runs (the fleet script also stops at its own
+      # deadline and has written the digest as each repo finished).
       - name: Run fleet audit (topcoder1)
+        timeout-minutes: 12
         env:
           # FLEET_AUDIT_PAT_TOPCODER1 must be set on this repo's secrets.
           # Falls back to GITHUB_TOKEN if missing — gives partial coverage
@@ -77,6 +111,8 @@ jobs:
           cp scripts/validate-required-checks.sh "$RUNNER_TEMP/bin/"
           chmod +x "$RUNNER_TEMP/bin/validate-required-checks.sh"
           export PATH="$RUNNER_TEMP/bin:$PATH"
+          # The validator, copied alone onto PATH, finds its helpers here.
+          export REVIEW_GATE_MODE_HELPER="$PWD/scripts/review-gate-mode.mjs"
 
           bash scripts/audit-required-checks-fleet.sh \
             --repos "$REPOS" \
@@ -92,10 +128,39 @@ jobs:
   audit-whois-api-llc:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The validator reads each enforcing repo's review-gate workflow state
+    # (actions/workflows/review-gate.yml): a job-level block replaces the
+    # workflow's, so it repeats those two and adds actions: read.
+    permissions:
+      contents: read
+      issues: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
 
+      # The validator needs PyYAML (the workflows it judges) and node (the
+      # review gate's own YAML reader, scripts/review-gate-mode.mjs). Neither
+      # is declared by the runner image: install PyYAML pinned into a venv
+      # (ubuntu-24.04's python3 is externally managed, PEP 668, so a bare
+      # `pip install` fails) and fail the job here, loudly, if either is
+      # missing, rather than file every repo as an ERROR.
+      - name: Install audit dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/audit-venv"
+          "$RUNNER_TEMP/audit-venv/bin/pip" install --quiet "PyYAML==6.0.3"
+          echo "$RUNNER_TEMP/audit-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/audit-venv/bin/python3" -c 'import yaml; print("PyYAML", yaml.__version__)'
+          command -v node >/dev/null || { echo "node is required by scripts/review-gate-mode.mjs" >&2; exit 1; }
+          node --version
+          node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)' \
+            || { echo "scripts/review-gate-mode.mjs needs node 18 or newer" >&2; exit 1; }
+
+      # A step timeout below the job's, so a slow run ends here and the
+      # upload after it still runs (the fleet script also stops at its own
+      # deadline and has written the digest as each repo finished).
       - name: Run fleet audit (whois-api-llc)
+        timeout-minutes: 12
         env:
           GH_TOKEN: ${{ secrets.FLEET_AUDIT_PAT_WHOIS_API_LLC || secrets.GITHUB_TOKEN }}
           OVERRIDE: ${{ github.event.inputs.repos_whois_api_llc }}
@@ -112,6 +177,8 @@ jobs:
           cp scripts/validate-required-checks.sh "$RUNNER_TEMP/bin/"
           chmod +x "$RUNNER_TEMP/bin/validate-required-checks.sh"
           export PATH="$RUNNER_TEMP/bin:$PATH"
+          # The validator, copied alone onto PATH, finds its helpers here.
+          export REVIEW_GATE_MODE_HELPER="$PWD/scripts/review-gate-mode.mjs"
 
           bash scripts/audit-required-checks-fleet.sh \
             --repos "$REPOS" \

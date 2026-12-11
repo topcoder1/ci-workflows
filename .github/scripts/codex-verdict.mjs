@@ -25,6 +25,10 @@
 //   FAIL_ON_REGRESSION  "true" to enforce; anything else reports only
 //   STRICT_FINDINGS     "true" to also count the automerge findings gate's
 //                       severity signals as findings (see below); default off
+//   VERDICT_ONE_COPY    "true" when the verdict holds Codex's answer once, as
+//                       codex-review.yml has handed it over since December
+//                       2026; it sets QUIET's size cap. Default off: older
+//                       YAML handed the answer over twice
 //   GITHUB_OUTPUT       (optional) — verdict_state=clean|regression|no_verdict
 //                       and quiet=true|false (see QUIET below)
 //   GITHUB_STEP_SUMMARY (optional) — append markdown summary
@@ -84,16 +88,19 @@ const findings = [...text.matchAll(/\bregression\s*:\s*([^;]*)/g)]
 // Scanned against markdown-stripped text that still has its line structure —
 // `text` above collapsed newlines for the finding scan, which would defeat a
 // line anchor.
-// DELIBERATELY NOT trimming trailing CLI telemetry here. codex-review.yml's
-// awk extraction keeps everything after the last `codex` marker, so anything
-// the CLI printed below the model's answer would become the final line, and
+// DELIBERATELY NOT trimming trailing CLI telemetry here. codex-review.yml
+// takes the verdict from Codex's stdout, which holds the final answer alone
+// (until December 2026 it cut the merged streams after the last `codex`
+// marker), so anything the CLI printed there below the model's answer would
+// become the final line, and
 // three successive attempts to filter that out were each shown to swallow a
 // real finding instead — "Usage: the token refresh path has no test.",
 // "Tokens used: 1 token can authorize every tenant". Every such filter is a
 // hole in the strict final-line rule, which is the actual security property.
 //
 // It was defending a footer that does not exist: codex-cli 0.145.0 prints
-// nothing after the response (verified against real output 2026-07-27).
+// nothing after the response (verified against real output 2026-07-27), and
+// 0.158.0 writes its log lines to stderr, never to stdout.
 //
 // If a future CLI does add one, the trailer stops being last, the gate reports
 // no_verdict, and enforcing repos go RED. That is loud, immediately
@@ -110,9 +117,39 @@ const lastLine = contentLines.length ? contentLines[contentLines.length - 1] : '
 const trailerMatch = lastLine.match(/^verdict:\s*(clean|regression)\s*\.?$/i);
 const trailer = trailerMatch ? trailerMatch[1].toLowerCase() : null;
 
-// codex-review.yml writes this exact sentinel when its awk extraction comes
-// up empty.
+// codex-review.yml writes this exact sentinel when Codex's answer comes back
+// empty (its awk extraction did, before December 2026).
 const NO_VERDICT_SENTINEL = /codex produced no parseable verdict/;
+
+// Codex's own text in place of a review. codex-cli 0.158.0 answers with one
+// of these fixed texts when its review produced nothing, and the turn around
+// it still completes, so the CLI can exit 0 with that text as its whole
+// answer (codex-rs/core/src/tasks/review.rs, exit_review_mode):
+//   - the interrupted notice, when its review task ends without a review:
+//     the task failed to start, aborted, its events stopped, or it
+//     completed with no message or an empty one;
+//   - the fallback (codex-rs/protocol/src/review_format.rs), when the reply
+//     held Codex's review JSON with no explanation and no findings. Codex
+//     renders only the JSON, dropping its overall-correctness field and any
+//     text the model wrote around it, so the text vouches for nothing.
+// codex-review.yml pins the CLI, and a bump re-checks these words. Matched
+// on Codex's exact words as a whole line: a review that mentions an
+// interruption in its own prose, or quotes a notice inside a sentence,
+// classifies as before. Not the whole verdict: codex-review.yml before
+// December 2026 handed the answer over twice, with the CLI's own lines
+// between the copies, and every version of the workflow fetches this script
+// from main. Not only the first line either: a CLI that prints a line before
+// the text must not turn a review that never happened into a pass. Accepted
+// cost: a review with no finding that quotes a notice on a line of its own
+// reads no_verdict. Where a caller enforces, that fails the check, and a
+// re-run clears it only if Codex answers differently.
+const NO_REVIEW_NOTICES = new Set([
+  'review was interrupted. please re-run /review and wait for it to complete.',
+  'reviewer failed to output a response.',
+]);
+const noReviewNotice = contentLines.some((l) =>
+  NO_REVIEW_NOTICES.has(l.replace(/\s+/g, ' ').toLowerCase())
+);
 
 // STRICT_FINDINGS — used ONLY by codex-review.yml's comment step, when the
 // findings-DELIVERY comment could not be posted. The default signals above
@@ -187,6 +224,8 @@ const strictHits = strict
 //   - `regression:` findings. Three for three on real findings.
 //   - an explicit `VERDICT: REGRESSION` trailer, when the model does comply.
 //   - no output at all, which means the review did not happen.
+//   - Codex's own text in place of a review that never finished or came
+//     back empty, which says so.
 //
 // Residual risk, accepted and documented: a finding phrased outside BOTH
 // forms is missed. That is a miss, and the review comment still puts it in
@@ -195,10 +234,13 @@ const strictHits = strict
 let state;
 if (findings.length > 0 || trailer === 'regression' || strictHits.length > 0) {
   // Findings outrank a CLEAN trailer: the trailer may not retract its own
-  // evidence. Strict-mode signals count as findings by the same rule.
+  // evidence. Strict-mode signals count as findings by the same rule, and
+  // findings outrank Codex's no-review text too, which keeps a finding beside
+  // it out of the lost-comment branch's exit 0 on no_verdict.
   state = 'regression';
-} else if (text === '' || NO_VERDICT_SENTINEL.test(text)) {
-  // A review that produced nothing must never read as "nothing found".
+} else if (text === '' || NO_VERDICT_SENTINEL.test(text) || noReviewNotice) {
+  // A review that produced nothing must never read as "nothing found", and
+  // Codex's no-review text says the same in words.
   state = 'no_verdict';
 } else {
   state = 'clean';
@@ -303,8 +345,18 @@ const SHORTFALL = new RegExp(
 // quiet corpus verdicts are at most 397 bytes, the CLI's doubled summary
 // included, while the posted ones run to 2,095; above the cap a verdict
 // posts, so a finding phrased in words no list anticipates has at most a
-// few sentences to hide in.
-const QUIET_MAX_BYTES = 600;
+// few sentences to hide in. That cap, 600 bytes, was measured on verdicts
+// that held Codex's answer twice, as every codex-review.yml before December
+// 2026 cut it; for one copy the same room is 300 bytes. codex-review.yml says
+// it hands over one copy with VERDICT_ONE_COPY=true. Every version of the
+// workflow fetches this script from main ("The fetch has no ref" there), so
+// older YAML, which never sets the flag, keeps the cap it was measured with.
+// Replayed on the 125 comments Codex posted Dec 7-10, 2026, one copy at 300
+// decides as the doubled copy did at 600, except 7 short all-clears that
+// posted only for the log lines Codex wrote between the copies ("failed to
+// record rollout items").
+const oneCopy = (process.env.VERDICT_ONE_COPY || '').trim().toLowerCase() === 'true';
+const QUIET_MAX_BYTES = oneCopy ? 300 : 600;
 const everyLineClears =
   contentLines.length > 0 &&
   contentLines.every((l) => CLEAN_TRAILER_LINE.test(l) || ALL_CLEAR.test(l));
@@ -328,7 +380,7 @@ const summary = {
       : '') +
     '.',
   no_verdict:
-    'Codex produced no verdict at all — the review did not happen, so nothing is vouched for.'
+    'Codex produced no verdict — the review did not happen, did not finish or came back empty, so nothing is vouched for.'
 }[state];
 
 if (process.env.GITHUB_OUTPUT) {
@@ -343,14 +395,18 @@ if (process.env.GITHUB_STEP_SUMMARY) {
 }
 
 console.log(`Verdict: state=${state}; enforcing=${enforce}; ${summary}`);
-for (const f of findings) console.log(`  - regression: ${f}`);
+// A finding is the model's text, printed in codex-review.yml's comment job,
+// which holds the write token. The runner reads the legacy `##[name]` command
+// anywhere in a line, so it is broken here; `text` has no line breaks left,
+// so no `::` command can start a line.
+for (const f of findings) console.log(`  - regression: ${f.replace(/##\[/g, '#?[')}`);
 for (const s of strictHits) console.log(`  - strict signal: ${s}`);
 
 if (enforce && state !== 'clean') {
   const hint =
     state === 'regression'
-      ? 'Address the finding, or reply on the PR explaining why it is declined and re-run this check.'
-      : 'The review produced no verdict at all — re-run it, and check the workflow logs if it keeps coming back empty.';
+      ? 'Address the finding, or reply on the PR explaining why it is declined and re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review).'
+      : 'The review produced no verdict — re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review), and check the workflow logs if it keeps coming back empty or interrupted.';
   console.log(`::error::Codex review did not come back clean (${state}). ${hint}`);
   process.exit(1);
 }

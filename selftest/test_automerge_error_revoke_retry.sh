@@ -209,6 +209,9 @@ if [ "${1:-}" = "api" ]; then
       echo '[]' | out
       exit ;;
     repos/stub/repo/issues/42/timeline)
+      # With --include, GitHub's reply with its headers: a list of one page
+      # carries no Link header.
+      case " $* " in *" --include "*) printf 'HTTP/2.0 200 OK\r\n\r\n' ;; esac
       out < "$d/timeline.json"
       exit ;;
   esac

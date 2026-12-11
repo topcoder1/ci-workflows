@@ -6,6 +6,8 @@ name: Tests
 #    typos in the reusable here get caught before they break every consumer.
 #    Self-test fixtures live in `selftest/` (NOT `tests/`, to make it clear
 #    they're verifying the reusable itself, not production tests).
+#    These runs test Python, as a caller passing `language: python` would:
+#    the language is not auto-detected here (see the `detect` job).
 #
 # 2. Reusable: other repos call it via
 #       jobs:
@@ -23,6 +25,14 @@ name: Tests
 #   - Installs deps and runs the test command appropriate for that language.
 #     `test_command:` input lets the caller override the default invocation
 #     (e.g. `bun run test:unit` instead of `npm test`).
+#   - If `detect` does not succeed (it fails, times out, is cancelled, or
+#     GitHub never starts it), or succeeds but names a language that none of
+#     the jobs below tests, all three `Tests (<lang>)` jobs fail. They must
+#     not be skipped: GitHub reports a skipped job's check as passed, so a
+#     ruleset requiring `Tests (<lang>)` would let a pull request merge with
+#     no test run. Once detection has chosen a language, the jobs for the
+#     other two are skipped as before, and a run cancelled from then on
+#     starts no new test job.
 #
 # Defaults chosen for "drop into an existing repo and surface its current
 # test suite":
@@ -78,13 +88,18 @@ on:
         required: false
         type: string
         default: ""
+      timeout_minutes:
+        description: "Time limit, in minutes, for the test job (Tests (Python), Tests (Go) or Tests (JS)); GitHub cancels the job when it runs longer. Default 180, which 0 also gives. A job that calls a reusable workflow cannot set timeout-minutes itself, so this input is the only way for a caller to change it."
+        required: false
+        type: number
+        default: 180
       use_pat_for_git_deps:
         description: "Materialize the git-deps credential (GIT_DEPS_PAT, falling back to AUTOMERGE_PAT) on pull_request runs so `uv sync` can clone private/cross-org git-URL dependencies. Default false: PR runs execute PR-controlled code during dependency install, so a readable credential there is exfiltratable (caught 2026-07-16 via wxa-secrets#28 codex review). Set true ONLY on repos that genuinely have git-URL deps (e.g. wxa_sanctions -> wxa-secrets). Only a push to the default branch (already-reviewed code) materializes the credential without this input; schedule / workflow_dispatch / branch-push runs need it too. NOTE the honest boundary: the real fleet protection is the DEFAULT of forwarding nothing — non-opted-in repos never expose the credential on a PR. Opting in accepts a residual install-phase window: PR-controlled code that `uv sync` runs (package build hooks, or whatever a poisoned lockfile pulls in) executes while the credential is present and CAN read it; only the post-install test phase is protected by the pre-test scrub (exception: a caller `test_command` runs install and tests as one command before the scrub, so the credential is present during those tests too). This input is also NOT a defense against actors with push access — they can edit the caller or add a workflow and read any repo-visible secret (GitHub's same-repo pull_request baseline; fork PRs get no secrets). Allowlist gating + preferring the least-privilege GIT_DEPS_PAT bound the blast radius."
         required: false
         type: boolean
         default: false
       pinned_gate_files:
-        description: "Opt-in (Python only): newline-separated merge-gate pytest files, repo-root-relative and all in one directory, to run a SECOND time through the pinned-gate-tests action — isolated from the checkout's pytest config, conftests, look-alike modules and __init__.py — as the first step of the Tests (Python) job, before uv, the git-deps credential or any PR code. The step fails unless exactly `pinned_gate_expected` tests pass. Keep this list and the count in the caller's workflow (a `blocked` path), never in a file the tests read. Empty (default) skips the step. See .github/actions/pinned-gate-tests/README.md."
+        description: "Opt-in (Python only): newline-separated merge-gate pytest files, repo-root-relative and all in one directory, to run a SECOND time through the pinned-gate-tests action — isolated from the checkout's pytest config, conftests, look-alike modules and __init__.py — early in the Tests (Python) job, before uv, the git-deps credential or any PR code. The step fails unless exactly `pinned_gate_expected` tests pass. Keep this list and the count in the caller's workflow (a `blocked` path), never in a file the tests read. Empty (default) skips the step. See .github/actions/pinned-gate-tests/README.md."
         required: false
         type: string
         default: ""
@@ -118,6 +133,7 @@ jobs:
   detect:
     name: Detect language and runner
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       language: ${{ steps.d.outputs.language }}
       runner: ${{ steps.d.outputs.runner }}
@@ -128,7 +144,19 @@ jobs:
           # `inputs.X` is empty on pull_request/push triggers (only populated
           # under workflow_call). Fall back to defaults explicitly so the
           # self-test on this repo behaves identically to a caller invocation.
-          INPUT_LANGUAGE: ${{ inputs.language || 'auto' }}
+          #
+          # The language is the one exception. On this repo's own runs it is
+          # Python, as if a caller had passed `language: python`, and it is
+          # not read from the checkout. This repo's ruleset requires
+          # `Tests (Python)`, and `auto` reads manifests that a pull request
+          # controls (see the pinned-gates note in the script below): one that
+          # made `detect` choose another language would leave that job
+          # skipped, and a skipped required check passes.
+          # `github.repository` is the caller's repo in a called workflow, so
+          # this reaches no caller in another repo: there a `language:` is
+          # used as given, and an empty one still means `auto`.
+          # selftest/test_tests_runner_detect_fail_closed.py pins both halves.
+          INPUT_LANGUAGE: ${{ inputs.language || (github.repository == 'topcoder1/ci-workflows' && 'python') || 'auto' }}
           INPUT_WORKDIR: ${{ inputs.working_directory || '.' }}
           INPUT_PINNED_GATE_FILES: ${{ inputs.pinned_gate_files || '' }}
         run: |
@@ -139,8 +167,8 @@ jobs:
           # a Python repo — and its language must NOT come from the checkout.
           # Auto-detection reads PR-controlled manifests: a PR that adds a
           # package.json (or swaps out pyproject.toml) would route the run to
-          # another job, or fail this one as ambiguous, and either way skip
-          # run-python and its gate step. A skipped required check passes.
+          # another job and skip run-python and its gate step (a skipped
+          # required check passes), or fail this one as ambiguous.
           # Decided before any manifest is read.
           if [[ -n "$INPUT_PINNED_GATE_FILES" ]]; then
             if [[ "$INPUT_LANGUAGE" != "auto" && "$INPUT_LANGUAGE" != "python" ]]; then
@@ -167,6 +195,8 @@ jobs:
             fi
             LANG="${found[0]}"
           else
+            # Passed on as given. A language that no job below tests fails
+            # all three of them, at their first step.
             LANG="$INPUT_LANGUAGE"
           fi
           echo "language=$LANG" >> "$GITHUB_OUTPUT"
@@ -186,14 +216,60 @@ jobs:
   run-python:
     name: Tests (Python)
     needs: detect
-    # With pinned gates configured this job must run even if `detect` failed:
-    # skipped, its required check would pass without the gate step having
-    # run. `!cancelled()` lifts the implicit success()-of-needs gate; callers
-    # without pinned gates still run only on a successful python detection,
-    # exactly as before.
-    if: ${{ !cancelled() && (needs.detect.outputs.language == 'python' || format('{0}', inputs.pinned_gate_files) != '') }}
+    # This job starts in three cases. In every other one it does not start,
+    # and GitHub reports it skipped, or cancelled in a cancelled run.
+    #   1. `detect` did not succeed. The first step then fails the job.
+    #      Skipped, its check would read as passed, and a ruleset requiring
+    #      `Tests (Python)` would let the pull request merge untested. A run
+    #      cancelled before detection finished is such a case too. With a
+    #      false condition GitHub normally reports that run's test jobs as
+    #      cancelled, which satisfies no ruleset, but it reported them skipped
+    #      once (August 2026, `detect` left queued; it did not reproduce). A
+    #      true condition leaves GitHub no such choice wherever it evaluates
+    #      the condition.
+    #   2. `detect` succeeded but named a language that no job here tests (an
+    #      explicit `language: rust`, or none at all). All three test jobs
+    #      would be skipped, so all three start and fail at the first step.
+    #   3. `detect` succeeded and chose Python, and the run is not cancelled:
+    #      the job runs the tests. With pinned gates configured `detect`
+    #      always chooses Python; the pinned_gate_files clause stays as a
+    #      second guard on that.
+    # In a Go or JS repo the job is skipped, as before. A status function in
+    # the condition (`always()` here, and `!cancelled()` further in) stops
+    # GitHub adding its implicit success(). That implicit check is what
+    # skipped the Go and JS jobs after a failed `detect`. This job already
+    # named `!cancelled()`: it was skipped because no language had been
+    # detected, unless gates were pinned. `!cancelled()` also keeps a run
+    # cancelled after detection from starting the tests, and lets GitHub
+    # cancel them while they run. In every such run observed (December 2026)
+    # the chosen test job was reported cancelled, running or not yet started,
+    # and a cancelled check satisfies no ruleset.
+    # selftest/test_tests_runner_detect_fail_closed.py pins this for all three
+    # test jobs.
+    if: ${{ always() && (needs.detect.result != 'success' || (needs.detect.outputs.language != 'python' && needs.detect.outputs.language != 'go' && needs.detect.outputs.language != 'js') || (!cancelled() && (needs.detect.outputs.language == 'python' || format('{0}', inputs.pinned_gate_files) != ''))) }}
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes || 180 }}
     steps:
+      # First, and with no `if:` of its own: unless `detect` succeeded and
+      # chose this job's language, the job starts only to fail, before
+      # anything from the checkout runs. GitHub compares the language, in the
+      # CHOSE_THIS_JOB line, because it ignores case there as it does in the
+      # job's condition, and bash would not.
+      - name: Fail unless language detection chose this job
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          DETECT_LANGUAGE: ${{ needs.detect.outputs.language }}
+          CHOSE_THIS_JOB: ${{ needs.detect.outputs.language == 'python' }}
+        run: |
+          set -euo pipefail
+          if [[ "$DETECT_RESULT" != "success" ]]; then
+            echo "::error::The 'Detect language and runner' job ended as '${DETECT_RESULT:-unknown}', so no tests were run. This job fails instead of skipping, because GitHub counts a skipped check as passed. Fix or re-run that job."
+            exit 1
+          fi
+          if [[ "$CHOSE_THIS_JOB" != "true" ]]; then
+            echo "::error::The 'Detect language and runner' job chose the language '${DETECT_LANGUAGE}', which this job does not test, so no tests were run. This job fails instead of skipping, because GitHub counts a skipped check as passed. Pass language: auto, python, go or js."
+            exit 1
+          fi
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
@@ -350,12 +426,29 @@ jobs:
   run-go:
     name: Tests (Go)
     needs: detect
-    if: needs.detect.outputs.language == 'go'
+    # Same rule as run-python: fail when `detect` did not succeed or named a
+    # language no job tests, test when it chose Go, skip otherwise.
+    if: ${{ always() && (needs.detect.result != 'success' || (needs.detect.outputs.language != 'python' && needs.detect.outputs.language != 'go' && needs.detect.outputs.language != 'js') || (!cancelled() && needs.detect.outputs.language == 'go')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes || 180 }}
     steps:
+      - name: Fail unless language detection chose this job
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          DETECT_LANGUAGE: ${{ needs.detect.outputs.language }}
+          CHOSE_THIS_JOB: ${{ needs.detect.outputs.language == 'go' }}
+        run: |
+          set -euo pipefail
+          if [[ "$DETECT_RESULT" != "success" ]]; then
+            echo "::error::The 'Detect language and runner' job ended as '${DETECT_RESULT:-unknown}', so no tests were run. This job fails instead of skipping, because GitHub counts a skipped check as passed. Fix or re-run that job."
+            exit 1
+          fi
+          if [[ "$CHOSE_THIS_JOB" != "true" ]]; then
+            echo "::error::The 'Detect language and runner' job chose the language '${DETECT_LANGUAGE}', which this job does not test, so no tests were run. This job fails instead of skipping, because GitHub counts a skipped check as passed. Pass language: auto, python, go or js."
+            exit 1
+          fi
       - uses: actions/checkout@v7
-      # Resolved here, not in `detect`: a failure there would skip this job,
-      # and a skipped required check passes. Pinned by
+      # Resolved here, in the job that installs it, not in `detect`. Pinned by
       # selftest/test_tests_runner_go_version.py.
       - name: Resolve the Go release
         id: go
@@ -416,9 +509,27 @@ jobs:
   run-js:
     name: Tests (JS)
     needs: detect
-    if: needs.detect.outputs.language == 'js'
+    # Same rule as run-python: fail when `detect` did not succeed or named a
+    # language no job tests, test when it chose JS, skip otherwise.
+    if: ${{ always() && (needs.detect.result != 'success' || (needs.detect.outputs.language != 'python' && needs.detect.outputs.language != 'go' && needs.detect.outputs.language != 'js') || (!cancelled() && needs.detect.outputs.language == 'js')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes || 180 }}
     steps:
+      - name: Fail unless language detection chose this job
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          DETECT_LANGUAGE: ${{ needs.detect.outputs.language }}
+          CHOSE_THIS_JOB: ${{ needs.detect.outputs.language == 'js' }}
+        run: |
+          set -euo pipefail
+          if [[ "$DETECT_RESULT" != "success" ]]; then
+            echo "::error::The 'Detect language and runner' job ended as '${DETECT_RESULT:-unknown}', so no tests were run. This job fails instead of skipping, because GitHub counts a skipped check as passed. Fix or re-run that job."
+            exit 1
+          fi
+          if [[ "$CHOSE_THIS_JOB" != "true" ]]; then
+            echo "::error::The 'Detect language and runner' job chose the language '${DETECT_LANGUAGE}', which this job does not test, so no tests were run. This job fails instead of skipping, because GitHub counts a skipped check as passed. Pass language: auto, python, go or js."
+            exit 1
+          fi
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:

@@ -13,6 +13,7 @@ name: Coverage Floor
 #           permissions:
 #             contents: write       # for post-merge seed PR
 #             pull-requests: write  # for sticky coverage comment + seed PR
+#             issues: write         # only with alert_on_main_below_floor
 #    See callers/coverage-floor.yml for a copy-paste-ready caller.
 #
 # What it does:
@@ -32,7 +33,12 @@ name: Coverage Floor
 #       • On pull_request: compare measured vs `current`. Below → FAIL.
 #         The PR comment is created only on a failure; a later passing
 #         run updates it (see "Post sticky PR comment").
-#       • On push:main: no-op (the measured value is logged, not enforced).
+#       • On push:main: never fails on the floor. The comparison is logged,
+#         as a ::warning:: when main is below it. With
+#         alert_on_main_below_floor, the `alert` job keeps an issue open
+#         while main is below the floor and closes it once main is back.
+#         Before this (2026-12-02), topcoder1/dotclaude's main sat below its
+#         floor for six hours, four PRs merged red, and nobody was told.
 #
 # Why split the seed into a separate post-merge PR (not a self-commit on
 # the install PR):
@@ -45,13 +51,13 @@ name: Coverage Floor
 #   re-trigger problem entirely. The two-PR flow (install + seed) keeps
 #   each PR minimal and auto-mergeable.
 #
-# A failing test run fails this job (2026-10-06). The measure step records
+# A failing test run fails the check (2026-10-06). The measure step records
 # the test runner's exit status and still parses the coverage file, so the
 # floor comparison and the PR comment report a number either way; the
-# "Fail when the tests failed" step then turns a non-zero status into a red
-# job. Each verdict has its own step, so a run that is below the floor AND
-# failing its tests shows both. Seed mode opens no seed PR from a failing
-# suite.
+# enforce job's "Fail when the tests failed" step then turns a non-zero
+# status into a red check. Each verdict has its own step, so a run that is
+# below the floor AND failing its tests shows both. Seed mode opens no seed
+# PR from a failing suite.
 #
 # Until then every default test invocation ended in `|| true`, on the theory
 # that tests-runner.yml gates pass/fail and this job only needs the number.
@@ -103,7 +109,7 @@ on:
         type: string
         default: ""
       use_pat_for_git_deps:
-        description: "Materialize the git-deps credential (GIT_DEPS_PAT, falling back to AUTOMERGE_PAT) on pull_request runs so `uv sync` can clone private/cross-org git-URL dependencies. Default false: PR runs execute PR-controlled code during dependency install, so a readable credential there is exfiltratable (caught 2026-07-16 via wxa-secrets#28 codex review). Set true ONLY on repos that genuinely have git-URL deps (e.g. wxa_sanctions -> wxa-secrets). Only a push to the default branch (already-reviewed code) materializes the credential without this input; schedule / workflow_dispatch / branch-push runs need it too. NOTE the honest boundary: the real fleet protection is the DEFAULT of forwarding nothing — non-opted-in repos never expose the credential on a PR. Opting in accepts a residual install-phase window: PR-controlled code that `uv sync` runs (package build hooks, or whatever a poisoned lockfile pulls in) executes while the credential is present and CAN read it; only the post-install test phase is protected by the pre-test scrub (exception: a caller `test_command` runs install and tests as one command before the scrub, so the credential is present during those tests too). This input is also NOT a defense against actors with push access — they can edit the caller or add a workflow and read any repo-visible secret (GitHub's same-repo pull_request baseline; fork PRs get no secrets). Allowlist gating + preferring the least-privilege GIT_DEPS_PAT bound the blast radius. Unrelated to the seed-PR flow, which uses AUTOMERGE_PAT only on push:main."
+        description: "Materialize the git-deps credential (GIT_DEPS_PAT, falling back to AUTOMERGE_PAT) on pull_request runs so `uv sync` can clone private/cross-org git-URL dependencies. Default false. A NARROW opt-in (2026-12-08): it moves every run's measurement, pull requests included, out of the `measure` job, which names no secret, into `measure-git-deps`, whose runner holds every git-deps secret the caller forwards (GIT_DEPS_PAT and AUTOMERGE_PAT both, when both are forwarded: GitHub hands a job each secret it names) while it runs the pull request's code. That code CAN read them, during install (package build hooks, or whatever a poisoned lockfile pulls in) and during the tests too: the pre-test scrub only deletes the credential file, and any step can read the runner's memory with sudo. That job's token can only read. So set true ONLY on repos that genuinely have git-URL deps (e.g. wxa_sanctions -> wxa-secrets), forward the least-privilege GIT_DEPS_PAT, and count a forwarded AUTOMERGE_PAT as exposed too. Without this input only a push to the default branch (already-reviewed code) uses the credential; schedule / workflow_dispatch / branch-push runs need the input too. No effect with pre_measured_coverage_artifact (nothing is installed) or a language other than python or auto (the credential is written for Python only). This input is also NOT a defense against actors with push access — they can edit the caller or add a workflow and read any repo-visible secret (GitHub's same-repo pull_request baseline; fork PRs get no secrets). Unrelated to the seed-PR flow, which uses AUTOMERGE_PAT only on push:main, in its own job."
         required: false
         type: boolean
         default: false
@@ -159,8 +165,11 @@ on:
         description: |
           Opt-in. When non-empty, skip the install + test step and download an
           artifact of this name from the same workflow_run. The artifact must
-          contain `coverage-percent.txt` — a single-line file with the coverage
-          percentage as a number (e.g. "87.4"). Coverage Floor reads the number,
+          contain `coverage-percent.txt` at its top level — a single-line file
+          with the coverage percentage as a number (e.g. "87.4"). It is
+          unpacked outside the checkout, in the `measure` job, whose token can
+          only read, and nothing else in it is read or run.
+          Coverage Floor reads the number,
           skips the language-specific install + test invocation, and runs only
           the floor comparison + seed + sticky-comment logic.
 
@@ -201,22 +210,95 @@ on:
         required: false
         type: string
         default: ""
+      alert_on_main_below_floor:
+        description: "Opt-in. When true, a push run on main that measures coverage below the floor opens an issue (label coverage-floor-alert) that @mentions alert_mention. Later runs that are still below rewrite its text instead of commenting, and the first run at or above the floor closes it with a comment. The calling job must grant `issues: write` in its own permissions block (a calling job without one inherits the workflow-level block, so add it there instead). Without it the alert job fails: on a private repository at its first run, where listing issues needs the grant too, and on a public one only when it first opens an issue. If push runs on main can overlap, put them in a workflow-level concurrency group that does not cancel push runs: runs then never overlap, and a run waiting in the group gives way to a newer one, so the run that reports last is the newest one queued. Default false: a push run on main only logs the comparison."
+        required: false
+        type: boolean
+        default: false
+      alert_mention:
+        description: "GitHub logins the alert issue @mentions, separated by spaces or commas (e.g. 'octocat'): people who can read this repository. A new issue notifies only people who watch the repository or are mentioned in it. Each login is looked up on every run and must be a person's account, not an organization's or an app's: otherwise the alert job fails. Empty (default): the user who pushed the commit. Used only with alert_on_main_below_floor."
+        required: false
+        type: string
+        default: ""
     secrets:
       GIT_DEPS_PAT:
-        description: "Preferred, least-privilege git-deps credential: a fine-grained READ-ONLY PAT scoped to just the dependency repos (e.g. whois-api-llc/wxa-secrets, topcoder1/webcrawl). When forwarded, it is used for the insteadOf rewrite INSTEAD of AUTOMERGE_PAT, so theft during the residual dependency-resolution window yields read access to those few repos — not the fleet-wide automerge credential. Same materialization rules as AUTOMERGE_PAT (push:main whenever forwarded; pull_request only with use_pat_for_git_deps: true). NOT used by the seed-PR flow — that needs AUTOMERGE_PAT's write scope."
+        description: "Preferred, least-privilege git-deps credential: a fine-grained READ-ONLY PAT scoped to just the dependency repos (e.g. whois-api-llc/wxa-secrets, topcoder1/webcrawl). When forwarded, it is used for the insteadOf rewrite INSTEAD of AUTOMERGE_PAT. Only the `measure-git-deps` job names it, and that job runs only on a push to the default branch or with use_pat_for_git_deps: true; its runner then holds AUTOMERGE_PAT too, if forwarded (see use_pat_for_git_deps). NOT used by the seed-PR flow — that needs AUTOMERGE_PAT's write scope."
         required: false
       AUTOMERGE_PAT:
-        description: "PAT used to push the seed branch and open the seed PR so that pull_request workflows actually fire (GITHUB_TOKEN doesn't trigger them — recursion prevention). Already deployed fleet-wide for `claude-author-automerge.yml`. Caller must explicitly forward this secret (see callers/coverage-floor.yml in topcoder1/dotclaude for the syntax). Required for the post-merge seed flow to land without manual unblock — keep forwarding it for that flow regardless of git-dep needs. Also the fallback git credential for git-URL dependency clones during install (GIT_DEPS_PAT wins when forwarded): on push:main whenever forwarded, on pull_request only when the caller sets `use_pat_for_git_deps: true` (PR runs execute PR-controlled code, so materializing the credential there is an explicit opt-in)."
+        description: "PAT used to push the seed branch and open the seed PR so that pull_request workflows actually fire (GITHUB_TOKEN doesn't trigger them — recursion prevention). Already deployed fleet-wide for `claude-author-automerge.yml`. Caller must explicitly forward this secret (see callers/coverage-floor.yml in topcoder1/dotclaude for the syntax). Required for the post-merge seed flow to land without manual unblock — keep forwarding it for that flow regardless of git-dep needs. Named by two jobs: `seed` (a push to main in seed mode; it checks out main and runs no repository code) and `measure-git-deps`, where it is the fallback git credential for git-URL dependency clones during install (GIT_DEPS_PAT wins when forwarded). That job runs on a push to the default branch, and on pull_request runs only when the caller sets `use_pat_for_git_deps: true`; its runner holds this secret whenever the caller forwards it, whichever credential the rewrite uses."
         required: false # absence falls back to GITHUB_TOKEN + warning
 
-permissions:
-  contents: write # post-merge seed branch + push
-  pull-requests: write # sticky PR comment + open seed PR
-
 jobs:
+  # A pull request's code runs where it can steal nothing (2026-12-08).
+  # Until then one job checked out the pull request, ran its tests, posted
+  # the PR comment and pushed the seed branch, so its token held contents:
+  # write and pull-requests: write, and its runner held AUTOMERGE_PAT and
+  # GIT_DEPS_PAT, which its steps name, on every run. Any step can read the
+  # runner's memory with sudo (how the 2025 tj-actions/changed-files
+  # compromise, CVE-2025-30066, took tokens), so a pull request's tests or
+  # build hooks could take the token and the PATs, whatever the steps around
+  # them did. Now:
+  #
+  #   measure           checks out the pull request (or the pushed commit),
+  #                     installs, runs the tests and measures. Its token can
+  #                     only read, and it names no secret.
+  #   measure-git-deps  the same job plus the git-deps credential, in its
+  #                     place on a push to the default branch (reviewed
+  #                     code) and for a caller that sets use_pat_for_git_deps.
+  #                     Its token can only read. The two `if:`s are each
+  #                     other's negation, so exactly one of them runs.
+  #   enforce           "Measure coverage and enforce floor", the check
+  #                     callers require. It checks out nothing and runs no
+  #                     repository code: it takes the measurement as data,
+  #                     compares it with the floor, fails a failed test run
+  #                     and posts the PR comment.
+  #   seed              seed mode on a push to main: opens the seed PR with
+  #                     AUTOMERGE_PAT. It checks out main, never a pull
+  #                     request, and runs only git, jq and gh.
+  #   alert             opt-in: keeps an issue open while main is below the
+  #                     floor.
+  #
+  # What a measuring job hands over is data its code could have chosen: the
+  # enforce job's first step admits each value only in the shape its producer
+  # writes, and no script in a job that writes holds an input or a job output
+  # (both arrive through env:; selftest/test_coverage_floor_script_inputs.py).
+  # The two measuring jobs share their steps, services and outputs through
+  # YAML anchors (GitHub reads anchors since 2025-09-18, though not merge
+  # keys), so they cannot drift apart. Pinned by
+  # selftest/test_coverage_floor_split.py.
   measure:
-    name: Measure coverage and enforce floor
+    name: Run tests and measure coverage
+    # Every run that measure-git-deps does not take. Keep it the exact
+    # negation of that job's `if:`.
+    if: ${{ !(inputs.pre_measured_coverage_artifact == '' && (inputs.language == '' || inputs.language == 'auto' || inputs.language == 'python') && ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || inputs.use_pat_for_git_deps)) }}
     runs-on: ubuntu-latest
+    # Job-level, not workflow-level (2026-12-02): a workflow-level block would
+    # set the token of every job without a block of its own, and the alert
+    # job below has none, so that it receives issues: write from a caller
+    # that opts in. This job runs the pull request's code, which can use
+    # whatever the job holds, so its token can only read (2026-12-08).
+    # Pinned by selftest/test_coverage_floor_split.py.
+    permissions:
+      contents: read
+    # Read by the enforce job, which admits each value as data. commit is
+    # the commit the coverage was measured on, floor_commit the one the
+    # floor was read from. The checkout takes the tip of the branch, which a
+    # push landing before it moves past the pushed commit; coverage measured
+    # here comes from that checkout, so the two match. Coverage from a
+    # caller's artifact is credited to the pushed commit (github.sha): when
+    # main moved on before this job checked out, the two differ and the
+    # alert compares nothing. When they match, main did not move between the
+    # push and the checkout, so the caller's job, which ran in between,
+    # measured that commit.
+    outputs: &measure-outputs
+      mode: ${{ steps.floor.outputs.mode }}
+      current: ${{ steps.floor.outputs.current }}
+      target: ${{ steps.floor.outputs.target }}
+      last_bumped: ${{ steps.floor.outputs.last_bumped }}
+      measured: ${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}
+      test_exit: ${{ steps.measure_fresh.outputs.test_exit }}
+      commit: ${{ steps.measure_cached.outputs.measured && github.sha || steps.checkout.outputs.commit }}
+      floor_commit: ${{ steps.checkout.outputs.commit }}
     # A service starts only when its services_* input asks: GitHub skips a
     # service whose image is an empty string, so a caller that never uses a
     # service pulls nothing at all. Pinned by
@@ -233,7 +315,7 @@ jobs:
     # namespace, so a caller using a Docker Hub `<namespace>/<name>` image
     # passes its mirror form (mirror.gcr.io/<namespace>/<name>) itself.
     # Pinned by selftest/test_job_images_off_docker_hub.py.
-    services:
+    services: &measure-services
       postgres:
         image: ${{ inputs.services_postgres && (contains(inputs.postgres_image || 'postgres:16', '/') && inputs.postgres_image || format('mirror.gcr.io/library/{0}', inputs.postgres_image || 'postgres:16')) || '' }}
         env:
@@ -257,14 +339,19 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
+        # Its `commit` output is the commit this job measures (job output
+        # `commit`).
+        id: checkout
         with:
           fetch-depth: 0
-          # PR branch ref so seed-mode push targets the right branch.
+          # The PR's head branch, as this job has always measured it.
           ref: ${{ github.event.pull_request.head.ref || github.ref }}
           token: ${{ github.token }}
 
-      - name: Read .coverage-floor
+      - &read-floor
+        name: Read .coverage-floor
         id: floor
         env:
           INPUT_WORKDIR: ${{ inputs.working_directory || '.' }}
@@ -297,7 +384,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo ".coverage-floor: current=$CURRENT target=$TARGET last_bumped=$LAST_BUMPED mode=$MODE"
 
-      - name: Detect language
+      - &detect
+        name: Detect language
         id: detect
         env:
           INPUT_LANGUAGE: ${{ inputs.language || 'auto' }}
@@ -365,34 +453,48 @@ jobs:
       # Download pre-measured coverage when the caller's CI already ran tests
       # with --cov and uploaded a coverage-percent.txt artifact. Skips all the
       # install + test steps below.
-      - name: Download pre-measured coverage artifact
+      #
+      # Into RUNNER_TEMP, never the checkout (2026-12-08). The caller's own job
+      # uploads the artifact, and on a pull_request run that job may have run
+      # the pull request's code, so the artifact can hold any file: a
+      # .git/config with core.fsmonitor set, say. Unpacked into the checkout,
+      # the next git command, the checkout's post step at the latest, would
+      # run it. Only coverage-percent.txt is read from it, as data. Pinned by
+      # selftest/test_coverage_floor_script_inputs.py.
+      - &download-pre-measured
+        name: Download pre-measured coverage artifact
         if: inputs.pre_measured_coverage_artifact != ''
         uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.pre_measured_coverage_artifact }}
-          path: ${{ inputs.working_directory || '.' }}
+          path: ${{ runner.temp }}/coverage-floor-pre-measured
 
       # Language + tooling setup. Skipped when consuming a pre-measured artifact
       # (no tests to run → no toolchain needed).
-      - uses: actions/setup-python@v7
+      - &setup-python
+        uses: actions/setup-python@v7
         if: steps.detect.outputs.language == 'python' && inputs.pre_measured_coverage_artifact == ''
         with:
           python-version: ${{ inputs.python_version || '3.13' }}
-      - name: Install uv (python)
+      - &install-uv
+        name: Install uv (python)
         if: steps.detect.outputs.language == 'python' && inputs.pre_measured_coverage_artifact == ''
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: actions/setup-go@v7
+      - &setup-go
+        uses: actions/setup-go@v7
         if: steps.detect.outputs.language == 'go' && inputs.pre_measured_coverage_artifact == ''
         with:
           go-version: ${{ steps.detect.outputs.go_version }}
-      - uses: actions/setup-node@v7
+      - &setup-node
+        uses: actions/setup-node@v7
         if: steps.detect.outputs.language == 'js' && inputs.pre_measured_coverage_artifact == ''
         with:
           node-version: ${{ inputs.node_version || '20' }}
 
-      - name: Export service env vars + extra_env
+      - &export-env
+        name: Export service env vars + extra_env
         if: inputs.pre_measured_coverage_artifact == ''
         env:
           SERVICES_POSTGRES: ${{ inputs.services_postgres || 'false' }}
@@ -414,104 +516,27 @@ jobs:
             done <<< "$EXTRA_ENV"
           fi
 
-      - name: Configure scoped git credential for cross-org clones (Python only)
-        # `uv sync` invokes `git clone` for git-URL dependencies (e.g.
-        # `webcrawl @ git+https://github.com/topcoder1/webcrawl.git`). The
-        # checkout step authenticated git with `github.token`, which is
-        # scoped to the calling repo only — cross-org clones to a different
-        # org return 404 (or appear empty in workflows that swallow stderr),
-        # and same-org private git URLs 404 too.
-        #
-        # SECURITY MODEL (2026-07-16, wxa-secrets#28 codex review): the
-        # measure step executes PR-controlled code on pull_request events
-        # (uv sync build hooks, pytest), so the PAT is handled as follows:
-        #   - Never written to global git config (the previous global
-        #     insteadOf rewrite was readable by test code via
-        #     `git config --get-regexp --global url`). It goes into a
-        #     throwaway config file under $RUNNER_TEMP, exposed to the
-        #     measure step via GIT_CONFIG_GLOBAL, deleted before the default
-        #     test invocation runs. (A caller `test_command` runs install +
-        #     tests as one command, so the credential persists through it —
-        #     that config accepts the wider window; see the measure step.)
-        #   - On pull_request runs it is materialized ONLY when the caller
-        #     sets `use_pat_for_git_deps: true`. Honest boundary (codex,
-        #     2026-07-16): the real fleet protection is the DEFAULT of
-        #     forwarding nothing for git-deps — non-opted-in repos never
-        #     expose the credential to the measure step on a PR. Opting in
-        #     accepts a residual install-phase window: PR-controlled code
-        #     that `uv sync` runs (package build hooks, or whatever a
-        #     poisoned lockfile pulls in) executes while the credential is
-        #     present and CAN read it; only the post-install test phase is
-        #     protected by the scrub below. The input is also NOT a boundary
-        #     against push-access actors — they can edit the caller or add
-        #     any workflow and read any repo-visible secret (GitHub's same-
-        #     repo pull_request baseline; fork PRs get no secrets).
-        #   - Only a push to the default branch runs already-reviewed code,
-        #     so only that event materializes the credential without the
-        #     input. Every other event — branch pushes, schedule,
-        #     workflow_dispatch — is treated like a PR and needs the input.
-        #     The seed-PR flow below is unaffected: it runs on push:main
-        #     only and reads AUTOMERGE_PAT directly.
-        #   - Least privilege: when the caller forwards GIT_DEPS_PAT (fine-
-        #     grained read-only PAT scoped to just the dep repos), it wins
-        #     over AUTOMERGE_PAT for the rewrite, so theft in the residual
-        #     window yields read-only access to a couple of repos rather
-        #     than the fleet automerge credential.
-        # Rewrites are limited to the two fleet orgs, topcoder1 and
-        # whois-api-llc — so the PAT never applies to clones of third-party
-        # orgs. If the credential isn't materialized, uv sync uses the
-        # github.token configured by actions/checkout (which works for
-        # same-repo URLs but not cross-org, nor same-org private git URLs).
-        #
-        # Burn 2026-05-13: wxa_webcat PRs failing coverage-floor with
-        # `failed to fetch commit 27970847... topcoder1/webcrawl.git` —
-        # uv sync couldn't clone the pinned webcrawl revision because the
-        # github.token from whois-api-llc/wxa_webcat doesn't read from
-        # topcoder1/webcrawl. The CI workflow (`Lint and Test`) didn't hit
-        # this because it uses a different uv invocation that doesn't
-        # actually exercise the git-URL dep at install time.
-        #
-        # Burn 2026-05-13 -> 2026-07-06: wxa_sanctions' tests/coverage-floor
-        # lanes were red since install because github.token is repo-scoped,
-        # so even a same-org private git dep (whois-api-llc/wxa_sanctions ->
-        # whois-api-llc/wxa-secrets) 404s without this rewrite.
-        if: steps.detect.outputs.language == 'python' && inputs.pre_measured_coverage_artifact == ''
-        env:
-          # Allowlist, not denylist (codex round-2 P1): auto-trust ONLY a
-          # push to the default branch — schedule / workflow_dispatch /
-          # feature-branch pushes run unreviewed code and need the explicit
-          # input just like PRs. "Not a PR" is not the same as "trusted".
-          CROSS_ORG_PAT: ${{ ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || inputs.use_pat_for_git_deps) && (secrets.GIT_DEPS_PAT || secrets.AUTOMERGE_PAT) || '' }}
-          PAT_FORWARDED: ${{ secrets.GIT_DEPS_PAT != '' || secrets.AUTOMERGE_PAT != '' }}
-        run: |
-          set -euo pipefail
-          CROSS_ORG_GITCONFIG="$RUNNER_TEMP/cross-org-gitconfig"
-          if [[ -n "${CROSS_ORG_PAT:-}" ]]; then
-            git config --file "$CROSS_ORG_GITCONFIG" \
-              url."https://x-access-token:${CROSS_ORG_PAT}@github.com/topcoder1/".insteadOf \
-              "https://github.com/topcoder1/"
-            git config --file "$CROSS_ORG_GITCONFIG" \
-              url."https://x-access-token:${CROSS_ORG_PAT}@github.com/whois-api-llc/".insteadOf \
-              "https://github.com/whois-api-llc/"
-            echo "==> Wrote scoped insteadOf config for topcoder1/* and whois-api-llc/* (scrubbed before the default test run)"
-          elif [[ "$PAT_FORWARDED" == "true" ]]; then
-            echo "::notice::AUTOMERGE_PAT is forwarded but not materialized on pull_request runs unless the caller sets use_pat_for_git_deps: true. Repos with private git-URL deps need that input (keep forwarding the secret either way — the seed-PR flow uses it on push:main)."
-          else
-            echo "::warning::AUTOMERGE_PAT not forwarded by caller. Cross-org git-URL dependencies (e.g. webcrawl from topcoder1/*) will fail with 404 on uv sync, and the seed-PR flow falls back to GITHUB_TOKEN. Forward the secret in the caller's job spec — see callers/coverage-floor.yml."
-          fi
-
       # Parse pre-measured artifact when caller opted in.
-      - name: Read coverage from pre-measured artifact
+      - &read-pre-measured
+        name: Read coverage from pre-measured artifact
         id: measure_cached
         if: inputs.pre_measured_coverage_artifact != ''
-        working-directory: ${{ inputs.working_directory || '.' }}
+        env:
+          # Through env, never pasted into the script (2026-12-08): GitHub
+          # writes a `${{ }}` value into the script's text before bash reads
+          # it, so the value runs as shell code. wxa_vpn passes a name its
+          # pull-request job sets after running the pull request's code, and
+          # an artifact may be named `x$(cmd)`. Pinned by
+          # selftest/test_coverage_floor_script_inputs.py.
+          PRE_MEASURED: ${{ inputs.pre_measured_coverage_artifact }}
         run: |
           set -euo pipefail
-          if [[ ! -f coverage-percent.txt ]]; then
-            echo "::error::pre_measured_coverage_artifact '${{ inputs.pre_measured_coverage_artifact }}' is missing coverage-percent.txt at working_directory. Caller's test job must emit this file and include it in the uploaded artifact."
+          COVERAGE_FILE="$RUNNER_TEMP/coverage-floor-pre-measured/coverage-percent.txt"
+          if [[ ! -f "$COVERAGE_FILE" ]]; then
+            echo "::error::pre_measured_coverage_artifact '$PRE_MEASURED' holds no coverage-percent.txt at its top level. Caller's test job must emit this file and include it in the uploaded artifact."
             exit 1
           fi
-          RAW=$(tr -d '[:space:]' < coverage-percent.txt)
+          RAW=$(tr -d '[:space:]' < "$COVERAGE_FILE")
           if ! [[ "$RAW" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
             echo "::error::coverage-percent.txt contains non-numeric content: '$RAW'. Expected a single number like '87.4'."
             exit 1
@@ -520,7 +545,8 @@ jobs:
           echo "measured=$MEASURED" >> "$GITHUB_OUTPUT"
           echo "measured coverage (from artifact): $MEASURED%"
 
-      - name: Measure coverage
+      - &measure-coverage
+        name: Measure coverage
         id: measure_fresh
         if: inputs.pre_measured_coverage_artifact == ''
         working-directory: ${{ inputs.working_directory || '.' }}
@@ -530,20 +556,23 @@ jobs:
           INPUT_TEST_COMMAND: ${{ inputs.test_command || '' }}
         run: |
           set -euo pipefail
-          # Scoped git credential (written by the configure step for python
-          # repos when allowed) is exposed to dependency installation ONLY,
-          # then deleted before the DEFAULT test invocation — which executes
-          # PR-controlled code and must not be able to read it. (A caller
-          # test_command runs install+tests as one command, so it is scrubbed
-          # only afterward; that branch accepts the wider window.)
+          # Scoped git credential (written by the configure step, which only
+          # the measure-git-deps job has, for python repos) is exposed to
+          # dependency installation ONLY, then deleted before the DEFAULT
+          # test invocation, which executes PR-controlled code and must not
+          # find it on disk. (The runner's memory still holds it: see the
+          # configure step. A caller test_command runs install+tests as one
+          # command, so it is scrubbed only afterward; that branch accepts the
+          # wider window.)
           CROSS_ORG_GITCONFIG="$RUNNER_TEMP/cross-org-gitconfig"
           if [[ -f "$CROSS_ORG_GITCONFIG" ]]; then
             export GIT_CONFIG_GLOBAL="$CROSS_ORG_GITCONFIG"
           fi
           # The default test invocations RECORD their runner's exit status
           # (`|| TEST_EXIT=$?`) rather than stopping here, so the coverage file
-          # is still parsed; "Fail when the tests failed" acts on it after the
-          # floor comparison. Recorded before each coverage-file check, so a
+          # is still parsed; the enforce job's "Fail when the tests failed"
+          # acts on it after the floor comparison. Recorded before each
+          # coverage-file check, so a
           # missing file still reports how the run ended. A caller test_command
           # records nothing: it owns its exit status, and set -e stops this
           # step when it fails.
@@ -690,31 +719,370 @@ jobs:
           echo "measured=$MEASURED" >> "$GITHUB_OUTPUT"
           echo "measured coverage: $MEASURED%"
 
+  measure-git-deps:
+    name: Run tests and measure coverage with the git-deps credential
+    # The measure job plus the git-deps credential: measure's own steps,
+    # services and outputs (the aliases), and the two credential steps. It
+    # runs instead of measure on a push to the default branch (reviewed code)
+    # and on every run of a caller that sets use_pat_for_git_deps, when this
+    # workflow measures (no pre_measured_coverage_artifact) in Python or auto
+    # mode: the configure step writes the credential for Python only. Its
+    # runner holds GIT_DEPS_PAT and AUTOMERGE_PAT, whichever the caller
+    # forwards, for the whole job, so on an opted-in pull request the pull
+    # request's code can read them (see use_pat_for_git_deps). Its token can
+    # only read.
+    if: ${{ inputs.pre_measured_coverage_artifact == '' && (inputs.language == '' || inputs.language == 'auto' || inputs.language == 'python') && ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || inputs.use_pat_for_git_deps) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs: *measure-outputs
+    services: *measure-services
+    steps:
+      - *checkout
+      - *read-floor
+      - *detect
+      - *download-pre-measured
+      - *setup-python
+      - *install-uv
+      - *setup-go
+      - *setup-node
+      - *export-env
+
+      - name: Configure scoped git credential for cross-org clones (Python only)
+        # `uv sync` invokes `git clone` for git-URL dependencies (e.g.
+        # `webcrawl @ git+https://github.com/topcoder1/webcrawl.git`). The
+        # checkout step authenticated git with `github.token`, which is
+        # scoped to the calling repo only — cross-org clones to a different
+        # org return 404 (or appear empty in workflows that swallow stderr),
+        # and same-org private git URLs 404 too.
+        #
+        # SECURITY MODEL (2026-07-16, wxa-secrets#28 codex review; split
+        # 2026-12-08). The step, and every secret it names, exist only in
+        # this job, which runs only where the credential may be used:
+        #   - Only a push to the default branch runs already-reviewed code,
+        #     so only that event takes this job without the input. Every
+        #     other event — pull requests, branch pushes, schedule,
+        #     workflow_dispatch — is treated like a PR and needs the caller
+        #     to set `use_pat_for_git_deps: true`. Those runs measure in the
+        #     measure job, which names no secret, so its runner holds none:
+        #     that DEFAULT is the real fleet protection.
+        #   - Honest boundary: on an opted-in pull_request run this job runs
+        #     the pull request's code (uv sync build hooks, or whatever a
+        #     poisoned lockfile pulls in, then the tests) while its runner
+        #     holds every secret the job names: GIT_DEPS_PAT and
+        #     AUTOMERGE_PAT, whichever the caller forwards. That code CAN
+        #     read them: from the file below during install, and at any
+        #     time from the runner's memory with sudo. The scrub keeps the
+        #     default test invocation from finding the file, nothing more.
+        #     The job's token can only read. The input is also NOT a
+        #     boundary against push-access actors — they can edit the caller
+        #     or add any workflow and read any repo-visible secret (GitHub's
+        #     same-repo pull_request baseline; fork PRs get no secrets).
+        #   - Never written to global git config (the previous global
+        #     insteadOf rewrite was readable by test code via
+        #     `git config --get-regexp --global url`). It goes into a
+        #     throwaway config file under $RUNNER_TEMP, exposed to the
+        #     measure step via GIT_CONFIG_GLOBAL, deleted before the default
+        #     test invocation runs. (A caller `test_command` runs install +
+        #     tests as one command, so the credential persists through it —
+        #     that config accepts the wider window; see the measure step.)
+        #   - Least privilege: when the caller forwards GIT_DEPS_PAT (fine-
+        #     grained read-only PAT scoped to just the dep repos), it wins
+        #     over AUTOMERGE_PAT for the rewrite, so a stolen rewrite yields
+        #     read-only access to a couple of repos. The runner still holds
+        #     AUTOMERGE_PAT whenever the caller forwards it.
+        #   - The seed-PR flow is unaffected: it runs in the seed job, on
+        #     push:main only, and reads AUTOMERGE_PAT there.
+        # Rewrites are limited to the two fleet orgs, topcoder1 and
+        # whois-api-llc — so the PAT never applies to clones of third-party
+        # orgs. If the credential isn't materialized, uv sync uses the
+        # github.token configured by actions/checkout (which works for
+        # same-repo URLs but not cross-org, nor same-org private git URLs).
+        #
+        # Burn 2026-05-13: wxa_webcat PRs failing coverage-floor with
+        # `failed to fetch commit 27970847... topcoder1/webcrawl.git` —
+        # uv sync couldn't clone the pinned webcrawl revision because the
+        # github.token from whois-api-llc/wxa_webcat doesn't read from
+        # topcoder1/webcrawl. The CI workflow (`Lint and Test`) didn't hit
+        # this because it uses a different uv invocation that doesn't
+        # actually exercise the git-URL dep at install time.
+        #
+        # Burn 2026-05-13 -> 2026-07-06: wxa_sanctions' tests/coverage-floor
+        # lanes were red since install because github.token is repo-scoped,
+        # so even a same-org private git dep (whois-api-llc/wxa_sanctions ->
+        # whois-api-llc/wxa-secrets) 404s without this rewrite.
+        if: steps.detect.outputs.language == 'python' && inputs.pre_measured_coverage_artifact == ''
+        env:
+          # Allowlist, not denylist (codex round-2 P1): auto-trust ONLY a
+          # push to the default branch — schedule / workflow_dispatch /
+          # feature-branch pushes run unreviewed code and need the explicit
+          # input just like PRs. "Not a PR" is not the same as "trusted".
+          # The job's `if:` holds the same gate; this one keeps the step safe
+          # if that ever widens.
+          CROSS_ORG_PAT: ${{ ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || inputs.use_pat_for_git_deps) && (secrets.GIT_DEPS_PAT || secrets.AUTOMERGE_PAT) || '' }}
+          PAT_FORWARDED: ${{ secrets.GIT_DEPS_PAT != '' || secrets.AUTOMERGE_PAT != '' }}
+        run: |
+          set -euo pipefail
+          CROSS_ORG_GITCONFIG="$RUNNER_TEMP/cross-org-gitconfig"
+          if [[ -n "${CROSS_ORG_PAT:-}" ]]; then
+            git config --file "$CROSS_ORG_GITCONFIG" \
+              url."https://x-access-token:${CROSS_ORG_PAT}@github.com/topcoder1/".insteadOf \
+              "https://github.com/topcoder1/"
+            git config --file "$CROSS_ORG_GITCONFIG" \
+              url."https://x-access-token:${CROSS_ORG_PAT}@github.com/whois-api-llc/".insteadOf \
+              "https://github.com/whois-api-llc/"
+            echo "==> Wrote scoped insteadOf config for topcoder1/* and whois-api-llc/* (scrubbed before the default test run)"
+          elif [[ "$PAT_FORWARDED" == "true" ]]; then
+            echo "::notice::AUTOMERGE_PAT is forwarded but not materialized on pull_request runs unless the caller sets use_pat_for_git_deps: true. Repos with private git-URL deps need that input (keep forwarding the secret either way — the seed-PR flow uses it on push:main)."
+          else
+            echo "::warning::AUTOMERGE_PAT not forwarded by caller. Cross-org git-URL dependencies (e.g. webcrawl from topcoder1/*) will fail with 404 on uv sync, and the seed-PR flow falls back to GITHUB_TOKEN. Forward the secret in the caller's job spec — see callers/coverage-floor.yml."
+          fi
+
+      - *read-pre-measured
+      - *measure-coverage
+
       - name: Scrub scoped git credential
         # Belt-and-suspenders: the measure step deletes the credential file
         # before running tests; this catches early-exit paths (e.g. uv sync
-        # failure with `set -e`) so no later step — including third-party
-        # actions like the sticky-comment poster — can read it.
+        # failure with `set -e`) so no later step or post step finds it on
+        # disk. (The runner's memory still holds the secret: see the
+        # configure step.)
         if: always()
         run: rm -f "$RUNNER_TEMP/cross-org-gitconfig"
+
+  enforce:
+    # The check callers require: `<caller job> / Measure coverage and enforce
+    # floor`. It checks out nothing and runs no repository code, so it may
+    # hold the token that comments. `always()`, so it runs whatever the
+    # measuring jobs did, cancelled runs included, and its first step fails
+    # it unless exactly one of them succeeded: under the implicit success()
+    # GitHub would skip it after a failed, cancelled or skipped measurement
+    # (and one of the two always skips), and a ruleset counts a skipped
+    # required check as passing. Pinned by
+    # selftest/test_coverage_floor_split.py.
+    name: Measure coverage and enforce floor
+    needs: [measure, measure-git-deps]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # sticky PR comment
+    # Read by the seed and alert jobs: values the first step admitted, and
+    # main's verdict. main_below_floor is set only by a push run on main in
+    # enforce mode.
+    outputs:
+      mode: ${{ steps.take.outputs.mode }}
+      main_below_floor: ${{ steps.main_floor.outputs.below_floor }}
+      measured: ${{ steps.take.outputs.measured }}
+      floor: ${{ steps.take.outputs.current }}
+      target: ${{ steps.take.outputs.target }}
+      test_exit: ${{ steps.take.outputs.test_exit }}
+      commit: ${{ steps.take.outputs.commit }}
+      floor_commit: ${{ steps.take.outputs.floor_commit }}
+    steps:
+      - name: Take the measurement from the job that ran the tests
+        id: take
+        env:
+          # The results come from GitHub. The outputs come from the job that
+          # ran, the other one's being empty.
+          MEASURE_JOB: ${{ needs.measure.result }}
+          GIT_DEPS_JOB: ${{ needs.measure-git-deps.result }}
+          MODE: ${{ needs.measure.outputs.mode || needs.measure-git-deps.outputs.mode }}
+          CURRENT: ${{ needs.measure.outputs.current || needs.measure-git-deps.outputs.current }}
+          TARGET: ${{ needs.measure.outputs.target || needs.measure-git-deps.outputs.target }}
+          LAST_BUMPED: ${{ needs.measure.outputs.last_bumped || needs.measure-git-deps.outputs.last_bumped }}
+          MEASURED: ${{ needs.measure.outputs.measured || needs.measure-git-deps.outputs.measured }}
+          TEST_EXIT: ${{ needs.measure.outputs.test_exit || needs.measure-git-deps.outputs.test_exit }}
+          COMMIT: ${{ needs.measure.outputs.commit || needs.measure-git-deps.outputs.commit }}
+          FLOOR_COMMIT: ${{ needs.measure.outputs.floor_commit || needs.measure-git-deps.outputs.floor_commit }}
+        run: |
+          set -euo pipefail
+          # Exactly one measuring job runs; the other skips.
+          RAN=both
+          if [[ "$GIT_DEPS_JOB" == skipped ]]; then
+            RAN="$MEASURE_JOB"
+          elif [[ "$MEASURE_JOB" == skipped ]]; then
+            RAN="$GIT_DEPS_JOB"
+          fi
+          # A measurement that ran to its end, passing or failing, is reported
+          # in the PR comment. A cancelled one measured nothing, and its
+          # comment would be a blank table that notifies.
+          if [[ "$RAN" == success || "$RAN" == failure ]]; then
+            echo "finished=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Each value comes from the job that ran the tests, which on a
+          # pull_request run ran the pull request's code, so that code could
+          # have chosen it. A value reaches this job's outputs only in the
+          # shape its producer writes, so a newline cannot add an output, and
+          # later steps and jobs read a number, a word, a date or a commit
+          # SHA. Nothing is printed before it is admitted: a line the code
+          # chose could read as a workflow command, here where the token
+          # writes.
+          MALFORMED=""
+          admit() {
+            if [[ "$2" =~ $3 ]]; then
+              echo "$1=$2" >> "$GITHUB_OUTPUT"
+            else
+              MALFORMED="$MALFORMED $1"
+            fi
+          }
+          NUMBER='^[0-9]+(\.[0-9]+)?$'
+          SHA='^[0-9a-f]{40}$'
+          admit mode "$MODE" '^(seed|enforce)$'
+          admit current "$CURRENT" "$NUMBER"
+          admit target "$TARGET" '^([0-9]+(\.[0-9]+)?|null)$'
+          admit last_bumped "$LAST_BUMPED" '^[0-9A-Za-z:._+-]*$'
+          admit measured "$MEASURED" "$NUMBER"
+          admit test_exit "$TEST_EXIT" '^[0-9]*$'
+          admit commit "$COMMIT" "$SHA"
+          admit floor_commit "$FLOOR_COMMIT" "$SHA"
+          if [[ "$RAN" != success ]]; then
+            echo "::error::the jobs that run the tests ended '$MEASURE_JOB' (Run tests and measure coverage) and '$GIT_DEPS_JOB' (Run tests and measure coverage with the git-deps credential). One must succeed and the other skip, so there is no measurement to judge: a failed job's log says why, and a cancelled run measured nothing."
+            exit 1
+          fi
+          if [[ -n "$MALFORMED" ]]; then
+            echo "::error::the job that ran the tests handed over a value of the wrong shape for:$MALFORMED. current, target and last_bumped come from the floor file, which must hold two numbers and a date; otherwise GitHub dropped an output, and re-running all jobs measures again."
+            exit 1
+          fi
+          echo "took the measurement: mode=$MODE, measured $MEASURED% against a floor of $CURRENT%, test run exit status ${TEST_EXIT:-not recorded}"
 
       - name: Seed-not-yet on PR — pass-through with comment
         # Install PR ships current=0. Don't self-commit (would create a new
         # HEAD SHA that GITHUB_TOKEN can't re-trigger workflows on). Just
         # pass and let the install PR merge naturally. The push:main run
         # opens a follow-up seed PR with the real value.
-        if: steps.floor.outputs.mode == 'seed' && github.event_name == 'pull_request'
+        if: steps.take.outputs.mode == 'seed' && github.event_name == 'pull_request'
         env:
-          MEASURED: ${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}
+          MEASURED: ${{ steps.take.outputs.measured }}
         run: |
           echo "seed-not-yet on PR: measured $MEASURED%; PASS (will seed via post-merge follow-up PR)"
 
+      - name: Enforce mode — compare measured vs floor
+        if: steps.take.outputs.mode == 'enforce' && github.event_name == 'pull_request'
+        env:
+          MEASURED: ${{ steps.take.outputs.measured }}
+          FLOOR: ${{ steps.take.outputs.current }}
+        run: |
+          set -euo pipefail
+          if awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {exit !(m >= f)}'; then
+            echo "PASS: measured $MEASURED% >= floor $FLOOR%"
+          else
+            DROP=$(awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {printf "%.1f", f - m}')
+            echo "::error::FAIL: measured $MEASURED% < floor $FLOOR% (drop of $DROP%). To measure again, re-run all jobs: re-running failed jobs runs only this check again, on the same measurement."
+            exit 1
+          fi
+
+      - name: Enforce mode on main — compare measured vs floor (never fails)
+        # Push runs on main do not fail on the floor (PR runs enforce it). The
+        # verdict goes to the alert job, and a run below the floor leaves a
+        # ::warning:: on itself.
+        id: main_floor
+        if: steps.take.outputs.mode == 'enforce' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          MEASURED: ${{ steps.take.outputs.measured }}
+          FLOOR: ${{ steps.take.outputs.current }}
+        run: |
+          set -euo pipefail
+          if awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {exit !(m >= f)}'; then
+            echo "below_floor=false" >> "$GITHUB_OUTPUT"
+            echo "post-merge baseline: measured $MEASURED% vs floor $FLOOR% (no enforcement on main; PR gates handle regressions)"
+          else
+            echo "below_floor=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::main measured $MEASURED%, below its floor of $FLOOR%. Push runs on main do not fail on the floor; with alert_on_main_below_floor set, the alert job opens an issue about it."
+          fi
+
+      - name: Fail when the tests failed
+        # The verdict on the exit status the measure step recorded (see the
+        # header). It runs after the floor comparison, and `!cancelled()`
+        # keeps it running when that comparison failed, so both failures
+        # show. Every mode and event: main's own run goes red too. An empty
+        # test_exit means no default test invocation ran, so there is no
+        # status to judge: a pre-measured caller's own job ran its tests, and
+        # a failing test_command already failed the measuring job, which the
+        # first step reports. Pinned by the test_coverage_floor_* tests in
+        # selftest/test_workflow_guards.py.
+        if: steps.take.outputs.test_exit != '' && !cancelled()
+        env:
+          TEST_EXIT: ${{ steps.take.outputs.test_exit }}
+        run: |
+          set -euo pipefail
+          if [[ "$TEST_EXIT" != "0" ]]; then
+            echo "::error::the test run exited $TEST_EXIT: tests failed, or the runner could not run them. See the 'Measure coverage' step's log in the job that ran the tests. Some callers run tests in this workflow that no other CI lane runs. To run the tests again, re-run all jobs: when the job that ran the tests succeeded, re-running failed jobs runs only this check again, on the same measurement."
+            exit 1
+          fi
+          echo "the test run passed (exit 0)"
+
+      - name: Post sticky PR comment
+        if: github.event_name == 'pull_request' && !cancelled() && steps.take.outputs.finished == 'true'
+        # Reporting only — the enforce and test-run steps above are the gates
+        # and have already passed or failed by the time this runs. Without this, a
+        # comments-API failure fails the JOB and turns a PASSING required
+        # check red: observed 2026-08-17 (run 32055207104), when a ~2-minute
+        # GitHub 503 window redded `coverage-floor` on wxa-graph PRs that had
+        # measured 83.0% against a floor of 80.2%. Pinned by
+        # test_sticky_comment_action_steps_are_nonfatal in
+        # selftest/test_workflow_guards.py.
+        #
+        # The comment is CREATED only when there is something to act on: a
+        # failed run, or seed mode's note about the follow-up seed PR (WS2
+        # step 2, 2026-10-02; a new comment notifies every watcher, and the
+        # table posted on every passing run was ~55 emails a week). Every
+        # other run only EDITS a comment an earlier failure left, which
+        # notifies nobody: a fixed PR reads "passed" instead of keeping a
+        # stale table, and a PR is notified once, at its first failure. The
+        # first line names the head commit, because a later push that skips
+        # this job (a docs-only diff in most callers) leaves the comment as
+        # it was. A cancelled measurement measured nothing and would create
+        # a blank table, so it is skipped: this job runs on cancelled runs
+        # too, and `finished` says the measuring job ran to its end, passing
+        # or failing. Pinned by the test_coverage_floor_comment_* tests in
+        # the same file.
+        continue-on-error: true
+        uses: marocchino/sticky-pull-request-comment@v3
+        with:
+          header: coverage-floor
+          only_update: ${{ job.status == 'success' && steps.take.outputs.mode != 'seed' }}
+          message: |
+            **Coverage Floor** — ${{ job.status == 'success' && 'passed' || 'FAILED' }} — mode: `${{ steps.take.outputs.mode }}` — head `${{ github.event.pull_request.head.sha }}`
+
+            | metric | value |
+            |---|---|
+            | measured | `${{ steps.take.outputs.measured }}%` |
+            | floor (current) | `${{ steps.take.outputs.current }}%` |
+            | target | `${{ steps.take.outputs.target }}%` |
+            | last bumped | `${{ steps.take.outputs.last_bumped }}` |
+            | test run exit status | `${{ steps.take.outputs.test_exit || 'not recorded' }}` |
+
+            ${{ steps.take.outputs.mode == 'seed' && '_Seed-not-yet: floor==0 means coverage is not enforced yet. After this PR merges, the push:main run opens a follow-up PR `chore(coverage): seed floor at X.X%` to commit the real value. From then on, future PRs run in enforce mode._' || '' }}
+
+  seed:
+    # Seed mode on a push to main opens the follow-up PR that commits the
+    # floor (see the header). Its own job since 2026-12-08, so that the PAT
+    # it pushes with sits in no job that runs repository code: it checks out
+    # main at the commit the floor was read from, a commit already merged,
+    # and runs only git, jq and gh. The explicit status check matters: one
+    # measuring job always skips, and the implicit success() counts every
+    # job upstream, not only enforce, so it would skip this job on every run.
+    name: Open the seed PR
+    needs: enforce
+    if: ${{ !cancelled() && needs.enforce.result == 'success' && needs.enforce.outputs.mode == 'seed' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # seed branch push
+      pull-requests: write # open the seed PR and arm its auto-merge
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The commit the measuring job read the floor from, which the
+          # enforce job admitted as a commit SHA.
+          ref: ${{ needs.enforce.outputs.floor_commit }}
+          token: ${{ github.token }}
+
       - name: Seed-not-yet on main — open follow-up seed PR
-        if: steps.floor.outputs.mode == 'seed' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         working-directory: ${{ inputs.working_directory || '.' }}
         env:
-          MEASURED: ${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}
-          TARGET: ${{ steps.floor.outputs.target }}
+          MEASURED: ${{ needs.enforce.outputs.measured }}
+          TARGET: ${{ needs.enforce.outputs.target }}
           INPUT_FLOOR_FILE: ${{ inputs.floor_file || '.coverage-floor' }}
           SEED_MIN: ${{ inputs.seed_minimum || '1.0' }}
           # Use AUTOMERGE_PAT if forwarded by the caller; fall back to
@@ -723,13 +1091,15 @@ jobs:
           # so the seed PR will sit "blocked" until a user pushes an
           # empty commit to its branch).
           AUTOMERGE_PAT: ${{ secrets.AUTOMERGE_PAT }}
-          TEST_EXIT: ${{ steps.measure_fresh.outputs.test_exit }}
+          TEST_EXIT: ${{ needs.enforce.outputs.test_exit }}
         run: |
           set -euo pipefail
           # Never seed from a failing suite: its coverage is not a baseline,
           # and the fixed seed branch below would block the correct seed PR
-          # once the tests are fixed. "Fail when the tests failed" reds this
-          # run afterwards. An empty TEST_EXIT (pre-measured caller) seeds.
+          # once the tests are fixed. The enforce job's "Fail when the tests
+          # failed" reds that run, so this job does not start; the guard
+          # holds if that ever changes. An empty TEST_EXIT (pre-measured
+          # caller) seeds.
           if [[ -n "$TEST_EXIT" && "$TEST_EXIT" != "0" ]]; then
             echo "::warning::the test run exited $TEST_EXIT on main — not opening a seed PR from a failing suite. The first push:main run with passing tests seeds the floor."
             exit 0
@@ -829,86 +1199,223 @@ jobs:
           gh pr merge --auto --squash "$PR_URL" || \
             echo "::warning::Failed to enable auto-merge on seed PR. Set it manually with 'gh pr merge --auto --squash $PR_URL'."
 
-      - name: Enforce mode — compare measured vs floor
-        if: steps.floor.outputs.mode == 'enforce' && github.event_name == 'pull_request'
+  alert:
+    # Opt-in (alert_on_main_below_floor). 2026-12-02: topcoder1/dotclaude's
+    # main measured 85.3%, then 85.4%, against an 86.0% floor for about six
+    # hours. The push runs passed, every PR's coverage-floor check went red,
+    # and four PRs merged red before anyone noticed. This job keeps one issue
+    # per floor file: opened (with @mentions) on the first push run on main
+    # below the floor, its text rewritten by later runs still below (an edit,
+    # not a comment, so only a login the edit mentions for the first time is
+    # notified), closed with a comment by the first run at or above it. It
+    # reads no repository code: its values are the ones the enforce job
+    # admitted. The explicit status check matters: one measuring job always
+    # skips, and the implicit success() counts every job upstream, not only
+    # enforce, so it would skip this job on every run. Pinned by
+    # selftest/test_coverage_floor_main_alert.py.
+    #
+    # Re-running only this job, after it failed, reuses the old run's
+    # measurement: if main has moved on since, it can reopen or close the
+    # issue against a main that no longer exists. "Re-run all jobs" measures
+    # again: coverage measured here comes from main's current tip, and
+    # coverage from a caller's artifact comes from the pushed commit, which
+    # the alert then leaves alone if main has moved on.
+    #
+    # No `permissions:` block, on purpose: the job receives the caller's
+    # grant. A called workflow cannot hold more than its caller grants, and
+    # on 2026-12-02 no caller granted issues: write, so asking for it here
+    # could fail every caller's run at startup; an opted-in caller grants it.
+    name: Alert when main is below the floor
+    needs: enforce
+    if: ${{ !cancelled() && needs.enforce.result == 'success' && inputs.alert_on_main_below_floor && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.enforce.outputs.mode == 'enforce' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open, refresh or close the below-floor issue
         env:
-          MEASURED: ${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}
-          FLOOR: ${{ steps.floor.outputs.current }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BELOW_FLOOR: ${{ needs.enforce.outputs.main_below_floor }}
+          MEASURED: ${{ needs.enforce.outputs.measured }}
+          FLOOR: ${{ needs.enforce.outputs.floor }}
+          COMMIT: ${{ needs.enforce.outputs.commit }}
+          FLOOR_COMMIT: ${{ needs.enforce.outputs.floor_commit }}
+          INPUT_WORKDIR: ${{ inputs.working_directory || '.' }}
+          INPUT_FLOOR_FILE: ${{ inputs.floor_file || '.coverage-floor' }}
+          ALERT_MENTION: ${{ inputs.alert_mention }}
         run: |
           set -euo pipefail
-          if awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {exit !(m >= f)}'; then
-            echo "PASS: measured $MEASURED% >= floor $FLOOR%"
-          else
-            DROP=$(awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {printf "%.1f", f - m}')
-            echo "::error::FAIL: measured $MEASURED% < floor $FLOOR% (drop of $DROP%)"
+          # Check everything handed to this step before reading or writing any
+          # issue, so a bad value turns the first main run after opting in
+          # red, not the run that finally finds main below the floor.
+          case "$BELOW_FLOOR" in
+            true | false) ;;
+            *)
+              echo "::error::the enforce job reported main_below_floor='$BELOW_FLOOR', not true or false, so this run cannot tell whether main is below its floor."
+              exit 1
+              ;;
+          esac
+          NUMBER_RE='^[0-9]+(\.[0-9]+)?$'
+          if ! [[ "$MEASURED" =~ $NUMBER_RE && "$FLOOR" =~ $NUMBER_RE ]]; then
+            echo "::error::the enforce job reported measured='$MEASURED' and floor='$FLOOR'; both must be numbers."
+            exit 1
+          fi
+          # A coverage report over 100% is broken; read as "above the floor",
+          # it would close a real alert.
+          if ! awk -v m="$MEASURED" -v f="$FLOOR" 'BEGIN {exit !(m <= 100 && f <= 100)}'; then
+            echo "::error::the enforce job reported measured=$MEASURED% and floor=$FLOOR%; a coverage percentage cannot pass 100."
+            exit 1
+          fi
+          SHA_RE='^[0-9a-f]{40}$'
+          if ! [[ "$COMMIT" =~ $SHA_RE ]]; then
+            echo "::error::the enforce job reported commit='$COMMIT', not a full commit SHA, so this run cannot say which commit it measured."
+            exit 1
+          fi
+          if ! [[ "$FLOOR_COMMIT" =~ $SHA_RE ]]; then
+            echo "::error::the enforce job reported floor_commit='$FLOOR_COMMIT', not a full commit SHA, so this run cannot say which commit its floor came from."
             exit 1
           fi
 
-      - name: Enforce mode on main — no-op (baseline tracking only)
-        if: steps.floor.outputs.mode == 'enforce' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          MEASURED: ${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}
-          FLOOR: ${{ steps.floor.outputs.current }}
-        run: |
-          echo "post-merge baseline: measured $MEASURED% vs floor $FLOOR% (no enforcement on main; PR gates handle regressions)"
-
-      - name: Fail when the tests failed
-        # The verdict on the exit status the measure step recorded (see the
-        # header). It runs after the floor comparison, and `!cancelled()`
-        # keeps it running when that comparison failed, so both failures
-        # show. Every mode and event: main's own run goes red too. An empty
-        # test_exit means no default test invocation ran, so there is no
-        # status to judge: a pre-measured caller's own job ran its tests, and
-        # a failing test_command already stopped the measure step. Pinned by
-        # the test_coverage_floor_* tests in selftest/test_workflow_guards.py.
-        if: steps.measure_fresh.outputs.test_exit != '' && !cancelled()
-        env:
-          TEST_EXIT: ${{ steps.measure_fresh.outputs.test_exit }}
-        run: |
-          set -euo pipefail
-          if [[ "$TEST_EXIT" != "0" ]]; then
-            echo "::error::the test run exited $TEST_EXIT: tests failed, or the runner could not run them. See the 'Measure coverage' step's log. Some callers run tests in this job that no other CI lane runs."
+          FLOOR_PATH="$INPUT_FLOOR_FILE"
+          if [[ "$INPUT_WORKDIR" != "." ]]; then
+            FLOOR_PATH="${INPUT_WORKDIR%/}/$INPUT_FLOOR_FILE"
+          fi
+          # The issue shows the path in its title, in a table cell and in a
+          # code span, which a backtick, a '|' or a control character breaks.
+          BAD_PATH_RE='[`|[:cntrl:]]'
+          if [[ "$FLOOR_PATH" =~ $BAD_PATH_RE ]]; then
+            echo "::error::the floor file's path holds a backtick, a '|' or a control character, which would break the alert issue's text: rename it (working_directory, floor_file)."
             exit 1
           fi
-          echo "the test run passed (exit 0)"
+          LABEL="coverage-floor-alert"
+          # The title is the alert's identity. A caller that changes
+          # working_directory or floor_file while an alert is open leaves that
+          # issue open: close it by hand.
+          TITLE="Coverage on main is below the floor in $FLOOR_PATH"
+          if ((${#TITLE} > 256)); then
+            echo "::error::the alert issue's title would be ${#TITLE} characters long, and GitHub refuses a title over 256: shorten the floor file's path (working_directory, floor_file)."
+            exit 1
+          fi
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          COMMIT_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT"
 
-      - name: Post sticky PR comment
-        if: github.event_name == 'pull_request' && !cancelled()
-        # Reporting only — the enforce and test-run steps above are the gates
-        # and have already passed or failed by the time this runs. Without this, a
-        # comments-API failure fails the JOB and turns a PASSING required
-        # check red: observed 2026-08-17 (run 32055207104), when a ~2-minute
-        # GitHub 503 window redded `coverage-floor` on wxa-graph PRs that had
-        # measured 83.0% against a floor of 80.2%. Pinned by
-        # test_sticky_comment_action_steps_are_nonfatal in
-        # selftest/test_workflow_guards.py.
-        #
-        # The comment is CREATED only when there is something to act on: a
-        # failed run, or seed mode's note about the follow-up seed PR (WS2
-        # step 2, 2026-10-02; a new comment notifies every watcher, and the
-        # table posted on every passing run was ~55 emails a week). Every
-        # other run only EDITS a comment an earlier failure left, which
-        # notifies nobody: a fixed PR reads "passed" instead of keeping a
-        # stale table, and a PR is notified once, at its first failure. The
-        # first line names the head commit, because a later push that skips
-        # this job (a docs-only diff in most callers) leaves the comment as
-        # it was. A cancelled run measured nothing and would create a blank
-        # table, so it is skipped. Pinned by the test_coverage_floor_comment_*
-        # tests in the same file.
-        continue-on-error: true
-        uses: marocchino/sticky-pull-request-comment@v3
-        with:
-          header: coverage-floor
-          only_update: ${{ job.status == 'success' && steps.floor.outputs.mode != 'seed' }}
-          message: |
-            **Coverage Floor** — ${{ job.status == 'success' && 'passed' || 'FAILED' }} — mode: `${{ steps.floor.outputs.mode }}` — head `${{ github.event.pull_request.head.sha }}`
+          # A new issue notifies only people who watch the repository or are
+          # mentioned in it (on 2026-12-02 the owner watched none of the
+          # callers), so the issue @mentions alert_mention, else the pusher.
+          # Mentioning an app notifies nobody: a pusher that is an app
+          # ([bot]) is skipped, and one alert_mention names is refused.
+          # Logins only: whether an issue a workflow opens notifies a team is
+          # unverified. An underscore appears in Enterprise Managed Users'
+          # logins.
+          LOGIN_RE='^[A-Za-z0-9][A-Za-z0-9_-]*$'
+          NAMES="$ALERT_MENTION"
+          CHECK_USERS=true
+          if [[ -z "${NAMES//[[:space:],]/}" ]]; then
+            NAMES="$GITHUB_ACTOR"
+            CHECK_USERS=false
+          fi
+          MENTIONS=""
+          # One name per line, split in the shell: a command's failure inside
+          # a process substitution goes unnoticed under `set -e`.
+          NL=$'\n'
+          while IFS= read -r name; do
+            login="${name#@}"
+            if [[ -z "$name" ]]; then
+              continue
+            elif [[ "$CHECK_USERS" == false && "$login" == *"[bot]" ]]; then
+              continue
+            elif [[ "$login" =~ $LOGIN_RE ]]; then
+              MENTIONS="$MENTIONS @$login"
+            else
+              echo "::error::'$name' (from alert_mention, else the pusher) is not a person's GitHub login."
+              exit 1
+            fi
+          done <<<"${NAMES//[[:space:],]/$NL}"
+          MENTIONS="${MENTIONS# }"
+          if [[ -z "$MENTIONS" ]]; then
+            echo "::warning::nobody to @mention (alert_mention names nobody and the pusher, $GITHUB_ACTOR, is an app), so an alert issue notifies only people who watch this repository. Set alert_mention in the caller."
+          fi
+          # A misspelt login, or an organization's, would mention nobody, and
+          # the alert would notify nobody when main finally drops. So every
+          # login alert_mention names must be a GitHub user, on every run.
+          # The pusher's login comes from GitHub itself.
+          if [[ "$CHECK_USERS" == true ]]; then
+            for mention in $MENTIONS; do
+              login="${mention#@}"
+              if ! TYPE=$(gh api "users/$login" --jq .type); then
+                echo "::error::looking up '$login' (from alert_mention) failed: GitHub has no such user, or the lookup itself failed."
+                exit 1
+              fi
+              if [[ "$TYPE" != "User" ]]; then
+                echo "::error::alert_mention names '$login', a GitHub '$TYPE' account rather than a user, and mentioning it notifies nobody."
+                exit 1
+              fi
+            done
+          fi
 
-            | metric | value |
-            |---|---|
-            | measured | `${{ steps.measure_fresh.outputs.measured || steps.measure_cached.outputs.measured }}%` |
-            | floor (current) | `${{ steps.floor.outputs.current }}%` |
-            | target | `${{ steps.floor.outputs.target }}%` |
-            | last bumped | `${{ steps.floor.outputs.last_bumped }}` |
-            | test run exit status | `${{ steps.measure_fresh.outputs.test_exit || 'not recorded' }}` |
+          # Coverage from a caller's artifact is credited to the pushed
+          # commit, while the floor was read where the measuring job checked
+          # out main (see the measure job's outputs). When main moved on in
+          # between, the two describe different commits, and comparing them
+          # could open a false alert or close a real one, so this run leaves
+          # the issue to a later run.
+          if [[ "$COMMIT" != "$FLOOR_COMMIT" ]]; then
+            echo "::notice::coverage was measured on ${COMMIT:0:7}, but main had moved on to ${FLOOR_COMMIT:0:7} when this run read the floor, so this run compares nothing and leaves the alert issue to a later run."
+            exit 0
+          fi
 
-            ${{ steps.floor.outputs.mode == 'seed' && '_Seed-not-yet: floor==0 means coverage is not enforced yet. After this PR merges, the push:main run opens a follow-up PR `chore(coverage): seed floor at X.X%` to commit the real value. From then on, future PRs run in enforce mode._' || '' }}
+          # The open alert issues with exactly this title, oldest first. The
+          # REST issues endpoint reads the repository itself; `gh issue list
+          # --label` goes through the search index, which can miss an issue
+          # filed seconds earlier and so file a duplicate. The endpoint also
+          # returns pull requests. On an HTTP error gh prints the error's JSON
+          # body on stdout and exits 1, so that output is never parsed.
+          if ! LISTING=$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=$LABEL&per_page=100"); then
+            echo "::error::could not list the open '$LABEL' issues. The calling job needs 'issues: write' in its permissions block (in the workflow-level block if it has none of its own), and the repository needs issues turned on."
+            exit 1
+          fi
+          # Only JSON arrays count as a listing: jq takes empty input as no
+          # issues at all and succeeds, which would file a duplicate.
+          if ! printf '%s' "$LISTING" | jq -e -s 'length > 0 and all(.[]; type == "array")' > /dev/null; then
+            echo "::error::listing the open '$LABEL' issues returned something other than JSON arrays, so this run cannot tell whether an alert is already open."
+            exit 1
+          fi
+          OPEN=$(printf '%s' "$LISTING" | jq -r --arg title "$TITLE" '.[] | select(.pull_request == null and .title == $title) | .number' | sort -n)
+
+          if [[ "$BELOW_FLOOR" == "false" ]]; then
+            if [[ -z "$OPEN" ]]; then
+              echo "main is at or above its floor ($MEASURED% against $FLOOR%) and no alert issue is open."
+              exit 0
+            fi
+            COMMENT=$(printf 'Coverage on `main` is back at or above the floor: [%s](%s) measured **%s%%** against the floor of %s%% ([run](%s)). Closing.' \
+              "${COMMIT:0:7}" "$COMMIT_URL" "$MEASURED" "$FLOOR" "$RUN_URL")
+            for number in $OPEN; do
+              gh issue close "$number" --comment "$COMMENT"
+              echo "main is back at or above its floor ($MEASURED% against $FLOOR%): closed #$number"
+            done
+            exit 0
+          fi
+
+          BODY=$(printf 'Coverage on `main` is below its floor.\n\n| | |\n|---|---|\n| measured on `main` | **%s%%** |\n| floor (`current` in `%s`) | **%s%%** |\n| commit | [%s](%s) |\n| run | [%s](%s) |\n\nThe coverage-floor check on each pull request compares that pull request with this floor, so pull requests based on this `main` are likely to fail it until coverage is back: add tests to restore it, or lower `current` in `%s` if the drop is intended.\n\n_Opened by the coverage-floor workflow from topcoder1/ci-workflows. Each push run on `main` that is still below the floor rewrites this text instead of commenting; the first run at or above the floor closes this issue._' \
+            "$MEASURED" "$FLOOR_PATH" "$FLOOR" "${COMMIT:0:7}" "$COMMIT_URL" "$GITHUB_RUN_ID" "$RUN_URL" "$FLOOR_PATH")
+          if [[ -n "$MENTIONS" ]]; then
+            BODY=$(printf '%s\n\ncc %s' "$BODY" "$MENTIONS")
+          fi
+
+          if [[ -z "$OPEN" ]]; then
+            gh label create "$LABEL" --force --color B60205 --description "Opened by coverage-floor.yml while main measures below its coverage floor"
+            # One bare create: gh can fail after it has filed the issue, and a
+            # retry would then file a second one.
+            if ! URL=$(gh issue create --title "$TITLE" --body "$BODY" --label "$LABEL"); then
+              echo "::error::could not open the alert issue. The calling job needs 'issues: write' in its permissions block (in the workflow-level block if it has none of its own)."
+              exit 1
+            fi
+            echo "main is below its floor ($MEASURED% against $FLOOR%): opened $URL"
+            exit 0
+          fi
+          read -r FIRST <<< "$OPEN"
+          if [[ "$FIRST" != "$OPEN" ]]; then
+            echo "::warning::several open issues are titled '$TITLE' ($(printf '%s' "$OPEN" | tr '\n' ' ')). Refreshing #$FIRST; the first run at or above the floor closes them all."
+          fi
+          gh issue edit "$FIRST" --body "$BODY"
+          echo "main is still below its floor ($MEASURED% against $FLOOR%): refreshed #$FIRST"

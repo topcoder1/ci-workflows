@@ -11,8 +11,25 @@ name: Verifier on high-risk paths (reusable)
 #   - any step fails before a result is posted (computing the diff, a
 #     checkout, classification, the evidence steps, redaction, upload, or a
 #     post itself): failure, title "Verifier did not finish", posted by the
-#     job's last step. A run cancelled by a newer run of the same PR posts
-#     nothing here.
+#     report job's last step.
+#   - a run cancelled while the verifier runs: nothing posted here. A run
+#     cancelled after the verifier finished posts that result; the
+#     concurrency group below starts the PR's newer run only once this one
+#     has ended, so the newer run's result is always the later one.
+#
+# Two jobs, so the model never runs beside a token that can write. The
+# model job ("model / verifier-evidence-bound-runner") classifies the diff,
+# runs the verifier and keeps the evidence; its token can only read, and
+# claude-code-action gets that token as `github_token`. Without it the
+# action exchanges the job's OIDC token for the Claude App's token, which
+# can write to pull requests whatever the job's permissions say, and the
+# model can read what its job holds, the action's token included. The
+# report job ("verifier-evidence-bound-runner") runs no model and checks
+# out no code: it posts the check run from the model job's result, which is
+# data, each value checked against the few it can take. The ` / model / `
+# name is the first stage claude-author-automerge's quiet gate pairs with
+# the second (codex-review.yml's jobs comment says how). Pinned by
+# selftest/test_unsandboxed_model_credentials.py.
 #
 # Evidence-capture mechanic: the agent is asked to return STRUCTURED JSON
 # (via claude-code-action's `--json-schema` mode), and the workflow extracts
@@ -48,24 +65,15 @@ on:
       ANTHROPIC_API_KEY:
         required: true
 
+# Each job sets its own below: the model job's token can only read, and the
+# report job's can write check runs and nothing else. No `id-token: write`
+# any more: the action gets the model job's token instead of exchanging an
+# OIDC token for the Claude App's. A caller's workflow-level permissions are
+# the ceiling for this reusable, so callers that still grant `id-token:
+# write` (ci-workflows#48 made them) lose nothing; this file no longer asks
+# for it.
 permissions:
   contents: read
-  pull-requests: read
-  checks: write # post the verifier / evidence-bound check-run
-  id-token:
-    write # required by claude-code-action@v1 for OIDC token fetch.
-    # IMPORTANT: callers ALSO need `id-token: write` at their
-    # workflow-level `permissions:` block — the caller's
-    # workflow-level permissions are the CEILING for the entire
-    # run including this reusable, and a callee declaration
-    # cannot exceed what the caller granted. Without the
-    # caller-side declaration, the run comes back as
-    # `startup_failure` (zero jobs scheduled). claude-review.yml
-    # has the same perm for the same reason. Smoke history:
-    # ci-workflows#48 added the perm here but the caller
-    # (attaxion_dev/.github/workflows/verifier-on-high-risk.yml)
-    # had to be patched separately before the gate would even
-    # start a job — see MEMORY.md lesson 2026-05-12.
 
 # One group per PR, deliberately NOT split by the payload's draft flag as
 # safe-paths-automerge.yml's is: no job here gates on draft, so a
@@ -81,7 +89,7 @@ concurrency:
 
 jobs:
   verify:
-    name: verifier-evidence-bound-runner
+    name: model / verifier-evidence-bound-runner
     runs-on: ubuntu-latest
     env:
       # The Claude Code CLI version, installed by the step
@@ -91,9 +99,22 @@ jobs:
       # an action bump. Pinned by selftest/test_claude_lanes_cli_pin.py.
       CLAUDE_CODE_VERSION: "2.1.276"
     # 25: the model step's own 10 and the CLI install's 4 (see both below),
-    # plus the rest of the setup before them and the reporting after, so a
-    # hung model or install is reported, not cancelled.
+    # plus the rest of the setup before them and the evidence steps after,
+    # so a hung model or install is reported, not cancelled.
     timeout-minutes: 25
+    # Read only: the checkouts and git. The report job holds the write.
+    permissions:
+      contents: read
+      pull-requests: read
+    # Data only, each value one the report job checks: see "Hand the result
+    # to the report job".
+    outputs:
+      matched: ${{ steps.handoff.outputs.matched }}
+      changed_count: ${{ steps.handoff.outputs.changed_count }}
+      matched_count: ${{ steps.handoff.outputs.matched_count }}
+      verifier_outcome: ${{ steps.handoff.outputs.verifier_outcome }}
+      transcript_ok: ${{ steps.handoff.outputs.transcript_ok }}
+      verdict: ${{ steps.handoff.outputs.verdict }}
     steps:
       - name: Validate ci_workflows_sha is a full commit SHA
         env:
@@ -109,6 +130,12 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          # Nothing in this job fetches after the checkouts, so neither
+          # keeps a credential of its own. That is not what keeps a token that
+          # can write from the model: the action sets git up with the token it
+          # is given whatever this says, and here that token is this job's,
+          # which can only read (see the header).
+          persist-credentials: false
 
       - name: Make a scratch directory outside the checkout
         id: scratch
@@ -164,6 +191,7 @@ jobs:
           repository: topcoder1/ci-workflows
           ref: ${{ inputs.ci_workflows_sha }}
           path: ci-workflows
+          persist-credentials: false
 
       - name: Extract high-risk globs (composite, pinned)
         id: globs
@@ -198,26 +226,6 @@ jobs:
             echo "classifier exited $rc — fail-closed" >&2
             exit "$rc"
           fi
-
-      # === SKIP PATH (no high-risk paths matched) ===
-
-      - name: Post check-run — skipped
-        if: steps.classify.outputs.matched == 'no'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          CHANGED_COUNT=$(wc -l < "${VERIFIER_SCRATCH:?}/changed-paths.txt" | tr -d ' ')
-          gh api -X POST \
-            "/repos/${REPO}/check-runs" \
-            -f name="verifier / evidence-bound" \
-            -f head_sha="${HEAD_SHA}" \
-            -f status="completed" \
-            -f conclusion="success" \
-            -f 'output[title]=Skipped: no high-risk paths in diff' \
-            -f "output[summary]=The PR diff did not match any high-risk path glob (${CHANGED_COUNT} files changed). Verifier dispatch skipped."
 
       # === MATCH PATH (verifier dispatched) ===
 
@@ -456,6 +464,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -463,14 +472,21 @@ jobs:
           name_re='^[^[:cntrl:]]{1,255}$'
           : > "$tmp/gitmodules-ignore-names"
           # claude-code-action restores .gitmodules from the base branch as it
-          # stands when the action runs, which can be past BASE_SHA, so the
-          # branch's tip in this checkout is read too.
+          # stands when the action runs, which can be past BASE_SHA, or since
+          # v1.0.290, for some PRs to another branch, from the default branch
+          # (see the bump checklist in claude-review.yml). So both branches'
+          # tips in this checkout are read too.
           if ! git check-ref-format "refs/heads/${BASE_REF}" \
             || ! tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}"); then
             echo "::error::the PR's base branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the base branch fetched (fetch-depth 0)."
             exit 1
           fi
-          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip"; do
+          if ! git check-ref-format "refs/heads/${DEFAULT_REF}" \
+            || ! default_tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_REF}^{commit}"); then
+            echo "::error::the repository's default branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the default branch fetched (fetch-depth 0)."
+            exit 1
+          fi
+          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip" "$default_tip"; do
             if ! git cat-file -e "${rev}^{commit}"; then
               echo "::error::commit ${rev} is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the PR's base and head commits (fetch-depth 0)."
               exit 1
@@ -521,7 +537,7 @@ jobs:
         # CLI install and well under 1 more on real runs) and the reporting
         # after it. Real runs take about 2 minutes in all.
         timeout-minutes: 10
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         # Attributes come from the base commit, never from the PR. The model
         # reads each file with `git diff` in the PR checkout, and git takes
         # .gitattributes from that checkout: a path the PR itself marks
@@ -535,6 +551,11 @@ jobs:
           GIT_ATTR_SOURCE: ${{ github.event.pull_request.base.sha }}
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # This job's token, which can only read (see the comment at the
+          # top). Given here, the action skips its OIDC exchange for the
+          # Claude App's token, which can write, and does not revoke this
+          # one (it revokes only a token it minted).
+          github_token: ${{ github.token }}
           path_to_claude_code_executable: ${{ steps.claude_install.outputs.executable }}
           prompt: ${{ steps.prompt.outputs.text }}
           # `--json-schema` forces the model to emit structured JSON; the
@@ -592,11 +613,14 @@ jobs:
           #
           # --permission-mode default keeps the allowlist and denylist above
           # binding: the Agent SDK the action bundles stopped sending it at
-          # 0.3.286 (first in v1.0.238; v1.0.250 bundles 0.3.300), which leaves
-          # the mode to the base branch's
-          # .claude/settings.json. Not `auto`. claude-review.yml's claude_args
-          # comment says why. Guarded by
-          # selftest/test_claude_lanes_permission_mode.py.
+          # 0.3.286 (first in v1.0.238; v1.0.290 bundles 0.3.332), which leaves
+          # the mode to the .claude/settings.json the action restores: the
+          # base branch's, or since v1.0.290 in some cases the default
+          # branch's (see the bump checklist in claude-review.yml). Not `auto`,
+          # which v1.0.290 passes ahead of claude_args unless a run opts out,
+          # as this one does by setting path_to_claude_code_executable; the
+          # last mode given wins. claude-review.yml's claude_args comment says
+          # why. Guarded by selftest/test_claude_lanes_permission_mode.py.
           claude_args: |
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","transcript_markdown"],"properties":{"verdict":{"type":"string","enum":["PASS","FAIL"]},"transcript_markdown":{"type":"string","minLength":200,"maxLength":50000}}}'
             --allowedTools "Read,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git ls-files:*),Bash(grep:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(find:*),Bash(file:*)"
@@ -773,16 +797,121 @@ jobs:
             ${{ env.VERIFIER_SCRATCH }}/evidence/transcript.md
           if-no-files-found: warn
 
+      # The model job's result, for the report job: the classification, the
+      # counts and the evidence verdict, every one a value this workflow
+      # computed, never the model's text. Runs only when every step above
+      # succeeded (the model step's continue-on-error keeps a failed model
+      # in that set), so a model job that hands over nothing failed.
+      - name: Hand the result to the report job
+        id: handoff
+        env:
+          MATCHED: ${{ steps.classify.outputs.matched }}
+          CHANGED_COUNT: ${{ steps.diff.outputs.changed_count }}
+          VERIFIER_OUTCOME: ${{ steps.verifier.outcome }}
+          TRANSCRIPT_OK: ${{ steps.transcript_check.outputs.transcript_ok }}
+          VERDICT: ${{ steps.transcript_check.outputs.verdict }}
+        run: |
+          set -euo pipefail
+          matched_count=0
+          if [[ "$MATCHED" == yes ]]; then
+            matched_count=$(wc -l < "${VERIFIER_SCRATCH:?}/matches.txt" | tr -d ' ')
+          fi
+          {
+            echo "matched=${MATCHED}"
+            echo "changed_count=${CHANGED_COUNT}"
+            echo "matched_count=${matched_count}"
+            echo "verifier_outcome=${VERIFIER_OUTCOME}"
+            echo "transcript_ok=${TRANSCRIPT_OK}"
+            echo "verdict=${VERDICT}"
+          } >> "$GITHUB_OUTPUT"
+
+  # THE REPORT JOB, published as `<caller job> / verifier-evidence-bound-
+  # runner`. It runs no model, checks out no code and runs nothing from the
+  # PR. It posts the `verifier / evidence-bound` check run as the one job
+  # did, from the model job's result. Its token can write check runs and
+  # nothing else. It runs whatever became of the model job: a model job
+  # that failed a step is reported as one that did not finish, and a
+  # cancelled run fails this job's own check instead of skipping it into a
+  # pass, which a skipped check is where a ruleset requires it; the one
+  # job's cancelled check never passed. A cancelled model job posts
+  # nothing, as the cancelled one job posted nothing (see the failure path
+  # below). A run cancelled after its model job finished posts that job's
+  # result, where the one job, cancelled before its post, posted nothing:
+  # the concurrency group above starts the PR's newer run only once this
+  # one has ended, so that result never lands after the newer run's.
+  report:
+    name: verifier-evidence-bound-runner
+    runs-on: ubuntu-latest
+    needs: verify
+    if: ${{ always() }}
+    timeout-minutes: 10
+    permissions:
+      checks: write
+    steps:
+      # Every value the model job hands over is one of a few it can take,
+      # checked here before any post reads it; anything else, or no result
+      # at all, fails this step, and the failure path below reports the
+      # check as a failure.
+      - name: Take the result from the model job
+        env:
+          MODEL_JOB: ${{ needs.verify.result }}
+          MATCHED: ${{ needs.verify.outputs.matched }}
+          CHANGED_COUNT: ${{ needs.verify.outputs.changed_count }}
+          MATCHED_COUNT: ${{ needs.verify.outputs.matched_count }}
+          VERIFIER_OUTCOME: ${{ needs.verify.outputs.verifier_outcome }}
+          TRANSCRIPT_OK: ${{ needs.verify.outputs.transcript_ok }}
+          VERDICT: ${{ needs.verify.outputs.verdict }}
+        run: |
+          set -euo pipefail
+          if [[ "$MODEL_JOB" != success ]]; then
+            echo "::error::verifier: the job that runs the verifier ('model / verifier-evidence-bound-runner') ended ${MODEL_JOB:-with no result} without a result; its log names the step that failed."
+            exit 1
+          fi
+          ok=yes
+          [[ "$MATCHED" == yes || "$MATCHED" == no ]] || ok=no
+          [[ "$CHANGED_COUNT" =~ ^[0-9]+$ && "$MATCHED_COUNT" =~ ^[0-9]+$ ]] || ok=no
+          case "$VERIFIER_OUTCOME" in success|failure|cancelled|skipped|'') ;; *) ok=no ;; esac
+          case "$TRANSCRIPT_OK" in yes|no|'') ;; *) ok=no ;; esac
+          case "$VERDICT" in
+            pass|fail|missing|too-short|missing-verdict-file|malformed-verdict-file|invalid-verdict-payload|'') ;;
+            *) ok=no ;;
+          esac
+          if [[ "$ok" != yes ]]; then
+            echo "::error::verifier: the model job handed over a result outside the values it can take; failing closed."
+            exit 1
+          fi
+
+      # === SKIP PATH (no high-risk paths matched) ===
+
+      - name: Post check-run — skipped
+        if: needs.verify.outputs.matched == 'no'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          CHANGED_COUNT: ${{ needs.verify.outputs.changed_count }}
+        run: |
+          set -euo pipefail
+          gh api -X POST \
+            "/repos/${REPO}/check-runs" \
+            -f name="verifier / evidence-bound" \
+            -f head_sha="${HEAD_SHA}" \
+            -f status="completed" \
+            -f conclusion="success" \
+            -f 'output[title]=Skipped: no high-risk paths in diff' \
+            -f "output[summary]=The PR diff did not match any high-risk path glob (${CHANGED_COUNT} files changed). Verifier dispatch skipped."
+
       - name: Post check-run — verifier result
-        if: steps.classify.outputs.matched == 'yes'
+        if: needs.verify.outputs.matched == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REPO: ${{ github.repository }}
           PR_NUM: ${{ github.event.pull_request.number }}
-          VERIFIER_OUTCOME: ${{ steps.verifier.outcome }}
-          TRANSCRIPT_OK: ${{ steps.transcript_check.outputs.transcript_ok }}
-          VERDICT: ${{ steps.transcript_check.outputs.verdict }}
+          MATCHED_COUNT: ${{ needs.verify.outputs.matched_count }}
+          VERIFIER_OUTCOME: ${{ needs.verify.outputs.verifier_outcome }}
+          TRANSCRIPT_OK: ${{ needs.verify.outputs.transcript_ok }}
+          VERDICT: ${{ needs.verify.outputs.verdict }}
         run: |
           set -euo pipefail
           # Conclusion logic:
@@ -790,7 +919,6 @@ jobs:
           #     → success
           #   anything else → failure (verifier crashed, transcript empty/short,
           #     verdict=fail, or sentinel missing)
-          MATCHED_COUNT=$(wc -l < "${VERIFIER_SCRATCH:?}/matches.txt" | tr -d ' ')
           if [[ "${VERIFIER_OUTCOME}" == "success" && "${TRANSCRIPT_OK}" == "yes" ]]; then
             CONCL="success"
             TITLE="Verifier evidence captured (PASS)"
@@ -817,31 +945,34 @@ jobs:
             -f "output[title]=${TITLE}" \
             -f "output[summary]=${SUMMARY}"
 
-      # === FAILURE PATH (a step failed before a result was posted) ===
+      # === FAILURE PATH (no result was posted) ===
 
-      # Both post steps above run on the implicit success(). Any step that
-      # fails before them (computing the diff, which is where real runs have
+      # Both post steps above run on the implicit success(). A model job
+      # that failed a step (computing the diff, which is where real runs have
       # failed, a checkout, classification, the evidence steps, redaction,
-      # upload), or a post that itself fails, leaves the required check
-      # uncreated, and branch protection waits at "Expected — Waiting for
-      # status to be reported" instead of showing a failure. This step posts
-      # the check as a failure in that case. Fixed text only: nothing from the
-      # PR reaches the call, and it never posts a success.
+      # upload) hands over no result, and "Take the result from the model
+      # job" fails; so does a post that itself fails. Either would leave the
+      # required check uncreated, and branch protection waits at "Expected —
+      # Waiting for status to be reported" instead of showing a failure.
+      # This step posts the check as a failure in that case. Fixed text
+      # only: nothing from the PR reaches the call, and it never posts a
+      # success.
       #
-      # `failure()`, not `always()` or `cancelled()`: a run that a newer run
-      # of the same PR cancels (the concurrency group above) must post
-      # nothing, or its failure could land after the newer run's result on
-      # the same head SHA. A cancel sets the job's status to cancelled, and
-      # `failure()` reads that same status, so a run that failed a step and
-      # was then cancelled posts nothing either. The model step's
-      # continue-on-error keeps its own
-      # failure out of `failure()`; "Post check-run — verifier result"
-      # reports that one, and the model step's own timeout, below the job's,
-      # makes a hung model one of those failures. A step that hangs past the
-      # job's timeout is cancelled with the job and still posts nothing.
-      # Pinned by selftest/test_verifier_failure_result.py.
+      # `failure()`, and not when the model job was cancelled: a cancelled
+      # model job did not fail, it was stopped, and the one job posted
+      # nothing when it was cancelled; a newer run of the same PR (the
+      # concurrency group above) posts the result. This job runs in a
+      # cancelled run too (its `if:` keeps it running, or starts it, after a
+      # cancel), and there "Take the result from the model job" fails on the
+      # cancelled model job, so `failure()` alone would post. A model job
+      # that failed a step was not cancelled, and is reported here. The
+      # model step's continue-on-error keeps its own failure out of the model
+      # job's result; "Post check-run — verifier result" reports that one,
+      # and the model step's own timeout, below the model job's, makes a
+      # hung model one of those failures. Pinned by
+      # selftest/test_verifier_failure_result.py.
       - name: Post check-run — verifier did not finish
-        if: failure()
+        if: failure() && needs.verify.result != 'cancelled'
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

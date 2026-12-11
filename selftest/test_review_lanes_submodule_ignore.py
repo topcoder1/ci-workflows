@@ -8,9 +8,12 @@ command. In the adversarial, Codex and verifier lanes the model runs git
 itself, so each lane has a step, before its model step, that writes
 `submodule.<name>.ignore=none` into the checkout's .git/config for every name
 with an `ignore` key in the .gitmodules of the base commit, the PR head, the
-merge commit, or the base branch's tip in the checkout (claude-code-action
-restores .gitmodules from the branch, which can have moved past the event's
-base commit). A per-name setting in any config scope overrides .gitmodules;
+merge commit, or the tip in the checkout of the base branch or of the default
+branch (claude-code-action restores .gitmodules from the base branch, which
+can have moved past the event's base commit, or since v1.0.290, for some PRs
+to another branch, from the default branch; claude-review.yml's bump
+checklist has the rule). A per-name setting in any config scope overrides
+.gitmodules;
 `diff.ignoreSubmodules` does not. .git/config is not PR-controlled, and git
 reads it whatever environment the model's shell is given.
 
@@ -29,24 +32,27 @@ Layers:
    .gitmodules, so git reads the PR's from the index); a name only the base's
    .gitmodules has; an ignore key only the merge commit puts under its name;
    the PR head checked out; the base commit checked out after the branch
-   moved on; and an ignore key the base branch gained after the event, which
-   the restore brings in.
+   moved on; an ignore key the base branch gained after the event, which
+   the restore brings in; and an ignore key only the default branch sets,
+   for a PR to another branch, which the restore takes from there.
 3. Names: one of 1-255 bytes with no control character reaches git config as
    itself, one argument, printed only after fixed text, and the pointer shows
    (`@`, a space, non-ASCII, `+`, `:`, `~`, `#`, `=`, `;`, a quote, `$(...)`,
    a backtick, `::set-output`, `%0A`). Fail closed, exit 1 with .git/config
    untouched: a name with a control character (tab, escape, SOH, DEL, CR,
    and, through a git shim because git's config grammar cannot produce one,
-   a newline) or of 256 bytes, a .gitmodules git cannot parse, a base commit
-   or base branch missing from the checkout, or more than 256 names (256
-   across revisions pass). A NUL cuts git's own reading of the section
-   short: no ignore key is listed, none applies, and the pointer shows.
+   a newline) or of 256 bytes, a .gitmodules git cannot parse, a base
+   commit, base branch or default branch missing from the checkout, or more
+   than 256 names (256 across revisions pass). A NUL cuts git's own reading
+   of the section short: no ignore key is listed, none applies, and the
+   pointer shows.
 4. Unaffected repos: with no .gitmodules, or one that sets no ignore key, the
    step leaves .git/config byte-identical and writes no GITHUB_ENV or
    GITHUB_OUTPUT.
 5. Negative controls: each fixture hides the change from plain git, and the
    step fails layer 2 when it writes `all`, or leaves the base commit, the
-   head, the merge commit or the base branch's tip unread.
+   head, the merge commit, the base branch's tip or the default branch's tip
+   unread.
 6. The Codex review step end to end after the new step, with a stub codex
    that diffs as its prompt asks under an environment cut down to PATH and
    HOME: the change still shows.
@@ -192,37 +198,58 @@ class Checkout:
             "github.event.pull_request.base.sha": self.base,
             "github.event.pull_request.head.sha": self.head,
             "github.event.pull_request.base.ref": "main",
+            "github.event.repository.default_branch": "main",
             "github.event.pull_request.title": "Fixture PR",
         }
 
     def config_bytes(self):
         return (self.repo / ".git" / "config").read_bytes()
 
+    def push_branch(self, branch, files=None):
+        """`branch` on origin, as the checkout fetched it, is the event's base
+        commit, or with `files`, a commit on top of it that changes them. The
+        merge commit stays checked out."""
+        merge = git(self.repo, "rev-parse", "HEAD").strip()
+        git(self.repo, "switch", "-qc", "pushed", self.base)
+        if files is not None:
+            stage(self.repo, files)
+            git(self.repo, "commit", "-qm", f"{branch} moves on")
+        git(self.repo, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        git(self.repo, "fetch", "-q", "--no-recurse-submodules", "origin")
+        git(self.repo, "switch", "-q", "--detach", merge)
+        git(self.repo, "branch", "-q", "-D", "pushed")
+        return self
+
     def advance_base(self, files):
         """The base branch moves on after the event: origin/main, as the
         checkout fetched it, is a commit on top of the event's base that
-        changes `files`. The merge commit stays checked out."""
-        merge = git(self.repo, "rev-parse", "HEAD").strip()
-        git(self.repo, "switch", "-qc", "advanced", self.base)
-        stage(self.repo, files)
-        git(self.repo, "commit", "-qm", "the base branch moves on")
-        git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
-        git(self.repo, "fetch", "-q", "--no-recurse-submodules", "origin")
-        git(self.repo, "switch", "-q", "--detach", merge)
-        git(self.repo, "branch", "-q", "-D", "advanced")
-        return self
+        changes `files`."""
+        return self.push_branch("main", files)
 
-    def restore_config_from_base(self):
+    def set_default_branch(self, branch, files=None):
+        """The PR targets a branch other than the default one: the default
+        branch is `branch`, pushed as push_branch says."""
+        self.event["github.event.repository.default_branch"] = branch
+        return self.push_branch(branch, files)
+
+    def restore_config(self, branch):
         """What claude-code-action's restoreConfigFromBase does to .gitmodules
-        before its model starts: delete it, check out the base branch's copy
-        when there is one, and unstage, so the index keeps the PR's copy."""
+        before its model starts: delete it, check out `branch`'s copy when
+        there is one, and unstage, so the index keeps the PR's copy."""
         (self.repo / ".gitmodules").unlink(missing_ok=True)
         environment = git_environment()
         for argv in (
-            ["git", "checkout", "origin/main", "--", ".gitmodules"],
+            ["git", "checkout", f"origin/{branch}", "--", ".gitmodules"],
             ["git", "reset", "-q", "--", ".gitmodules"],
         ):
             subprocess.run(argv, cwd=self.repo, env=environment, capture_output=True)
+
+    def restore_config_from_base(self):
+        self.restore_config(self.event["github.event.pull_request.base.ref"])
+
+    def restore_config_from_default_branch(self):
+        """What v1.0.290 does instead for some PRs to another branch."""
+        self.restore_config(self.event["github.event.repository.default_branch"])
 
     def check_out_head(self):
         """What a model with a free shell (Codex) could do before diffing."""
@@ -386,12 +413,31 @@ def ignore_only_the_merge_sets(root):
 def ignore_the_base_branch_gained(root):
     """The PR moves the submodule; after the event, the base branch renames
     it and sets `ignore = all`. The restore takes .gitmodules from the branch,
-    so only its tip has the name that decides."""
+    so only its tip has the name that decides. The default branch is another
+    one, still at the event's base commit, so its tip cannot stand in."""
+    return (
+        Checkout(
+            root,
+            {".gitmodules": gitmodules(("vendor/lib", LINK)), LINK: Gitlink(BEFORE)},
+            {LINK: Gitlink(AFTER)},
+        )
+        .advance_base({".gitmodules": gitmodules(("late", LINK, "ignore = all"))})
+        .set_default_branch("trunk")
+    )
+
+
+def ignore_only_the_default_branch_sets(root):
+    """The PR targets main, which is not the default branch, and moves the
+    submodule; the default branch renames it and sets `ignore = all`. When
+    the restore takes .gitmodules from the default branch, only its tip has
+    the name that decides."""
     return Checkout(
         root,
         {".gitmodules": gitmodules(("vendor/lib", LINK)), LINK: Gitlink(BEFORE)},
         {LINK: Gitlink(AFTER)},
-    ).advance_base({".gitmodules": gitmodules(("late", LINK, "ignore = all"))})
+    ).set_default_branch(
+        "trunk", {".gitmodules": gitmodules(("default-only", LINK, "ignore = all"))}
+    )
 
 
 # name: (fixture, how the model's checkout is shaped, lanes)
@@ -425,6 +471,11 @@ SHAPES = {
     "ignore the base branch gained after the event": (
         ignore_the_base_branch_gained,
         Checkout.restore_config_from_base,
+        {ADVERSARIAL, VERIFIER},
+    ),
+    "ignore only the default branch sets": (
+        ignore_only_the_default_branch_sets,
+        Checkout.restore_config_from_default_branch,
         {ADVERSARIAL, VERIFIER},
     ),
 }
@@ -476,6 +527,7 @@ def test_every_lane_runs_one_script():
         "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
         "BASE_REF": "${{ github.event.pull_request.base.ref }}",
+        "DEFAULT_REF": "${{ github.event.repository.default_branch }}",
     }
     assert [step["env"] for step in steps] == [environment] * 3
 
@@ -549,7 +601,7 @@ def test_the_step_names_what_it_sets(tmp_path):
     assert not (tmp_path / "github-output").exists()
 
 
-LOOP = 'for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip"; do'
+LOOP = 'for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip" "$default_tip"; do'
 # mutation: (edit, the shape it must break)
 MUTATIONS = {
     "value all": (
@@ -557,23 +609,35 @@ MUTATIONS = {
         "bumped pointer",
     ),
     "base commit unread": (
-        lambda text: text.replace(LOOP, 'for rev in "$HEAD_SHA" HEAD "$tip"; do'),
+        lambda text: text.replace(
+            LOOP, 'for rev in "$HEAD_SHA" HEAD "$tip" "$default_tip"; do'
+        ),
         "base commit checked out after the branch moved",
     ),
     "head unread": (
-        lambda text: text.replace(LOOP, 'for rev in "$BASE_SHA" HEAD "$tip"; do'),
+        lambda text: text.replace(
+            LOOP, 'for rev in "$BASE_SHA" HEAD "$tip" "$default_tip"; do'
+        ),
         "PR head checked out",
     ),
     "merge unread": (
         lambda text: text.replace(
-            LOOP, 'for rev in "$BASE_SHA" "$HEAD_SHA" "$tip"; do'
+            LOOP, 'for rev in "$BASE_SHA" "$HEAD_SHA" "$tip" "$default_tip"; do'
         ),
         "ignore only the merge commit sets",
     ),
-    # The loop as it was before the tip was read.
     "base branch tip unread": (
-        lambda text: text.replace(LOOP, 'for rev in "$BASE_SHA" "$HEAD_SHA" HEAD; do'),
+        lambda text: text.replace(
+            LOOP, 'for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$default_tip"; do'
+        ),
         "ignore the base branch gained after the event",
+    ),
+    # The loop as it was before the default branch was read.
+    "default branch tip unread": (
+        lambda text: text.replace(
+            LOOP, 'for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip"; do'
+        ),
+        "ignore only the default branch sets",
     ),
 }
 
@@ -787,6 +851,21 @@ def test_a_base_branch_missing_from_the_checkout_fails_closed(ref, tmp_path):
     assert ref not in result.stdout + result.stderr
 
 
+@pytest.mark.parametrize(
+    "ref", ["", "trunk", "bad..name"], ids=["empty", "trunk", "bad..name"]
+)
+def test_a_default_branch_missing_from_the_checkout_fails_closed(ref, tmp_path):
+    checkout = bumped_pointer(tmp_path)
+    before = checkout.config_bytes()
+    event = {**checkout.event, "github.event.repository.default_branch": ref}
+    result = run_step(checkout, ADVERSARIAL, tmp_path, event=event)
+    assert_failed_closed(
+        result, checkout, before, "default branch is not in this checkout"
+    )
+    if ref:
+        assert ref not in result.stdout + result.stderr
+
+
 def test_256_names_across_revisions_pass(tmp_path):
     # The cap counts distinct names: the base sets ignore for s000-s127 and
     # the PR for s064-s255, so s064-s127 appear in every revision read.
@@ -859,16 +938,20 @@ def test_codex_sees_the_pointer_under_a_stripped_environment(tmp_path):
     stub = tmp_path / "bin" / "codex"
     stub.parent.mkdir()
     # Stands in for the Codex CLI: it diffs the way the review prompt asks,
-    # in a shell that inherits nothing but PATH and HOME.
+    # in a shell that inherits nothing but PATH and HOME. Like the CLI on a
+    # runner, it shows its run on stderr and the answer alone on stdout
+    # (selftest/test_codex_verdict_prints_once.py).
     stub.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         "for prompt; do :; done\n"
         "base=$(printf '%s\\n' \"$prompt\" | grep -oE 'origin/[A-Za-z0-9._/-]+' | head -n 1)\n"
         '[ -n "$base" ] || { echo "stub: the prompt names no origin/<base>" >&2; exit 1; }\n'
         'echo "model: $CODEX_MODEL"\n'
         'env -i PATH="$PATH" HOME="$STUB_HOME" git --no-pager diff "$base...HEAD"\n'
         "printf 'codex\\nVERDICT: CLEAN\\n'\n"
+        "printf 'VERDICT: CLEAN\\n' >&3\n"
     )
     stub.chmod(0o755)
     home = tmp_path / "home"

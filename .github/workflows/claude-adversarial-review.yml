@@ -1,7 +1,9 @@
 name: Claude Adversarial Review (reusable)
 
 # Second-pass Claude review focused specifically on regression scenarios.
-# Same model as claude-review.yml but a tighter prompt — three axes only:
+# Its own model pin (claude-sonnet-4-6, in claude_args below; claude-review.yml
+# moved to claude-sonnet-5-5 on 2026-12-10 after a replay this lane did not
+# get) and a tighter prompt — three axes only:
 #   1. TEST COVERAGE: tests that would break given the diff; missing coverage
 #   2. STATE MUTATIONS: new mutations not asserted by tests
 #   3. CONTRACT DRIFT: comment/JSDoc inconsistency with diff behavior
@@ -13,7 +15,7 @@ on:
   workflow_call:
     inputs:
       checkout_depth:
-        description: "git fetch-depth. Must be 0 (full history): the diff against base needs it, and the step that keeps submodule changes visible fails closed without the PR's base and head commits and the base branch."
+        description: "git fetch-depth. Must be 0 (full history): the diff against base needs it, and the step that keeps submodule changes visible fails closed without the PR's base and head commits, the base branch and the default branch."
         required: false
         type: number
         default: 0
@@ -22,8 +24,20 @@ on:
         required: true
 
 jobs:
+  # TWO JOBS, so the model never runs beside a token that can write. The
+  # model runs in the job below, whose token can only read, and
+  # claude-code-action gets that token as `github_token`. Without it the
+  # action exchanges the job's OIDC token for the Claude App's token, which
+  # can write to pull requests whatever this job's `permissions:` say, and
+  # the model can read what its job holds, the action's token included.
+  # The job "Claude Adversarial Review" below runs no model and checks out
+  # no code: it takes the redacted verdict as job outputs and posts it with
+  # its own token. The same split as codex-review.yml's, whose jobs comment
+  # says why the first stage's name starts `model / `: claude-author-
+  # automerge's quiet gate waits for the second stage of any review check
+  # it watches. Pinned by selftest/test_unsandboxed_model_credentials.py.
   adversarial-review:
-    name: Claude Adversarial Review
+    name: model / Claude Adversarial Review
     runs-on: ubuntu-latest
     if: github.event.pull_request.draft == false
     env:
@@ -33,15 +47,30 @@ jobs:
       # v1.0.229; a bump is a deliberate change here, not a side effect of
       # an action bump. Pinned by selftest/test_claude_lanes_cli_pin.py.
       CLAUDE_CODE_VERSION: "2.1.276"
+    # Read only: the checkout, and the PR's diff and metadata for the
+    # model's gh. No id-token: the action gets this job's token instead of
+    # minting the App's. The comment job below holds the write.
     permissions:
       contents: read
-      pull-requests: write
-      id-token: write
+      pull-requests: read
+    # The verdict crosses in parts: see "Hand the verdict to the comment job".
+    outputs:
+      verdict_length: ${{ steps.handoff.outputs.verdict_length }}
+      verdict_0: ${{ steps.handoff.outputs.verdict_0 }}
+      verdict_1: ${{ steps.handoff.outputs.verdict_1 }}
+      verdict_2: ${{ steps.handoff.outputs.verdict_2 }}
+      verdict_3: ${{ steps.handoff.outputs.verdict_3 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.checkout_depth }}
+          # Nothing in this job fetches after the checkout, so the checkout
+          # keeps no credential of its own. That is not what keeps a token
+          # that can write from the model: the action sets git up with the
+          # token it is given whatever this says, and here that token is
+          # this job's, which can only read (see the jobs comment at the top).
+          persist-credentials: false
 
       # The Claude Code CLI this lane runs, installed at the version the job's
       # CLAUDE_CODE_VERSION pins and handed to the action below, the same step
@@ -101,30 +130,39 @@ jobs:
       # git leaves a submodule's pointer change out of `git log -p` (and out
       # of every other diff it prints) when the .gitmodules it reads sets
       # `submodule.<name>.ignore`, and that file is the PR's. claude-code-action
-      # restores .gitmodules from the base before the model starts, but where
-      # the base has none, git falls back to the PR's copy in the index.
-      # `diff.ignoreSubmodules` cannot override .gitmodules; a
-      # `submodule.<name>.ignore` setting in any config scope does. So this
-      # step writes `ignore = none` into .git/config, which no PR controls,
-      # for every name that has an ignore key in the .gitmodules of the base
-      # commit, the PR head, the merge commit, or the base branch's tip in
-      # this checkout (the action restores from the branch, which can have
-      # moved past the event's base commit). It is config, not environment,
+      # restores .gitmodules from a branch before the model starts, but where
+      # that branch has none, git falls back to the PR's copy in the index.
+      # The branch is the base branch as it stands when the action runs,
+      # which can be past the event's base commit, or since v1.0.290 the
+      # default branch, when an author without write access, or whose access
+      # lookup failed, targets another branch (the exact rule is in
+      # claude-review.yml's bump checklist). `diff.ignoreSubmodules` cannot
+      # override .gitmodules; a `submodule.<name>.ignore` setting in any
+      # config scope does. So this step writes `ignore = none` into
+      # .git/config, which no PR controls, for every name that has an ignore
+      # key in the .gitmodules of the base commit, the PR head, the merge
+      # commit, or the tip in this checkout of the base branch or of the
+      # default branch. The action fetches its branch again just before it
+      # restores, so a push to that branch after this checkout, which takes
+      # write access, is not seen here. It is config, not environment,
       # because git reads .git/config whatever environment the model's shell
       # is given. Nothing is written when no .gitmodules sets ignore. The
       # names are PR input: an empty one, one longer than 255 bytes or with a
       # control character, more than 256 of them, a .gitmodules git cannot
-      # parse, or a base commit, head commit or base branch missing from the
-      # checkout (checkout_depth must be 0) fails the step. Each name reaches
-      # git config as one argument, and is printed only after fixed text, so
-      # no name can start a log line. codex-review.yml and
-      # verifier-on-high-risk.yml run the same script; every copy is pinned by
-      # selftest/test_review_lanes_submodule_ignore.py.
+      # parse, or a base commit, head commit, base branch or default branch
+      # missing from the checkout (checkout_depth must be 0) fails the step.
+      # Every .gitmodules read counts, the default branch's too in a run that
+      # never restores from it: skipping one could hide a change in a run
+      # that does. Each name reaches git config as one argument, and is
+      # printed only after fixed text, so no name can start a log line.
+      # codex-review.yml and verifier-on-high-risk.yml run the same script;
+      # every copy is pinned by selftest/test_review_lanes_submodule_ignore.py.
       - name: Keep submodule changes visible to the model's git
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -132,14 +170,21 @@ jobs:
           name_re='^[^[:cntrl:]]{1,255}$'
           : > "$tmp/gitmodules-ignore-names"
           # claude-code-action restores .gitmodules from the base branch as it
-          # stands when the action runs, which can be past BASE_SHA, so the
-          # branch's tip in this checkout is read too.
+          # stands when the action runs, which can be past BASE_SHA, or since
+          # v1.0.290, for some PRs to another branch, from the default branch
+          # (see the bump checklist in claude-review.yml). So both branches'
+          # tips in this checkout are read too.
           if ! git check-ref-format "refs/heads/${BASE_REF}" \
             || ! tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}"); then
             echo "::error::the PR's base branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the base branch fetched (fetch-depth 0)."
             exit 1
           fi
-          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip"; do
+          if ! git check-ref-format "refs/heads/${DEFAULT_REF}" \
+            || ! default_tip=$(git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_REF}^{commit}"); then
+            echo "::error::the repository's default branch is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the default branch fetched (fetch-depth 0)."
+            exit 1
+          fi
+          for rev in "$BASE_SHA" "$HEAD_SHA" HEAD "$tip" "$default_tip"; do
             if ! git cat-file -e "${rev}^{commit}"; then
               echo "::error::commit ${rev} is not in this checkout, so the submodule settings in its .gitmodules cannot be read. Failing closed: the lane needs the PR's base and head commits (fetch-depth 0)."
               exit 1
@@ -673,7 +718,7 @@ jobs:
         id: claude
         # Pinned by full SHA; claude-review.yml's action step says why this
         # version and how the pin moves.
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         # Attributes come from the base commit, never from the PR. `gh pr diff`
         # is GitHub's server-side diff, which ignores .gitattributes, but the
         # allowlisted `git log` prints patches too (-p), and git takes
@@ -685,10 +730,21 @@ jobs:
           GIT_ATTR_SOURCE: ${{ github.event.pull_request.base.sha }}
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # This job's token, which can only read (see the jobs comment at
+          # the top). Given here, the action skips its OIDC exchange for the
+          # Claude App's token, which can write, and does not revoke this
+          # one (it revokes only a token it minted).
+          github_token: ${{ github.token }}
           path_to_claude_code_executable: ${{ steps.claude_install.outputs.executable }}
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Read the PR's diff, and its details with
+            `gh pr view <number> --json title,body,author,labels,files`. This
+            job's GitHub token can read the PR and the code and nothing else: a
+            plain `gh pr view <number>` also asks for check results and
+            projects, which the token may not be allowed to read.
 
             This is the SECOND review pass. The first pass already covered general
             bug-hunting. Your job is narrower: find REGRESSIONS that the first
@@ -744,49 +800,36 @@ jobs:
           #
           # --permission-mode default keeps that allowlist binding: the Agent
           # SDK the action bundles stopped sending it at 0.3.286 (first in
-          # v1.0.238; v1.0.250 bundles 0.3.300), which leaves
-          # the mode to the base branch's .claude/settings.json. Not `auto`.
-          # claude-review.yml's claude_args comment says why. Guarded by
-          # selftest/test_claude_lanes_permission_mode.py.
+          # v1.0.238; v1.0.290 bundles 0.3.332), which leaves the mode to the
+          # .claude/settings.json the action restores: the base branch's, or
+          # since v1.0.290 in some cases the default branch's (see the bump
+          # checklist in claude-review.yml). Not `auto`,
+          # which v1.0.290 passes ahead of claude_args unless a run opts out,
+          # as this one does by setting path_to_claude_code_executable; the
+          # last mode given wins. claude-review.yml's claude_args comment says
+          # why. Guarded by selftest/test_claude_lanes_permission_mode.py.
           claude_args: |
             --model claude-sonnet-4-6
             --max-turns 40
             --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(grep:*),Bash(git log:*)"
             --permission-mode default
 
-      # THE VERDICT IS POSTED HERE, NOT BY THE MODEL, for the reason
-      # claude-review.yml's "Post review summary" step gives: posting through
-      # the shell ran the code spans in the model's prose. The model ends its
-      # run with the verdict as its final message; this step reads it from
-      # the action's transcript with jq and posts it with --body-file, so no
-      # shell parses it. Only a run that finished has a verdict (the last
-      # result entry, subtype success, not is_error). The verdict reaches the
-      # log only when the post fails, with the runner's workflow-command
-      # prefixes broken (`::` at a line start, `##[` anywhere in a line, a
-      # carriage return). Posted by github-actions[bot] with the job token:
-      # the action revokes its own token when it finishes. The verdict is
-      # redacted before anything reads it (see "Install the secret
-      # redactor"); one that cannot be redacted is never posted or logged.
-      #
-      # The comment is findings DELIVERY: it is the only place this lane's
-      # findings land, and claude-author-automerge's findings gate reads its
-      # `regression:` lines. So a post that still fails after 3 attempts
-      # fails the job, unless the verdict is the clean "no regressions found"
-      # (any case, quoted or not, a trailing period allowed): losing that
-      # costs provenance only and degrades to a warning. Anything else counts
-      # as findings, an off-format verdict included. Pinned by
-      # selftest/test_review_lanes_comment_no_shell.py and
-      # selftest/test_comment_nonfatal_reporting.sh (sec. 6).
-      - name: Post adversarial verdict
+      # THE VERDICT IS TAKEN HERE, and the job "Claude Adversarial Review"
+      # below posts it (see "Post adversarial verdict" there for why the
+      # model never posts). The model ends its run with the verdict as its
+      # final message; this step reads it from the action's transcript with
+      # jq. Only a run that finished has a verdict
+      # (the last result entry, subtype success, not is_error). The verdict
+      # is redacted before anything reads it (see "Install the secret
+      # redactor"); one that cannot be redacted is never handed over, posted
+      # or logged. Pinned by selftest/test_review_lanes_comment_no_shell.py.
+      - name: Take the adversarial verdict
         id: verdict
         if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
           CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           verdict="${RUNNER_TEMP:?RUNNER_TEMP is not set}/claude-adversarial-verdict.md"
@@ -820,6 +863,159 @@ jobs:
             echo "::warning::the adversarial pass ended without a verdict (step outcome '${CLAUDE_OUTCOME:-unknown}'); the job already reflects that - nothing to post on PR #${PR}"
             exit 0
           fi
+
+      # The verdict, handed to the job "Claude Adversarial Review" below as
+      # job outputs in base64, so every byte of the redacted text arrives as
+      # it left, on one line. The limits are codex-review.yml's (see its
+      # "Hand the verdict to the comment job"): a job's outputs hold at most
+      # 1 MB, counted in UTF-16, so a verdict whose base64 passes 480000
+      # characters fails here; the comment job takes each value as an
+      # environment variable, so the verdict goes in four parts of at most
+      # 120000 characters, with its length; and the runner withholds any
+      # output its secret masker would change, so a part holding one of this
+      # job's secrets arrives empty and the comment job fails closed on the
+      # shortfall. Runs whenever a verdict was taken, after a failed model
+      # step too: a run the action failed past the turn cap still finished,
+      # and the one job posted its verdict.
+      - name: Hand the verdict to the comment job
+        id: handoff
+        if: ${{ !cancelled() && steps.verdict.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          file="${RUNNER_TEMP:?RUNNER_TEMP is not set}/claude-adversarial-verdict.md"
+          verdict=$(base64 < "$file" | tr -d '\n')
+          if [ "${#verdict}" -gt 480000 ]; then
+            echo "::error::claude-adversarial-review: the verdict ($(wc -c < "$file" | tr -d ' ') bytes) is too large to hand to the comment job: a job's outputs hold at most 1 MB, counted in UTF-16, which leaves room for about 350 KB of verdict. Nothing was posted."
+            exit 1
+          fi
+          {
+            echo "verdict_length=${#verdict}"
+            for part in 0 1 2 3; do
+              echo "verdict_${part}=${verdict:$((part * 120000)):120000}"
+            done
+          } >> "$GITHUB_OUTPUT"
+
+  # THE COMMENT JOB, published as `<caller job> / Claude Adversarial
+  # Review`. It runs no model, checks out no code and runs nothing from the
+  # PR; what it takes from the model job is data, checked before a byte of
+  # it is written. It concludes as the one job did: failure whenever the
+  # model job did not succeed, and otherwise what posting makes of the
+  # verdict. A model job that failed after handing over a verdict (the
+  # action fails a run that finished past the turn cap) still gets that
+  # verdict posted, as the one job posted it, and the check still fails.
+  # It runs whatever became of the model job, a cancelled run included;
+  # only a draft skips it, with the model job. A skipped check counts as
+  # passed where a ruleset requires it, and the one job's cancelled check
+  # never did. A cancel can land between the two jobs, once the model job
+  # has finished: codex-review.yml's `if:` skips its comment job there, and
+  # this one does not. What a cancel must still stop, an overtaken commit's
+  # verdict landing after the newer push, "Post adversarial verdict" stops
+  # instead: it reads the PR's head before each attempt and posts nothing
+  # once the PR has moved on from the commit the model job reviewed.
+  #
+  # 10 minutes: the post takes seconds, and a cancel does not stop this
+  # job the way it stopped the one job, so the limit bounds a hung API
+  # call. A caller's concurrency group holds the PR's newer run until this
+  # one ends.
+  comment:
+    name: Claude Adversarial Review
+    runs-on: ubuntu-latest
+    needs: adversarial-review
+    if: ${{ always() && github.event.pull_request.draft == false }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Take the verdict from the model job
+        env:
+          MODEL_JOB: ${{ needs.adversarial-review.result }}
+          VERDICT_LENGTH: ${{ needs.adversarial-review.outputs.verdict_length }}
+          VERDICT_0: ${{ needs.adversarial-review.outputs.verdict_0 }}
+          VERDICT_1: ${{ needs.adversarial-review.outputs.verdict_1 }}
+          VERDICT_2: ${{ needs.adversarial-review.outputs.verdict_2 }}
+          VERDICT_3: ${{ needs.adversarial-review.outputs.verdict_3 }}
+        run: |
+          set -euo pipefail
+          # A cancelled model job hands over nothing to post: the run was
+          # overtaken or stopped, and its verdict must not land late.
+          if [ "$MODEL_JOB" = cancelled ]; then
+            echo "::error::claude-adversarial-review: the job that runs the model ('model / Claude Adversarial Review') was cancelled, so nothing is posted."
+            exit 1
+          fi
+          # No verdict, or none of length 1 or more: the model job either
+          # failed before it took one, or took none, which it fails on
+          # itself when the model step succeeded. Either way nothing is
+          # posted and this check fails.
+          if ! [[ $VERDICT_LENGTH =~ ^[1-9][0-9]*$ ]]; then
+            if [ "$MODEL_JOB" != success ]; then
+              echo "::error::claude-adversarial-review: the job that runs the model ('model / Claude Adversarial Review') ended ${MODEL_JOB:-with no result} without a verdict, so there is nothing to post; its log says why. Re-run the failed jobs."
+            else
+              echo "::error::claude-adversarial-review: no verdict arrived from the model job; failing closed with nothing posted. Re-run all jobs of this run: re-running only the failed job reads the same missing output."
+            fi
+            exit 1
+          fi
+          # The parts joined must come to the length the model job declared.
+          # A part the runner withheld arrives empty, and a verdict with a
+          # piece missing could read as clean, so a shortfall fails closed.
+          # Nothing handed over is printed here, where a line it chose could
+          # read as a workflow command: only a count.
+          verdict="${VERDICT_0}${VERDICT_1}${VERDICT_2}${VERDICT_3}"
+          if [ "${#verdict}" != "$VERDICT_LENGTH" ]; then
+            echo "::error::claude-adversarial-review: the verdict did not arrive whole from the model job (${#verdict} characters arrived, not the length it declared); failing closed with nothing posted. The runner withholds an output that may hold a secret."
+            exit 1
+          fi
+          # The model job's base64 of one file: one line of the alphabet in
+          # whole groups. Anything else fails closed before a byte is written.
+          if ! [[ $verdict =~ ^[A-Za-z0-9+/]*={0,2}$ ]] || [ $(( ${#verdict} % 4 )) -ne 0 ]; then
+            echo "::error::claude-adversarial-review: the model job handed over a malformed verdict; failing closed with nothing posted."
+            exit 1
+          fi
+          printf '%s' "$verdict" | base64 -d > "${RUNNER_TEMP:?RUNNER_TEMP is not set}/claude-adversarial-verdict.md"
+
+      # THE VERDICT IS POSTED HERE, NOT BY THE MODEL, for the reason
+      # claude-review.yml's "Post review summary" step gives: posting through
+      # the shell ran the code spans in the model's prose. The model job
+      # took the verdict from the action's transcript and redacted it (see
+      # "Take the adversarial verdict" there); this step posts it with
+      # --body-file, so no shell parses it. The verdict reaches the log only
+      # when the post fails, with the runner's workflow-command prefixes
+      # broken (`::` at a line start, `##[` anywhere in a line, a carriage
+      # return). Posted by github-actions[bot] with this job's token, the
+      # only token in this workflow that can write.
+      #
+      # ONLY WHILE THE PR IS AT THE REVIEWED COMMIT. This job runs in a
+      # cancelled run too (its `if:`), and a newer push can land at any
+      # point, so each attempt first reads the PR's head and posts only
+      # while it is still the commit the model job reviewed. Once the PR has
+      # moved on, nothing is posted and this check fails, as the one job's
+      # cancelled check did; the newer commit's run posts its own verdict.
+      # A head that cannot be read counts as a failed attempt: the verdict
+      # is never posted unchecked. A push landing in the moment between
+      # the read and the post is not caught: GitHub has no conditional
+      # comment create, and the one job's window, from a push until its
+      # cancel reached the runner, was longer. Pinned by
+      # selftest/test_unsandboxed_model_credentials.py.
+      #
+      # The comment is findings DELIVERY: it is the only place this lane's
+      # findings land, and claude-author-automerge's findings gate reads its
+      # `regression:` lines. So a verdict still not posted after 3 attempts
+      # fails the job, unless it is the clean "no regressions found" (any
+      # case, quoted or not, a trailing period allowed): losing that costs
+      # provenance only and degrades to a warning. Anything else counts as
+      # findings, an off-format verdict included. Pinned by
+      # selftest/test_review_lanes_comment_no_shell.py and
+      # selftest/test_comment_nonfatal_reporting.sh (sec. 6).
+      - name: Post adversarial verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          verdict="${RUNNER_TEMP:?RUNNER_TEMP is not set}/claude-adversarial-verdict.md"
           comment="$verdict.comment"
           {
             cat "$verdict"
@@ -827,8 +1023,17 @@ jobs:
             echo "<sub>Claude Adversarial Review · [workflow run](${RUN_URL})</sub>"
           } > "$comment"
           for i in 1 2 3; do
-            if gh pr comment "$PR" -R "$REPO" --body-file "$comment" > /dev/null; then
-              exit 0
+            # The head as a 40-character hex commit, or this attempt failed:
+            # an error body printed to stdout is not a head.
+            if head=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid) \
+                && [[ $head =~ ^[0-9a-f]{40}$ ]]; then
+              if [ "$head" != "$HEAD_SHA" ]; then
+                echo "::error::claude-adversarial-review: PR #${PR} has moved on from the commit this run reviewed (${HEAD_SHA}) to ${head}, so this run's verdict is not posted. The run for the newer commit posts its own."
+                exit 1
+              fi
+              if gh pr comment "$PR" -R "$REPO" --body-file "$comment" > /dev/null; then
+                exit 0
+              fi
             fi
             if [ "$i" -lt 3 ]; then
               sleep "$((i * 5))"
@@ -839,10 +1044,20 @@ jobs:
           clean=$(tr -d '\r' < "$verdict" | tr '[:upper:]' '[:lower:]' \
                     | sed -e 's/^[[:space:]"]*//' -e 's/[[:space:]".]*$//')
           if [ "$clean" = "no regressions found" ]; then
-            echo "::warning::could not post the adversarial verdict on PR #${PR} after 3 attempts (comments API failure); it is the clean verdict, so only its record is lost. It follows."
+            echo "::warning::could not post the adversarial verdict on PR #${PR} after 3 attempts (GitHub's API failed to read the PR's head commit or to post the comment); it is the clean verdict, so only its record is lost. It follows."
             tr '\r' '\n' < "$verdict" | sed -e 's/##\[/#?[/g' -e 's/^/    | /'
             exit 0
           fi
           echo "::error::claude-adversarial-review: the verdict could not be posted to PR #${PR} after 3 attempts and is not the clean \"no regressions found\" (it follows) - failing so the check cannot stay green over findings that are not on the PR"
           tr '\r' '\n' < "$verdict" | sed -e 's/##\[/#?[/g' -e 's/^/    | /'
+          exit 1
+
+      # The one job failed when its model step failed, whatever the post
+      # did; this keeps that on this check once the verdict is posted.
+      - name: Fail as the model job failed
+        if: ${{ success() && needs.adversarial-review.result != 'success' }}
+        env:
+          MODEL_JOB: ${{ needs.adversarial-review.result }}
+        run: |
+          echo "::error::claude-adversarial-review: the job that runs the model ('model / Claude Adversarial Review') ended ${MODEL_JOB}; its verdict is posted, and this check fails as that job did. Its log says why."
           exit 1

@@ -38,6 +38,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from selftest.claude_args import tool_rules
 from selftest.test_review_lanes_secret_redaction import install as install_redactor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,10 +85,9 @@ HIDDEN_BY_THE_PR = {
 BASE_SUMMARY = "Binary files a/deps.lock and b/deps.lock differ"
 PR_SUMMARY = "Binary files a/notes.txt and b/notes.txt differ"
 
-# A ${{ }} expression; a model's --allowedTools list; a Codex model run on an
-# uncommented line; programs that, allowed as a Bash rule, let a model run git.
+# A ${{ }} expression; a Codex model run on an uncommented line; programs that,
+# allowed as a Bash rule, let a model run git.
 EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
-ALLOWED_TOOLS = re.compile(r'(?<![\w-])--allowedTools\s+"([^"]*)"')
 CODEX_MODEL_RUN = re.compile(
     r"^(?:[^#\n]*[\s;|&(/])?codex\s[^\n]*\b(?:review|exec)\b", re.M
 )
@@ -207,12 +207,15 @@ def shipped_run(step):
 def runs_git(step):
     """Whether a step lets its model run git: a claude-code-action step whose
     allowlist has a Bash rule for git or a shell, or no allowlist at all; or a
-    step that runs `codex review` or `codex exec`."""
+    step that runs `codex review` or `codex exec`. claude_args is read as the
+    action reads it (selftest/claude_args.py)."""
     if step.get("uses", "").startswith("anthropics/claude-code-action@"):
-        tools = ALLOWED_TOOLS.search((step.get("with") or {}).get("claude_args", ""))
-        if tools is None:  # no allowlist: assume the worst
+        tools = tool_rules(
+            (step.get("with") or {}).get("claude_args", ""), "--allowedTools"
+        )
+        if not tools:  # no allowlist: assume the worst
             return True
-        for tool in (t.strip() for t in tools.group(1).split(",")):
+        for tool in tools:
             rule = re.fullmatch(r"Bash(?:\((.*)\))?", tool)
             if rule:
                 program = re.split(r"[\s:]+", (rule.group(1) or "*").strip())[0]
@@ -254,6 +257,52 @@ def test_every_model_step_that_runs_git_is_a_known_lane():
     # step, whose `git --attr-source` selftest/test_claude_review_context.py
     # pins.
     assert found == LANES
+
+
+ALLOW_LINE = re.compile(r"(?m)^--allowedTools .*$")
+# claude-review.yml's allowlist edited so the action lets the model run git,
+# or reads no allowlist at all, while the raw text still shows the old one
+# first.
+GIT_REACHABLE_ALLOWLISTS = {
+    "a git rule in a second allowlist": lambda args: ALLOW_LINE.sub(
+        lambda m: m.group(0) + '\n--allowedTools "Bash(git diff:*)"', args
+    ),
+    "a git rule as a second value": lambda args: ALLOW_LINE.sub(
+        lambda m: m.group(0) + ' "Bash(git diff:*)"', args
+    ),
+    "a git rule behind an allowlist in a comment line": lambda args: ALLOW_LINE.sub(
+        lambda m: f'# {m.group(0)}\n--allowedTools "Bash(git diff:*)"', args
+    ),
+    # With no live allowlist, the settings files decide: assume the worst.
+    "the allowlist only in a comment line": lambda args: ALLOW_LINE.sub(
+        lambda m: "# " + m.group(0), args
+    ),
+    # The CLI ends a rule at a comma or a space outside parentheses, not at
+    # every comma (RULE in the action's src/modes/agent/parse-tools.ts).
+    "a git rule with a comma inside its parentheses": lambda args: ALLOW_LINE.sub(
+        lambda m: m.group(0) + ' "Bash(git log --format=%h,%s:*)"', args
+    ),
+    "a git rule after a space in the same value": lambda args: ALLOW_LINE.sub(
+        lambda m: m.group(0)[:-1] + ' Bash(git diff:*)"', args
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", sorted(GIT_REACHABLE_ALLOWLISTS))
+def test_a_model_step_that_can_run_git_is_found_however_its_allowlist_is_written(edit):
+    (step,) = [
+        s
+        for s in load("claude-review.yml")["jobs"]["review"]["steps"]
+        if str(s.get("uses", "")).startswith("anthropics/claude-code-action@")
+    ]
+    assert not runs_git(step), "claude-review.yml's model runs no git as shipped"
+    args = step["with"]["claude_args"]
+    assert len(ALLOW_LINE.findall(args)) == 1, (
+        "the allowlist line moved; update the edit"
+    )
+    edited = GIT_REACHABLE_ALLOWLISTS[edit](args)
+    step = {**step, "with": {**step["with"], "claude_args": edited}}
+    assert runs_git(step), f"{edit} went unnoticed"
 
 
 def test_the_fixture_hides_the_marked_files_from_plain_git(checkout):
@@ -339,15 +388,19 @@ def test_codex_step_hands_codex_the_base_attributes(checkout, tmp_path):
     stub = tmp_path / "bin" / "codex"
     stub.parent.mkdir()
     # Stands in for the Codex CLI: it diffs the way the review prompt asks.
+    # Like the CLI on a runner, it shows its run on stderr and the answer
+    # alone on stdout (selftest/test_codex_verdict_prints_once.py).
     stub.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         "for prompt; do :; done\n"
         "base=$(printf '%s\\n' \"$prompt\" | grep -oE 'origin/[A-Za-z0-9._/-]+' | head -n 1)\n"
         '[ -n "$base" ] || { echo "stub: the prompt names no origin/<base>" >&2; exit 1; }\n'
         'echo "model: $CODEX_MODEL"\n'
         'git --no-pager diff "$base...HEAD"\n'
         "printf 'codex\\nVERDICT: CLEAN\\n'\n"
+        "printf 'VERDICT: CLEAN\\n' >&3\n"
     )
     stub.chmod(0o755)
     out = tmp_path / "out"

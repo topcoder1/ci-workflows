@@ -194,6 +194,16 @@ case "${1:-} ${2:-}" in
   "api user")
     echo '{"login":"pat-user","type":"User"}' | jq -r "$filter"
     exit ;;
+  # The API's clock, read right before the arm step's full timeline read.
+  "api --include")
+    printf 'HTTP/2.0 200 OK\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n{"resources":{}}\n'
+    exit ;;
+esac
+# The arm step's label re-check: no labels, an empty timeline (one page,
+# with GitHub's headers: a list of one page has no Link header).
+case "${1:-} ${2:-}" in
+  "api /repos/stub/repo/issues/42/labels"*) exit 0 ;;
+  "api repos/stub/repo/issues/42/timeline"*) printf 'HTTP/2.0 200 OK\r\n\r\n[]\n'; exit 0 ;;
 esac
 if [ "${1:-}" = "api" ]; then
   case "$filter" in
@@ -223,14 +233,15 @@ echo "STUB: unexpected 'gh $*'" >&2
 exit 99
 STUB
 # The arm step re-reads the PR body with curl, never gh (gh's JSON sanitizer
-# rewrites control characters; selftest/test_automerge_body_rebind.sh). It
-# gets the empty body the gh stub serves; GATE_BODY_SHA is empty here, so
-# nothing is compared.
+# rewrites control characters; selftest/test_automerge_body_rebind.sh), and
+# reads the PR once more with curl right before the arm (its base, body and
+# labels). It gets the empty body the gh stub serves, the gate's base and no
+# labels; GATE_BODY_SHA is empty here, so no body is compared.
 cat > "$T/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 cat > /dev/null # the token header, piped in on stdin
 printf 'curl %s\n' "$*" >> "$STUB_DIR/gh.log"
-echo '{"body":""}'
+echo '{"body":"","base":{"ref":"main"},"labels":[]}'
 STUB
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/sleep"
 chmod +x "$T/bin/gh" "$T/bin/curl" "$T/bin/sleep"
@@ -265,7 +276,8 @@ run_block() {
       ACTOR='dependabot[bot]' NON_BOT=1 METHOD=squash REASON="branch=claude/x" \
       RISKY=0 BYPASS_LABEL=0 BYPASS_CODEX=0 USING_PAT=1 PR_AUTHOR=topcoder1 \
       DEFAULT_BRANCH=main OPTIN_LABEL=auto-merge-nonmain \
-      CLASSIFIER_HEAD="$EVENT_HEAD" RISK_HEAD="$EVENT_HEAD"
+      CLASSIFIER_HEAD="$EVENT_HEAD" RISK_HEAD="$EVENT_HEAD" \
+      HOLD_LABEL=manual-merge RISK_BYPASS_LABEL=auto-merge-approved HEAD_REPO=stub/repo HEAD_REF=claude/x
     bash "$1"
   ) > "$T/out" 2>&1 < /dev/null || rc=$?
   echo "rc=$rc" >> "$T/out"

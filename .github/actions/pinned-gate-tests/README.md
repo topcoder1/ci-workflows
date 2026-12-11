@@ -29,7 +29,7 @@ webcrawl PR body):
 
 ## What this action does
 
-It runs the gate files **first in the job, before the project is installed**,
+It runs the gate files **early in the job, before the project is installed**,
 in a fresh venv holding only pytest and the packages the gates import, and
 **fails unless exactly `expected` tests pass**. Every flag is load-bearing —
 see the comments in [`action.yml`](action.yml) and the route table in the
@@ -96,7 +96,7 @@ change is needed.
 
 A repo whose tests run through the shared `tests-runner.yml` reusable has no job
 of its own to add the step to. The reusable runs it for you. Pass the list and
-the count on the `tests` job, and the step becomes the first step of the
+the count on the `tests` job, and the step runs early in the
 `Tests (Python)` job, before uv, the git-deps credential and any PR code:
 
 ```yaml

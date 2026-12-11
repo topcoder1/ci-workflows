@@ -89,7 +89,9 @@ if ! bash "$T/classify.sh" > "$T/log" 2>&1; then
   failed=1
 fi
 
-# (a) GITHUB_OUTPUT: exactly one all_safe= line, value 0, nothing else.
+# (a) GITHUB_OUTPUT: exactly one all_safe= line, value 0, and the fixed
+# standing-arm route marker the step writes before its arm-state read
+# (Codex round 5, 2026-12-08); nothing else.
 n_all_safe=$(grep -c '^all_safe=' "$T/gh_output" || true)
 if [ "$n_all_safe" -ne 1 ]; then
   echo "FAIL[single-decision]: expected exactly one all_safe= line in GITHUB_OUTPUT, got $n_all_safe"
@@ -104,9 +106,9 @@ if grep -qx 'all_safe=1' "$T/gh_output"; then
   echo "FAIL[injected-decision]: a crafted file name produced all_safe=1 in GITHUB_OUTPUT"
   failed=1
 fi
-stray=$(grep -vx 'all_safe=0' "$T/gh_output" | grep -v '^$' || true)
+stray=$(grep -vx -e 'all_safe=0' -e 'standing_arm_route=1' "$T/gh_output" | grep -v '^$' || true)
 if [ -n "$stray" ]; then
-  echo "FAIL[stray-output]: unexpected line(s) in GITHUB_OUTPUT beyond all_safe=0:"
+  echo "FAIL[stray-output]: unexpected line(s) in GITHUB_OUTPUT beyond all_safe=0 and standing_arm_route=1:"
   printf '%s\n' "$stray" | sed 's/^/    /'
   failed=1
 fi
@@ -123,7 +125,7 @@ if grep -qx 'all_safe=1' "$T/log"; then
   echo "FAIL[stdout-key-injection]: a crafted file name produced a standalone all_safe=1 line in the step log"
   failed=1
 fi
-[ "$failed" -eq 0 ] && echo "ok[shipped-run] GITHUB_OUTPUT carries only all_safe=0; log has no injected command/key"
+[ "$failed" -eq 0 ] && echo "ok[shipped-run] GITHUB_OUTPUT carries only all_safe=0 and the route marker; log has no injected command/key"
 
 # --- Positive control (same run): prove the harness CAN see a breakout. ---
 # Reproduce the historically-vulnerable render shape — the author-controlled

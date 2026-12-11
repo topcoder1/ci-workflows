@@ -141,7 +141,9 @@ arbitrary helper scripts; that's a different kind of repo.
   it ran on (domain-rank#82): the model ignores the instruction and a clean
   review went red. Requiring a recognizable CLEAN phrase failed the same way.
   The accepted cost — asserted explicitly — is that a finding phrased outside
-  both forms is missed.
+  both forms is missed. A finding it prints reaches the log with the
+  runner's legacy `##[` command prefix broken: the comment job that runs it
+  holds the write token, and the finding is the model's text.
 - `test_codex_gate_priority.sh` — `codex-gate.mjs`'s rule order. An
   `always_review` match must run Codex even on a diff under `SIZE_THRESHOLD`
   and even when every changed file is docs/tests; hoisting either skip above
@@ -260,6 +262,139 @@ arbitrary helper scripts; that's a different kind of repo.
   removal, claude-author's pre-arm stand-downs) runs as github-actions[bot],
   the PAT only after three bot attempts: claude-author's manual hold reads
   a disable by any other actor as a human's durable hold.
+- `test_automerge_bypass_label_actor.sh` — the risk bypass label
+  (`auto-merge-approved`) counts only when a person applied it, and only
+  for the head that person saw: any account with issues write can apply a
+  label, the unattended builder's GitHub App (account type Bot) included,
+  so a label the PR's own author can apply approves nothing (CI security
+  review and Codex rounds 1 to 5, 2026-12-08). Runs claude-author's extracted
+  Option A step, risk-tier revoke and arm step against a stubbed `gh`: the
+  newest timeline event that added or removed the label, read 100 events a
+  page from page to page by GitHub's Link header and at most 30 pages,
+  must be an add by an account of type User,
+  newer than the head's push (the head branch's activity log) and every
+  force push, restore and deletion of the head branch the timeline shows.
+  Only these server times count: a commit's own date is its maker's, so a
+  commit dated after the add makes no approval stale; but the arm step
+  reads the API's clock right before its full timeline read, and a commit
+  dated at or after it (2030 included) or with a date that is not a UTC
+  time arms nothing (Codex round 6): 197 such commits hide, before them,
+  an app's removal and re-add of the approval that make up for two deleted
+  comments, and one dated a second before the clock still arms. A
+  bot or app, a missing actor, a bot's re-add after a person's (in any
+  case), a same-second tie that ids cannot order, a deciding event on page
+  2, a push after the add, a timeline past 30 pages, a time that is empty
+  or not in GitHub's `YYYY-MM-DDTHH:MM:SSZ` form (the push time's, a label
+  event's, a head change's), and an unreadable or wrong-shaped label set,
+  timeline or push time, and (Codex round 6) a timeline entry that names
+  no event or a label event that names no label (since round 7, an empty
+  name too), all count as no bypass
+  (Option A still exits 0) and do not stop the revoke, and the arm step's
+  read of such an entry fails; ids order a same-second tie. When the
+  label's own add started the run, the newest change the timeline shows
+  must be that add, by that type of account: a timeline that does not show
+  it yet counts as no bypass. The arm step reads the hold and the bypass
+  again after its quiet wait, and then (Codex round 4) judges every gate
+  once more in one last read after its last slow read, with nothing slow
+  before the arm call: the PR once (base, body and labels) and the
+  timeline's newest pages. An approval a person withdraws, a hold label a
+  workflow token adds, or one it adds and an app removes, an approval an
+  app removes and adds again, or a person's disable, while the step reads
+  the base or the push time arms nothing (a comment still arms); a retarget
+  or a body edit while it reads the body stands down and disarms; a last
+  read that fails, an event on a new page that the last read follows, or a
+  timeline entry the step had read that moved or was deleted (as commits
+  dated in the future or a deleted comment move them) exits 1 without
+  arming. The last read starts at the last page the first read saw entries
+  on (Codex round 5): on exactly 200 events whose page 2 names a third
+  page that comes back empty, two comments deleted and the approval removed
+  and re-added by an app exit 1 without arming, and so does an app's
+  removal and re-add on a page 1 of 60 entries that names a page 2 its
+  entries, invisible to the token, leave empty (each with a control that
+  reads the empty page and arms); a timeline that was empty and gains an
+  entry does too. Every read ends only on a page whose Link header names
+  no next page (Codex round 7): an app's re-add past a short page counts in
+  Option A and in the arm step's full and last reads; a short 30th page, or a last
+  read's third page, that still has a next page, a page after the first
+  with no Link header, and a header that does not parse, skips a page,
+  names another PR's timeline or has another page size fail the read;
+  exactly 100 events with no Link header are one page. A
+  CONTROL
+  loosens the name match; structural pins keep the steps' timeouts, the
+  error revoke's count of a failed arm, the trigger env of every step
+  that holds `newest_label_touch` (with a negative control), and, in both
+  workflows' arm steps, no retry, sleep, paginated, push-time or full
+  timeline read between the last read and the arm call (with a positive
+  and a negative control); a drift guard keeps every copy of the shared
+  definitions (`newest_label_touch`, in the README's rollout audit too,
+  `timeline_page`, whose entry check the audit's `timeline_entries` copies,
+  `read_timeline`, `head_pushed_at`, `bypass_verdict`, `read_timeline_tail`,
+  the `timeline_changes` jq, and the hold step's human-disable jq beside the
+  arm step's) identical, with negative controls. Its siblings:
+  `test_automerge_hold_gate.sh` (a `manual-merge` hold a bot removed stays
+  held, in any case, and so does one whose run a hold-label event started
+  that the timeline does not show yet; a wrong-shaped reply, a timeline
+  past 30 pages, an auto-merge event whose time cannot be read, and since
+  Codex round 6 a person's removal at a time that cannot be read, an entry
+  that names no event (`[{}]` read as no hold before) or a label event
+  that names no label, fails closed; since round 7 a bot's removal past a
+  short page holds, and an empty label name, a short 30th page with a next
+  page, or a Link header missing after page 1 or that does not parse fails
+  closed) and
+  `test_safe_paths_risk_tier_hold.sh` (safe-paths' tier-2 release, bound
+  to the head and the run's own trigger, and read by the Link header, the
+  same way);
+  `test_safe_paths_standing_arm_revoke.py` runs safe-paths' whole job, whose
+  bypass re-read step reads the label again before the enable step, which
+  reads it once more right before its arm call, ending in one fast read
+  after its slow ones (an approval withdrawn, or removed and re-added by a
+  bot, while it reads the push time arms nothing, on a 200-event timeline
+  whose comments are deleted under it too, its page 2 naming an empty page
+  3, and before a last page left empty because its entries are invisible
+  to the token; since Codex round 6 a commit
+  dated at or after the API's clock, a clock that cannot be read, or a
+  timeline entry that cannot be read arms nothing either, and since round
+  7 neither does an app's re-add past a short page, a third fast-read page
+  that still has a next page, a Link header that is missing or cannot be
+  read, or an empty label name, while a short page before the last still
+  arms, its fast read starting at the last page that held an entry; a head
+  that moves
+  during that read keeps the arm placed for it, as the revoke step leaves
+  it), and
+  whose revoke, now after the enable step, disarms a standing arm when the
+  classify step or the enable step fails or times out once it has picked
+  the docs/tests-only route, or once classify has picked the standing-arm
+  route, before its arm-state read (Codex round 5), except on a Dependabot
+  PR, whose arm is dependabot-auto-merge's;
+  `test_automerge_standing_arm_revoke.py` runs
+  claude-author's, in which every step that disarms is retried by the
+  always() error revoke when its own attempt fails.
+- `test_readme_rollout_audit.sh` — the README's rollout audit (the loop
+  that flags open armed PRs whose approval the person rule would not
+  accept), its fenced bash block extracted from the README and run against
+  a stub `gh` that applies the loop's own `--jq` filter to fixture pages of
+  open PRs, and answers timeline reads with one array as gh does (Codex
+  rounds 2, 4 and 5, 2026-12-08). The loop judges each history with the
+  workflows' own `newest_label_touch` jq (the drift guard above compares
+  the copies). A same-second tie goes to the higher numeric event id, as
+  the workflows order it, across a change in digit count too (1000 after
+  999), and one with no ids that a bot is in is flagged; a timeline page
+  that fails mid-pagination gives that PR no verdict, only an `UNREAD`
+  line, and the loop exits 1 (a partial read can miss a bot's later
+  re-add); a PR listing that fails on its second page exits 1 with no
+  verdicts; a PR that carries the label with no touch of it on its
+  timeline is flagged; every open PR is read (an armed PR after 1006
+  labeled ones still gets its line, where `gh pr list -L 1000` stopped
+  silently); every armed PR is checked whatever its labels, so one whose
+  bot-added label was removed later is flagged; and the loop reads the PR
+  list line by line, since zsh does not split an unquoted list. Before
+  judging, it applies the workflows' own entry check (`timeline_entries`,
+  its lines compared with `timeline_page`'s by the drift guard; Codex round
+  8, 2026-12-09): a person's add followed by an entry with no event name
+  (`{}`), or by a bot's removal that names no label, read as accepted, and
+  now gives that PR no verdict, an `UNREAD` line, and exit 1, as does an
+  add whose time is not a UTC time; a person's add alone is accepted and a
+  person's add then a bot's named removal is flagged (controls).
 - `test_dependabot_pat_warning.sh` — `dependabot-auto-merge.yml` still arms
   without the PAT, since Dependabot deletes its own branch and refusing would
   stall every unprovisioned caller, but never silently. A GITHUB_TOKEN arm
@@ -344,9 +479,12 @@ arbitrary helper scripts; that's a different kind of repo.
   each caught by their case.
 - `test_audit_required_checks.sh` — the required-checks audit's exit codes:
   `validate-required-checks.sh` exits 1 for a finding and for nothing else
-  (3 = GitHub API error, 4 = internal error, 2 = usage), and
-  `audit-required-checks-fleet.sh` files 1 as FINDING and every other
-  non-zero code as ERROR. On 2026-10-12 (run 38234284948) a dead token's 401
+  (3 = GitHub API error, 4 = internal error, 2 = usage, 5 = required checks
+  missing, the next entry's, 6 = review gate not required), and
+  `audit-required-checks-fleet.sh` files 1 as FINDING, 5 as REQUIRED CHECKS
+  MISSING, 6 as REVIEW GATE NOT REQUIRED and every other non-zero code as
+  ERROR, and files a repo under every class whose verdict line its output
+  carries. On 2026-10-12 (run 38234284948) a dead token's 401
   body reached the rules filter on stdout and jq died with exit 5 on every
   topcoder1 repo; the contents calls' `|| echo '[]'` / `|| true` would have
   read the same failure as "no workflows", a false phantom-check finding;
@@ -355,13 +493,14 @@ arbitrary helper scripts; that's a different kind of repo.
   body on stdout, `gh: … (HTTP n)` on stderr, rc=1). Pins: a 401, a 404 or
   no response on the rules call exits 3 naming the status (a 404 is not "no
   rules": a private repo answers 404 to a token that cannot see it), while
-  200 `[]` exits 0; a failed or malformed contents call exits 3 with no
+  200 `[]` exits 0 for a repo that does not run the fleet's CI; a failed or
+  malformed contents call exits 3 with no
   verdict, except that a repo with no `.github/workflows` is audited (its
   checks have no producer) once its root listing proves the token can read
   it; a workflow file answer must be base64 file content (invalid base64, a
   directory, `encoding: none` all exit 3); a missing producer exits 1 and is
   filed as FINDING; a Python crash, an unexpected command failure and a flag
-  missing its value never exit 1; the fleet wrapper files exits 4 and 5 as
+  missing its value never exit 1; the fleet wrapper files exits 4 and 7 as
   ERRORs worded "validator crashed" / "unexpected exit code", and an exit 1
   as a FINDING only beside the `==> FAIL` verdict (an unbound variable or a
   SyntaxError also exits 1); Attaxion repos are skipped by dotclaude's
@@ -395,7 +534,97 @@ arbitrary helper scripts; that's a different kind of repo.
   every `required_status_checks` rule a list of objects with a non-empty
   string `context`, as dotclaude's copy has required since its #521; any
   other answer exits 3 naming the endpoint and none of the answer, and the
-  fleet files it as an ERROR.
+  fleet files it as an ERROR. The review gate (2026-12-05; reworked
+  2026-12-10): where the audited branch's `.github/risk-paths.yml`, or the
+  default branch's when it has none, has `review_gate` exactly `enforce`,
+  the rules must require `review-gate` pinned to GitHub Actions (15368),
+  else exit 6 with a fixed FAIL line after a line naming both ways out
+  (require it, or, rolling the gate back, set the mode to shadow or remove
+  it). A finding outranks 6 (exit 1), and so does MISSING: with no required
+  check the caller scan runs first, so a repo that runs the fleet's CI exits
+  5 with both verdicts, where exit 6 had hidden MISSING and its remedy
+  would have switched MISSING off. A risk file the audit cannot judge is
+  never "not enforce": a 403, content that is not base64, `encoding` other
+  than base64, or no content for a size that is not 0 exits 3; a YAML error, a
+  repeated key (`1` and `0x1` too), a carriage return that is not part of a
+  line break or a `review_gate` that is not exactly `shadow` or `enforce`
+  exits 4; node missing exits 2; none of the file is printed. The file is
+  read by `scripts/review-gate-mode.mjs`, with the gate's own parser, so the
+  audit, the gate and classify.mjs read it alike. A required `review-gate`
+  is credited only under enforce, to a file that equals the review-gate
+  caller template but for three holes (the `uses:` ref, one
+  `<minute> */3 * * *` schedule, a `codex_classes` of blocked, sensitive and
+  standard) and is `.github/workflows/review-gate.yml`: any other difference
+  (an extra or missing key at any level, a `false` trigger, a cron with no
+  date, an expression for the classes, another job, a `codex_paths_ignore`
+  input, YAML 1.1 spellings, anchors, aliases, a repeated key, a file that
+  fails to parse) is refused naming the file and the first path that differs
+  and what the template has there, never the file's values or any key it has
+  that the template does not ("an extra key"); a non-default branch needs
+  such a caller on the default branch too. A workflow PyYAML cannot load but
+  YAML 1.2 can is a producer; one no loader reads, beside a required check
+  with no producer, is an error (exit 4) naming it. Retries are bounded by a
+  budget per run and a deadline the fleet sets. A required `review-gate (shadow)` is its
+  own finding. Through the fleet, MISSING and the gate exit 4, a finding and
+  the gate exit 1, an exit 1 whose only FAIL line is the gate's is an
+  ERROR, and only a finding marks an allowlist entry stale. And the audited
+  repo's workflows are read at the audited branch (the shim keeps fixtures
+  per ref and refuses a ref it has none for), dotfile workflows count, a
+  workflow the safe loader rejects costs only itself, and a 5xx or no
+  response is tried 3 times, 5 s then 10 s apart, a 4xx once. Fix round 8
+  (Codex round 6): every child that can run long (each `gh` call, the node
+  helper, the python steps) runs under a fork-and-terminate wrapper, because
+  gh is a Go program that catches SIGALRM, so a plain alarm never stopped a
+  stalled call; the stand-ins here ignore SIGALRM the way Go does. The
+  workflow files are the entries of git's tree at the commit (mode 100644 or
+  100755: a symlinked workflow produces nothing, a directory past the 1000
+  entries of the contents listing is read, a truncated tree is exit 3);
+  required context names are compared exactly (a padded `review-gate` is a
+  requirement the gate cannot satisfy, exit 6); the gate caller is credited
+  only while `actions/workflows/review-gate.yml` answers `state: active`
+  (the fleet tokens need Actions: read); no unusual file name reaches public
+  output; every write of `--out` goes through a temp file and one `mv`; and a
+  refusal of the audited repo's configuration is filed as `CONFIGURATION`,
+  not as a crash.
+- `test_audit_required_checks_missing.sh` — the REQUIRED CHECKS MISSING
+  class (2026-12-01). The validator exited 0 whenever no
+  `required_status_checks` rule applied to the branch, so a fleet repo whose
+  ruleset lost that rule (a manual edit of the ruleset, or an installer bug)
+  read as clean every week while its PRs merged ungated. Now the validator
+  exits 5, with a `==> MISSING` line, when no required check applies and a
+  workflow calls a `topcoder1/ci-workflows` reusable; with no such workflow
+  it still exits 0. It reads each workflow as YAML with PyYAML's BaseLoader
+  (every value a string, as GitHub reads `name: 2026-02-30`, which the safe
+  loader's YAML 1.1 typing rejects), and by its `uses:` lines when the file
+  is no workflow mapping, does not parse, or PyYAML is missing. A file that
+  does not parse with no caller line, when no file shows a caller, exits 4;
+  without PyYAML, finding no caller exits 2. Neither is ever 0, since a call
+  no line shows could be there. Pins, against a PATH-shim `gh`: a ruleset
+  with no required-checks rule, or one that lists no check, is MISSING too;
+  quoted, mixed-case, SHA-pinned, `.yaml`, dotfile, flow-mapping, quoted-key
+  and folded callers count, while a comment, another owner or repo, a local
+  reusable, an action, a run step's text and a `uses:` line inside a run
+  script do not; the line fallback finds the line-form callers without
+  PyYAML, and in a file that does not parse, and reads 50,000 blank lines in
+  linear time (`^\s*` across lines made it quadratic); a bad date beside a
+  flow-mapping caller still counts, and an `!!int <text>` value is printed
+  neither by the scan nor by the required-context check, whose safe loader
+  raises ValueError quoting it; workflows that cannot be read, or a root
+  listing that answers no listing after a 404 on `.github/workflows`, exit
+  3, and a caller scan that fails exits 4, never 0. The fleet wrapper files
+  exit 5 under its own heading and count, exits 4, and the workflow's digest
+  step opens the issue. `scripts/required-checks-missing-allowlist.txt`
+  names the repos allowed to have no required checks, each with a reason:
+  an allowlisted repo counts as clean and the digest names it; an entry for
+  a repo whose checks are not missing, or that has a finding (so it has
+  required checks), is a STALE ALLOWLIST ENTRY, failing the run and named
+  in the summary, so it cannot hide a later loss; an allowlisted repo's
+  finding or error is still filed, and so is its review gate (an
+  allowlisted MISSING beside the gate's line is filed under the gate, never
+  clean); a malformed or missing allowlist exits 2
+  before any repo is audited. Exit 5
+  counts only beside its `==> MISSING` line (5 is jq's runtime-error code
+  too), and exit 3 outranks 4, which outranks 1.
 - `test_pr_files_listing.sh` — no reusable may fetch changed files via
   `gh pr diff` (HTTP 406 past 20k diff lines); pins the paginated
   files-API idiom instead.
@@ -552,6 +781,19 @@ arbitrary helper scripts; that's a different kind of repo.
   Background: the 2026-09-04 `@openai/codex@latest` bump silently flipped
   the bundled default to gpt-6-astra, which then reported zero regressions
   in 88 fleet reviews against a 16% baseline on gpt-5.6-sol.
+- `test_claude_review_model_pin.py` — pins `claude-review.yml`'s review
+  model (`--model claude-sonnet-5-5`, hardcoded, read from `claude_args` as
+  the action reads it, with comment lines dropped) together with the prompt
+  paragraph it was measured with ("Report every issue that is more likely
+  than not a real bug ..."), and refuses any mention of `ANTHROPIC_MODEL`,
+  which claude-code-action hands the SDK ahead of `--model`. Negative
+  controls: the old model, a typo, no flag, the flag commented out, a second
+  flag, the old 80%+ paragraph back, the paragraph dropped or reworded, and
+  `ANTHROPIC_MODEL` set on the review step each fail for what they broke.
+  Background: a 2026-12-10 replay of 40 merged PRs through six model/prompt
+  setups chose this pair (same catch rate within noise, no comments on 30
+  clean PRs, 40% cheaper on 30+ line PRs); a change to either needs a new
+  replay.
 - `test_codex_cli_install.py` — executes `codex-review.yml`'s shipped
   "Install Codex CLI" bash against stubbed `npm`/`codex`/`sleep`:
   `codex --version`, never npm's exit code, decides success; a platform
@@ -572,6 +814,106 @@ arbitrary helper scripts; that's a different kind of repo.
   that did not list it yet; npm skipped the optional dependency silently
   ("added 1 package") and the next step died on
   `Missing optional dependency @openai/codex-linux-x64`.
+- `test_unsandboxed_model_credentials.py` — no model run with its sandbox
+  off can reach a credential that writes. `codex-review.yml` runs Codex
+  with `--dangerously-bypass-approvals-and-sandbox`; until 2026-12-03 it
+  did so in a job whose token could write to pull requests, saved for git
+  by the checkout, so a diff carrying instructions could have had Codex
+  edit any PR's labels (drop `manual-merge`, add `auto-merge-approved`).
+  Deleting the saved credential would not have been enough: steps on
+  GitHub-hosted runners have passwordless sudo, and the runner process
+  holds the job token in memory. So the lane is two jobs. The model job
+  (`model / Codex Review`) can only read, checks out with
+  `persist-credentials: false`, and fetches the base branch in a step of
+  its own, its token handed to that one git command. The comment job
+  (`Codex Review`, the name the merge gates read) holds the write, runs no
+  model, checks out nothing, and takes the verdict as base64 job outputs:
+  four parts that each fit one environment string (Linux starts no process
+  with one over 128 KiB), and the verdict's length, capped so that all of
+  them fit the 1 MB GitHub allows a job's outputs, which it counts in UTF-16.
+  Pins, over every workflow: a job that runs a model with a sandbox or
+  permission bypass (`--dangerously-bypass-approvals-and-sandbox`,
+  `--yolo`, `danger-full-access`, `--dangerously-skip-permissions`,
+  `bypassPermissions`) saves no checkout credential, declares permissions
+  with nothing above read (`id-token: write` included), and is handed no
+  secret but the model's own key; a flag or a secret in the workflow's own
+  `env` reaches every job and counts for each. Positive controls: the
+  detector finds the shipped Codex job and reads each way to switch a
+  sandbox off (decoys included, and a flag set in the workflow's `env`).
+  Negative controls: main's one-job shape from before the fix fails, and so
+  does putting back each part of it (a saved credential,
+  `pull-requests: write`, `id-token: write`, `write-all`, no permissions
+  block, another secret, every secret, a secret in the workflow's `env`, one
+  job again). Also pinned: the comment job's name, `needs`, permissions and
+  step order; when it runs, as a decision table (whenever the model job did
+  not succeed, cancelled run or not, so the check fails rather than skips;
+  not once a cancel overtakes a successful review), with controls for the
+  `!cancelled()` and `always()` drafts; the quiet gate still waits for the
+  model job while the Option B bypass can never trust it; Codex itself
+  fetches nothing. Run as shipped: a verdict crosses byte for byte
+  (non-ASCII, CRLF, lines that look like `GITHUB_OUTPUT` syntax, no final
+  newline); a failed, cancelled or missing model job, a cost-gate decision
+  that did not arrive, a malformed or empty value, a missing or
+  non-canonical length, or a part the runner withheld, fails the comment job
+  with nothing posted (a lost cost-gate decision says to re-run all jobs,
+  since re-running only the failed one reads the same missing output); a
+  cost-gate skip passes with nothing posted; a 330 KB
+  verdict crosses whole with every environment string under the limit; the
+  largest verdict the hand-over accepts fits the job-output budget, and one
+  byte more fails the hand-over; a failed take prints no value the model job
+  chose (control: printing the declared length lets a planted workflow
+  command into the log); the base fetch sends the token only as that git
+  command's header and writes nothing to `GITHUB_ENV` or `GITHUB_OUTPUT`;
+  the comment job's fetch of the verdict script keeps trying for longer
+  than the 2026-08-17 API outage lasted (six attempts over two and a half
+  minutes) and then fails closed; a model or CLI version the runner
+  withheld reads `unknown` in the comment, not an empty pair of backticks;
+  and Option B (claude-author-automerge.yml's Codex bypass, run as shipped)
+  trusts no `Codex Review` success while any model stage on the same commit
+  runs or has finished with no comment job from its own run started since
+  (another run's comment check does not count, nor an earlier attempt's), or
+  while any comment check still runs (its empty conclusion used to drop out
+  and let an earlier run's success through). Then the newest run decides, as
+  the one job's newest check did: with two runs on one commit the newer
+  run's comment check can hold the lower id, so an older run's pass does not
+  cover a newer run's failure (and a newer pass still covers an older
+  failure), and a draft run after a review reads `skipped`, as the one job's
+  skipped check did. While this rolls out, a check of that name from a run
+  with no model stage (the one job's) counts as a run of its own, so a newer
+  one-job failure or skip still withholds the bypass (controls: a newer
+  one-job pass, and an older one-job failure under a newer two-job pass). A
+  `codex_check_name` naming a model stage switches the bypass off, so the
+  risk-tier comment says to fix that name instead of offering the bypass or
+  opening with one (controls: a well-named check keeps its bypass line, and
+  a bypass label beside a misnamed check is still offered). It reads every
+  page of check runs, and a read that fails part way grants nothing.
+  Controls: a finished review is still trusted, so is one whose comment job
+  alone was re-run (GitHub copies the finished model check with a new,
+  higher id, even onto another page) and one whose comment job started the
+  second its model finished, and a skipped draft run before a review holds
+  nothing.
+  Since 2026-12-03 it covers the three Claude review lanes too, whose model
+  could read a token that writes to pull requests: without a `github_token`
+  input, claude-code-action exchanges the job's OIDC token for the Claude
+  App's, which can write to pull requests no matter what the job's
+  `permissions:` say. Every job that runs an action of the
+  claude-code-action repository (in any letter case) takes one of two
+  shapes. Split (`claude-adversarial-review.yml`,
+  `verifier-on-high-risk.yml`): the model job can only read, has no
+  `id-token: write` and no saved checkout credential, and hands the action
+  its own token; a second job that runs no model and checks out nothing
+  posts. Locked (`claude-review.yml`, whose inline-comment tool posts while
+  the model runs): no shell, nothing inside `.git` or `/proc` readable, the
+  inline-comment tool the only one allowed, the default permission mode,
+  and none of the flags that widen what the model may reach. Negative
+  controls put back each part of each lane's old shape. Also pinned: both
+  split lanes' check names, permissions, `needs` and step order; the
+  hand-overs byte for byte; that each posting job runs in a cancelled run (a
+  decision table, with codex-review.yml's condition as the control); that
+  the adversarial post reads the PR's head right before each attempt and
+  posts nothing once the PR has moved on or while the head cannot be read
+  (control: the read-once shape posts after a push); and that comment job's
+  10-minute limit.
 - `test_review_lanes_comment_no_shell.py` — the Claude review lanes never
   put the model's comment text through a shell. Both lanes used to have the
   model post with `gh pr comment <N> --body "..."` through an allowed
@@ -626,7 +968,8 @@ arbitrary helper scripts; that's a different kind of repo.
   kind, never the value; older comments, other authors and clean comments
   pass; a failed read warns. Negative controls: a dropped pattern, each
   posting step's redaction removed, the hook's `|| exit 2`,
-  `disableAllHooks: false`, the matcher and `--settings` mutated, and the
+  `disableAllHooks: false`, the matcher and `--settings` mutated, a key
+  added to the settings file beyond the hook and its switch, and the
   check's time filter removed are each caught.
 - `test_review_lanes_base_attributes.py` — every review lane whose model
   runs git in the PR checkout (the verifier, the adversarial pass, Codex)
@@ -654,7 +997,8 @@ arbitrary helper scripts; that's a different kind of repo.
   Docker Hub. The evaluator models only the expression subset image fields
   use and raises on anything else, so an expression it cannot read fails
   rather than passing unread. Hardcoded expectations pin
-  `coverage-floor.yml`'s two services: a bare name, the default or a
+  `coverage-floor.yml`'s two services, in `measure` and, through a YAML
+  alias, in `measure-git-deps`: a bare name, the default or a
   caller's, goes to `mirror.gcr.io/library/`; a reference with a `/` is
   pulled as given, so a caller passing a Docker Hub `<namespace>/<name>`
   image is still exposed until it passes the mirror form. Negative controls,
@@ -669,6 +1013,29 @@ arbitrary helper scripts; that's a different kind of repo.
   before their first step on `docker pull postgres:16` -> `toomanyrequests`:
   Docker Hub rate-limits anonymous pulls per IP, and GitHub-hosted runners
   share egress IPs.
+- `test_workflow_run_length.py` — no run step in `.github/workflows/` that
+  holds a `${{ }}` expression makes GitHub build an expression longer than
+  20,000 characters. GitHub rewrites such a run as one expression,
+  `format('<literal>', expr0, ...)`, the run's text with every `'`, `{` and
+  `}` doubled and each expression replaced by `{N}` and passed after it, and
+  refuses one longer than 21,000 characters, and with it the whole workflow
+  file: every caller's run fails before any step starts (measured
+  2026-12-09, Codex round 8: one `${{ github.sha }}` in a run of 19,977
+  characters ran, in one of 22,109 the file was refused; plain runs of
+  55,044 and 110,066 characters ran). Several steps here are far past the
+  cap with no expression (claude-author's arm step, safe-paths' classify
+  and arm steps). The length is that expression's, built from the run's
+  parsed value (without the block scalar's indentation) and counted in
+  UTF-16 code units, as .NET counts; the limit sits 1,000 under the cap for
+  what the computation may miss. Controls: origin/main's claude-author arm
+  step at 05fd263, kept in `run_length_claude_author_arm_step_05fd263.txt`,
+  with one expression added is 20,980 characters but 21,155 in that form,
+  pinned by hand and caught; synthetic runs pin the boundary (20,000 in
+  that form pass, 20,001 fail), one quote more fails, a run of 18,000
+  characters full of quotes and braces fails, a plain run of 110,066
+  passes, and a run whose YAML text is over the limit but whose parsed
+  value is not passes; one expression added to the longest real run step's
+  YAML text is the one offender.
 - `test_concurrency_draft_split.py` — a draft-gated workflow's concurrency
   group must split by the payload's draft flag. Behind a `draft == false`
   gate a draft-payload run is a no-op, but in a group it shares with live
@@ -692,6 +1059,120 @@ arbitrary helper scripts; that's a different kind of repo.
   per-PR group stays unsplit only because no job there gates on draft),
   `pr-review.yml` reverted to one group, and a job-level group, unsplit or
   the callers' own.
+- `test_coverage_floor_main_alert.py` — `coverage-floor.yml`'s opt-in
+  alert (`alert_on_main_below_floor`) for a `main` below its coverage
+  floor. Background: on 2026-12-02 topcoder1/dotclaude's `main` measured
+  85.3%, then 85.4%, against an 86.0% floor for about six hours. Push runs
+  on `main` only logged the comparison, so nobody was told while four PRs
+  merged red. Pins:
+  - permissions:
+    - no workflow-level block;
+    - every job but `alert` declares a block inside the fleet caller's grant
+      (`contents: write`, `pull-requests: write`), so none holds an
+      opted-in caller's `issues: write` (`test_coverage_floor_split.py`
+      pins which of them may write);
+    - the `alert` job with no block, so it inherits the caller's grant.
+      Asking for `issues: write`, which no caller grants, would fail every
+      caller's run at startup;
+    - seven layout mutants must each be caught.
+  - wiring:
+    - when the `alert` job runs, EVALUATED against a hardcoded truth table
+      over opt-in, event, ref, mode, the `enforce` result and cancellation,
+      with a skipped measuring job upstream as on every run; three
+      condition mutants must each be caught;
+    - the inputs, off by default;
+    - the outputs the job reads from `enforce`, and the commits it reports:
+      coverage from the one the checkout took, or the pushed one when it
+      comes from a caller's artifact; the floor always from the checkout;
+    - the `main` step's verdict at the boundaries; it never fails the run.
+  - the alert step's shipped bash, under `/bin/bash -eo pipefail` against a
+    stub `gh` with an issue store:
+    - the open, refresh, close and reopen cycle;
+    - only an open issue with the label and the exact title counts: closed,
+      retitled, other-label and pull-request near misses are ignored;
+    - every page of the REST listing is read, whether gh merges the pages
+      into one array (2.92.0 does) or prints one array per page, and a
+      listing that is not JSON arrays files nothing;
+    - duplicates: the oldest is refreshed, and recovery closes them all;
+    - a failed listing files nothing and parses nothing;
+    - a failed create is not retried;
+    - bad values, mentions and floor paths fail before any call: coverage
+      or a floor over 100% (100% itself is read), and a path whose title
+      would pass GitHub's 256 characters, or that holds a backtick, a `|`
+      or a control character (a title of exactly 256 is used);
+    - coverage and floor from different commits change nothing;
+    - mentions default to the pusher (also for a blank `alert_mention`),
+      skip a pusher that is an app, accept an Enterprise Managed User's
+      underscore, and refuse team names, a named app and a bare `@`. They
+      are split in the shell, so a failing `tr` cannot drop them;
+    - every login `alert_mention` names is looked up and must be a GitHub
+      user: a typo or an organization fails before any issue is read; the
+      pusher is not looked up.
+  - negative controls: seven script mutants must each be caught. They are a
+    prefix title match, pull requests counted, closed issues listed, one
+    page only, a parser that reads only the first page's array, the label
+    created without `--force`, and `create || create`.
+- `test_coverage_floor_script_inputs.py` — `coverage-floor.yml` pastes no
+  input or job output into a script. Background: the 2026-12-08 review
+  found `${{ inputs.pre_measured_coverage_artifact }}` inside the bash of
+  "Read coverage from pre-measured artifact", in the job holding
+  `contents: write` and `pull-requests: write`. GitHub writes a `${{ }}`
+  value into the script's text before bash reads it, and
+  whois-api-llc/wxa_vpn passes a name its pull-request job sets after
+  running the pull request's code, so an artifact named `x$(cmd)` ran cmd.
+  The artifact was also unpacked into the checkout, where a `.git/config`
+  it carried would run on the next git command. Pins:
+  - no `run:` script in a job with a write scope (a `write` grant,
+    `write-all`, or no block, which holds the caller's grant) holds
+    `${{ inputs.` or `${{ needs.`; and, over every job in the file, a script
+    holds no expression but `${{ github.token }}`: values arrive through
+    `env:`;
+  - the artifact is unpacked under `RUNNER_TEMP`, and the step reads
+    `coverage-percent.txt` from there, not from the checkout;
+  - hardcoded expectations: the jobs holding a write scope (`enforce`,
+    `seed` and `alert` since the split below) and the scripts the scan must
+    see, so a scan that finds nothing fails;
+  - negative controls: the old step as a fixture fails both rules; every
+    kind of write scope counts; a read-only job answers to the stricter
+    rule only; the old step, rendered as GitHub rendered it, runs a hostile
+    artifact name and reads the checkout's `coverage-percent.txt`, where the
+    shipped step prints the name as text and reads the artifact's file.
+- `test_coverage_floor_split.py` — `coverage-floor.yml` runs a pull
+  request's code where it can steal nothing. Background: until 2026-12-08
+  one job checked out the pull request, ran its tests, posted the PR comment
+  and pushed the seed branch. It held `contents: write`,
+  `pull-requests: write`, `AUTOMERGE_PAT` and `GIT_DEPS_PAT` on every run,
+  and any step can read the runner's memory, which holds every secret its
+  job names. The
+  pull request's code now runs in `measure` (read-only, no secret) or in
+  `measure-git-deps` (the same plus the git-deps credential, on a push to
+  the default branch or with `use_pat_for_git_deps`), and `enforce`, which
+  checks out nothing, judges it. Pins, against hardcoded expectations:
+  - the measuring jobs hold exactly `contents: read`; `measure` names no
+    secret, and `measure-git-deps` names only `GIT_DEPS_PAT` and
+    `AUTOMERGE_PAT`, only in its credential step;
+  - routing, EVALUATED over language, event, ref, the opt-in and the
+    pre-measured input: exactly one measuring job runs, and a pull request
+    takes the one without secrets unless the caller opts in;
+  - the two measuring jobs are the same job but for the credential steps;
+  - only `enforce`, `seed` and `alert` hold a write scope, and none checks
+    out pull request code: `seed` checks out the commit the floor was read
+    from, on a push to `main` only; `enforce` asks for exactly
+    `contents: read` and `pull-requests: write`, `seed` for exactly
+    `contents: write` and `pull-requests: write`;
+  - `enforce` keeps the required check's name and starts under `always()`.
+    Its first step, run as shipped under `/bin/bash -eo pipefail` for every
+    pair of measuring-job results, passes only when one succeeded and the
+    other skipped, and admits a value only in its expected shape: 21
+    malformed values each fail the check and reach no output;
+  - `seed` starts only after a passing verdict on a push to `main` in seed
+    mode, EVALUATED with a skipped measuring job upstream;
+  - negative controls: the pre-split job as a fixture, and eleven mutants of
+    the pull-request-code guard, five of the routing, four of the drift
+    check, three of the writer guard, five of the writers' exact scopes,
+    four verdict conditions that can
+    skip, five take-step script mutants and four seed conditions must each
+    be caught.
 - `test_claude_review_live_draft_gate.py` — `claude-review.yml` skips the
   review only while the PR is still a draft. GitHub judges a required check
   by the newest-created run of the caller on the head commit, and a

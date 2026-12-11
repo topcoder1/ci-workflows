@@ -131,9 +131,14 @@ case "${1:-}" in
         exit 0
         ;;
       view)
-        # The step's own --jq filter over the PR's arm state.
+        # The step's own --jq filter: the adversarial post reads the PR's
+        # head before each attempt, the revoke step its arm state.
         filter="" prev=""
         for a in "$@"; do [ "$prev" = "--jq" ] && filter="$a"; prev="$a"; done
+        if [ "$filter" = .headRefOid ]; then
+          echo "${GH_HEAD:-EVENTSHA}"
+          exit 0
+        fi
         jq -n --argjson armed "$(cat "$GH_ARM_FILE")" \
           '{autoMergeRequest: (if $armed then {} else null end)}' | jq -r "$filter"
         ;;
@@ -372,7 +377,7 @@ fi
 if [ -s "$T/codex_comment.sh" ]; then
   # Fixture verdicts. The findings one is domain-rank#79's real verdict (the
   # incident that motivated the verdict gate); the sentinel is the literal
-  # string the review step writes when its awk extraction comes up empty.
+  # string the review step writes when Codex's stdout comes up empty.
   codex_clean='No regressions found in the requested coverage, state-mutation, or contract-drift axes.
 VERDICT: CLEAN'
   # Clean, but it carries a note ("could"), so it is not an all-clear and
@@ -548,6 +553,18 @@ VERDICT: CLEAN'
     pass "codex/clean verdict with a note + healthy API: comment posted (control)"
   else
     fail "codex/clean verdict with a note + healthy API: expected exit 0 + a posted comment (rc=$rc)"
+    sed 's/^/    /' "$T/stdout"
+  fi
+  # The review step hands over one copy of Codex's answer and this step
+  # says so (VERDICT_ONE_COPY=true), so the classifier caps an all-clear at
+  # 300 bytes and a longer one posts. Without the flag the cap is 600, the
+  # doubled-verdict cap that runs of older YAML keep.
+  codex_long_clear="No regressions found. $(awk 'BEGIN{for(i=0;i<6;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}')"
+  codex_case "long-allclear-healthy" "$codex_long_clear" 0
+  if [ "$rc" -eq 0 ] && grep -q '^gh pr comment' "$T/ghlog"; then
+    pass "codex/one-copy all-clear over 300 bytes + healthy API: posted (the step passes VERDICT_ONE_COPY=true)"
+  else
+    fail "codex/one-copy all-clear over 300 bytes + healthy API: rc=$rc - expected a posted comment; does the step still pass VERDICT_ONE_COPY=true to the classifier?"
     sed 's/^/    /' "$T/stdout"
   fi
   # A dead classifier cannot vouch for silence: the all-clear posts.
@@ -878,6 +895,52 @@ VERDICT: CLEAN" 1
       fail "codex/small verdict: rc=$rc — expected the full verdict (trailer included) and no notice"
       sed 's/^/    /' "$T/stdout" | tail -5
     fi
+
+    # =======================================================================
+    # 4c. THE MODEL'S TEXT REACHES THE LOG WITH THE RUNNER'S COMMAND
+    #     PREFIXES BROKEN. This step runs in codex-review.yml's comment job,
+    #     which holds `pull-requests: write` and runs no model, so every
+    #     verdict line it logs is the model's. The runner reads `::name::` as
+    #     a command at a line start (after leading whitespace; a carriage
+    #     return starts a line) and the legacy `##[name]` anywhere in a line,
+    #     so a verdict could add masks, annotations or step outputs there.
+    #     Each path that logs the verdict, and the classifier's finding
+    #     lines, breaks both, as the Claude lanes do (Codex review round 2,
+    #     2026-12-03). Each case first checks the canary reached the log.
+    # =======================================================================
+    hostile_findings=$'regression: src/a.py:1 - the new path is untested ##[add-mask]canary-mask\nharmless line\r::error::injected by a hostile verdict\nVERDICT: REGRESSION'
+    no_commands() {  # $1 = scenario label
+      local seen
+      seen=$(tr '\r' '\n' < "$T/stdout" | sed 's/^[[:space:]]*//')
+      if grep -qF '##[' "$T/stdout" || grep -q '^::error::injected' <<< "$seen"; then
+        fail "codex/$1: a line the model wrote reached the log as a runner command"
+        sed 's/^/    /' "$T/stdout" | tail -8
+      else
+        pass "codex/$1: the model's text reached the log with the runner's command prefixes broken"
+      fi
+    }
+    codex_case "hostile-allclear" $'No regressions found ##[add-mask]canary-mask\nVERDICT: CLEAN' 0
+    if [ "$rc" -eq 0 ] && grep -q 'not posting it' "$T/stdout" && grep -q 'canary-mask' "$T/stdout"; then
+      no_commands "hostile all-clear (logged, not posted)"
+    else
+      fail "codex/hostile all-clear: harness validity — the verdict did not take the all-clear path that logs it (rc=$rc)"
+      sed 's/^/    /' "$T/stdout" | tail -5
+    fi
+    codex_case "hostile-findings-down" "$hostile_findings" 1
+    if [ "$rc" -ne 0 ] && grep -q 'injected by a hostile verdict' "$T/stdout" && grep -q 'state=regression' "$T/stdout"; then
+      no_commands "hostile findings + comment API down (verdict and classifier logged)"
+    else
+      fail "codex/hostile findings + comment API down: harness validity — the lost-comment branch did not log and classify the verdict (rc=$rc)"
+      sed 's/^/    /' "$T/stdout" | tail -5
+    fi
+    codex_case "hostile-elided" "$pad
+$hostile_findings" 0
+    if [ "$rc" -ne 0 ] && grep -q 'injected by a hostile verdict' "$T/stdout" && grep -q 'state=regression' "$T/stdout"; then
+      no_commands "hostile findings past the cap (remainder and classifier logged)"
+    else
+      fail "codex/hostile findings past the cap: harness validity — the remainder was not logged and classified (rc=$rc)"
+      sed 's/^/    /' "$T/stdout" | tail -5
+    fi
   fi
 fi
 
@@ -887,6 +950,9 @@ fi
 # redacts the message through the redactor "Install the secret redactor"
 # puts in RUNNER_TEMP, so each case installs it first, as the job does.
 extract_run "$REVIEW_WF" "Install the secret redactor" "$T/install_redactor.sh" || true
+# The commit each lane case's run reviewed, still the PR's head: the
+# adversarial post reads the head before each attempt.
+LANE_HEAD=$(printf 'c0c0%036d' 2)
 lane_case() {
   local label="$1" script="$2" result="$3" comment_fail="$4" outcome="${5:-success}"
   echo "· scenario $label"
@@ -905,6 +971,7 @@ lane_case() {
     GITHUB_OUTPUT="$T/out" RUNNER_TEMP="$T/runner_temp" GH_TOKEN=stub \
     REPO='whois-api-llc/wxa-jake-ai' PR=1054 EXECUTION_FILE="$T/transcript.json" \
     CLAUDE_OUTCOME="$outcome" RUN_URL='https://example.test/run/1' \
+    HEAD_SHA="$LANE_HEAD" GH_HEAD="$LANE_HEAD" \
     bash "$script"
   ) > "$T/stdout" 2>&1 || rc=$?
   posts=$(grep -c '^gh pr comment' "$T/ghlog" || true)
@@ -952,8 +1019,25 @@ fi
 #    regressions found", nothing else — costs provenance only and degrades
 #    to a ::warning::. Anything else counts as findings, an off-format
 #    verdict included: it is the one a human most needs to read.
+#
+#    The lane runs in two jobs: the model job's "Take the adversarial
+#    verdict" reads and redacts the verdict, and the comment job's "Post
+#    adversarial verdict" posts what crossed over (byte for byte, pinned by
+#    selftest/test_unsandboxed_model_credentials.py). verdict.sh runs both
+#    in one RUNNER_TEMP, the post only when the take left a verdict: an empty
+#    one is never handed over.
 # ===========================================================================
-extract_run "$ADVERSARIAL_WF" "Post adversarial verdict" "$T/verdict.sh" || true
+extract_run "$ADVERSARIAL_WF" "Take the adversarial verdict" "$T/adv_take.sh" || true
+extract_run "$ADVERSARIAL_WF" "Post adversarial verdict" "$T/adv_post.sh" || true
+: > "$T/verdict.sh"
+if [ -s "$T/adv_take.sh" ] && [ -s "$T/adv_post.sh" ]; then
+  cat > "$T/verdict.sh" <<'TWO_JOBS'
+here=$(dirname "$0")
+bash "$here/adv_take.sh" || exit $?
+grep -q '[^[:space:]]' "$RUNNER_TEMP/claude-adversarial-verdict.md" || exit 0
+exec bash "$here/adv_post.sh"
+TWO_JOBS
+fi
 
 if [ -s "$T/verdict.sh" ]; then
   for clean in 'no regressions found' '"No regressions found."' '  NO REGRESSIONS FOUND  '; do

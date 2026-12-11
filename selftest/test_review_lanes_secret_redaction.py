@@ -52,7 +52,6 @@ import json
 import os
 import random
 import re
-import shlex
 import shutil
 import string
 import subprocess
@@ -61,17 +60,23 @@ from pathlib import Path
 import pytest
 import yaml
 
+from selftest.claude_args import claude_words, flag_values, tool_rules
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 SCRIPTS = ROOT / ".github" / "scripts"
 INLINE_TOOL = "mcp__github_inline_comment__create_inline_comment"
 INSTALL = "Install the secret redactor"
-SETTINGS_ARG = '--settings "${{ runner.temp }}/secret-redactor/settings.json"'
+SETTINGS_PATH = "${{ runner.temp }}/secret-redactor/settings.json"
+SETTINGS_ARG = f'--settings "{SETTINGS_PATH}"'
 EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 
 REVIEW = ("claude-review.yml", "review")
 ADVERSARIAL = ("claude-adversarial-review.yml", "adversarial-review")
 CODEX = ("codex-review.yml", "codex-review")
+# The job that posts the Codex verdict: the model job above hands it
+# over and holds no write (selftest/test_unsandboxed_model_credentials.py).
+CODEX_COMMENT = ("codex-review.yml", "comment")
 LANES = (REVIEW, ADVERSARIAL, CODEX)
 
 
@@ -809,27 +814,38 @@ def review_model_step():
 
 
 def check_hook_wiring(with_):
+    # claude_args is read as the action reads it (selftest/claude_args.py),
+    # which keeps the last --settings it is given.
     args = with_.get("claude_args", "")
-    assert SETTINGS_ARG in args, "claude_args no longer passes the redaction hook's settings file"
+    assert flag_values(args, "--settings") == [SETTINGS_PATH], (
+        "claude_args no longer passes the redaction hook's settings file, and only that one"
+    )
     assert "settings" not in with_, (
         "the action's `settings` input lands in user settings, which a base branch's disableAllHooks overrides"
     )
-    tools = re.search(r'--allowedTools\s+"([^"]*)"', args).group(1).split(",")
+    tools = tool_rules(args, "--allowedTools")
     assert INLINE_TOOL in tools, "the hook's matcher must be the inline-comment tool the allowlist grants"
 
 
 def check_settings_file(settings, directory):
+    assert set(settings) == {"disableAllHooks", "hooks"}, (
+        "the file holds the hook and its switch only: another key (permissions, a directory) can widen what the model reaches"
+    )
     assert settings.get("disableAllHooks") is False, "without it a base branch's disableAllHooks: true turns the hook off"
     (entry,) = settings["hooks"]["PreToolUse"]
     assert entry["matcher"] == INLINE_TOOL
     assert [h["command"] for h in entry["hooks"]] == [f"python3 {directory}/redact_secrets.py --hook || exit 2"]
 
 
+def check_no_posting_tool(lane, with_):
+    posting = [tool for tool in tool_rules(with_["claude_args"], "--allowedTools") if "mcp__" in tool]
+    assert not posting, f"{lane[0]}: a model with an MCP posting tool needs the hook too: {posting}"
+
+
 def test_the_review_step_passes_the_hook_settings_and_nothing_else_does():
     check_hook_wiring(review_model_step().get("with") or {})
     for lane in (ADVERSARIAL,):
-        tools = re.search(r'--allowedTools\s+"([^"]*)"', model_step(lane)["with"]["claude_args"]).group(1)
-        assert "mcp__" not in tools, f"{lane[0]}: a model with an MCP posting tool needs the hook too"
+        check_no_posting_tool(lane, model_step(lane)["with"])
 
 
 def hook_command(directory):
@@ -938,6 +954,11 @@ for arg in "$@"; do
   if [ "$prev" = "--body-file" ]; then cp "$arg" "$GH_CALLS/body.$n"; fi
   prev="$arg"
 done
+# The adversarial post reads the PR's head before each attempt.
+if [ "$1 $2" = "pr view" ]; then
+  echo "$GH_HEAD"
+  exit 0
+fi
 if [ "$1 $2" = "pr comment" ]; then
   if [ "${GH_COMMENT_FAIL:-0}" = "1" ]; then
     echo "HTTP 503: No server is currently available to service your request" >&2
@@ -997,6 +1018,7 @@ class Harness:
             "GITHUB_STEP_SUMMARY": str(self.summary),
             "GITHUB_RUN_ID": "1",
             "GH_CALLS": str(self.calls),
+            "GH_HEAD": VALUES["github.event.pull_request.head.sha"],
         }
         for name, value in (step.get("env") or {}).items():
             def evaluate(match):
@@ -1034,6 +1056,7 @@ VALUES = {
     "github.token": "stub-token",
     "github.repository": "o/r",
     "github.event.pull_request.number": "478",
+    "github.event.pull_request.head.sha": "c" * 40,
     "github.server_url": "https://github.example",
     "github.run_id": "1",
     "steps.clock.outputs.started_at": "2026-10-22T20:00:00Z",
@@ -1076,6 +1099,25 @@ def transcript(tmp_path, result, denials=()):
 
 SUMMARY = (REVIEW, "summary")
 VERDICT = (ADVERSARIAL, "verdict")
+# The adversarial lane takes its verdict in the model job (step `verdict`) and
+# posts it from the comment job, which runs no model; the hand-over between the
+# jobs is byte for byte (selftest/test_unsandboxed_model_credentials.py). Run as
+# shipped, its final message goes through both, in one RUNNER_TEMP, the post
+# only when the take left a verdict: an empty one is never handed over.
+ADVERSARIAL_POST = (("claude-adversarial-review.yml", "comment"), "Post adversarial verdict")
+
+
+def run_final_message(harness, lane, step_id, values, extra_env=None, script=None):
+    """Run the step that reads a lane's final message, then the step in another
+    job that posts it, when another job does. Returns the last process run."""
+    proc = harness.run(find(lane, step_id=step_id), values, extra_env, script=script)
+    if lane != ADVERSARIAL or proc.returncode != 0:
+        return proc
+    verdict = harness.runner_temp / "claude-adversarial-verdict.md"
+    if not verdict.exists() or not verdict.read_text().strip():
+        return proc
+    post_lane, name = ADVERSARIAL_POST
+    return harness.run(find(post_lane, name=name), values, extra_env)
 
 
 @pytest.mark.parametrize("lane, step_id", [SUMMARY, VERDICT], ids=["review-summary", "adversarial-verdict"])
@@ -1084,7 +1126,7 @@ def test_a_claude_lane_posts_and_logs_its_final_message_redacted(tmp_path, lane,
     harness = Harness(tmp_path)
     message, planted = planted_message()
     values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
-    proc = harness.run(find(lane, step_id=step_id), values, {"GH_COMMENT_FAIL": "1" if comment_api == "down" else "0"})
+    proc = run_final_message(harness, lane, step_id, values, {"GH_COMMENT_FAIL": "1" if comment_api == "down" else "0"})
     assert_gone(harness.everything(), planted)
     if comment_api == "healthy":
         assert proc.returncode == 0, harness.logs[-1]
@@ -1104,7 +1146,7 @@ def test_a_claude_lane_without_the_redactor_posts_nothing_and_fails(tmp_path, la
     harness = Harness(tmp_path, with_redactor=False)
     message, planted = planted_message()
     values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
-    proc = harness.run(find(lane, step_id=step_id), values)
+    proc = run_final_message(harness, lane, step_id, values)
     assert proc.returncode != 0
     assert harness.posts() == []
     assert "::error::" in harness.logs[-1]
@@ -1256,13 +1298,18 @@ def test_the_guard_without_the_redactor_posts_and_prints_nothing(tmp_path):
 
 
 def codex_stub(verdict):
+    # As Codex 0.158.0 on a runner: the transcript, the answer under its
+    # `codex` heading included, on stderr; the answer alone once more on
+    # stdout (selftest/test_codex_verdict_prints_once.py).
     return (
         "#!/usr/bin/env bash\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         'echo "model: $CODEX_MODEL"\n'
         "echo 'reasoning effort: low'\n"
         "echo 'codex'\n"
         f"cat <<'VERDICT'\n{verdict}\nVERDICT\n"
+        f"cat <<'VERDICT' >&3\n{verdict}\nVERDICT\n"
     )
 
 
@@ -1281,10 +1328,39 @@ def run_codex(tmp_path, verdict, with_redactor=True):
     env = {"CODEX_MODEL": job_env["CODEX_MODEL"], "CODEX_SCRIPTS": str(SCRIPTS)}
     # The shipped steps write /tmp/...; each test gets its own.
     review = shipped(find(CODEX, name="Run Codex adversarial review")).replace("/tmp/", f"{fixtures}/")
-    post = shipped(find(CODEX, name="Post review comment")).replace("/tmp/", f"{fixtures}/")
     first = harness.run(find(CODEX, name="Run Codex adversarial review"), values, env, script=review)
-    second = harness.run(find(CODEX, name="Post review comment"), values, env, script=post) if first.returncode == 0 else None
+    second = post_codex(harness, values, fixtures) if first.returncode == 0 else None
     return harness, fixtures, first, second
+
+
+def post_codex(harness, values, fixtures):
+    """The lane after its review step, chained as the runner chains it.
+
+    The model job hands the verdict over as job outputs; the comment job,
+    on a runner of its own (its own /tmp), takes it and posts. Returns the
+    first step that failed, else the post step.
+    """
+    handoff = shipped(find(CODEX, step_id="handoff")).replace("/tmp/", f"{fixtures}/")
+    harness.output.write_text("")  # each step has a GITHUB_OUTPUT of its own
+    proc = harness.run(find(CODEX, step_id="handoff"), values, script=handoff)
+    if proc.returncode != 0:
+        return proc
+    outputs = dict(line.split("=", 1) for line in harness.output.read_text().splitlines())
+    needs = {
+        **values,
+        "needs.codex-review.result": "success",
+        "needs.codex-review.outputs.should_run": "true",
+        **{f"needs.codex-review.outputs.{name}": value for name, value in outputs.items()},
+    }
+    runner = fixtures.parent / "comment-runner"
+    runner.mkdir()
+    for name in ("Take the verdict from the model job", "Post review comment"):
+        step = find(CODEX_COMMENT, name=name)
+        script = shipped(step).replace("/tmp/", f"{runner}/")
+        proc = harness.run(step, needs, {"CODEX_SCRIPTS": str(SCRIPTS)}, script=script)
+        if proc.returncode != 0:
+            break
+    return proc
 
 
 def test_the_codex_lane_posts_findings_redacted(tmp_path):
@@ -1318,9 +1394,11 @@ def test_the_codex_log_never_shows_a_key_the_pr_removes(tmp_path):
         harness.bin / "codex",
         "#!/usr/bin/env bash\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         'echo "model: $CODEX_MODEL"\n'
         f"cat <<'DIFF'\nexec git diff origin/main...HEAD\n--- a/deploy/key.pem\n+++ /dev/null\n@@ -1,6 +0,0 @@\n{removed}\n-apiKey={key}\nDIFF\n"
-        "printf 'codex\\nNo regressions found.\\nVERDICT: CLEAN\\n'\n",
+        "printf 'codex\\nNo regressions found.\\nVERDICT: CLEAN\\n'\n"
+        "printf 'No regressions found.\\nVERDICT: CLEAN\\n' >&3\n",
     )
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
@@ -1465,7 +1543,7 @@ def test_a_posting_step_without_its_redaction_is_caught(tmp_path, lane, step_id,
     harness = Harness(tmp_path)
     message, planted = planted_message()
     values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
-    harness.run(find(lane, step_id=step_id), values, script=mutant)
+    run_final_message(harness, lane, step_id, values, script=mutant)
     with pytest.raises(AssertionError):
         assert_gone(harness.everything(), planted)
 
@@ -1510,23 +1588,138 @@ def test_a_codex_review_step_without_its_redaction_is_caught(tmp_path):
     }
     env = {"CODEX_MODEL": load(CODEX[0])["jobs"][CODEX[1]]["env"]["CODEX_MODEL"], "CODEX_SCRIPTS": str(SCRIPTS)}
     review = mutant.replace("/tmp/", f"{fixtures}/")
-    post = shipped(find(CODEX, name="Post review comment")).replace("/tmp/", f"{fixtures}/")
     harness.run(find(CODEX, name="Run Codex adversarial review"), values, env, script=review)
-    harness.run(find(CODEX, name="Post review comment"), values, env, script=post)
+    post_codex(harness, values, fixtures)
     with pytest.raises(AssertionError):
         assert_gone(harness.everything(), [key])
 
 
-@pytest.mark.parametrize("mutation", ["settings-dropped", "settings-input-instead"])
-def test_hook_wiring_mutations_are_caught(mutation):
-    with_ = dict(review_model_step()["with"])
-    if mutation == "settings-dropped":
-        with_["claude_args"] = with_["claude_args"].replace(SETTINGS_ARG, "")
-    else:
-        with_["claude_args"] = with_["claude_args"].replace(SETTINGS_ARG, "")
-        with_["settings"] = "${{ runner.temp }}/secret-redactor/settings.json"
+def test_a_codex_review_step_without_its_answer_redaction_is_caught(tmp_path):
+    # Codex's answer comes on stdout, apart from the redacted stream, and the
+    # verdict file is cut from it (selftest/test_codex_verdict_prints_once.py).
+    script = shipped(find(CODEX, name="Run Codex adversarial review"))
+    stage = re.compile(
+        r'\n\s*python3 "\$\{RUNNER_TEMP:\?RUNNER_TEMP is not set\}/secret-redactor/redact_secrets\.py" /tmp/codex\.answer\n'
+    )
+    mutant = stage.sub("\n", script, count=1)
+    assert mutant != script, "the answer's redaction moved; update the mutation"
+    key = "at_" + rand(29)
+    harness = Harness(tmp_path)
+    write_executable(harness.bin / "codex", codex_stub(f"regression: config.py:12 - {key}\nVERDICT: REGRESSION"))
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    values = {
+        **VALUES,
+        "github.event.pull_request.base.ref": "main",
+        "github.event.pull_request.title": "t",
+        "github.event.pull_request.base.sha": "0" * 40,
+    }
+    env = {"CODEX_MODEL": load(CODEX[0])["jobs"][CODEX[1]]["env"]["CODEX_MODEL"], "CODEX_SCRIPTS": str(SCRIPTS)}
+    review = mutant.replace("/tmp/", f"{fixtures}/")
+    harness.run(find(CODEX, name="Run Codex adversarial review"), values, env, script=review)
+    post_codex(harness, values, fixtures)
     with pytest.raises(AssertionError):
+        assert_gone("\n".join(harness.bodies()), [key])
+
+
+POSTING_TOOL = "mcp__github_comment__update_claude_comment"
+INLINE_ALLOW = f'--allowedTools "{INLINE_TOOL}"'
+
+
+def edit_args(edit):
+    return lambda with_: {**with_, "claude_args": edit(with_["claude_args"])}
+
+
+def drop_settings_arg(with_):
+    return edit_args(lambda args: args.replace(SETTINGS_ARG, ""))(with_)
+
+
+# Each mutation, and the check it must fail.
+HOOK_WIRING_MUTATIONS = {
+    "settings-dropped": (drop_settings_arg, "settings file"),
+    "settings-commented-out": (
+        edit_args(lambda args: args.replace(SETTINGS_ARG, "# " + SETTINGS_ARG)),
+        "settings file",
+    ),
+    # The action keeps the last value of a flag it does not accumulate.
+    "settings-overridden": (
+        edit_args(lambda args: args + '--settings "/tmp/settings.json"\n'),
+        "settings file",
+    ),
+    "settings-input-instead": (
+        lambda with_: {**drop_settings_arg(with_), "settings": SETTINGS_PATH},
+        "settings file",
+    ),
+    "settings-input-as-well": (lambda with_: {**with_, "settings": SETTINGS_PATH}, "user settings"),
+    "inline-tool-only-in-a-comment": (
+        edit_args(lambda args: args.replace(INLINE_ALLOW, f'# {INLINE_ALLOW}\n--allowedTools "{POSTING_TOOL}"')),
+        "inline-comment tool",
+    ),
+}
+
+
+@pytest.mark.parametrize("mutation", sorted(HOOK_WIRING_MUTATIONS))
+def test_hook_wiring_mutations_are_caught(mutation):
+    edit, message = HOOK_WIRING_MUTATIONS[mutation]
+    with_ = edit(dict(review_model_step()["with"]))
+    assert with_ != review_model_step()["with"], "mutation did not apply"
+    with pytest.raises(AssertionError, match=message):
         check_hook_wiring(with_)
+
+
+ALLOW_LINE = re.compile(r"(?m)^--allowedTools .*$")
+# The action reads claude_args without its comment lines, and gives
+# --allowedTools every occurrence and every word up to the next flag. Where
+# shell-quote, which it splits claude_args with, reads the text otherwise than
+# shlex (a $NAME it expands to nothing, a no-break space it splits at), the
+# action allows the posting tool, and the reader refuses the text.
+NEEDS_THE_HOOK = (AssertionError, "needs the hook too")
+ADVERSARIAL_MUTATIONS = {
+    "a posting tool behind an allowlist in a comment line": (
+        lambda args: ALLOW_LINE.sub(
+            lambda m: f'# {m.group(0)}\n--allowedTools "Bash(gh pr diff:*),{POSTING_TOOL}"', args
+        ),
+        NEEDS_THE_HOOK,
+    ),
+    "a posting tool in a second allowlist": (
+        lambda args: ALLOW_LINE.sub(lambda m: f'{m.group(0)}\n--allowedTools "{POSTING_TOOL}"', args),
+        NEEDS_THE_HOOK,
+    ),
+    "a posting tool as a second value": (
+        lambda args: ALLOW_LINE.sub(lambda m: f'{m.group(0)} "{POSTING_TOOL}"', args),
+        NEEDS_THE_HOOK,
+    ),
+    "a posting tool with a $ in its name": (
+        lambda args: ALLOW_LINE.sub(
+            lambda m: m.group(0) + '\n--allowedTools "' + POSTING_TOOL.replace("mcp__", "mcp${X}__") + '"', args
+        ),
+        (ValueError, r"a \$"),
+    ),
+    # GitHub renders a ${{ }} expression before the action reads claude_args.
+    "a posting tool with an expression in its name": (
+        lambda args: ALLOW_LINE.sub(
+            lambda m: m.group(0) + '\n--allowedTools "' + POSTING_TOOL.replace("mcp__", "mcp${{ '' }}__") + '"', args
+        ),
+        (ValueError, "expression"),
+    ),
+    "a posting tool after a no-break space": (
+        lambda args: ALLOW_LINE.sub(
+            lambda m: f'{m.group(0)}\n--verbose\u00a0--allowedTools "{POSTING_TOOL}"', args
+        ),
+        (ValueError, "character"),
+    ),
+}
+
+
+@pytest.mark.parametrize("mutation", sorted(ADVERSARIAL_MUTATIONS))
+def test_a_posting_tool_in_the_adversarial_allowlist_is_caught_however_written(mutation):
+    edit, (error, message) = ADVERSARIAL_MUTATIONS[mutation]
+    with_ = dict(model_step(ADVERSARIAL)["with"])
+    args = with_["claude_args"]
+    assert len(ALLOW_LINE.findall(args)) == 1, "the adversarial lane's allowlist line moved; update the mutation"
+    with_["claude_args"] = edit(args)
+    with pytest.raises(error, match=message):
+        check_no_posting_tool(ADVERSARIAL, with_)
 
 
 @pytest.mark.parametrize(
@@ -1535,8 +1728,9 @@ def test_hook_wiring_mutations_are_caught(mutation):
         ("  disableAllHooks: false,\n", ""),
         (' --hook || exit 2"', ' --hook"'),
         ('matcher: "mcp__github_inline_comment__create_inline_comment"', 'matcher: "mcp__github_comment__update_claude_comment"'),
+        ("  disableAllHooks: false,\n", '  disableAllHooks: false,\n  permissions: {additionalDirectories: ["/"]},\n'),
     ],
-    ids=["disable-dropped", "exit-2-dropped", "matcher-renamed"],
+    ids=["disable-dropped", "exit-2-dropped", "matcher-renamed", "permissions-added"],
 )
 def test_settings_file_mutations_are_caught(tmp_path, old, new):
     script = install_script().replace(old, new, 1)
@@ -1589,6 +1783,6 @@ def test_shlex_reads_the_settings_path_as_one_argument():
     # claude-code-action splits claude_args with shell-quote: the quoted path
     # must stay one argument after the runner fills in runner.temp.
     args = review_model_step()["with"]["claude_args"].replace("${{ runner.temp }}", "/home/runner/work/_temp")
-    tokens = shlex.split(args)
+    tokens = claude_words(args)
     index = tokens.index("--settings")
     assert tokens[index + 1] == "/home/runner/work/_temp/secret-redactor/settings.json"
