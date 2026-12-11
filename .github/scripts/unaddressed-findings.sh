@@ -19,11 +19,12 @@
 # merge. Detection is the available lever.
 #
 # Signal: an INLINE review comment newer than the newest commit (human threaded
-# REPLIES excluded — see the reply rule in check_pr). Inline comments are
-# reserved for "issues you're 80%+ sure are real bugs" (claude-review.yml
-# prompt), so they carry far less noise than top-level summaries — the bot posts
-# a top-level line on every run, including "No issues found". Top-level comments
-# count only when they match a finding marker and no clean marker.
+# REPLIES excluded — see the reply rule in check_pr), however sure its text says
+# the reviewer is. claude-review.yml's prompt keeps inline comments for likely
+# bugs, never style or generic suggestions, so they carry far less noise than
+# top-level summaries — the bot posts a top-level line on every run, including
+# "No issues found". Top-level comments count only when they match a finding
+# marker and no clean marker.
 #
 # Usage:
 #   bb-unaddressed-findings <owner/repo> <pr-number>
