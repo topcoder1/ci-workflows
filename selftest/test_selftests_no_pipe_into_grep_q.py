@@ -55,11 +55,13 @@ Three layers:
    find nothing either way).
 
 Not covered, and none of it occurs today: grep behind a wrapper or a group
-(`timeout 5 grep`, `{ grep ...; }`), an option after a redirection
-(`grep y 2>/dev/null -q`) or in quotes (`grep '-q'`), abbreviated long
-options (`--qui`), an apostrophe in the body of an unquoted here-document
-(bash reads it as a plain character; the scanner as a quote, which hides the
-rest of that body), and a `case` inside a double-quoted "$(...)".
+(`timeout 5 grep`, `{ grep ...; }`), an option after a redirection or a
+process substitution (`grep y 2>/dev/null -q`, `grep -f <(p) -q`), after a
+backquoted argument (``grep "`p`" -q``; after a "$(...)" one it counts) or
+in quotes (`grep '-q'`), abbreviated long options (`--qui`), an apostrophe
+in the body of an unquoted here-document (bash reads it as a plain
+character; the scanner as a quote, which hides the rest of that body), and
+a `case` inside a "$(...)".
 """
 
 import pathlib
@@ -284,13 +286,44 @@ def _stops_early(words: list[str]) -> bool:
     return False
 
 
+def _grep_words(masked: str, start: int) -> list[str]:
+    """grep's argument words in `masked`, from `start` to the operator that
+    ends its command. A $(...) belongs to the word it sits in, so an option
+    after a substituted pattern counts, and one inside a substitution that is
+    a word of its own does not."""
+    words, word, depth = [], "", 0
+    i = start
+    while i < len(masked):
+        c = masked[i]
+        if depth:  # inside a $(...): all of it is part of the word
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            word += c
+        elif masked.startswith("$(", i):
+            depth = 1
+            word += "$("
+            i += 1
+        elif c in "\n;&|)<>`":
+            break
+        elif c.isspace():
+            if word:
+                words.append(word)
+            word = ""
+        else:
+            word += c
+        i += 1
+    return words + [word] if word else words
+
+
 def stopping_grep_pipes(text: str) -> list[tuple[int, str]]:
     """(line number, line) of each pipe into a grep that stops at a match."""
     masked = mask_shell(text)
     lines = text.split("\n")
     hits = []
     for m in _PIPE_INTO_GREP.finditer(masked):
-        words = re.split(r"[\n;&|)<>`]", masked[m.end() :], maxsplit=1)[0].split()
+        words = _grep_words(masked, m.end())
         if _stops_early(words):
             line_no = text.count("\n", 0, m.start()) + 1
             hits.append((line_no, lines[line_no - 1].strip()))
@@ -323,6 +356,13 @@ FLAGGED = {
     "assignment with a quoted $(...) value": 'a | X="$(b c)" grep -q z\n',
     "continued line after an assignment": "a | X='1' \\\n  grep -q z\n",
     "option after the pattern": "a | grep 'y' -q\n",
+    "option after a $(...) pattern": 'a | grep "$(p)" -q\n',
+    "option after an unquoted $(...) pattern": "a | grep $(p) -q\n",
+    "-e with a $(...) pattern holding a space, then -q": 'a | grep -e "$(p q)" -q\n',
+    "--quiet after a nested $(...)": 'a | grep "$(b "$(c)")" --quiet\n',
+    "-l after an arithmetic $((...))": 'a | grep "$((1 + 2))" -l\n',
+    "option after a $(...) pattern that spans lines": 'a | grep "$(\n  p\n)" -q\n',
+    "option after a $(...) pattern holding --": 'a | grep "$(p -- x)" -q\n',
     "inside $(...)": "x=$(a | grep -q y && echo 1)\n",
     "inside a double-quoted $(...)": 'x="$(a | grep -q y && echo 1)"\n',
     "inside double-quoted backticks": 'x="`a | grep -q y`"\n',
@@ -346,6 +386,8 @@ CLEAN = {
     "trailing comment": "true  # a | grep -q y\n",
     "grep -c reads it all": "a | grep -c y\n",
     "a double-quoted $(...) ends at its )": '[ "$(a | grep -c y)" -lt 3 ]\n',
+    "a double-quoted `...` ends at its backquote": '[ "`a | grep -c y`" -lt 3 ]\n',
+    "a -q inside a $(...) argument is not grep's": 'a | grep "$(p -q)" f\n',
     "grep -v reads it all": "a | grep -v y\n",
     "-e takes the next word": "a | grep -e -q f\n",
     "-- ends the options": "a | grep -- -q f\n",
