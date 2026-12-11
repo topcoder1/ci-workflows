@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { alwaysReviewHits, main, makeGh } from '../.github/scripts/review-gate.mjs';
+import { alwaysReviewHits, main, makeGh, sweepOrder } from '../.github/scripts/review-gate.mjs';
 import { LEDGER_MARKER, readLedger, writeLedger } from '../.github/scripts/review-gate-core.mjs';
 
 const REPO = 'example/app';
@@ -194,7 +194,7 @@ function fakeGh(w) {
     }
     if (args[0] === 'api' && args[1] === 'rate_limit') {
       if (w.rateRemaining === undefined) throw notFound('rate_limit');
-      return JSON.stringify({ resources: { core: { remaining: w.rateRemaining } } });
+      return JSON.stringify({ resources: { core: { remaining: w.rateRemaining, limit: w.rateLimit ?? 1000 } } });
     }
     assert.equal(args[0], 'api', `fake gh: unexpected call ${line}`);
     const method = args.includes('-X') ? args[args.indexOf('-X') + 1] : 'GET';
@@ -1507,19 +1507,23 @@ function crowd(n, over = {}) {
   const w = world({ prs: {}, open: [], ...over });
   for (let i = 0; i < n; i += 1) {
     const number = 101 + i;
-    w.prs[number] = pr(number, (0x10000 + i).toString(16).padStart(40, '0'));
+    w.prs[number] = pr(number, headOf(i));
     w.open.push(number);
   }
   return w;
 }
+function headOf(i) {
+  return (0x10000 + i).toString(16).padStart(40, '0');
+}
+const dueFiles = (dir) => ['due-claude.json', 'due-codex.json'].map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')));
+const gatedHeads = (r) => writes(r).map((x) => x.body.head_sha);
 
-test('a sweep gates at most 40 pull requests, starting from a point that moves every three hours, and says so', () => {
-  const r = gate(crowd(45), { event: sweepEvent() });
+test('a sweep gates at most 40 pull requests and says so', () => {
+  const r = gate(crowd(45, { rateRemaining: 1000 }), { event: sweepEvent() });
   assert.equal(r.code, 0, r.stderr);
-  // 2026-12-10 18:00 UTC is slot 166382 of 3 h; 166382 mod 45 = 17, so the list starts at its 18th PR.
-  const first = writes(r).map((x) => x.body.head_sha);
-  const heads = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => (0x10000 + from - 101 + i).toString(16).padStart(40, '0'));
-  assert.deepEqual(first, [...heads(118, 145), ...heads(101, 112)]);
+  // 2026-12-10 18:00 UTC is 3-hour slot 166382; 45 PRs step by 8 (coprime with 45): start (166382 * 8) mod 45 = 1.
+  const list = Array.from({ length: 45 }, (_, i) => headOf(i));
+  assert.deepEqual(gatedHeads(r), [...list.slice(1), ...list.slice(0, 1)].slice(0, 40));
   assert.match(r.stderr, /sweep: 45 open pull requests; gating 40 this run, the other 5 on the next sweeps/);
 });
 
@@ -1530,32 +1534,119 @@ test('a sweep under the cap gates every open pull request and does not mention a
   assert.doesNotMatch(r.stderr, /sweep:/);
 });
 
-test('the run stops starting pull requests when GitHub says the hour\'s requests are nearly spent, and exits 1', () => {
-  const w = crowd(3, { rateRemaining: 119 });
-  const r = gate(w, { event: sweepEvent() });
-  assert.equal(r.code, 1, 'a pull request not gated is retried by the next run');
+// The most consecutive sweeps any pull request goes ungated, over four laps of the list, when each sweep
+// gates at most `gates` of them (the cap, or fewer when the request budget stops it early).
+function longestWait(open, gates, slot0 = 166382) {
+  const numbers = Array.from({ length: open }, (_, i) => 101 + i);
+  const last = new Map(numbers.map((n) => [n, -1]));
+  let worst = 0;
+  for (let t = 0; t < 4 * open; t += 1) {
+    const hit = new Set(sweepOrder(numbers, slot0 + t).slice(0, Math.min(40, gates)));
+    for (const n of numbers) {
+      if (hit.has(n)) last.set(n, t);
+      else worst = Math.max(worst, t - last.get(n));
+    }
+  }
+  return worst;
+}
+
+test('the sweep start moves so that no pull request waits long, with or without an early stop', () => {
+  // No stop: at 40 or fewer every PR is gated every sweep; above 40 the start advances several PRs a sweep.
+  assert.deepEqual([10, 40, 41, 100].map((n) => longestWait(n, Infinity)), [0, 0, 1, 9]);
+  // A stop after 10 PRs each sweep.
+  assert.deepEqual([40, 41, 100].map((n) => longestWait(n, 10)), [5, 4, 13]);
+  // A stop after 3: slow, but bounded by the length of the list.
+  assert.deepEqual([10, 40, 41, 100].map((n) => longestWait(n, 3)), [3, 16, 30, 42]);
+  // The pull requests only rotate; none is lost or repeated.
+  for (const n of [1, 2, 10, 40, 41, 100]) {
+    const numbers = Array.from({ length: n }, (_, i) => i);
+    for (const slot of [0, 1, 166382]) assert.deepEqual([...sweepOrder(numbers, slot)].sort((a, b) => a - b), numbers);
+  }
+});
+
+test("the run stops starting pull requests below half of the hour's limit, writes its due files and exits 0", () => {
+  const dueOut = scratch();
+  const r = gate(crowd(3, { rateRemaining: 499, rateLimit: 1000 }), { event: sweepEvent(), dueOut });
+  assert.equal(r.code, 0, 'a budget stop is a clean stop, not a hold');
   assert.equal(writes(r).length, 1, 'the first pull request is always gated');
-  assert.match(r.stderr, /request budget low: 119 requests left this hour; not gating #102, #103 in this run/);
+  assert.match(r.stderr, /request budget low: 499 of 1000 requests left this hour; not gating #\d+, #\d+ in this run/);
+  assert.deepEqual(dueFiles(dueOut), [[], []]);
+  assert.equal(r.stdout, 'recheck_claude=false\nrecheck_codex=false\n');
+  const fine = gate(crowd(3, { rateRemaining: 500, rateLimit: 1000 }), { event: sweepEvent() });
+  assert.equal(fine.code, 0, fine.stderr);
+  assert.equal(writes(fine).length, 3);
+  const big = gate(crowd(3, { rateRemaining: 4000, rateLimit: 15000 }), { event: sweepEvent() });
+  assert.equal(writes(big).length, 1, 'half of a 15,000 limit is 7,500');
 });
 
-test('with enough requests left every queued pull request is gated', () => {
-  const r = gate(crowd(3, { rateRemaining: 120 }), { event: sweepEvent() });
-  assert.equal(r.code, 0, r.stderr);
-  assert.equal(writes(r).length, 3);
+test('a hold still exits 1, whether or not a budget stop follows it', () => {
+  const w = crowd(2, { rateRemaining: 10, fail: [/pulls\/\d+\/files/] });
+  const r = gate(w, { event: sweepEvent() });
+  assert.equal(r.code, 1, 'the first pull request could not be computed');
+  assert.match(r.stderr, /request budget low/);
 });
 
-test('when the rate limit can\'t be read, the run counts its own requests against a budget', () => {
-  const w = crowd(3);
-  const r = gate(w, { event: sweepEvent(), requestBudget: 10 });
-  assert.equal(r.code, 1);
-  assert.equal(writes(r).length, 1);
-  assert.match(r.stderr, /request budget low: this run has made \d+ requests; not gating #102, #103 in this run/);
+test("when the rate limit can't be read, the run counts its own requests against a budget of 350", () => {
+  const probes = (r) => r.calls.filter((c) => c.args[1] === 'rate_limit').length;
+  const stopped = gate(crowd(3), { event: sweepEvent(), requestBudget: 1 });
+  assert.equal(stopped.code, 0);
+  assert.equal(writes(stopped).length, 1);
+  assert.match(stopped.stderr, /request budget low: this run has made \d+ requests; not gating #\d+, #\d+ in this run/);
+  // the probe is free: the count is the first PR's own calls, whatever the probe did
+  const first = stopped.calls.length - probes(stopped);
+  const two = gate(crowd(3), { event: sweepEvent(), requestBudget: first + 1 });
+  assert.equal(writes(two).length, 2, 'the failed probe is not counted');
   const free = gate(crowd(3), { event: sweepEvent() });
   assert.equal(free.code, 0, 'the default budget is far above three pull requests');
+  assert.equal(writes(free).length, 3);
+});
+
+test('a probe that fails once is not retried (one try, no waits)', () => {
+  const calls = [];
+  const sleeps = [];
+  const run = (cmd, args) => {
+    calls.push(args);
+    throw Object.assign(new Error('gh failed'), { stderr: 'gh: Bad Gateway (HTTP 502)' });
+  };
+  const gh = makeGh({ run, sleep: (ms) => sleeps.push(ms), tmpRoot: scratch() });
+  assert.throws(() => gh(['api', 'rate_limit'], { once: true }), /HTTP 502/);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sleeps, []);
+  assert.throws(() => gh(['api', 'rate_limit']), /HTTP 502/);
+  assert.equal(calls.length, 4, 'without the option the normal three tries apply');
 });
 
 test('an event naming one pull request makes no rate-limit call', () => {
   const r = gate(cleanWorld({ rateRemaining: 0 }));
   assert.equal(r.code, 0, r.stderr);
   assert.equal(r.calls.some((c) => c.args[1] === 'rate_limit'), false);
+});
+
+test('pull requests queued because they share a head are exempt from a budget stop', () => {
+  // PR 7 and PR 8 share B; the event names PR 7 and PR 9, so PR 8 is queued behind PR 9 as a follow-up.
+  const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B), 9: pr(9, C) }, open: [7, 8, 9], rateRemaining: 0 });
+  w.commitPulls = { [B]: [7, 8] };
+  const r = gate(w, { event: runEvent(laneRun('codex', B), [7, 9]) });
+  assert.equal(r.code, 0, r.stderr);
+  const heads = gatedHeads(r);
+  assert.equal(heads.filter((h) => h === B).length, 2, 'PR 8 was gated although the budget is spent');
+  assert.equal(heads.includes(C), false, 'PR 9, an ordinary later PR, was not');
+  assert.match(r.stderr, /request budget low: .*not gating #9 in this run/);
+});
+
+// --- an empty class list ----------------------------------------------------------------
+
+test('an empty codex_classes is a configuration error posted as a failure, never every class passing', () => {
+  for (const mode of ['enforce', 'shadow']) {
+    const w = cleanWorld({ rules: { main: fixture(`risk-paths-${mode}.yml`) } });
+    const r = gate(w, { config: { ...CONFIG, codex_classes: [] } });
+    assert.equal(r.code, 0, r.stderr);
+    const write = onlyWrite(r);
+    assert.equal(write.body.name, mode === 'shadow' ? 'review-gate (shadow)' : 'review-gate');
+    // shadow mode never fails a pull request: its config errors read success with the error in the title
+    assert.equal(write.body.conclusion, mode === 'shadow' ? 'success' : 'failure');
+    assert.match(write.body.output.title, /config error: codex_classes is empty/);
+  }
+  const off = world({ rules: { main: fixture('risk-paths-no-key.yml') } });
+  assert.deepEqual(writes(gate(off, { config: { ...CONFIG, codex_classes: [] } })), [], 'the gate is off: nothing is posted');
 });

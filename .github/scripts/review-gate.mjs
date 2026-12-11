@@ -12,8 +12,8 @@
 //   the PR's base branch.
 // --event: the event payload, told apart by its shape: a `workflow_run` key → the run's
 //   PRs (else the PRs of its head commit); a `pull_request` key (pull_request_target) →
-//   that PR; anything else (schedule, workflow_dispatch) → the open PRs, at most 40 a run (see
-//   SWEEP_MAX_PRS), the start moving every three hours.
+//   that PR; anything else (schedule, workflow_dispatch) → the newest 100 open PRs, at most 40 a
+//   run, the start moving every three hours (see SWEEP_MAX_PRS).
 //   Every event computes in full: on a new head no lane has run, so it posts pending.
 // --due-out <dir>: always writes due-claude.json and due-codex.json (Array<{pr, head_sha,
 //   findings}>, at most 20 findings per lane across the run's PRs) and prints
@@ -29,7 +29,7 @@
 // that ledger. Two open PRs on one head commit both fail, as their checks can't be told
 // apart, and the run gates each of them. A ledger another gate run posts meanwhile sends the
 // PR back to fresh reads. Exit 1 when a PR could not be computed and posted; the next gate
-// run retries.
+// run retries. A request-budget stop leaves the rest to the next run and exits 0.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -139,21 +139,47 @@ export function main(argv, deps = {}) {
   }
 }
 
-// One run stays inside GITHUB_TOKEN's 1,000 requests an hour for the repository, which every
-// gate run and every other workflow of the repo shares. A sweep gates at most SWEEP_MAX_PRS
-// pull requests, from a start that moves every three hours so the later ones aren't starved;
-// before each further pull request the run reads the hour's remaining requests (that read
-// costs none) and stops below REQUEST_FLOOR, or, when it can't read them, past RUN_BUDGET
-// requests of its own (a lower bound: a paginated read counts once). What it leaves is
-// retried by the next run, and the run exits 1 to say so.
+// One run stays inside GITHUB_TOKEN's request limit (1,000 an hour for the repository, shared by
+// every gate run and every other workflow of the repo). A sweep gates at most SWEEP_MAX_PRS pull
+// requests. Before each further pull request the run reads the hour's remaining requests (one try;
+// that read costs none and isn't counted) and stops once fewer than half of the limit it reports
+// are left, so one run never drains what the lanes and the event-driven gate runs need; when it
+// can't read them, it stops past RUN_BUDGET requests of its own (a lower bound: a paginated read
+// counts once). A pull request that shares a head with one already gated is a follow-up of one
+// cheap write and is never cut. A budget stop is a clean stop: nothing was held, the due files are
+// written, the run exits 0, and the next sweep gates what is left.
+//
+// Where a sweep starts: the open list is one page of GitHub's 100 newest, so older open pull
+// requests past that page are never swept. Each sweep (a 3-hour slot) starts SWEEP_STEP(n) places
+// further along the list, wrapping, where SWEEP_STEP(n) is the largest step of 1 to 8 that shares no
+// factor with n, so the starts visit every place. Bounds, all pinned by a test over consecutive
+// slots: a repository of 40 or fewer open pull requests is gated whole every sweep unless a stop
+// cuts it; with a stop leaving at least `s` pull requests gated each time, every one is gated within
+// about n/s sweeps (n/step above the cap); with a stop after only one, within n sweeps.
 const SWEEP_MAX_PRS = 40;
 const SWEEP_SLOT_MS = 3 * 60 * 60 * 1000;
-const REQUEST_FLOOR = 120;
-const RUN_BUDGET = 700;
+const RUN_BUDGET = 350;
 
+const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+
+export function sweepOrder(list, slot) {
+  const n = list.length;
+  if (n < 2) return [...list];
+  let step = 1;
+  for (let s = 8; s > 1; s -= 1) {
+    if (gcd(s, n) === 1) {
+      step = s;
+      break;
+    }
+  }
+  const start = (slot * step) % n;
+  return [...list.slice(start), ...list.slice(0, start)];
+}
+
+// Every request but the probe counts toward the run's own budget.
 function counted(gh, requests) {
   return (args, opts) => {
-    requests.n += 1;
+    if (!opts?.once) requests.n += 1;
     return gh(args, opts);
   };
 }
@@ -161,9 +187,9 @@ function counted(gh, requests) {
 // Why the run should not start another pull request, or null.
 function budgetLow(ctx) {
   try {
-    const remaining = JSON.parse(ctx.gh(['api', 'rate_limit'])).resources?.core?.remaining;
-    if (Number.isInteger(remaining)) {
-      return remaining < REQUEST_FLOOR ? `${remaining} requests left this hour` : null;
+    const core = JSON.parse(ctx.gh(['api', 'rate_limit'], { once: true })).resources?.core;
+    if (Number.isInteger(core?.remaining) && Number.isInteger(core?.limit) && core.limit > 0) {
+      return core.remaining < core.limit / 2 ? `${core.remaining} of ${core.limit} requests left this hour` : null;
     }
   } catch {
     // unreadable: count this run's own requests instead
@@ -219,7 +245,7 @@ function parseArgs(argv) {
 
 // The real `gh`: three tries, 5 s then 10 s apart, as the repo's workflows retry. A 404
 // or 422 is GitHub's answer, not a failure, so it isn't retried; the error carries its
-// HTTP status. stdin is never read: a request body goes through a file (--input).
+// HTTP status; `once` makes it one try, no waits. stdin is never read: a request body goes through a file (--input).
 export function makeGh({ run = execFileSync, sleep = sleepMs, tmpRoot = tmpdir() } = {}) {
   return (args, opts = {}) => {
     const argv = [...args];
@@ -236,7 +262,7 @@ export function makeGh({ run = execFileSync, sleep = sleepMs, tmpRoot = tmpdir()
         } catch (e) {
           const said = String(e.stderr ?? '').trim();
           const status = Number(said.match(/HTTP (\d{3})/)?.[1]) || null;
-          if (status === 404 || status === 422 || attempt === 3) {
+          if (status === 404 || status === 422 || attempt === 3 || opts.once) {
             const why = said.split('\n')[0] || e.message;
             throw Object.assign(new Error(`gh ${args.slice(0, 4).join(' ')}: ${why}`), { status });
           }
@@ -271,14 +297,19 @@ function runGate(ctx) {
   try {
     ctx.event = JSON.parse(readFileSync(ctx.eventPath, 'utf8'));
     const queue = pullRequests(ctx);
+    const followUps = new Set();
+    let stopped = false;
     for (let i = 0; i < queue.length; i += 1) {
       const number = queue[i];
-      const low = i === 0 ? null : budgetLow(ctx);
+      if (stopped && !followUps.has(number)) continue;
+      const low = stopped || i === 0 || followUps.has(number) ? null : budgetLow(ctx);
       if (low) {
-        ok = false;
-        const left = queue.slice(i).map((n) => `#${n}`);
-        ctx.log(`request budget low: ${low}; not gating ${[...new Set(left)].join(', ')} in this run`);
-        break;
+        // A clean stop: nothing is held, so `ok` stays. The follow-ups queued for shared heads
+        // are one cheap write each and are still gated.
+        stopped = true;
+        const left = [...new Set(queue.slice(i).filter((n) => !followUps.has(n)))];
+        ctx.log(`request budget low: ${low}; not gating ${left.map((n) => `#${n}`).join(', ')} in this run`);
+        continue;
       }
       let out;
       try {
@@ -292,7 +323,10 @@ function runGate(ctx) {
       last.set(number, out);
       for (const other of out.shares ?? []) {
         const queued = queue.indexOf(other, i + 1) >= 0 || queue.filter((n) => n === other).length > 1;
-        if (!queued && !last.get(other)?.shares) queue.push(other);
+        if (!queued && !last.get(other)?.shares) {
+          queue.push(other);
+          followUps.add(other);
+        }
       }
     }
   } catch (e) {
@@ -328,13 +362,14 @@ function pullRequests(ctx) {
     return [event.pull_request.number];
   }
   const open = api(ctx, `repos/${ctx.repo}/pulls?state=open&per_page=100`).map((p) => p.number);
-  if (open.length <= SWEEP_MAX_PRS) return open;
-  const start = Math.floor(Date.parse(ctx.now()) / SWEEP_SLOT_MS) % open.length;
-  const turn = [...open.slice(start), ...open.slice(0, start)].slice(0, SWEEP_MAX_PRS);
-  ctx.log(
-    `sweep: ${open.length} open pull requests; gating ${turn.length} this run, ` +
-      `the other ${open.length - turn.length} on the next sweeps`
-  );
+  const slot = Math.floor(Date.parse(ctx.now()) / SWEEP_SLOT_MS);
+  const turn = sweepOrder(open, slot).slice(0, SWEEP_MAX_PRS);
+  if (open.length > SWEEP_MAX_PRS) {
+    ctx.log(
+      `sweep: ${open.length} open pull requests; gating ${turn.length} this run, ` +
+        `the other ${open.length - turn.length} on the next sweeps`
+    );
+  }
   return turn;
 }
 
@@ -399,6 +434,11 @@ function gateHead(s) {
   if (rules.kind === 'bad mode') {
     const got = JSON.stringify(rules.value);
     const title = `config error: ${RULES_PATH} on ${rules.ref}: review_gate must be shadow or enforce, got ${got}`;
+    return finish(s, own(s, 'failure', title), true);
+  }
+  if (ctx.config.codex_classes.length === 0) {
+    // Every class would pass without waiting for Codex: a caller that names none is wrong.
+    const title = 'config error: codex_classes is empty; the caller must name the classes its Codex review runs for';
     return finish(s, own(s, 'failure', title), true);
   }
   const unreadable = (e) => finish(s, own(s, 'failure', 'needs Jonathan: ledger unreadable', e.message), true);

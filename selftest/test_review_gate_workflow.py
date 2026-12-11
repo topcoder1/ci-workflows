@@ -9,8 +9,13 @@ Its checks are `review-gate` and `review-gate (shadow)`, written through the Che
 no job may carry either name.
 """
 
+import base64
 import copy
+import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -105,7 +110,7 @@ def problems(wf):
         bad.append("the job is not named `review-gate compute`")
     if compute.get("permissions") != JOB_PERMISSIONS:
         bad.append(f"permissions are {compute.get('permissions')}")
-    if wf.get("permissions") not in ({}, None) and wf.get("permissions") != {}:
+    if wf.get("permissions") != {}:
         bad.append("workflow-level permissions must be empty")
     if "concurrency" in wf or "concurrency" in compute:
         bad.append("the caller owns concurrency; a group here would collide with it")
@@ -137,6 +142,8 @@ def test_workflow_is_right():
         (lambda wf: triggers(wf)["workflow_call"]["secrets"]["OPENAI_API_KEY"].update(required=True), "required"),
         (lambda wf: triggers(wf)["workflow_call"]["secrets"].pop("ANTHROPIC_API_KEY"), "secrets are"),
         (lambda wf: wf.update(concurrency={"group": "x"}), "concurrency"),
+        (lambda wf: wf.pop("permissions"), "workflow-level permissions"),
+        (lambda wf: wf.update(permissions={"contents": "read"}), "workflow-level permissions"),
     ],
 )
 def test_pins_catch_the_regression(mutate, expect):
@@ -184,7 +191,6 @@ def test_ref_is_validated_before_it_reaches_a_url():
     run = step(load(), "resolve")["run"]
     # A ref that could rewrite the API path (a `..`, a `?`, a `#`) is refused first.
     assert re.search(r"\[\[ .*SCRIPTS_REF.* =~", run) or re.search(r"grep -[Eq]+ .*SCRIPTS_REF", run) or "case " in run
-    assert "40" in run  # the answer must be a full 40-hex commit
 
 
 def test_the_gate_carries_no_model_key():
@@ -259,9 +265,6 @@ def test_every_step_is_hardened():
 
 def run_gate_step(tmp_path, exit_code, classes):
     """Run the `gate` step's shell with a stand-in review-gate.mjs; return its outputs."""
-    import json
-    import shutil
-    import subprocess
 
     if shutil.which("node") is None or shutil.which("jq") is None:
         pytest.fail("node and jq are needed to run the gate step")
@@ -280,7 +283,7 @@ def run_gate_step(tmp_path, exit_code, classes):
     runner = tmp_path / "runner"
     runner.mkdir()
     env = {
-        "PATH": __import__("os").environ["PATH"],
+        "PATH": os.environ["PATH"],
         "SCRIPTS": str(scripts),
         "SCRIPTS_SHA": "a" * 40,
         "GATE_WORKFLOW": ".github/workflows/review-gate.yml",
@@ -309,7 +312,6 @@ def run_gate_step(tmp_path, exit_code, classes):
 
 @pytest.mark.parametrize("code", [0, 1])
 def test_gate_step_keeps_outputs_and_exit_whatever_the_script_exits(tmp_path, code):
-    import json
 
     proc, outputs, argv = run_gate_step(tmp_path, code, "blocked, sensitive,standard,")
     assert proc.returncode == 0, proc.stderr
@@ -329,7 +331,6 @@ def test_gate_step_keeps_outputs_and_exit_whatever_the_script_exits(tmp_path, co
 
 
 def test_gate_step_passes_a_shell_looking_class_list_as_data(tmp_path):
-    import json
 
     proc, _, argv = run_gate_step(tmp_path, 0, "standard\"; touch pwned; echo \"")
     assert proc.returncode == 0, proc.stderr
@@ -339,8 +340,6 @@ def test_gate_step_passes_a_shell_looking_class_list_as_data(tmp_path):
 
 def run_resolve_step(tmp_path, ref, gh_says):
     """Run the `resolve` step's shell with a stand-in `gh` that prints gh_says."""
-    import os
-    import subprocess
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -375,8 +374,113 @@ def test_resolve_step_refuses_a_ref_that_could_rewrite_the_path(tmp_path, ref):
     assert output == "" and calls == ""
 
 
-@pytest.mark.parametrize("answer", ["", "not-a-sha", "0123456789abcdef", "0123456789abcdef0123456789abcdef01234567 x"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "",
+        "not-a-sha",
+        "0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456",  # 39 hex
+        "0123456789abcdef0123456789abcdef012345678",  # 41 hex
+        "0123456789ABCDEF0123456789ABCDEF01234567",  # upper case
+        "0123456789abcdef0123456789abcdef01234567 x",
+    ],
+)
 def test_resolve_step_refuses_an_answer_that_is_not_a_full_commit(tmp_path, answer):
     proc, output, _ = run_resolve_step(tmp_path, "main", answer)
     assert proc.returncode != 0
     assert output == ""
+
+
+def test_node_is_pinned_before_the_gate_runs():
+    wf = load()
+    steps = steps_of(wf)
+    node = next(i for i, x in enumerate(steps) if str(x.get("uses", "")).startswith("actions/setup-node"))
+    assert steps[node]["uses"] == "actions/setup-node@v7"
+    assert steps[node]["with"] == {"node-version": "20"}  # the tests' Node; no cache
+    assert node < next(i for i, x in enumerate(steps) if x.get("id") == "gate")
+
+
+def test_the_due_upload_may_replace_an_earlier_attempts():
+    upload = next(s for s in steps_of(load()) if str(s.get("uses", "")).startswith("actions/upload-artifact"))
+    assert upload["with"]["overwrite"] is True
+
+
+# --- the fetch step, run for real against a stand-in `gh` -----------------------------
+
+SCRIPT_BODY = "export const x = 1;\n"
+
+
+def run_fetch_step(tmp_path, gh_body):
+    """Run the `fetch` step's shell; `gh_body` is the stand-in gh's shell script. A no-op `sleep` keeps retries instant."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {"gh": gh_body, "sleep": ""}.items():
+        tool = bin_dir / name
+        tool.write_text("#!/bin/sh\n" + body)
+        tool.chmod(0o755)
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    out = tmp_path / "output.txt"
+    out.write_text("")
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SCRIPTS_SHA": "b" * 40,
+        "RUNNER_TEMP": str(runner),
+        "GITHUB_OUTPUT": str(out),
+    }
+    proc = subprocess.run(
+        ["bash", "-e", "-c", step(load(), "fetch")["run"]],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    return proc, out.read_text(), runner
+
+
+def test_fetch_step_gets_all_four_scripts_at_the_resolved_commit(tmp_path):
+    content = base64.b64encode(SCRIPT_BODY.encode()).decode()
+    log = tmp_path / "gh-calls"
+    proc, output, runner = run_fetch_step(tmp_path, f"echo \"$@\" >> '{log}'\necho '{content}'\n")
+    assert proc.returncode == 0, proc.stderr
+    directory = Path(output.strip().removeprefix("dir="))
+    assert directory.parent == runner
+    assert sorted(f.name for f in directory.iterdir()) == sorted(SCRIPTS)
+    for name in SCRIPTS:
+        assert (directory / name).read_text() == SCRIPT_BODY
+    calls = log.read_text().splitlines()
+    assert len(calls) == 4
+    for name in SCRIPTS:
+        assert any(f"contents/.github/scripts/{name}?ref={'b' * 40}" in call for call in calls)
+
+
+@pytest.mark.parametrize(
+    "gh_body",
+    [
+        "exit 0\n",  # an empty answer
+        "echo ''\n",  # an empty file
+        "exit 1\n",  # gh fails every time
+        "echo '!!!not base64!!!'\n",  # undecodable
+    ],
+)
+def test_fetch_step_refuses_an_empty_or_failing_fetch(tmp_path, gh_body):
+    proc, output, _ = run_fetch_step(tmp_path, gh_body)
+    assert proc.returncode != 0
+    assert "refusing to run the gate" in proc.stdout + proc.stderr
+    assert output == ""
+
+
+def test_fetch_step_retries_a_flaky_gh_three_times(tmp_path):
+    content = base64.b64encode(SCRIPT_BODY.encode()).decode()
+    counter = tmp_path / "count"
+    counter.write_text("0")
+    # every file's first two tries fail: the counter is per call, so fail on calls 1, 2 of each file
+    body = (
+        f"n=$(($(cat '{counter}') + 1)); echo $n > '{counter}'\n"
+        "[ $((n % 3)) -ne 0 ] && exit 1\n"
+        f"echo '{content}'\n"
+    )
+    proc, output, _ = run_fetch_step(tmp_path, body)
+    assert proc.returncode == 0, proc.stderr
+    assert counter.read_text().strip() == "12"

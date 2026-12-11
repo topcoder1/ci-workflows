@@ -28,7 +28,9 @@ name: Review Gate
 # Job permissions are exactly what the caller template grants its one job; a reusable job
 # asking for more fails the whole run at startup. The job fails when the script held a PR
 # (exit 1) so the run shows red and the next run retries, but its outputs and the due
-# artifact are written first, whatever the exit.
+# artifact are written first, whatever the exit. A sweep that stops early to stay inside the
+# repository's hourly request limit is not a hold: the script exits 0 and the next sweep
+# gates the rest.
 
 on:
   workflow_call:
@@ -148,6 +150,13 @@ jobs:
           done
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
+      # The Node the repo's own tests run (tests-runner.yml's default), so an image change on
+      # ubuntu-latest can't change the gate's runtime in every repo at once.
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+
       - name: Compute the gate
         id: gate
         env:
@@ -189,6 +198,9 @@ jobs:
           name: review-gate-due
           path: ${{ steps.gate.outputs.due_dir }}
           if-no-files-found: error
+          # "Re-run failed jobs" on a red compute job uploads again; v4 and later refuse a
+          # second artifact of one name in a run unless it replaces the first.
+          overwrite: true
 
       - name: Fail when the gate held a pull request
         if: ${{ steps.gate.outputs.gate_rc != '0' }}
