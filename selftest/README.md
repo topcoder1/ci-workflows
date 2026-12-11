@@ -726,6 +726,15 @@ arbitrary helper scripts; that's a different kind of repo.
   Background: the 2026-09-04 `@openai/codex@latest` bump silently flipped
   the bundled default to gpt-6-astra, which then reported zero regressions
   in 88 fleet reviews against a 16% baseline on gpt-5.6-sol.
+- `test_claude_review_model_pin.py` — pins `claude-review.yml`'s review
+  model (`--model claude-sonnet-5-5`, hardcoded) together with the prompt
+  paragraph it was measured with ("Report every issue that is more likely
+  than not a real bug ..."), with negative controls: the old model, a typo,
+  no flag, a second flag, the old 80%+ paragraph back, the paragraph dropped
+  or reworded each fail for what they broke. Background: a 2026-12-10 replay
+  of 40 merged PRs through six model/prompt setups chose this pair (same
+  catch rate within noise, no comments on 30 clean PRs, 40% cheaper on
+  30+ line PRs); a change to either needs a new replay.
 - `test_codex_cli_install.py` — executes `codex-review.yml`'s shipped
   "Install Codex CLI" bash against stubbed `npm`/`codex`/`sleep`:
   `codex --version`, never npm's exit code, decides success; a platform

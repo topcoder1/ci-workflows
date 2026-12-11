@@ -1,0 +1,126 @@
+"""Claude Review runs the model and the prompt paragraph it was measured with.
+
+On 2026-12-10, 40 PRs merged Dec 7-10 (10 with a logic bug Codex caught and
+this lane passed, 30 with no finding from either reviewer) were replayed
+through six model and prompt setups. claude-sonnet-5-5 with the paragraph
+below caught as many of the bugs as claude-sonnet-4-6 with the old "only for
+issues you're 80%+ sure are real bugs" paragraph (4 of 10 against 3, within
+noise), commented on none of the 30, and cost 40% less on those PRs, all of
+30 or more changed lines. The model and the paragraph were measured together,
+so this test holds both: a change to either is a reviewed change to this file
+too, after a new replay. The expectations are written out here, not read from
+the workflow.
+"""
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "claude-review.yml"
+EXPECTED_MODEL = "claude-sonnet-5-5"
+EXPECTED_PARAGRAPH = (
+    "Report every issue that is more likely than not a real bug, not only the\n"
+    "ones you are sure of. Post each as an inline comment\n"
+    "(mcp__github_inline_comment__create_inline_comment) that says what goes\n"
+    "wrong, on what input, and how sure you are. Before you call a change\n"
+    "correct, trace each changed function through its callers and its edge\n"
+    "cases: empty or missing input, boundaries, error and retry paths, and\n"
+    'concurrent use. Still skip style, naming and generic "consider" suggestions.\n'
+)
+OLD_PARAGRAPH = (
+    'Skip nits, style, and "consider"-grade suggestions. Use inline comments\n'
+    "(mcp__github_inline_comment__create_inline_comment) only for issues\n"
+    "you're 80%+ sure are real bugs.\n"
+)
+OLD_THRESHOLD = "80%+ sure"
+PROMPT_INDENT = " " * 12
+
+
+def review_step(text):
+    document = yaml.safe_load(text) or {}
+    steps = [
+        step
+        for job in (document.get("jobs") or {}).values()
+        for step in job.get("steps") or []
+        if str(step.get("uses", "")).startswith("anthropics/claude-code-action@")
+    ]
+    assert len(steps) == 1, f"expected one claude-code-action step, found {len(steps)}"
+    return steps[0]
+
+
+def models_in(claude_args):
+    words = claude_args.split()
+    models = [a.split("=", 1)[1] for a in words if a.startswith("--model=")]
+    for i, word in enumerate(words):
+        if word == "--model":
+            models.append(words[i + 1] if i + 1 < len(words) else "")
+    return models
+
+
+def problems(text):
+    inputs = review_step(text).get("with") or {}
+    found = []
+    models = models_in(str(inputs.get("claude_args", "")))
+    if models != [EXPECTED_MODEL]:
+        found.append(f"claude_args --model is {models}, expected [{EXPECTED_MODEL!r}]")
+    prompt = str(inputs.get("prompt", ""))
+    if prompt.count(EXPECTED_PARAGRAPH) != 1:
+        found.append("the prompt lacks the measured every-likely-bug paragraph")
+    if OLD_THRESHOLD in prompt:
+        found.append("the prompt still carries the old 80%+ threshold")
+    return found
+
+
+def indented(paragraph):
+    return "".join(PROMPT_INDENT + line + "\n" for line in paragraph.splitlines())
+
+
+def swap(old, new):
+    def edit(text):
+        assert text.count(old) == 1, old
+        return text.replace(old, new)
+
+    return edit
+
+
+MODEL_LINE = f"            --model {EXPECTED_MODEL}\n"
+MUTANTS = {
+    "the old model": (
+        swap(MODEL_LINE, "            --model claude-sonnet-4-6\n"),
+        "claude_args --model is ['claude-sonnet-4-6']",
+    ),
+    "a typo in the model": (
+        swap(MODEL_LINE, "            --model claude-sonnet-55\n"),
+        "claude_args --model is ['claude-sonnet-55']",
+    ),
+    "no model flag": (swap(MODEL_LINE, ""), "claude_args --model is []"),
+    "a second model flag": (
+        swap(MODEL_LINE, MODEL_LINE + "            --model=claude-opus-5-5\n"),
+        "claude_args --model is ['claude-opus-5-5', 'claude-sonnet-5-5']",
+    ),
+    "the old paragraph back": (
+        swap(indented(EXPECTED_PARAGRAPH), indented(OLD_PARAGRAPH)),
+        "the prompt still carries the old 80%+ threshold",
+    ),
+    "the paragraph dropped": (
+        swap(indented(EXPECTED_PARAGRAPH), ""),
+        "the prompt lacks the measured every-likely-bug paragraph",
+    ),
+    "the paragraph reworded": (
+        swap("more likely than not a real bug", "very likely a real bug"),
+        "the prompt lacks the measured every-likely-bug paragraph",
+    ),
+}
+
+
+def test_the_review_runs_the_measured_model_and_paragraph():
+    assert problems(WORKFLOW.read_text()) == []
+
+
+@pytest.mark.parametrize("mutant", sorted(MUTANTS))
+def test_a_mutated_workflow_fails_for_what_it_broke(mutant):
+    edit, expected = MUTANTS[mutant]
+    found = problems(edit(WORKFLOW.read_text()))
+    assert any(expected in problem for problem in found), found

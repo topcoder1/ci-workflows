@@ -1202,9 +1202,13 @@ jobs:
             - Missing test coverage for new branches
             - Backwards-compat breaks
 
-            Skip nits, style, and "consider"-grade suggestions. Use inline comments
-            (mcp__github_inline_comment__create_inline_comment) only for issues
-            you're 80%+ sure are real bugs.
+            Report every issue that is more likely than not a real bug, not only the
+            ones you are sure of. Post each as an inline comment
+            (mcp__github_inline_comment__create_inline_comment) that says what goes
+            wrong, on what input, and how sure you are. Before you call a change
+            correct, trace each changed function through its callers and its edge
+            cases: empty or missing input, boundaries, error and retry paths, and
+            concurrent use. Still skip style, naming and generic "consider" suggestions.
 
             Never repeat a credential from the diff (an API key, token, password,
             private key, or a URL with a password in it), in full or in part, in an
@@ -1229,6 +1233,19 @@ jobs:
           # agentic runs: fleet spend went ~$50/day → ~$700/day (Aug 4). The
           # turn cap bounds worst-case tokens regardless of future model or
           # binary behavior changes.
+          #
+          # 2026-12-10: claude-sonnet-4-6 -> claude-sonnet-5-5, together with the
+          # prompt's "Report every issue that is more likely than not a real
+          # bug" paragraph, which replaced "only for issues you're 80%+ sure are
+          # real bugs". A replay of 40 PRs merged Dec 7-10 (10 with a logic bug
+          # Codex caught and this lane passed, 30 with no finding) through six
+          # model/prompt setups chose the pair: 4 of the 10 bugs against 3 for
+          # the old pair (within noise), no comment on any of the 30, and 40%
+          # less cost on those 30+ line PRs (about 16% less on the cheapest).
+          # It runs on the pinned CLI above; claude-opus-5-5 would need CLI
+          # >= 2.1.280. The model and the paragraph were measured together:
+          # change them together, after a new replay
+          # (selftest/test_claude_review_model_pin.py holds both).
           #
           # --disallowedTools: no subagents, no skills, no workflows. The turn
           # cap above only counts the PARENT session's turns. Since the action's
@@ -1330,7 +1347,7 @@ jobs:
           # diff"). A CLI bump must re-measure the deny rule and the refusal.
           # Pinned by selftest/test_unsandboxed_model_credentials.py.
           claude_args: |
-            --model claude-sonnet-4-6
+            --model claude-sonnet-5-5
             --max-turns ${{ inputs.max_turns }}
             --max-budget-usd ${{ inputs.max_budget_usd }}
             --allowedTools "mcp__github_inline_comment__create_inline_comment"
