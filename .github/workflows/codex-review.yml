@@ -30,11 +30,11 @@ on:
 
           When true, the job fails on evidence of a finding — a `regression:`
           line, or the `VERDICT: REGRESSION` trailer the prompt asks for — and
-          on a review that produced nothing: no output at all, or only the
-          text Codex writes in place of a review it never finished or that
-          came back empty. Clean prose passes even without the trailer: the
-          model frequently omits it, and requiring it reddened a clean PR the
-          first time this ran for real.
+          on a review that produced nothing: no output at all, or, on a line
+          of its own, the text Codex writes in place of a review it never
+          finished or that came back empty. Clean prose passes even without
+          the trailer: the model frequently omits it, and requiring it
+          reddened a clean PR the first time this ran for real.
 
           Opting in also withdraws the auto-merge bypass on a bad review:
           claude-author-automerge.yml's Option B treats a SUCCESS conclusion

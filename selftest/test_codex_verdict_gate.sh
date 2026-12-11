@@ -186,57 +186,64 @@ set -e
 check "missing verdict file fails closed" "1" "$rc"
 
 # Codex's own text in place of a review. codex-cli 0.158.0 answers with one
-# of two fixed texts when its review produced nothing
-# (codex-rs/core/src/tasks/review.rs, exit_review_mode), and the turn around
-# it still completes, so the CLI can exit 0 with that text as its whole
-# answer. That is a review that did not happen, in words: it fails closed
-# like an empty verdict, and like one it fails the job only where a caller
-# enforces.
+# of two fixed texts when its review produced nothing, and the turn around it
+# still completes, so the CLI can exit 0 with that text as its whole answer:
+#   - the interrupted notice, when its review task ends without a review
+#     (codex-rs/core/src/tasks/review.rs, exit_review_mode);
+#   - the fallback, when the reply held Codex's review JSON with no
+#     explanation and no findings (codex-rs/protocol/src/review_format.rs).
+#     Codex renders only the JSON, dropping its overall-correctness field
+#     and any text the model wrote around it, a `regression:` line included:
+#     the text vouches for nothing.
+# That is a review that did not happen, in words: it fails closed like an
+# empty verdict, and like one it fails the job only where a caller enforces.
 interrupted='Review was interrupted. Please re-run /review and wait for it to complete.'
-# As codex-review.yml writes it since December 2026: the answer alone.
-check "Codex's interrupted-review notice fails closed" "1 no_verdict" \
-  "$(run true "$interrupted
+fallback='Reviewer failed to output a response.'
+
+# Every check here runs over both texts: they share one match today, and
+# these keep them in step if it is ever split.
+no_review_text_checks() {
+  local name="$1" notice="$2"
+  # As codex-review.yml writes it since December 2026: the answer alone.
+  check "$name fails closed" "1 no_verdict" "$(run true "$notice
 ")"
-check "the notice is report-only by default" "0 no_verdict" "$(run false "$interrupted")"
-# As older YAML cut it from Codex's merged output (every version of the
-# workflow fetches the classifier from main): the notice under its `codex`
-# heading, the CLI's token count, then the copy Codex printed on stdout.
-check "the notice handed over twice, as older YAML cut it, fails closed" "1 no_verdict" \
-  "$(run true "$interrupted
+  check "$name is report-only by default" "0 no_verdict" "$(run false "$notice")"
+  # As older YAML cut it from Codex's merged output (every version of the
+  # workflow fetches the classifier from main): the text under its `codex`
+  # heading, the CLI's token count, then the copy Codex printed on stdout.
+  check "$name handed over twice, as older YAML cut it, fails closed" "1 no_verdict" \
+    "$(run true "$notice
 tokens used
 12,345
-$interrupted
+$notice
 ")"
-# Only the notice itself counts, in Codex's exact words on a line of its own:
-# a review that mentions an interruption in its own prose, or quotes the
-# notice inside a sentence, classifies as before.
+  # Only the text itself counts, in Codex's exact words on a line of its
+  # own: quoted inside a sentence, it classifies as before.
+  check "$name quoted inside a sentence is unaffected" "0 clean" \
+    "$(run true "The classifier now reads \"$notice\" as no verdict.
+VERDICT: CLEAN")"
+  # A finding outranks the text, as it outranks a CLEAN trailer: the comment
+  # step's lost-comment branch exits 0 on no_verdict, so the text beside a
+  # finding must not hide it (the strict-mode twins are below).
+  check "a finding outranks $name" "1 regression" \
+    "$(run true "regression: src/auth.py:12 - the new token check is never asserted
+$notice")"
+  # ACCEPTED COST, deliberately. Any line counts, not only the first: a CLI
+  # that prints a line before the text must not turn a review that never
+  # happened into a pass. So a review with no finding that quotes the text
+  # on a line of its own reads no_verdict.
+  check "$name quoted on a line of its own reads no_verdict (accepted cost)" "1 no_verdict" \
+    "$(run true "The classifier now reads this line as no verdict:
+$notice
+VERDICT: CLEAN")"
+}
+no_review_text_checks "Codex's interrupted-review notice" "$interrupted"
+no_review_text_checks "Codex's empty-review fallback" "$fallback"
+# A review that mentions an interruption in its own prose classifies as
+# before: only the notice, in Codex's words on a line of its own, counts.
 check "a review mentioning an interruption in prose is unaffected" "0 clean" \
   "$(run true 'The new handler resumes a review that was interrupted mid-run, and a test covers the resume path.
 VERDICT: CLEAN')"
-check "the notice quoted inside a sentence is unaffected" "0 clean" \
-  "$(run true "The classifier now reads \"$interrupted\" as no verdict.
-VERDICT: CLEAN")"
-# A finding outranks the notice, as it outranks a CLEAN trailer: the comment
-# step's lost-comment branch exits 0 on no_verdict, so a notice beside a
-# finding must not hide it (the strict-mode twin is below).
-check "a finding outranks the notice" "1 regression" \
-  "$(run true "regression: src/auth.py:12 - the new token check is never asserted
-$interrupted")"
-# ACCEPTED COST, deliberately. Any line counts, not only the first: older
-# YAML put the CLI's own lines around the notice, and a CLI that prints a
-# line before it must not turn a review that never happened into a pass. So
-# a review with no finding that quotes the notice on a line of its own reads
-# no_verdict.
-check "the notice quoted on a line of its own reads no_verdict (accepted cost)" "1 no_verdict" \
-  "$(run true "The classifier now reads this line as no verdict:
-$interrupted
-VERDICT: CLEAN")"
-# Codex's other fixed text: its rendering of a review that came back with no
-# explanation and no findings (codex-rs/protocol/src/review_format.rs). The
-# rendering drops the review's own overall-correctness field, so the text
-# vouches for nothing.
-check "Codex's empty-review fallback fails closed" "1 no_verdict" \
-  "$(run true 'Reviewer failed to output a response.')"
 
 # --- Mixed verdict: findings win -------------------------------------------
 # If Codex hedges with both phrasings, the finding must decide. Otherwise a
@@ -350,11 +357,14 @@ VERDICT: CLEAN')"
 check "strict: no-verdict sentinel still classifies no_verdict" "1 no_verdict" \
   "$(run_strict true '(Codex produced no parseable verdict — see workflow logs)')"
 # The lost-comment branch's own settings (report-only, strict): a finding
-# beside Codex's interrupted-review notice must still read regression, or
+# beside Codex's text in place of a review must still read regression, or
 # that branch exits 0 with the finding never posted.
 check "strict: a finding outranks the interrupted-review notice" "0 regression" \
   "$(run_strict false "regression: src/auth.py:12 - the new token check is never asserted
 $interrupted")"
+check "strict: a finding outranks the empty-review fallback" "0 regression" \
+  "$(run_strict false "regression: src/auth.py:12 - the new token check is never asserted
+$fallback")"
 
 # ===========================================================================
 # PARITY SWEEP: strict mode must over-approximate the automerge findings

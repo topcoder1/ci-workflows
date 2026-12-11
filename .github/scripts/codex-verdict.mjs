@@ -129,17 +129,17 @@ const NO_VERDICT_SENTINEL = /codex produced no parseable verdict/;
 //     the task failed to start, aborted, its events stopped, or it
 //     completed with no message or an empty one;
 //   - the fallback (codex-rs/protocol/src/review_format.rs), when the reply
-//     parsed as Codex's review format with no explanation and no findings.
-//     Rendering drops the reply's overall-correctness field, so the text
-//     vouches for nothing.
+//     held Codex's review JSON with no explanation and no findings. Codex
+//     renders only the JSON, dropping its overall-correctness field and any
+//     text the model wrote around it, so the text vouches for nothing.
 // codex-review.yml pins the CLI, and a bump re-checks these words. Matched
 // on Codex's exact words as a whole line: a review that mentions an
 // interruption in its own prose, or quotes a notice inside a sentence,
-// classifies as before. Any line, not the whole verdict nor its first line:
-// codex-review.yml before December 2026 handed the answer over twice, with
-// the CLI's own lines between the copies, every version of the workflow
-// fetches this script from main, and a CLI that prints a line before the
-// text must not turn a review that never happened into a pass. Accepted
+// classifies as before. Not the whole verdict: codex-review.yml before
+// December 2026 handed the answer over twice, with the CLI's own lines
+// between the copies, and every version of the workflow fetches this script
+// from main. Not only the first line either: a CLI that prints a line before
+// the text must not turn a review that never happened into a pass. Accepted
 // cost: a review with no finding that quotes a notice on a line of its own
 // reads no_verdict. Where a caller enforces, that fails the check, and a
 // re-run clears it only if Codex answers differently.
