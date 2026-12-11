@@ -131,6 +131,14 @@
 #      workflow the safe loader rejects costs nothing but itself; a 5xx or no
 #      response is tried 3 times, 5 s then 10 s apart (a `sleep` shim logs
 #      the waits), and a 4xx once
+#   m  fix round 5 (2026-12-10): m1/m7 only a regular file (listing `type: file`,
+#      decided before any content read, GitHub-shaped answers for a directory,
+#      symlink and submodule) is a gate caller; m2 an unreadable workflow beside
+#      any "no producer on PRs" verdict is exit 4 (a repeated key is not
+#      unreadable; codeql stays a warning); m3 no YAML text on any output (the
+#      helper refuses a parser warning, its stderr is never forwarded); m4 the
+#      deadline bounds every request and every repo, the digest is written per
+#      repo, the workflow's timeouts; m5 the node minimum (18); m6 numeric limits
 # Negative controls (the shim reproduces each old failure, run verbatim):
 #   n1 the old rules fetch + filter dies with jq exit 5 on case a's 401
 #   n4 the old rules fetch reads case a's no-response failure as "no branch
@@ -684,10 +692,10 @@ for r in oddlisting emptylisting; do
 done
 
 # A workflow file's answer must be base64 file content: invalid base64 (stray
-# characters, or alphabet characters in no valid shape), an array (a
-# directory under that name) and `encoding: none` (a file over 1 MB has no
-# inline content) exit 3, and echo none of the answer.
-for r in notbase64 badpadding shortb64 notafile bigfile; do
+# characters, or alphabet characters in no valid shape) and `encoding: none`
+# (a file over 1 MB has no inline content) exit 3, and echo none of the answer.
+# (An array, a directory under that name, is a non-file: see m7.)
+for r in notbase64 badpadding shortb64 bigfile; do
   run_validator "topcoder1/$r"
   if [[ $VRC -eq 3 ]] &&
     has "$T/v.err" "API error: GET /repos/topcoder1/$r/contents/.github/workflows/ci.yml?ref=main did not answer base64 file content" &&
@@ -995,13 +1003,13 @@ else
   show "$T/digest-g.md" "$T/g.err"
 fi
 
-run_fleet "topcoder1/oddrules topcoder1/oddlisting topcoder1/notbase64 topcoder1/notafile"
+run_fleet "topcoder1/oddrules topcoder1/oddlisting topcoder1/notbase64"
 if [[ $FRC -eq 3 ]] &&
-  [[ $(grep -c "— ERROR: not audited (exit 3: GitHub API error)" "$T/digest.md") -eq 4 ]] &&
+  [[ $(grep -c "— ERROR: not audited (exit 3: GitHub API error)" "$T/digest.md") -eq 3 ]] &&
   ! grep -q "PRIVATE-BODY-CANARY" "$T/digest.md" "$T/f.err"; then
-  pass "g: four malformed answers reach the digest as ERRORs naming the endpoint, with none of their bytes"
+  pass "g: three malformed answers reach the digest as ERRORs naming the endpoint, with none of their bytes"
 else
-  fail "g: the digest should hold 4 API errors and no answer bytes (got $FRC)"
+  fail "g: the digest should hold 3 API errors and no answer bytes (got $FRC)"
   grep -n "PRIVATE-BODY-CANARY" "$T/digest.md" "$T/f.err" || true
 fi
 
@@ -2845,7 +2853,7 @@ else
   fail "l6: only-baddate.yml should produce test (got $VRC)"
   show "$T/v.out" "$T/v.err"
 fi
-printf '%s\n' "name: Broken" "name: Again" "on: [pull_request]" "jobs:" "  test:" "    runs-on: ubuntu-latest" "    steps:" "      - run: PRIVATE-BODY-CANARY" > "$T/wf/broken.yml"
+printf '%s\n' "name: !!int PRIVATE-BODY-CANARY-tag" "on: [pull_request]" "jobs:" "  test:" "    runs-on: ubuntu-latest" "    steps:" "      - run: PRIVATE-BODY-CANARY" > "$T/wf/broken.yml"
 fake_repo topcoder1/unreadable "$(rules_json test)" broken.yml
 run_validator topcoder1/unreadable
 if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: broken.yml could not be loaded as YAML, so the audit cannot tell whether every required check has a producer" &&
@@ -2893,7 +2901,7 @@ echo "rules/branches/main 502 2" > "$T/gh/topcoder1/deadline/fail"
 : > "$T/gh/sleep.log"
 VRC=0
 AUDIT_DEADLINE=1 PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/deadline > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
-if [[ $VRC -eq 3 && ! -s "$T/gh/sleep.log" ]] && has "$T/v.err" "API error: GET /repos/topcoder1/deadline/rules/branches/main failed (HTTP 502)"; then
+if [[ $VRC -eq 3 && ! -s "$T/gh/sleep.log" ]] && has "$T/v.err" "API error: GET /repos/topcoder1/deadline/rules/branches/main not sent: the audit's deadline has passed"; then
   pass "l7: past the deadline a server error exits 3 at once, with no wait"
 else
   fail "l7: a past deadline should exit 3 with no sleep (got $VRC, sleeps '$(tr '\n' ' ' < "$T/gh/sleep.log")')"
@@ -2929,12 +2937,450 @@ if [[ $fleet_dl =~ ^[0-9]+$ && $fleet_dl -ge $((now + 100)) && $fleet_dl -le $((
 else
   fail "l7: the fleet deadline should be about now+120 (got '$fleet_dl', now $now)"
 fi
-STUB_DEADLINE_OUT="$T/deadline8b.txt" PATH="$T/stubbin8:$PATH" AUDIT_DEADLINE=12345 \
+STUB_DEADLINE_OUT="$T/deadline8b.txt" PATH="$T/stubbin8:$PATH" AUDIT_DEADLINE=4102444800 \
   bash "$FLEET" --repos "acme/one" --out "$T/fleet8b.md" < /dev/null > /dev/null 2>&1 || true
-if [[ "$(cat "$T/deadline8b.txt" 2> /dev/null)" == 12345 ]]; then
+if [[ "$(cat "$T/deadline8b.txt" 2> /dev/null)" == 4102444800 ]]; then
   pass "l7: a deadline the caller already set is kept"
 else
   fail "l7: AUDIT_DEADLINE set by the caller should reach the validator unchanged"
+fi
+
+# ---------------------------------------------------------------------------
+# m. Fix round 5 (Codex round 3, 2026-12-10)
+#    m1 a symlink, submodule or directory named review-gate.yml is no caller;
+#    m2 an unreadable workflow beside a verdict that rests on "no producer"
+#       is an error, wherever it decides;
+#    m3 no YAML text reaches any output, the helper's stderr never forwarded;
+#    m4 a deadline bounds every request and every repo, the digest is kept;
+#    m5 the node minimum;
+#    m6 numeric limits.
+# ---------------------------------------------------------------------------
+# m1. The workflows listing's `type`: the Contents API follows an in-repository
+# symlink, GitHub runs none. Only `type: file` is credited; a listing with no
+# type fails closed. (The dotclaude copy of the rule gives the same verdicts.)
+listing_with() { # owner/repo, type of review-gate.yml ("-": no type key) -> that repo's listing.json
+  local d="$T/gh/$1"
+  (cd "$d/workflows" && ls -A) | jq -R . | jq -s --arg t "$2" \
+    'map({name: ., type: "file"} | if .name == "review-gate.yml" then (if $t == "-" then del(.type) else .type = $t end) else . end)' \
+    > "$d/listing.json"
+}
+for kind in symlink submodule dir -; do
+  r="acme/m1-$kind"
+  [[ $kind == - ]] && r="acme/m1-notype"
+  fake_repo "$r" "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+  risk "$r" "review_gate: enforce"
+  listing_with "$r" "$kind"
+  run_validator "$r"
+  case "$kind" in
+    -) says="the listing gives no type" ;;
+    *) says="the listing says $kind" ;;
+  esac
+  if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  review-gate" &&
+    has "$T/v.out" "target/review-gate.yml is not a regular file ($says): .github/workflows/review-gate.yml must be a regular file" &&
+    ! has "$T/v.out" "✓  review-gate"; then
+    pass "m1: review-gate.yml listed as '$kind' is refused naming the path (exit 1)"
+  else
+    fail "m1: $r should refuse review-gate.yml, not a regular file (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+fake_repo acme/m1-file "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+risk acme/m1-file "review_gate: enforce"
+listing_with acme/m1-file file
+run_validator acme/m1-file
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "✓  review-gate"; then
+  pass "m1: review-gate.yml listed as a file is credited (exit 0)"
+else
+  fail "m1: a listed regular file should be credited (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# An odd type string is never echoed, and still refuses.
+fake_repo acme/m1-odd "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+risk acme/m1-odd "review_gate: enforce"
+listing_with acme/m1-odd "PRIVATE-BODY-CANARY-type"
+run_validator acme/m1-odd
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "is not a regular file (the listing gives another type)" && no_body_bytes; then
+  pass "m1: a type the listing makes up is refused and not printed"
+else
+  fail "m1: an odd type should refuse without printing it (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# On a branch that is not the default one, main's copy is judged the same way.
+fake_repo acme/m1-main "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+risk acme/m1-main "review_gate: enforce"
+mkdir -p "$T/gh/acme/m1-main/branch-rules/release" "$T/gh/acme/m1-main/refs/release/workflows"
+rules_ids test: review-gate:15368 > "$T/gh/acme/m1-main/branch-rules/release/rules.json"
+cp "$T/wf/ci.yml" "$T/wf/gate-caller.yml" "$T/gh/acme/m1-main/refs/release/workflows/"
+mv "$T/gh/acme/m1-main/refs/release/workflows/gate-caller.yml" "$T/gh/acme/m1-main/refs/release/workflows/review-gate.yml"
+mkdir -p "$T/gh/acme/m1-main/refs/release"
+cp "$T/gh/acme/m1-main/risk-paths.yml" "$T/gh/acme/m1-main/refs/release/risk-paths.yml"
+listing_with acme/m1-main symlink
+run_validator acme/m1-main --branch release
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "default/review-gate.yml is not a regular file (the listing says symlink)"; then
+  pass "m1: the default branch's copy must be a regular file too"
+else
+  fail "m1: main's symlinked caller should refuse (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m2. Uncertainty wherever it decides. A required check whose verdict rests on
+# "no workflow produces it on pull requests" is an ERROR (exit 4) naming the
+# unreadable file when any workflow could not be loaded: not only with no
+# match, also a match that runs only on push or whose job skips pull requests.
+# A workflow GitHub itself rejects (a repeated key) is known to produce
+# nothing, so it is not unreadable; and an external-looking check stays a
+# warning.
+cat > "$T/wf/push-only-test.yml" <<'YML'
+name: Push only
+on:
+  push:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+YML
+cat > "$T/wf/skips-prs.yml" <<'YML'
+name: Skips PRs
+on:
+  pull_request:
+jobs:
+  test:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+YML
+printf '%s\n' "name: Dup" "name: Dup" "on: [pull_request]" "jobs:" "  lint:" "    runs-on: ubuntu-latest" "    steps:" "      - run: PRIVATE-BODY-CANARY" > "$T/wf/repeated.yml"
+for shape in push-only-test.yml skips-prs.yml; do
+  r="topcoder1/m2-${shape%.yml}"
+  fake_repo "$r" "$(rules_json test)" "$shape" broken.yml
+  run_validator "$r"
+  if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: broken.yml could not be loaded as YAML, so the audit cannot tell whether every required check has a producer" &&
+    ! grep -qE "==> (FAIL|OK|MISSING)|✗" "$T/v.out" && no_body_bytes; then
+    pass "m2: $shape matches test but cannot produce it on PRs, beside an unreadable workflow: error naming it (exit 4)"
+  else
+    fail "m2: $r should be an error naming broken.yml, not a finding (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+  # Control: without the unreadable file the same repo is a plain finding.
+  fake_repo "$r-ctl" "$(rules_json test)" "$shape"
+  run_validator "$r-ctl"
+  if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  test"; then
+    pass "m2: control, $shape alone is a finding (exit 1)"
+  else
+    fail "m2: control $shape alone should be a finding (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+fake_repo topcoder1/m2-repeated "$(rules_json test)" repeated.yml
+run_validator topcoder1/m2-repeated
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  test" && has "$T/v.out" "no workflow contains a job named 'test'" &&
+  ! grep -q "internal error" "$T/v.err" && no_body_bytes; then
+  pass "m2: a workflow with a repeated key, which GitHub rejects, is not unreadable (a finding, exit 1)"
+else
+  fail "m2: a repeated-key workflow is known to produce nothing, so a finding (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo topcoder1/m2-external "$(rules_json codeql)" ci.yml broken.yml
+run_validator topcoder1/m2-external
+if [[ $VRC -eq 0 ]] && has "$T/v.out" "⚠  codeql" && has "$T/v.out" "looks external" && ! grep -q "internal error" "$T/v.err"; then
+  pass "m2: an external-looking check stays a warning beside an unreadable workflow (exit 0)"
+else
+  fail "m2: codeql with no producer is a warning even beside broken.yml (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m3. No YAML text on any output. A collection-valued mapping key makes yaml
+# warn, quoting the key, through process.emitWarning: the helper refuses a file
+# that raises a warning (as classify.mjs does), and the validator never
+# forwards the helper's stderr.
+fake_repo acme/m3-key "$(rules_ids test:)" ci.yml
+risk acme/m3-key "review_gate: enforce
+? [PRIVATE-BODY-CANARY-key]
+: x"
+run_validator acme/m3-key
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "internal error: main's .github/risk-paths.yml makes the YAML parser warn, which classify.mjs refuses, so the audit cannot tell what the gate posts" &&
+  ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err" && ! grep -qE "==> (FAIL|OK)" "$T/v.out"; then
+  pass "m3: a collection-valued key is refused (exit 4) and its text is printed nowhere"
+else
+  fail "m3: acme/m3-key should exit 4 with no canary on any output (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/m3-tag "$(rules_ids test:)" ci.yml
+risk acme/m3-tag "review_gate: !PRIVATE-BODY-CANARY-tag enforce"
+run_validator acme/m3-tag
+if [[ $VRC -eq 4 ]] && has "$T/v.err" "makes the YAML parser warn" && no_body_bytes; then
+  pass "m3: a warning the parser collects while parsing (an unknown tag) is refused too"
+else
+  fail "m3: acme/m3-tag should exit 4 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# The helper itself exits 4, and prints no YAML text on either stream.
+printf '%s' "$(jq -n --arg c "$(printf 'review_gate: enforce\n? [PRIVATE-BODY-CANARY-key]\n: x\n' | base64 | tr -d '\n')" '{type:"file",encoding:"base64",size:9,content:$c}')" > "$T/m3-answer.json"
+hrc=0
+node "$PWD/scripts/review-gate-mode.mjs" "$T/m3-answer.json" "main's .github/risk-paths.yml" /endpoint > "$T/h.out" 2> "$T/h.err" < /dev/null || hrc=$?
+if [[ $hrc -eq 4 ]] && ! grep -q "PRIVATE-BODY-CANARY" "$T/h.out" "$T/h.err"; then
+  pass "m3: the helper exits 4 on a warning and prints no key text"
+else
+  fail "m3: the helper should exit 4 without the canary (got $hrc)"
+  show "$T/h.out" "$T/h.err"
+fi
+# Whatever a helper says on stderr never reaches the validator's output.
+cat > "$T/stub-helper-loud.mjs" <<'JS'
+process.stderr.write('PRIVATE-BODY-CANARY-stderr\n');
+console.log('none');
+JS
+cat > "$T/stub-helper-odd.mjs" <<'JS'
+process.stderr.write('PRIVATE-BODY-CANARY-stderr\n');
+console.log('PRIVATE-BODY-CANARY-token');
+process.exit(4);
+JS
+for h in loud odd; do
+  fake_repo "acme/m3-$h" "$(rules_ids test:)" ci.yml
+  risk "acme/m3-$h" "review_gate: enforce"
+  VRC=0
+  PATH="$T/bin:$PATH" GH_FAKE="$T/gh" REVIEW_GATE_MODE_HELPER="$T/stub-helper-$h.mjs" bash "$VALIDATOR" "acme/m3-$h" \
+    > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+  want=0
+  [[ $h == odd ]] && want=4
+  if [[ $VRC -eq $want ]] && ! grep -q "PRIVATE-BODY-CANARY" "$T/v.out" "$T/v.err"; then
+    pass "m3: a helper that writes to stderr or prints an unknown token reaches no output ($h, exit $want)"
+  else
+    fail "m3: the helper's stderr must never be forwarded ($h; got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+
+# m4. A deadline bounds everything. Past AUDIT_DEADLINE no request starts (exit
+# 3 at the next call) and the fleet starts no repo, naming the ones it did not
+# reach; the digest is written as each repo finishes.
+mkdir -p "$T/slowbin"
+cat > "$T/slowbin/gh" <<STUB
+#!/usr/bin/env bash
+/bin/sleep 1
+exec "$T/bin/gh" "\$@"
+STUB
+chmod +x "$T/slowbin/gh"
+fake_repo topcoder1/m4-slow "$(rules_json test)" ci.yml
+: > "$T/gh/calls.log"
+VRC=0
+start=$(date +%s)
+AUDIT_DEADLINE=$((start + 2)) PATH="$T/slowbin:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/m4-slow \
+  > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+ncalls=$(wc -l < "$T/gh/calls.log" | tr -d ' ')
+if [[ $VRC -eq 3 && $ncalls -le 4 && $(( $(date +%s) - start )) -le 6 ]] &&
+  has "$T/v.err" "not sent: the audit's deadline has passed" && api_error_only; then
+  pass "m4: a slow API past the deadline stops the validator at the next call (exit 3, $ncalls calls)"
+else
+  fail "m4: a validator past its deadline should start no new request (got $VRC after $ncalls calls)"
+  show "$T/v.out" "$T/v.err"
+fi
+mkdir -p "$T/stub9"
+cat > "$T/stub9/validate-required-checks.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "$1" >> "$STUB_LOG"
+echo "==> Validating required status checks for $1 (branch: main)"
+case "$1" in
+  */slow-* | */find-*) /bin/sleep "${STUB_SLEEP:-2}" ;;
+esac
+case "$1" in
+  */find-*) echo "    ✗  foo / bar"; echo "==> FAIL: one or more required contexts will never report on PRs."; exit 1 ;;
+esac
+exit 0
+STUB
+chmod +x "$T/stub9/validate-required-checks.sh"
+: > "$T/stub9.log"
+FRC=0
+STUB_LOG="$T/stub9.log" PATH="$T/stub9:$PATH" AUDIT_RETRY_WINDOW=3 \
+  bash "$FLEET" --repos "acme/find-1 acme/find-2 acme/ok-3 acme/ok-4" --out "$T/fleet9.md" \
+  > /dev/null 2> "$T/f9.err" < /dev/null || FRC=$?
+if [[ $FRC -eq 3 ]] && [[ $(wc -l < "$T/stub9.log" | tr -d ' ') -le 2 ]] &&
+  has "$T/fleet9.md" "### acme/find-1 — FINDING" && has "$T/fleet9.md" "acme/ok-4" &&
+  has "$T/fleet9.md" "Not audited, the audit's deadline passed before they were reached:" &&
+  ! grep -q "^### acme/ok-4" "$T/fleet9.md" &&
+  has "$T/f9.err" "audit-required-checks-fleet: ERRORS:" && ! has "$T/fleet9.md" "All 4 repos clean"; then
+  pass "m4: past the deadline the fleet starts no repo, names the ones it did not reach and exits 3, its digest intact"
+else
+  fail "m4: the fleet should stop at the deadline listing unreached repos (got $FRC; validator ran for: $(tr '\n' ' ' < "$T/stub9.log"))"
+  show "$T/fleet9.md" "$T/f9.err"
+fi
+# The digest is written as each repo finishes: while the second repo is still
+# running, the first one's block is already in the file.
+: > "$T/stub9.log"
+rm -f "$T/fleet9b.md"
+STUB_SLEEP=4 STUB_LOG="$T/stub9.log" PATH="$T/stub9:$PATH" \
+  bash "$FLEET" --repos "acme/ok-1 acme/find-2 acme/slow-3" --out "$T/fleet9b.md" \
+  > /dev/null 2> "$T/f9b.err" < /dev/null &
+fpid=$!
+seen=no
+for _ in $(seq 1 30); do
+  if [[ -f "$T/fleet9b.md" ]] && has "$T/fleet9b.md" "### acme/find-2 — FINDING"; then seen=yes; break; fi
+  sleep 0.2
+done
+alive=no
+kill -0 "$fpid" 2> /dev/null && alive=yes
+partial_first=$(head -1 "$T/fleet9b.md" 2> /dev/null || true)
+wait "$fpid" || true
+if [[ $seen == yes && $alive == yes && "$partial_first" == "# Required-checks audit digest" ]]; then
+  pass "m4: a repo's block is in the digest while the fleet is still running (a run cut short keeps it)"
+else
+  fail "m4: the digest should hold find-2's block before slow-3 finishes (seen $seen, running $alive, first line '$partial_first')"
+  show "$T/fleet9b.md" "$T/f9b.err"
+fi
+if has "$T/fleet9b.md" "### acme/find-2 — FINDING" && ! has "$T/fleet9b.md" "still running"; then
+  pass "m4: the finished digest replaces the partial one"
+else
+  fail "m4: the finished digest should carry no partial note"
+  show "$T/fleet9b.md"
+fi
+# The workflow: a step timeout below the job's, and the upload after the audit
+# step runs even when it fails or times out.
+for job in audit-topcoder1 audit-whois-api-llc; do
+  verdict=$(python3 -I - "$WORKFLOW" "$job" <<'PY'
+import sys, yaml
+wf = yaml.safe_load(open(sys.argv[1]))
+job = wf["jobs"][sys.argv[2]]
+steps = job["steps"]
+i = next(n for n, s in enumerate(steps) if s.get("name", "").startswith("Run fleet audit"))
+step_t = steps[i].get("timeout-minutes")
+ok = isinstance(step_t, int) and step_t < job["timeout-minutes"]
+for s in steps[i + 1:]:
+    ok = ok and "always()" in str(s.get("if", ""))
+print("ok" if ok and len(steps) > i + 1 else "bad")
+PY
+)
+  if [[ $verdict == ok ]]; then
+    pass "m4: $job: the audit step has a timeout below the job's and every later step runs always()"
+  else
+    fail "m4: $job needs a step timeout below the job's and if: always() after the audit step"
+  fi
+done
+
+# m5. The node minimum. The helper needs Object.hasOwn (16.9) and the vendored
+# yaml; the audit declares 18 as the oldest it proves (the selftest runs on
+# the node in front). Older is exit 2, naming the version found and needed.
+real_node=$(command -v node)
+mkdir -p "$T/oldnode"
+for v in v16.20.0 v17.9.1 v18.0.0 vPRIVATE-BODY-CANARY-version; do
+  d="$T/oldnode/$v"
+  mkdir -p "$d"
+  printf '#!/bin/sh\nif [ "$1" = --version ]; then echo %s; exit 0; fi\nexec "%s" "$@"\n' "$v" "$real_node" > "$d/node"
+  chmod +x "$d/node"
+done
+fake_repo acme/m5-node "$(rules_ids test:)" ci.yml
+risk acme/m5-node "review_gate: enforce"
+for v in v16.20.0 v17.9.1; do
+  VRC=0
+  PATH="$T/oldnode/$v:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" acme/m5-node > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+  if [[ $VRC -eq 2 ]] && has "$T/v.err" "node $v is too old to read main's .github/risk-paths.yml: scripts/review-gate-mode.mjs needs node 18 or newer" &&
+    ! grep -qE "==> (FAIL|OK|MISSING)" "$T/v.out"; then
+    pass "m5: node $v exits 2 naming the version found and needed"
+  else
+    fail "m5: node $v should exit 2 (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+VRC=0
+PATH="$T/oldnode/v18.0.0:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" acme/m5-node > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 6 ]]; then
+  pass "m5: node 18.0.0, the minimum, reads the file (exit 6)"
+else
+  fail "m5: node v18.0.0 should work (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+VRC=0
+PATH="$T/oldnode/vPRIVATE-BODY-CANARY-version:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" acme/m5-node > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 2 ]] && has "$T/v.err" "could not read node's version" && no_body_bytes; then
+  pass "m5: a version string that is no version is refused, not printed (exit 2)"
+else
+  fail "m5: an odd version string should exit 2 unprinted (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# The workflow's dependency step checks the same minimum.
+if [[ $(grep -c "node 18 or newer" "$WORKFLOW") -ge 2 ]]; then
+  pass "m5: both audit jobs check node 18 or newer"
+else
+  fail "m5: each audit job's install step should check the node minimum"
+fi
+
+# m6. A non-numeric limit is refused with a message, never broken arithmetic.
+for bad in ten 1x; do
+  for var in AUDIT_RETRY_BUDGET AUDIT_DEADLINE; do
+    VRC=0
+    env "$var=$bad" PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" topcoder1/clean-a > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+    if [[ $VRC -eq 2 ]] && has "$T/v.err" "$var must be a whole number" && ! grep -q "✓" "$T/v.out"; then
+      pass "m6: validator: $var=$bad is refused (exit 2)"
+    else
+      fail "m6: validator with $var=$bad should exit 2 (got $VRC)"
+      show "$T/v.out" "$T/v.err"
+    fi
+  done
+  for var in AUDIT_RETRY_WINDOW AUDIT_DEADLINE; do
+    FRC=0
+    env "$var=$bad" PATH="$T/stub9:$PATH" STUB_LOG="$T/stub9.log" bash "$FLEET" --repos "acme/ok-1" --out "$T/fleet6.md" \
+      > /dev/null 2> "$T/f6.err" < /dev/null || FRC=$?
+    if [[ $FRC -eq 2 ]] && has "$T/f6.err" "$var must be a whole number"; then
+      pass "m6: fleet: $var=$bad is refused (exit 2)"
+    else
+      fail "m6: fleet with $var=$bad should exit 2 (got $FRC)"
+      show "$T/f6.err"
+    fi
+  done
+done
+
+# m7. Decide on the type before any content read (ruling R101). A listing entry
+# whose type is not `file` is never fetched; the gate caller is then refused
+# naming the path (never an API error), any other such entry produces nothing.
+# GitHub lists a submodule as `file`, and the read of it answers type
+# `submodule` with no content, a directory as an array: those count as non-file
+# too. Only a malformed answer for a real file stays exit 3.
+: > "$T/gh/calls.log"
+run_validator acme/m1-symlink
+if [[ $VRC -eq 1 ]] && ! grep -qF "workflows/review-gate.yml" "$T/gh/calls.log"; then
+  pass "m7: a listed symlink is never fetched, and the caller is refused (exit 1, not 3)"
+else
+  fail "m7: a non-file listing entry must not be fetched (got $VRC)"
+  show "$T/gh/calls.log" "$T/v.err"
+fi
+# Answers shaped like GitHub's, for an entry the listing calls `file`.
+fake_repo acme/m7-dir "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+answer acme/m7-dir review-gate.yml '[{"name":"x.yml","type":"file","path":".github/workflows/review-gate.yml/x.yml"}]'
+fake_repo acme/m7-symlink "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+answer acme/m7-symlink review-gate.yml '{"type":"symlink","name":"review-gate.yml","target":"other.yml","size":9}'
+fake_repo acme/m7-submodule "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+answer acme/m7-submodule review-gate.yml '{"type":"submodule","name":"review-gate.yml","size":0,"submodule_git_url":"https://example.invalid/x.git"}'
+for k in dir symlink submodule; do
+  risk "acme/m7-$k" "review_gate: enforce"
+  run_validator "acme/m7-$k"
+  if [[ $VRC -eq 1 ]] && has "$T/v.out" "target/review-gate.yml is not a regular file" &&
+    has "$T/v.out" ".github/workflows/review-gate.yml must be a regular file" && ! grep -q "API error" "$T/v.err"; then
+    pass "m7: an answer shaped like GitHub's for a $k is a non-file, refused naming the path (exit 1)"
+  else
+    fail "m7: the $k answer should refuse the caller, not exit 3 (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+# Any other non-file entry produces nothing, and is never fetched.
+fake_repo acme/m7-other "$(rules_json test)" ci.yml
+jq -n '[{name:"ci.yml",type:"symlink"}]' > "$T/gh/acme/m7-other/listing.json"
+: > "$T/gh/calls.log"
+run_validator acme/m7-other
+if [[ $VRC -eq 1 ]] && has "$T/v.out" "✗  test" && ! grep -qF "workflows/ci.yml" "$T/gh/calls.log"; then
+  pass "m7: a symlinked ci.yml produces nothing and is not fetched (finding, exit 1)"
+else
+  fail "m7: a non-file ci.yml should produce nothing (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+# A malformed answer for a real file stays exit 3.
+fake_repo acme/m7-bad "$(rules_json test)" ci.yml
+answer acme/m7-bad ci.yml '{"type":"file","name":"ci.yml","encoding":"base64"}'
+run_validator acme/m7-bad
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer base64 file content"; then
+  pass "m7: a file answer with no content is still exit 3"
+else
+  fail "m7: a malformed file answer should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
 fi
 
 echo

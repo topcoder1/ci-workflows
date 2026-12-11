@@ -29,15 +29,18 @@
 #      variable, Python on a SyntaxError) prints no FAIL line, so the fleet
 #      wrapper also requires a FAIL line other than the review gate's before
 #      it files a finding.
-#   2  usage error, or gh / jq / python3 missing, or node (or
-#      scripts/review-gate-mode.mjs) missing where a .github/risk-paths.yml
-#      is read (it always is when the branch, or else the default branch, has
-#      one), or PyYAML missing where it decides the verdict: a required
+#   2  usage error (an AUDIT_RETRY_BUDGET or AUDIT_DEADLINE that is not a
+#      whole number included), or gh / jq / python3 missing, or node (or
+#      scripts/review-gate-mode.mjs) missing, older than 18 (the message
+#      names the version found and needed) or of a version it will not say,
+#      where a .github/risk-paths.yml is read (it always is when the branch,
+#      or else the default branch, has one), or PyYAML missing where it decides the verdict: a required
 #      review-gate's caller is judged, or no required check applies and no
 #      workflow's `uses:` lines show a caller.
 #   3  GitHub API error: a call failed (401, 403, 404; a 5xx or no response
 #      on each of 3 tries) or answered something that is not the JSON it
-#      should be. stderr names the endpoint, the HTTP status and gh's
+#      should be, or the audit's deadline (AUDIT_DEADLINE) passed before the
+#      call could start. stderr names the endpoint, the HTTP status and gh's
 #      message, and never the response: the fleet digest is posted in a
 #      public repo. A 404 is not "no rules": a private repo answers 404 to a
 #      token that cannot see it. The one 404 that is not an error:
@@ -50,11 +53,17 @@
 #      or cannot judge the .github/risk-paths.yml it read: the file does not
 #      parse (the gate's own parser, scripts/review-gate-mode.mjs), repeats a
 #      key in any mapping (`1` and `0x1` too), has a carriage return that is
-#      not part of a line break, or has a `review_gate` that is not exactly
-#      `shadow` or `enforce`. The gate refuses each of these, so the audit
+#      not part of a line break, makes the YAML parser warn (a key that is a
+#      list or a mapping, an unknown tag; classify.mjs refuses these too), or
+#      has a `review_gate` that is not exactly `shadow` or `enforce`. The gate refuses each of these, so the audit
 #      cannot tell what it posts. A file that is no mapping has no key, as
 #      the gate reads it. Also: a workflow no YAML loader reads, when a
-#      required check has no other producer (it might be the producer).
+#      required check has no other producer (it might be the producer), and
+#      that also holds where a readable workflow matches the check but fires
+#      only on other events or skips pull requests: "no producer on pull
+#      requests" is never claimed beside a workflow that could not be loaded.
+#      A workflow with a repeated key, which GitHub rejects, is not one of
+#      these, and an external-looking check (codeql) stays a warning.
 #   5  REQUIRED CHECKS MISSING: no required_status_checks rule applies to the
 #      branch, yet a workflow under .github/workflows calls a
 #      topcoder1/ci-workflows reusable, so the repo runs the fleet's CI with
@@ -115,7 +124,10 @@
 #     sensitive and standard. The template has no `codex_paths_ignore` input,
 #     so a caller that passes one is refused, naming the input. The file must be
 #     .github/workflows/review-gate.yml: the same content under another path
-#     is refused, naming the path. Event lists `types` and `workflow_run.workflows`
+#     is refused, naming the path, and it must be a regular file in the
+#     workflows listing (`type: file`): a symlink, submodule or directory of
+#     that name, or a listing with no type, is refused naming the path (the
+#     Contents API follows an in-repository symlink; GitHub runs none). Event lists `types` and `workflow_run.workflows`
 #     compare as sets; everything else exactly, with no key extra or missing.
 #     The block that does the comparing is self-contained, so another copy of
 #     this validator can carry the same rule. On a branch that is not the
@@ -177,6 +189,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# The retry limits are read by bash arithmetic: a value that is not a whole
+# number (or one with a leading zero, which bash reads as octal) would break it
+# or read as another number. Refused here, before any call.
+for limit in AUDIT_RETRY_BUDGET AUDIT_DEADLINE; do
+  limit_value="${!limit-}"
+  if [[ -n "$limit_value" && ! "$limit_value" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
+    echo "$limit must be a whole number (digits only, no leading zero)" >&2
+    exit 2
+  fi
+done
+
 command -v gh >/dev/null || { echo "gh CLI required" >&2; exit 2; }
 command -v jq >/dev/null || { echo "jq required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 2; }
@@ -204,8 +227,9 @@ trap 'rm -rf "$TMP"' EXIT
 # 10 s apart, as this repo's workflows retry gh; one blip would otherwise
 # file the repo as an ERROR for the week. A 4xx answers the same again and is
 # never retried. After the third try the call fails closed, as above. The
-# retries are bounded: AUDIT_RETRY_BUDGET (default 6) in all for one run, and
-# AUDIT_DEADLINE, an epoch time the fleet script sets, past which no call waits.
+# retries are bounded: AUDIT_RETRY_BUDGET (default 6) in all for one run. And
+# AUDIT_DEADLINE, an epoch time the fleet script sets, bounds every call: past
+# it no request starts (exit 3 at the next call) and no retry waits.
 #
 # Error output names the endpoint and the status, never the response, which
 # can hold a private repo's content and would land in the public digest. So
@@ -223,6 +247,13 @@ api_get() { # [--allow-404] <endpoint> [extra gh api args...]
   endpoint="$1"
   shift
   for try in 1 2 3; do
+    # Past the deadline no request starts: the call fails closed now (exit 3),
+    # whatever it would have been, so a slow API cannot carry the run past
+    # its timeout before the fleet writes its digest.
+    if [[ -n "${AUDIT_DEADLINE:-}" ]] && [[ $(date +%s) -ge $AUDIT_DEADLINE ]]; then
+      echo "  API error: GET $endpoint not sent: the audit's deadline has passed" >&2
+      exit 3
+    fi
     if API_BODY=$(gh api "$endpoint" "$@" 2> "$TMP/gh.err"); then
       return 0
     fi
@@ -377,12 +408,50 @@ if [[ $RISK_FOUND -eq 1 ]]; then
     echo "  node and $(basename "$MODE_HELPER") are required to read $RISK_LABEL for its review_gate key" >&2
     exit 2
   fi
+  # The helper needs node 18 or newer (Object.hasOwn is 16.9; 18 is the oldest
+  # the selftest proves). An older node would fail on it and file every repo
+  # that has a risk file as an internal error. A version string that is not a
+  # version is not printed.
+  node_re='^v([0-9]+)\.[0-9]+\.[0-9]+(-[A-Za-z0-9.+-]{1,40})?$'
+  node_version=$(node --version < /dev/null 2> /dev/null || true)
+  if [[ ! "$node_version" =~ $node_re ]]; then
+    echo "  could not read node's version (node --version), which must be 18 or newer to read $RISK_LABEL" >&2
+    exit 2
+  elif [[ ${BASH_REMATCH[1]} -lt 18 ]]; then
+    echo "  node $node_version is too old to read $RISK_LABEL: scripts/review-gate-mode.mjs needs node 18 or newer" >&2
+    exit 2
+  fi
   printf '%s' "$API_BODY" > "$TMP/risk-answer.json"
+  # The helper answers with one fixed word and an exit code, and nothing it
+  # writes to stderr is shown: yaml quotes the file's text in its messages and
+  # warnings, and this output is public. The words map to the messages here.
   gate_rc=0
-  GATE_MODE=$(node "$MODE_HELPER" "$TMP/risk-answer.json" "$RISK_LABEL" "$RISK_ENDPOINT" < /dev/null) || gate_rc=$?
-  case "$gate_rc" in
-    0) ;;
-    3 | 4) exit "$gate_rc" ;; # the helper said why on stderr
+  GATE_MODE=$(node "$MODE_HELPER" "$TMP/risk-answer.json" < /dev/null 2> /dev/null) || gate_rc=$?
+  gate_cannot="  internal error: $RISK_LABEL"
+  gate_tail=", so the audit cannot tell what the gate posts"
+  case "$gate_rc:$GATE_MODE" in
+    0:enforce | 0:shadow | 0:none) ;;
+    3:content)
+      echo "  API error: GET $RISK_ENDPOINT did not answer base64 file content" >&2
+      exit 3 ;;
+    3:empty)
+      echo "  API error: GET $RISK_ENDPOINT answered no content for a file whose size is not 0 (a file over 1 MB comes back without it)" >&2
+      exit 3 ;;
+    4:cr)
+      echo "$gate_cannot has a carriage return that is not part of a line break, which the gate refuses$gate_tail" >&2
+      exit 4 ;;
+    4:duplicate)
+      echo "$gate_cannot repeats a key, which the gate's YAML parser refuses$gate_tail" >&2
+      exit 4 ;;
+    4:yaml)
+      echo "$gate_cannot cannot be read as YAML$gate_tail" >&2
+      exit 4 ;;
+    4:warning)
+      echo "$gate_cannot makes the YAML parser warn, which classify.mjs refuses$gate_tail" >&2
+      exit 4 ;;
+    4:value)
+      echo "  internal error: review_gate in $RISK_LABEL is neither shadow nor enforce, a value the gate refuses$gate_tail" >&2
+      exit 4 ;;
     *)
       echo "  internal error: the risk-paths scan failed (exit $gate_rc)" >&2
       exit 4 ;;
@@ -438,16 +507,33 @@ dump_workflows() { # repo, out_dir[, ref]
   # An array of entries, or exit 3: `.[]` over `{}` yields nothing, which
   # would read as an empty directory and so as a missing producer.
   if ! jq -e 'type == "array" and all(.[]; type == "object")' >/dev/null 2>&1 <<< "$API_BODY" ||
-    ! names=$(jq -r '.[] | select(.name | endswith(".yml") or endswith(".yaml")) | .name' 2>/dev/null <<< "$API_BODY"); then
+    ! names=$(jq -r '.[] | select(.name | endswith(".yml") or endswith(".yaml")) | select(.type == "file") | .name' 2>/dev/null <<< "$API_BODY"); then
     echo "  API error: GET $endpoint did not answer a directory listing" >&2
     exit 3
   fi
+  # The listing's `type` of each workflow, kept beside the dump (a dotfile that
+  # no workflow name can be): the Contents API follows an in-repository
+  # symlink and answers the file it points at, which GitHub does not run as a
+  # workflow, so the gate caller is credited only for `type: file`. The type
+  # decides BEFORE any content read: an entry whose listing type is not `file`
+  # is never fetched (the caller is refused by name, any other produces
+  # nothing), and an entry the listing calls `file` whose own answer says
+  # another type (GitHub lists a submodule as a file, and answers a directory
+  # with an array) is a non-file too, never an API error.
+  jq -c 'map(select(.name | endswith(".yml") or endswith(".yaml")) | {key: .name, value: (.type | if type == "string" then . else "" end)}) | from_entries' \
+    <<< "$API_BODY" > "$out_dir/.types.json"
   # A here-string, not a pipe: the loop runs in this shell, so exit 3 ends
   # the script.
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
     endpoint="/repos/$repo/contents/.github/workflows/$(uri "$f")$q"
     api_get "$endpoint"
+    answer_type=$(jq -r 'if type == "array" then "dir" elif type == "object" and (.type | type) == "string" then .type else "file" end' 2>/dev/null <<< "$API_BODY" || echo file)
+    if [[ "$answer_type" != file ]]; then
+      jq -c --arg n "$f" --arg t "$answer_type" '.[$n] = $t' "$out_dir/.types.json" > "$out_dir/.types.tmp"
+      mv "$out_dir/.types.tmp" "$out_dir/.types.json"
+      continue
+    fi
     # Base64 file content, or exit 3. A directory under that name, a file
     # over 1 MB (`encoding: none`, no inline content) and malformed base64
     # would otherwise leave an empty or garbled workflow, which reads as a
@@ -641,6 +727,11 @@ class GtUnreadable(Exception):
     """Why a file cannot be judged against the template."""
 
 
+class GtRepeatedKey(GtUnreadable):
+    """A key repeated in a mapping, which GitHub rejects: the file is known to
+    produce nothing."""
+
+
 class GtHole:
     """A value the template leaves open; `what` says what may fill it."""
 
@@ -713,7 +804,7 @@ class GtLoader(yaml.SafeLoader):
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=True)
             if key in seen:  # an unhashable key raises TypeError here
-                raise GtUnreadable("repeats a key, which GitHub rejects")
+                raise GtRepeatedKey("repeats a key, which GitHub rejects")
             seen.add(key)
         return super().construct_mapping(node, deep)
 
@@ -907,7 +998,7 @@ GATE_TEMPLATE_PY
 
 EXIT=0
 python3 - <<'PY' && RC=$? || RC=$?
-import os, sys, re, traceback
+import json, os, sys, re, traceback
 
 # An uncaught exception exits 1, the code that means FINDING, so the fleet
 # audit would file a crash as a phantom check. Exit 4 (internal error) instead.
@@ -964,8 +1055,10 @@ def parse_workflow(path):
     parse_failed = False
     try:
         return _parse_workflow(path)
-    except Exception:
-        parse_failed = True
+    except Exception as exc:
+        # A repeated key is a file GitHub itself rejects: it is known to
+        # produce nothing, which is no uncertainty.
+        parse_failed = not (yaml and isinstance(exc, gt().GtRepeatedKey))
         return None, {}, set(), set()
 
 def _parse_workflow(path):
@@ -1131,6 +1224,14 @@ def workflow_text(path):
     except UnicodeDecodeError:
         raise gt().GtUnreadable("is not UTF-8 text") from None
 
+def not_regular(kind):
+    """The refusal for a gate caller that is not a regular file. The kind is
+    named only from GitHub's own set, never from text of the listing."""
+    says = ("the listing says " + kind if kind in ("symlink", "submodule", "dir")
+            else "the listing gives no type" if not kind else "the listing gives another type")
+    return (f"is not a regular file ({says}): {gt().GT_CALLER_PATH} must be a regular file, "
+            "as GitHub runs no symlink, submodule or directory as a workflow")
+
 def gate_callers(sub):
     """Read the workflows dumped under $TMP/<sub> (dotfiles too), each raw,
     never through `index`: ([file] credited, [(file, why)] that call the
@@ -1139,6 +1240,16 @@ def gate_callers(sub):
     message."""
     g = gt()
     credited, refused = [], []
+    try:
+        with open(os.path.join(tmp, sub, ".types.json"), encoding="utf-8") as fh:
+            types = json.load(fh)
+    except Exception:
+        types = {}  # no listing types: nothing is a regular file, so nothing is credited
+    gate_file = os.path.basename(g.GT_CALLER_PATH)
+    if gate_file in types and types[gate_file] != "file":
+        # Never fetched (or answered as another type): no file to read, but the
+        # caller is refused naming the path.
+        refused.append((gate_file, not_regular(types[gate_file])))
     for f in workflow_files(sub):
         # The file's name reaches the output only if it is plain: a name is
         # the audited repo's text (a newline and `::` make a workflow command,
@@ -1164,10 +1275,16 @@ def gate_callers(sub):
             if mentions:
                 refused.append((shown, "could not be read (%s)" % type(exc).__name__))
             continue
-        if why is None:
-            credited.append(shown)
-        else:
+        if why is not None:
             refused.append((shown, "is not the template: " + why))
+        elif types.get(name) != "file":
+            # The Contents API follows an in-repository symlink and answers
+            # the file it points at, which GitHub does not run as a workflow;
+            # a listing with no type fails closed. The kind is named only from
+            # GitHub's own set, never from text of the listing.
+            refused.append((shown, not_regular(types.get(name))))
+        else:
+            credited.append(shown)
     return credited, refused
 
 def gate_refusal(label, name, why):
@@ -1193,8 +1310,9 @@ def gate_verdict():
                 "\n        so nothing can report it. Set `review_gate: enforce`, or un-require the check"
                 "\n        (rollback order: the rule first, then the mode).", False)
     if yaml is None:
-        # Unreachable while a risk file needs PyYAML to say enforce; kept so
-        # the regex fallback can never judge a caller.
+        # The risk file is read by node, so enforce can be read with no PyYAML:
+        # the callers cannot be judged then, and the regex fallback never
+        # judges one.
         print("  PyYAML is not installed (python3-yaml), so the callers of a required review-gate cannot be judged",
               file=sys.stderr)
         sys.exit(2)
@@ -1274,13 +1392,17 @@ for ctx in contexts:
                 excluded, reason = job_excluded_from_prs(jdef.get('_if_expr', ''))
                 matches.append(("direct", on_keys, src, f, reason if excluded else ""))
 
-    if not matches and unreadable:
-        undecidable = True
-        continue
+    # Three verdicts rest on "no workflow produces this on pull requests": no
+    # match at all, a match that fires only on other events, and a match whose
+    # job skips pull requests. With any workflow unloadable (`unreadable`) none
+    # of them can be claimed, since that file might be the producer: an error
+    # naming it. An external-looking check is only ever a warning.
     if not matches:
         if any(k in ctx.lower() for k in KNOWN_EXTERNAL):
             verdict_lines.append(f"    ⚠  {ctx}\n        (no workflow file found locally — looks external; pass --strict to fail on this)")
             warn = True
+        elif unreadable:
+            undecidable = True
         else:
             verdict_lines.append(f"    ✗  {ctx}\n        no caller workflow has a job id '{head}'" if head else
                                  f"    ✗  {ctx}\n        no workflow contains a job named '{tail}'")
@@ -1288,6 +1410,9 @@ for ctx in contexts:
         continue
 
     pr_matches = [m for m in matches if 'pull_request' in m[1]]
+    if not pr_matches and unreadable:
+        undecidable = True
+        continue
     if not pr_matches:
         on_summary = ", ".join(sorted(set(t for m in matches for t in m[1])) or ["<no triggers>"])
         verdict_lines.append(
@@ -1304,6 +1429,9 @@ for ctx in contexts:
     # phantom check — just one with a deeper hiding place.
     excluded_pr_matches = [m for m in pr_matches if m[4]]
     runnable_pr_matches = [m for m in pr_matches if not m[4]]
+    if not runnable_pr_matches and unreadable:
+        undecidable = True
+        continue
     if not runnable_pr_matches:
         m = excluded_pr_matches[0]
         verdict_lines.append(

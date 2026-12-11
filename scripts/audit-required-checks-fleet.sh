@@ -65,10 +65,13 @@
 #      included)
 #   1  at least one finding, or a review gate that is enforced and not
 #      required; every repo was audited, and none is filed under 4
-#   2  usage error, validator not found, an allowlist that is missing or
-#      malformed, or no repo left after the skip
-#   3  at least one repo could not be audited (anything else may exist as
-#      well)
+#   2  usage error (an AUDIT_RETRY_WINDOW or AUDIT_DEADLINE that is not a
+#      whole number included), validator not found, an allowlist that is
+#      missing or malformed, or no repo left after the skip
+#   3  at least one repo could not be audited, or was not reached because the
+#      audit's deadline (AUDIT_DEADLINE, or AUDIT_RETRY_WINDOW seconds after
+#      the start) passed first; the digest names those (anything else may
+#      exist as well)
 #   4  every repo was audited, and the required checks of at least one
 #      disagree with the allowlist: missing on a repo that runs the fleet's CI
 #      and is not listed, or not missing on one that is (findings may exist
@@ -89,6 +92,10 @@
 #   - "All N repos clean. Last run: <ISO date>" if zero blocks (the workflow's
 #     digest job opens no issue when every org's first line reads so), then
 #     the skip note and the allowlisted repos, if any
+#
+# The digest is rewritten after every repo (not for /dev/* outputs), headed
+# "# Required-checks audit digest" and marked INCOMPLETE, and in full at the
+# end: a run killed by its timeout leaves the repos audited so far.
 #
 # Designed to be safely runnable from a GHA scheduled job AND from a
 # local shell (the validate-required-checks.sh stub-substitution in
@@ -131,6 +138,17 @@ if [[ -z "$REPOS" ]]; then
   usage >&2
   exit 2
 fi
+
+# The time limits are read by bash arithmetic: a value that is not a whole
+# number, or has a leading zero (read as octal), would break it or read as
+# another number. Refused before any repo is audited.
+for limit in AUDIT_RETRY_WINDOW AUDIT_DEADLINE; do
+  limit_value="${!limit-}"
+  if [[ -n "$limit_value" && ! "$limit_value" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
+    echo "audit-required-checks-fleet: $limit must be a whole number (digits only, no leading zero)" >&2
+    exit 2
+  fi
+done
 
 # Locate validate-required-checks.sh — try $PATH first (so tests can stub
 # it), then fall back to ../scripts/ relative to this file (so the GHA
@@ -214,10 +232,12 @@ ALLOWED_REPOS=""
 ERROR_REPOS=""
 SKIPPED=""
 
-# Retries inside the validator stop at this time: past it a server error is an
-# API error (exit 3) with no wait, so the whole run finishes inside the job's
-# timeout and writes its digest. AUDIT_RETRY_WINDOW (seconds, default 600)
-# after the start, unless the caller already set AUDIT_DEADLINE.
+# The audit's deadline, an epoch time every validator run gets: past it no
+# request starts (the validator exits 3 at its next call) and no retry waits,
+# and this script starts no new repo (below), so the whole run finishes inside
+# the job's timeout. AUDIT_RETRY_WINDOW (seconds, default 600) after the start,
+# unless the caller already set AUDIT_DEADLINE. The digest is written as each
+# repo finishes (write_partial), so a run that is cut short keeps what it has.
 if [[ -z "${AUDIT_DEADLINE:-}" ]]; then
   AUDIT_DEADLINE=$(( $(date +%s) + ${AUDIT_RETRY_WINDOW:-600} ))
 fi
@@ -231,6 +251,26 @@ add_block() { # heading[, line]
   DIGEST="$DIGEST"'```'$'\n'"$out"$'\n''```'$'\n'
 }
 
+UNREACHED=""
+# Not for /dev/stdout or any other device: rewriting it would print the digest
+# again at every repo.
+INCREMENTAL=yes
+case "$OUT" in /dev/*) INCREMENTAL=no ;; esac
+write_partial() {
+  if [[ $INCREMENTAL != yes ]]; then return 0; fi
+  {
+    echo "# Required-checks audit digest"
+    echo
+    echo "Run: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    echo "INCOMPLETE: the audit was still running when this was written; the repos below were audited so far."
+    echo "A run cut short leaves this, and the repos after them were not audited."
+    echo
+    echo "$DIGEST"
+  } > "$OUT.partial"
+  mv "$OUT.partial" "$OUT"
+}
+write_partial
+
 for repo in $REPOS; do
   lname=$(printf '%s' "${repo#*/}" | tr '[:upper:]' '[:lower:]')
   if [[ "$lname" =~ $EXCLUDE ]]; then
@@ -238,6 +278,13 @@ for repo in $REPOS; do
     continue
   fi
   TOTAL=$((TOTAL + 1))
+  # Past the deadline no new repo starts: it is named as not reached.
+  if [[ $(date +%s) -ge $AUDIT_DEADLINE ]]; then
+    UNREACHED="${UNREACHED:+$UNREACHED, }$repo"
+    ERRORS=$((ERRORS + 1))
+    ERROR_REPOS="${ERROR_REPOS:+$ERROR_REPOS, }$repo (not reached: the audit's deadline passed)"
+    continue
+  fi
   allowed=$(allow_reason "$repo")
   # Capture stdout + stderr for the digest. The validator always prints a
   # header, so only its exit code says how the repo is filed.
@@ -342,7 +389,11 @@ for repo in $REPOS; do
       add_block "ERROR: not audited (exit $rc: $why)"
       ;;
   esac
+  write_partial
 done
+if [[ -n "$UNREACHED" ]]; then
+  DIGEST="$DIGEST"$'\n'"### Not audited — the audit's deadline passed"$'\n\n'"Not audited, the audit's deadline passed before they were reached: $UNREACHED"$'\n'
+fi
 
 SKIP_NOTE=""
 if [[ -n "$SKIPPED" ]]; then
@@ -351,6 +402,7 @@ if [[ -n "$SKIPPED" ]]; then
 fi
 if [[ $TOTAL -eq 0 ]]; then
   echo "audit-required-checks-fleet: no repo left to audit" >&2
+  if [[ $INCREMENTAL == yes ]]; then rm -f "$OUT"; fi # the empty digest written at the start
   exit 2
 fi
 ALLOW_NOTE=""

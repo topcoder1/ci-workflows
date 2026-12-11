@@ -74,8 +74,14 @@ jobs:
           "$RUNNER_TEMP/audit-venv/bin/python3" -c 'import yaml; print("PyYAML", yaml.__version__)'
           command -v node >/dev/null || { echo "node is required by scripts/review-gate-mode.mjs" >&2; exit 1; }
           node --version
+          node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)' \
+            || { echo "scripts/review-gate-mode.mjs needs node 18 or newer" >&2; exit 1; }
 
+      # A step timeout below the job's, so a slow run ends here and the
+      # upload after it still runs (the fleet script also stops at its own
+      # deadline and has written the digest as each repo finished).
       - name: Run fleet audit (topcoder1)
+        timeout-minutes: 12
         env:
           # FLEET_AUDIT_PAT_TOPCODER1 must be set on this repo's secrets.
           # Falls back to GITHUB_TOKEN if missing — gives partial coverage
@@ -133,8 +139,14 @@ jobs:
           "$RUNNER_TEMP/audit-venv/bin/python3" -c 'import yaml; print("PyYAML", yaml.__version__)'
           command -v node >/dev/null || { echo "node is required by scripts/review-gate-mode.mjs" >&2; exit 1; }
           node --version
+          node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)' \
+            || { echo "scripts/review-gate-mode.mjs needs node 18 or newer" >&2; exit 1; }
 
+      # A step timeout below the job's, so a slow run ends here and the
+      # upload after it still runs (the fleet script also stops at its own
+      # deadline and has written the digest as each repo finished).
       - name: Run fleet audit (whois-api-llc)
+        timeout-minutes: 12
         env:
           GH_TOKEN: ${{ secrets.FLEET_AUDIT_PAT_WHOIS_API_LLC || secrets.GITHUB_TOKEN }}
           OVERRIDE: ${{ github.event.inputs.repos_whois_api_llc }}
