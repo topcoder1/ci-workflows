@@ -516,6 +516,36 @@ _NOT_EMPTY='(?![[:blank:]]*(none|nothing|n/a|not applicable|no findings|no issue
 # semantically one more alternative in this alternation.
 SEVERITY_RE="(\bP[012]:${_NOT_EMPTY}|(^|\n)[[:space:]]*([-*+][[:space:]]*)?(\[P[012]\]|\*\*P[012]\*\*|P[012][[:space:]]*[-—:])${_NOT_EMPTY}|\b(but|however|except|although|though|yet)\b((?!\b(no|not|zero|none|neither|without)\b)[^.!?\n]){0,30}?\bP[012]\b|flagged [1-9][0-9]*[^.!?\n]{0,60}? issue|VERDICT: REGRESSION)"
 
+# The auto-merge gate's OWN notices are not review findings, and CLEAN_RE's
+# `claude-author-automerge` entry is not enough to keep them out: the gate's
+# findings notice QUOTES the report it withheld on, and a quoted finding trips
+# SEVERITY_RE, which exists to cancel CLEAN_RE. Its risk-tier notice lists the
+# PR's own file names (a `P1-notes.md` line reads as a P-label) and its
+# body-gate notice quotes the PR body's closing line, so those can trip it too.
+#
+# THE BURN. topcoder1/dotclaude#1021, 2026-12-11: the author's fix commit was
+# committed at 10:14:11Z and then sat in pre-push checks; the gate, still
+# running on the OLD head, posted its findings notice at 10:14:53Z, and the
+# push landed after that. Every real finding now predated the fix commit and
+# the notice did not, so the gate's run on the fix head flagged nothing but
+# its own notice and declined to arm. A comment edit fires no workflow run, so
+# the PR stayed unarmed until an empty commit forced a fresh one.
+#
+# A top-level comment is the gate's notice when BOTH hold, and only then:
+#   * github-actions[bot] wrote it. Every notice step posts with github.token.
+#     The review lanes post as github-actions[bot] too, so this alone proves
+#     nothing, but a comment by claude[bot] or any other bot is never left out.
+#   * its FIRST LINE is exactly `<!-- claude-author-automerge:<name> -->`, which
+#     is how every notice step writes it (`echo "$marker"` first). Anchored at
+#     the start of the body (`^` is string-anchored in jq) and closed by the
+#     line end, so a review that quotes the marker further down, or after other
+#     text on that line, still counts. No case folding and no normalizer: the
+#     workflow prints this literal, and this test LEAVES COMMENTS OUT, which is
+#     the false-negative direction this file argues against twice already.
+# The quiet-period clock in claude-author-automerge.yml skips these notices by
+# a looser substring test; that is right for a clock and wrong here.
+GATE_NOTICE_RE='^<!-- claude-author-automerge:[a-z-]+ -->(\r?\n|$)'
+
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
 # merges main into every open PR on each push to main, and those merge commits
@@ -790,10 +820,13 @@ check_pr() {
   late_issue=$(printf '%s' "$issue" | jq -r --arg cutoff "$cutoff" \
                  --arg find "$FINDING_RE" --arg clean "$CLEAN_RE" \
                  --arg sev "$SEVERITY_RE" --arg rmark "$_REGRESSION_MARKER_RAW" \
+                 --arg notice "$GATE_NOTICE_RE" \
                  --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
+          | select((.user.login == "github-actions[bot]"
+                    and ((.body // "") | test($notice))) | not)
           | select(((.body // "") | canon) as $body
                    | ((.body // "")) as $raw
                    | ($body | test($find; "i"))
