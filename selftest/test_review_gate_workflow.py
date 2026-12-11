@@ -397,7 +397,7 @@ def test_node_is_pinned_before_the_gate_runs():
     steps = steps_of(wf)
     node = next(i for i, x in enumerate(steps) if str(x.get("uses", "")).startswith("actions/setup-node"))
     assert steps[node]["uses"] == "actions/setup-node@v7"
-    assert steps[node]["with"] == {"node-version": "20"}  # the tests' Node; no cache
+    assert steps[node]["with"] == {"node-version": "22"}  # codex-review.yml's Node; no cache
     assert node < next(i for i, x in enumerate(steps) if x.get("id") == "gate")
 
 
