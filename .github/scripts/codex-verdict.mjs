@@ -25,6 +25,10 @@
 //   FAIL_ON_REGRESSION  "true" to enforce; anything else reports only
 //   STRICT_FINDINGS     "true" to also count the automerge findings gate's
 //                       severity signals as findings (see below); default off
+//   VERDICT_ONE_COPY    "true" when the verdict holds Codex's answer once, as
+//                       codex-review.yml has handed it over since December
+//                       2026; it sets QUIET's size cap. Default off: older
+//                       YAML handed the answer over twice
 //   GITHUB_OUTPUT       (optional) — verdict_state=clean|regression|no_verdict
 //                       and quiet=true|false (see QUIET below)
 //   GITHUB_STEP_SUMMARY (optional) — append markdown summary
@@ -306,13 +310,18 @@ const SHORTFALL = new RegExp(
 // quiet corpus verdicts are at most 397 bytes, the CLI's doubled summary
 // included, while the posted ones run to 2,095; above the cap a verdict
 // posts, so a finding phrased in words no list anticipates has at most a
-// few sentences to hide in. The cap was 600 bytes while codex-review.yml
-// read Codex's answer twice; it has read one copy since December 2026, so
-// the cap is halved, the same room for one copy. Replayed on the 125
-// comments Codex posted Dec 7-10, 2026, one copy at this cap decides as
-// before, except 7 short all-clears that posted only for the log lines
-// Codex wrote between the copies ("failed to record rollout items").
-const QUIET_MAX_BYTES = 300;
+// few sentences to hide in. That cap, 600 bytes, was measured on verdicts
+// that held Codex's answer twice, as every codex-review.yml before December
+// 2026 cut it; for one copy the same room is 300 bytes. codex-review.yml says
+// it hands over one copy with VERDICT_ONE_COPY=true. Every version of the
+// workflow fetches this script from main ("The fetch has no ref" there), so
+// older YAML, which never sets the flag, keeps the cap it was measured with.
+// Replayed on the 125 comments Codex posted Dec 7-10, 2026, one copy at 300
+// decides as the doubled copy did at 600, except 7 short all-clears that
+// posted only for the log lines Codex wrote between the copies ("failed to
+// record rollout items").
+const oneCopy = (process.env.VERDICT_ONE_COPY || '').trim().toLowerCase() === 'true';
+const QUIET_MAX_BYTES = oneCopy ? 300 : 600;
 const everyLineClears =
   contentLines.length > 0 &&
   contentLines.every((l) => CLEAN_TRAILER_LINE.test(l) || ALL_CLEAR.test(l));

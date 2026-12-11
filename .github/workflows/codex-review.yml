@@ -168,9 +168,9 @@ jobs:
           # ref, so it always serves current main even when a caller pins
           # this workflow to an older sha — deliberate, and safe because new
           # script capabilities ship behind env flags that default off
-          # (FAIL_ON_REGRESSION, STRICT_FINDINGS) or as an extra output line
-          # older YAML never reads (`quiet=`, WS2 step 3): older YAML + newer
-          # script is behavior-identical.
+          # (FAIL_ON_REGRESSION, STRICT_FINDINGS, VERDICT_ONE_COPY) or as an
+          # extra output line older YAML never reads (`quiet=`, WS2 step 3):
+          # older YAML + newer script is behavior-identical.
           # classifier-deps.mjs is the committed, version-pinned bundle of yaml
           # and minimatch that codex-gate.mjs imports relatively, so it has to
           # land in this same directory. It replaced an
@@ -1425,9 +1425,13 @@ jobs:
           # carriage return becomes a line break, so every line gets the
           # `| ` that keeps `::` off its start, and the legacy `##[`, which
           # the runner reads anywhere in a line, becomes `#?[` (sec. 4c).
+          #
+          # VERDICT_ONE_COPY=true: the review step hands over Codex's answer
+          # once, so the classifier caps an all-clear at 300 bytes, where it
+          # keeps 600 for older YAML that handed the answer over twice.
           : > /tmp/comment.quiet
           if VERDICT_FILE=/tmp/codex.verdict.full FAIL_ON_REGRESSION=false \
-               STRICT_FINDINGS=true \
+               STRICT_FINDINGS=true VERDICT_ONE_COPY=true \
                GITHUB_OUTPUT=/tmp/comment.quiet GITHUB_STEP_SUMMARY='' \
                node "${CODEX_SCRIPTS:?}/codex-verdict.mjs" > /dev/null \
              && grep -qx 'quiet=true' /tmp/comment.quiet; then
