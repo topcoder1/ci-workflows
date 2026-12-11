@@ -15,7 +15,9 @@
 #      must always exit 0 — 26 other repos consume this reusable and a
 #      default-on gate would start blocking their merges.
 #   2. Under enforcement it fails on evidence of a FINDING — a `regression:`
-#      line or a `VERDICT: REGRESSION` trailer — plus on no output at all.
+#      line or a `VERDICT: REGRESSION` trailer — plus on no output at all
+#      and on the text Codex writes in place of a review it never finished
+#      or that came back empty.
 #      Requiring the trailer was tried and failed the first real PR it ran
 #      on (domain-rank#82, below): the model ignores the instruction, and a
 #      clean review went red. Requiring a recognizable CLEAN phrase failed
@@ -183,6 +185,66 @@ rc=$?
 set -e
 check "missing verdict file fails closed" "1" "$rc"
 
+# Codex's own text in place of a review. codex-cli 0.158.0 answers with one
+# of two fixed texts when its review produced nothing, and the turn around it
+# still completes, so the CLI can exit 0 with that text as its whole answer:
+#   - the interrupted notice, when its review task ends without a review
+#     (codex-rs/core/src/tasks/review.rs, exit_review_mode);
+#   - the fallback, when the reply held Codex's review JSON with no
+#     explanation and no findings (codex-rs/protocol/src/review_format.rs).
+#     Codex renders only the JSON, dropping its overall-correctness field
+#     and any text the model wrote around it, a `regression:` line included:
+#     the text vouches for nothing.
+# That is a review that did not happen, in words: it fails closed like an
+# empty verdict, and like one it fails the job only where a caller enforces.
+interrupted='Review was interrupted. Please re-run /review and wait for it to complete.'
+fallback='Reviewer failed to output a response.'
+
+# Every check here runs over both texts: they share one match today, and
+# these keep them in step if it is ever split.
+no_review_text_checks() {
+  local name="$1" notice="$2"
+  # As codex-review.yml writes it since December 2026: the answer alone.
+  check "$name fails closed" "1 no_verdict" "$(run true "$notice
+")"
+  check "$name is report-only by default" "0 no_verdict" "$(run false "$notice")"
+  # As older YAML cut it from Codex's merged output (every version of the
+  # workflow fetches the classifier from main): the text under its `codex`
+  # heading, the CLI's token count, then the copy Codex printed on stdout.
+  check "$name handed over twice, as older YAML cut it, fails closed" "1 no_verdict" \
+    "$(run true "$notice
+tokens used
+12,345
+$notice
+")"
+  # Only the text itself counts, in Codex's exact words on a line of its
+  # own: quoted inside a sentence, it classifies as before.
+  check "$name quoted inside a sentence is unaffected" "0 clean" \
+    "$(run true "The classifier now reads \"$notice\" as no verdict.
+VERDICT: CLEAN")"
+  # A finding outranks the text, as it outranks a CLEAN trailer: the comment
+  # step's lost-comment branch exits 0 on no_verdict, so the text beside a
+  # finding must not hide it (the strict-mode twins are below).
+  check "a finding outranks $name" "1 regression" \
+    "$(run true "regression: src/auth.py:12 - the new token check is never asserted
+$notice")"
+  # ACCEPTED COST, deliberately. Any line counts, not only the first: a CLI
+  # that prints a line before the text must not turn a review that never
+  # happened into a pass. So a review with no finding that quotes the text
+  # on a line of its own reads no_verdict.
+  check "$name quoted on a line of its own reads no_verdict (accepted cost)" "1 no_verdict" \
+    "$(run true "The classifier now reads this line as no verdict:
+$notice
+VERDICT: CLEAN")"
+}
+no_review_text_checks "Codex's interrupted-review notice" "$interrupted"
+no_review_text_checks "Codex's empty-review fallback" "$fallback"
+# A review that mentions an interruption in its own prose classifies as
+# before: only the notice, in Codex's words on a line of its own, counts.
+check "a review mentioning an interruption in prose is unaffected" "0 clean" \
+  "$(run true 'The new handler resumes a review that was interrupted mid-run, and a test covers the resume path.
+VERDICT: CLEAN')"
+
 # --- Mixed verdict: findings win -------------------------------------------
 # If Codex hedges with both phrasings, the finding must decide. Otherwise a
 # stray "no regressions found" in the reasoning tail would clear a real one.
@@ -294,6 +356,15 @@ check "strict: clean trailer verdict stays clean" "0 clean" \
 VERDICT: CLEAN')"
 check "strict: no-verdict sentinel still classifies no_verdict" "1 no_verdict" \
   "$(run_strict true '(Codex produced no parseable verdict — see workflow logs)')"
+# The lost-comment branch's own settings (report-only, strict): a finding
+# beside Codex's text in place of a review must still read regression, or
+# that branch exits 0 with the finding never posted.
+check "strict: a finding outranks the interrupted-review notice" "0 regression" \
+  "$(run_strict false "regression: src/auth.py:12 - the new token check is never asserted
+$interrupted")"
+check "strict: a finding outranks the empty-review fallback" "0 regression" \
+  "$(run_strict false "regression: src/auth.py:12 - the new token check is never asserted
+$fallback")"
 
 # ===========================================================================
 # PARITY SWEEP: strict mode must over-approximate the automerge findings
@@ -429,14 +500,16 @@ fi
 # from live in private repositories.
 # ===========================================================================
 
-# Usage: run_quiet <strict:true|false> <verdict-text>. Echoes "<rc> <quiet>".
+# Usage: [VERDICT_ONE_COPY=true] run_quiet <strict:true|false> <verdict-text>.
+# Echoes "<rc> <quiet>".
+unset VERDICT_ONE_COPY
 run_quiet() {
   local strict="$1" verdict="$2" rc quiet out
   printf '%s' "$verdict" > "$tmp/verdict"
   : > "$tmp/ghout"
   set +e
   out=$(VERDICT_FILE="$tmp/verdict" FAIL_ON_REGRESSION=false STRICT_FINDINGS="$strict" \
-    GITHUB_OUTPUT="$tmp/ghout" node "$script" 2>&1)
+    VERDICT_ONE_COPY="${VERDICT_ONE_COPY:-}" GITHUB_OUTPUT="$tmp/ghout" node "$script" 2>&1)
   rc=$?
   set -e
   quiet=$(sed -n 's/^quiet=//p' "$tmp/ghout" | head -1)
@@ -549,9 +622,26 @@ check "quiet: \"nothing covers\" posts" "0 false" "$(run_quiet true 'No regressi
 check "quiet: \"P-1\" posts" "0 false" "$(run_quiet true 'No regressions found. P-1: rename the helper.')"
 check "quiet: \"(high)\" posts" "0 false" "$(run_quiet true 'No regressions found. (high) the cache key ignores the tenant.')"
 # The length backstop: an all-clear followed by a long elaboration posts,
-# whatever words it uses (all 85 quiet corpus verdicts are under 400 bytes).
-long_tail=$(awk 'BEGIN{for(i=0;i<12;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}')
+# whatever words it uses (all 85 quiet corpus verdicts are under 400 bytes,
+# Codex's summary printed twice). The cap is 600 bytes for a verdict that
+# holds Codex's answer twice, as every codex-review.yml before December 2026
+# cut it, and 300 for one copy, which codex-review.yml announces with
+# VERDICT_ONE_COPY=true. Every version of the workflow fetches this script
+# from main, so without the flag the old cap holds.
+tail_of() { awk -v n="$1" 'BEGIN{for(i=0;i<n;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}'; }
+long_tail=$(tail_of 12)
 check "quiet: an all-clear over 600 bytes posts" "0 false" "$(run_quiet true "No regressions found. $long_tail")"
+mid=$(printf 'No regressions found. %s' "$(tail_of 6)")
+short=$(printf 'No regressions found. %s' "$(tail_of 4)")
+doubled=$(printf '%s\n%s' "$short" "$short")
+check "quiet: the fixtures sit on either side of 300 bytes, under 600" "ok" \
+  "$([ "${#mid}" -gt 300 ] && [ "${#mid}" -lt 600 ] && [ "${#short}" -lt 300 ] \
+     && [ "${#doubled}" -gt 300 ] && [ "${#doubled}" -lt 600 ] && echo ok \
+     || echo "mid=${#mid} short=${#short} doubled=${#doubled}")"
+check "quiet: one copy over 300 bytes posts (VERDICT_ONE_COPY=true)" "0 false" "$(VERDICT_ONE_COPY=true run_quiet true "$mid")"
+check "quiet: one copy under 300 bytes is quiet (VERDICT_ONE_COPY=true, control)" "0 true" "$(VERDICT_ONE_COPY=true run_quiet true "$short")"
+check "quiet: older YAML's doubled all-clear under 600 bytes stays quiet (no flag)" "0 true" "$(run_quiet true "$doubled")"
+check "quiet: only \"true\" switches to the one-copy cap" "0 true" "$(VERDICT_ONE_COPY=yes run_quiet true "$mid")"
 check "quiet: the same all-clear under the cap is quiet (control)" "0 true" "$(run_quiet true 'No regressions found. The 01-th changed helper keeps its documented contract intact.')"
 
 # The classifier prints each finding to the log of codex-review.yml's comment

@@ -938,16 +938,20 @@ def test_codex_sees_the_pointer_under_a_stripped_environment(tmp_path):
     stub = tmp_path / "bin" / "codex"
     stub.parent.mkdir()
     # Stands in for the Codex CLI: it diffs the way the review prompt asks,
-    # in a shell that inherits nothing but PATH and HOME.
+    # in a shell that inherits nothing but PATH and HOME. Like the CLI on a
+    # runner, it shows its run on stderr and the answer alone on stdout
+    # (selftest/test_codex_verdict_prints_once.py).
     stub.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         "for prompt; do :; done\n"
         "base=$(printf '%s\\n' \"$prompt\" | grep -oE 'origin/[A-Za-z0-9._/-]+' | head -n 1)\n"
         '[ -n "$base" ] || { echo "stub: the prompt names no origin/<base>" >&2; exit 1; }\n'
         'echo "model: $CODEX_MODEL"\n'
         'env -i PATH="$PATH" HOME="$STUB_HOME" git --no-pager diff "$base...HEAD"\n'
         "printf 'codex\\nVERDICT: CLEAN\\n'\n"
+        "printf 'VERDICT: CLEAN\\n' >&3\n"
     )
     stub.chmod(0o755)
     home = tmp_path / "home"
