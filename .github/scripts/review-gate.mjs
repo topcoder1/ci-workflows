@@ -25,14 +25,16 @@
 // the gate makes no check-runs call. Fail closed: a read that fails once the head's gate
 // checks are known holds the check pending, keeping every ledger it carries, and nothing
 // unreadable passes. GitHub's required check reads the newest check run created on the head
-// with the name, and keeps a completed run completed, so a pending result whose newest run
-// there has completed goes on a new run in progress. A check run holding the ledger of a PR
-// closed or moved off the head (read again just before) shows this PR's result and keeps that
-// ledger. Two open PRs on one head commit both fail, as their checks can't be told apart: a
-// PR that finds its head shared writes the failure on the other PRs' check runs there too,
-// each keeping its own ledger, and the run gates each of them; a check run of another open PR
-// is never written otherwise. A ledger another gate run posts meanwhile sends the PR back to
-// fresh reads. Exit 1 when a PR could not be computed and posted; the next gate run retries.
+// with the name, so a result that is not a success goes on a new run, which no gate run that
+// listed the runs before can write; a success goes on the newest run, and is not written when
+// another gate run wrote the head while this one read it (see finish). A check run holding the
+// ledger of a PR closed or moved off the head (read again just before a success) shows this
+// PR's result when it is the newest, and keeps that ledger. Two open PRs on one head commit
+// both fail, as their checks can't be told apart: a PR that finds its head shared marks the
+// other PRs' check runs there that show no failure yet, each keeping its own ledger, and the
+// run gates each of them; a check run of another open PR is never written otherwise. A ledger
+// another gate run posts meanwhile sends the PR back to fresh reads. Exit 1 when a PR could
+// not be computed and posted; the next gate run retries.
 // A request-budget stop leaves the rest to the next run and exits 0. A sweep, and a run a
 // budget stop cut, ends with one `request budget:` log line.
 
@@ -100,6 +102,14 @@ const SUPERSEDED = "superseded: the gate's newest run on this commit has the cur
 const SUPERSEDED_WHY =
   "This run held an earlier result. It shows failure so that a copy of it, which a review lane's re-run makes, " +
   'never shows an old success; the gate runs again when the re-run finishes.';
+// What the run a success creates shows until the gate has looked for a run created meanwhile
+// (finish), and what it keeps showing when there was one.
+const CHECKING = 'waiting: checking that no other gate run wrote this commit meanwhile';
+const CHECKING_WHY = 'This gate run read a pass, and shows it here once no other gate run has created a run on this commit meanwhile.';
+const CROSSED = 'waiting: another gate run wrote this commit meanwhile; the next gate run decides';
+const CROSSED_WHY =
+  'This gate run read a pass, but another gate run created a run on this commit after this one last listed them ' +
+  'and before it created its own; that run may hold a newer result, so the pass is not shown.';
 const SHA = /^[0-9a-f]{40}$/;
 const FORCE_PUSHES = `query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -162,7 +172,11 @@ export function main(argv, deps = {}) {
 
 // One run stays inside GITHUB_TOKEN's request limit for the repository, shared by every gate run
 // and every other workflow of the repo. In a trial, rate_limit reported 5,000 an hour, and gating
-// one pull request took about 17 requests. A sweep gates at most SWEEP_MAX_PRS pull requests.
+// one pull request took about 17 requests: 2 more for a head's first success (finish checks that
+// no other gate run created a run meanwhile), and as many over a head of 50 gate runs as over one,
+// as finish writes few runs (a head that stays short of a success gains a run per gate write, and
+// GitHub keeps at most 1,000 runs of a name in a check suite, deleting the oldest; the listings
+// then read more pages). A sweep gates at most SWEEP_MAX_PRS pull requests.
 // Before each further pull request the run reads the hour's remaining requests (one try; that read
 // costs none and isn't counted) and stops once fewer than half of the limit it reports are left, so
 // one run never drains what the lanes and the event-driven gate runs need; when it can't read them,
@@ -518,12 +532,13 @@ function gateHead(s) {
     others = otherPrs(s.headRuns, s.number);
     const open = openOnHead(s, others);
     // The other PRs whose ledgers are on the head but which are closed or have moved off it:
-    // their check runs here show this PR's result.
+    // their check runs here show this PR's result where finish writes them.
     s.departed = others.filter((n) => !open.includes(n));
     if (open.length > 1) {
       // The ledger it started from goes on unchanged; an empty one too, so that a check run
-      // this posts names its PR to the other PR's gate. The other PRs' check runs here show
-      // the failure too: the newest run on the head, whichever PR's, is the one GitHub reads.
+      // this posts names its PR to the other PR's gate. The other PRs' check runs here that
+      // show no failure yet are marked with it: the newest run on the head, whichever PR's, is
+      // the one GitHub reads, and a review lane's re-run can copy any of them to the newest.
       s.carried = writeLedger(start);
       s.sharing = open.filter((n) => n !== s.number);
       const title = `needs Jonathan: ${open.length} open pull requests share this commit; the gate can't judge them apart`;
@@ -554,22 +569,34 @@ function gateHead(s) {
   } catch (e) {
     return hold(s, 'waiting: the gate could not compute a result; see its run', e);
   }
-  // Before posting, the head's gate checks once more: a ledger another gate run posted
-  // meanwhile (a sweep, another event, another PR's gate) means this try's reads are stale.
+  // Before posting, the head's gate checks once more. A ledger another gate run posted
+  // meanwhile (a sweep, another event, another PR's gate) means this try's reads are stale:
+  // fresh reads. And a success is not written when the head's newest run was created or
+  // changed since this try's first listing: another gate run wrote this commit while this one
+  // read it, maybe from newer reads, and the next gate run decides. A check run records no
+  // time it was created or last changed, and a runner's clock is no measure, so the two
+  // listings are compared by the newest run's id (GitHub numbers check runs in the order it
+  // creates them, the order its required check reads) and by what they show of that run.
   try {
+    const first = s.headRuns;
     s.headRuns = gateRuns(ctx, s.head);
     const stale = ledgersIn(s.headRuns).some((l) =>
       l.pr === s.number ? stamp(l) > stamp(start) : !others.includes(l.pr)
     );
     if (stale) return AGAIN;
+    if (computed.result.conclusion === 'success' && newestShown(first, s.name) !== newestShown(s.headRuns, s.name)) {
+      const why = 'another gate run wrote this commit while this one read it; the next gate run decides';
+      ctx.log(`PR #${s.number} at ${s.head.slice(0, 7)}: ${s.name}: success not written: ${why}`);
+      return { ok: true };
+    }
   } catch (e) {
     return e instanceof Unreadable ? unreadable(e) : hold(s, READ_FAILED, e);
   }
   // A PR found closed or moved off the head may be back on it by now (reopened, or pushed
-  // back), and its check runs here are about to show this PR's result. When that is a
-  // success, the one that can pass, each is read again just before, and one back on the head
-  // sends the PR to fresh reads, which find the head shared. A failure or a pending result
-  // passes nothing, so it is written without those reads.
+  // back), which makes the head shared, and its newest check run here may be about to show
+  // this PR's result. When that is a success, the one that can pass, each is read again just
+  // before, and one back on the head sends the PR to fresh reads, which find the head shared.
+  // A failure or a pending result passes nothing, so it is written without those reads.
   try {
     if (computed.result.conclusion === 'success' && s.departed.some((n) => backOnHead(s, n))) return AGAIN;
   } catch (e) {
@@ -1118,6 +1145,19 @@ function otherPrs(runs, number) {
   return [...new Set(ledgersIn(runs).map((l) => l.pr))].filter((n) => n !== number);
 }
 
+// The run of the list that GitHub created last: the one with the highest id; null for none.
+function newestRun(runs) {
+  return runs.reduce((n, r) => (n === null || r.id > n.id ? r : n), null);
+}
+
+// The head's newest run with the name, as a listing shows it: its id, state, times and output.
+function newestShown(runs, name) {
+  const n = newestRun(runs.filter((r) => r.name === name));
+  if (n === null) return null;
+  const { status, conclusion = null, started_at = null, completed_at = null, output } = n;
+  return JSON.stringify([n.id, status, conclusion, started_at, completed_at, output?.title, output?.summary, output?.text]);
+}
+
 // The PR whose ledger a check run holds; null for none, and for text that doesn't read.
 function ledgerOwner(run) {
   try {
@@ -1233,18 +1273,28 @@ function hold(s, title, error, next = '') {
 // The check runs with the mode's name on the head show this result: this PR's runs, any run
 // naming no PR, and the runs of PRs this try found closed or moved off the head (departed) or
 // sharing it, which keep their ledgers; never another open PR's run otherwise, or one not
-// looked up. With no run of this PR, one is created. GitHub's required check reads the
-// newest run created on the head, and GitHub keeps a completed run completed, whatever a
-// PATCH says. So a run is created too when the newest of the runs this writes has completed
-// and the result is
-// - pending; or
-// - a failure, and that run's conclusion is another. Another gate run writing a success from
-//   a listing it made before these writes then reaches only older runs. A success creates no
-//   run, so the reverse stays, failing closed: a failure written from an older listing can
-//   cover a newer success until the next gate run.
-// On a pending result the older runs that have completed show failure, superseded: a review
-// lane's re-run copies the gate's runs on the head into its own check suite, conclusions
-// included, and a copy is the newest run until the gate runs again, when the re-run finishes.
+// looked up. GitHub's required check reads the newest run created on the head with the name,
+// whatever an older one shows, and keeps a completed run completed, whatever a PATCH says.
+// - A result that is not a success (pending, a failure, a hold) goes on a new run, the newest:
+//   no gate run that listed the head's runs before it was created can write it. The older
+//   runs not showing a completed failure yet are marked one: on a pending result, and any run
+//   not completed yet, "superseded"; any other, this failure. A review lane's re-run copies the
+//   gate's runs on the head into its own check suite, conclusions included, and a copy is the
+//   newest run until the gate runs again, when the re-run finishes: no copy shows an old success.
+// - A success goes on the newest run, the one GitHub reads; on this PR's own newest, which
+//   carries its ledger; and on any run not completed yet, so none is left spinning. The older
+//   runs keep what they show, as a rule the failure the marking above left: GitHub's required
+//   check never reads them, and a lane re-run's copy of one shows no old success. So a success
+//   over a head of 50 gate runs is one write (two when the newest is another PR's), not 50, and
+//   the next result that is not one marks only what that success wrote. gateHead writes no
+//   success when the head's newest run was created or changed since its try's first listing.
+//   With no run of this PR to write, a success creates one in progress, lists the runs again,
+//   and passes it only if no other run was created between its last listing and its own run;
+//   else that run stays in progress, saying so, and the next gate run decides. The run it
+//   creates is the newest, so a listed run is written only when not completed; a run created
+//   after it is the newer, and GitHub reads that one.
+// The reverse stays, failing closed: a result that is not a success, read before a newer
+// success was written, comes on a new run and shows until the next gate run.
 // `keep`: no new ledger, so each run keeps its own text, listed again just before (another
 // gate run may have posted a newer one), and a new run carries the one this run read. The
 // summary ends with the gate run's link: GitHub ignores the details_url of a run a
@@ -1259,35 +1309,49 @@ function finish(s, result, keep, due) {
     }
   }
   const tail = `\n\ngate scripts: ${ctx.scriptsSha.slice(0, 7)}; gate run: ${ctx.runUrl}`;
-  const output = {
-    title: cut(result.title, TITLE_LIMIT),
-    summary: cut(result.summary, OUTPUT_LIMIT - bytes(tail)) + tail,
-  };
-  const superseded = { title: SUPERSEDED, summary: `${SUPERSEDED}\n\n${SUPERSEDED_WHY}${tail}` };
+  const shown = (title, summary) => ({ title: cut(title, TITLE_LIMIT), summary: cut(summary, OUTPUT_LIMIT - bytes(tail)) + tail });
+  const output = shown(result.title, result.summary);
+  const superseded = shown(SUPERSEDED, `${SUPERSEDED}\n\n${SUPERSEDED_WHY}`);
   const pending = result.conclusion === null;
+  const success = result.conclusion === 'success';
   const state = pending ? { status: 'in_progress' } : { status: 'completed', conclusion: result.conclusion };
-  const withText = (text, shown = output) =>
-    typeof text === 'string' && bytes(text) <= OUTPUT_LIMIT ? { ...shown, text } : shown;
+  const withText = (text, out = output) => (typeof text === 'string' && bytes(text) <= OUTPUT_LIMIT ? { ...out, text } : out);
+  const post = (body) => ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/check-runs`], { body: { name: s.name, head_sha: s.head, ...body } });
+  const patch = (id, body) => ctx.gh(['api', '-X', 'PATCH', `repos/${ctx.repo}/check-runs/${id}`], { body });
   const named = s.headRuns.filter((r) => r.name === s.name);
   const mine = named.filter((r) => [null, s.number].includes(ledgerOwner(r)));
   const others = named.filter((r) => [...(s.departed ?? []), ...(s.sharing ?? [])].includes(ledgerOwner(r)));
-  const newest = [...mine, ...others].reduce((n, r) => (n === null || r.id > n.id ? r : n), null);
-  const behind = pending
-    ? !['queued', 'in_progress'].includes(newest?.status)
-    : result.conclusion !== 'success' && newest?.status === 'completed' && newest.conclusion !== result.conclusion;
-  if (mine.length === 0 || behind) {
-    const body = { name: s.name, head_sha: s.head, ...state, output: withText(keep ? s.carried : result.text) };
-    ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/check-runs`], { body });
+  const text = keep ? s.carried : result.text;
+  // The newest run, which GitHub reads: a run this creates, else the newest of those listed.
+  let newest = newestRun([...mine, ...others]);
+  if (!success) {
+    post({ ...state, output: withText(text) });
+  } else if (mine.length === 0) {
+    const made = JSON.parse(post({ status: 'in_progress', output: withText(text, shown(CHECKING, `${CHECKING}\n\n${CHECKING_WHY}`)) }));
+    if (!Number.isInteger(made?.id)) throw new Error('the check run the gate created came back without an id');
+    const last = newestRun(named)?.id ?? 0;
+    if (gateRuns(ctx, s.head).some((r) => r.name === s.name && r.id > last && r.id < made.id)) {
+      patch(made.id, { status: 'in_progress', output: withText(text, shown(CROSSED, `${CROSSED}\n\n${CROSSED_WHY}`)) });
+      ctx.log(`PR #${s.number} at ${s.head.slice(0, 7)}: ${s.name}: pending: ${CROSSED}`);
+      return { ok: true, head: s.head, due };
+    }
+    patch(made.id, { ...state, output: withText(text) });
+    newest = made;
   }
-  const patch = (run, text) => {
-    const body =
-      pending && run.status === 'completed'
-        ? { status: 'completed', conclusion: 'failure', output: withText(text, superseded) }
-        : { ...state, output: withText(text) };
-    ctx.gh(['api', '-X', 'PATCH', `repos/${ctx.repo}/check-runs/${run.id}`], { body });
-  };
-  for (const run of mine) patch(run, keep ? run.output?.text : result.text);
-  for (const run of others) patch(run, run.output?.text);
+  const ownNewest = newestRun(mine);
+  const completed = (r) => r.status === 'completed';
+  const written = success
+    ? (r) => r === newest || r === ownNewest || !completed(r)
+    : (r) => !(completed(r) && r.conclusion === 'failure');
+  const write = (run, runText) =>
+    patch(
+      run.id,
+      success || (!pending && completed(run))
+        ? { ...state, output: withText(runText) }
+        : { status: 'completed', conclusion: 'failure', output: withText(runText, superseded) }
+    );
+  for (const run of mine.filter(written)) write(run, keep ? run.output?.text : result.text);
+  for (const run of others.filter(written)) write(run, run.output?.text);
   ctx.log(`PR #${s.number} at ${s.head.slice(0, 7)}: ${s.name}: ${result.conclusion ?? 'pending'}: ${output.title}`);
   return { ok: true, head: s.head, due };
 }

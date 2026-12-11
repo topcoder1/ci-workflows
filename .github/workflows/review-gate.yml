@@ -59,10 +59,14 @@ name: Review Gate
 #   pending until the gate's next run (fail closed): up to three hours when only the sweep
 #   follows, and the pull request can't merge meanwhile.
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
-#   from two branches on one commit): a failure that finds the newest run completed with
-#   another conclusion posts a new run, so a success written from an older listing can't
-#   cover it. The reverse stays: a failure written from an older listing can cover a newer
-#   success until the gate's next run.
+#   from two branches on one commit): a result that is not a success (pending, a failure, a
+#   hold) always goes on a new check run, and a success is not written when another gate run
+#   wrote the head while this one read it, so a success read before a newer result never
+#   covers it. The reverse is accepted: a result that is not a success, read before a newer
+#   success was written, shows until the gate's next run.
+# - While a review lane re-runs, the pull request can show `review-gate` as failure,
+#   "superseded" (the re-run copies the gate's older check runs, and a copy is the newest)
+#   until the gate runs again, when the re-run finishes.
 
 on:
   workflow_call:
