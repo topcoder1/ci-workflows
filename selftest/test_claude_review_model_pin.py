@@ -18,6 +18,7 @@ that sets that variable anywhere would run another model past the flag this
 test reads. The workflow may not name it at all.
 """
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -57,8 +58,17 @@ def review_step(text):
     return steps[0]
 
 
+def claude_words(claude_args):
+    """claude_args as the action reads it: every line whose first non-space
+    character is # dropped (stripShellComments in
+    base-action/src/parse-sdk-options.ts at the pinned v1.0.290), the rest
+    parsed as shell words."""
+    lines = claude_args.splitlines()
+    return shlex.split("\n".join(x for x in lines if not x.strip().startswith("#")))
+
+
 def models_in(claude_args):
-    words = claude_args.split()
+    words = claude_words(claude_args)
     models = [a.split("=", 1)[1] for a in words if a.startswith("--model=")]
     for i, word in enumerate(words):
         if word == "--model":
@@ -110,6 +120,10 @@ MUTANTS = {
         "claude_args --model is ['claude-sonnet-55']",
     ),
     "no model flag": (swap(MODEL_LINE, ""), "claude_args --model is []"),
+    "the model line commented out": (
+        swap(MODEL_LINE, f"            # --model {EXPECTED_MODEL}\n"),
+        "claude_args --model is []",
+    ),
     "a second model flag": (
         swap(MODEL_LINE, MODEL_LINE + "            --model=claude-opus-5-5\n"),
         "claude_args --model is ['claude-opus-5-5', 'claude-sonnet-5-5']",
