@@ -1455,8 +1455,14 @@ jobs:
           # the reader exits first, `gh --paginate` takes SIGPIPE writing the
           # next id, and pipefail would abort this step before it updates the
           # sticky comment. Take the first line with parameter expansion.
+          # Only this gate's OWN notice is updated in place: github-actions[bot]'s
+          # comment whose first line is the marker and whose last line is not a
+          # review lane's <sub> footer. A loose `contains(marker)` also matched a
+          # review that merely quotes the marker, overwrote it with this notice and
+          # so turned its finding into a notice the findings detector leaves out
+          # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
           existing_all=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/comments?per_page=100" --paginate \
-            --jq ".[] | select(.body | contains(\"$marker\")) | .id" || true)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' || true)
           existing=${existing_all%%$'\n'*}
           {
             echo "$marker"
@@ -2790,8 +2796,14 @@ jobs:
           fi
 
           marker="<!-- claude-author-automerge:findings-gate -->"
+          # Only this gate's OWN notice is updated in place: github-actions[bot]'s
+          # comment whose first line is the marker and whose last line is not a
+          # review lane's <sub> footer. A loose `contains(marker)` also matched a
+          # review that merely quotes the marker, overwrote it with this notice and
+          # so turned its finding into a notice the findings detector leaves out
+          # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
           existing=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/comments?per_page=100" --paginate \
-            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -1 || true)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1 || true)
           {
             echo "$marker"
             echo "**Auto-merge withheld — review findings arrived after the last authored commit.**"
@@ -3772,8 +3784,14 @@ jobs:
         run: |
           set -euo pipefail
           marker="<!-- claude-author-automerge:classifier-blocked -->"
+          # Only this gate's OWN notice is updated in place: github-actions[bot]'s
+          # comment whose first line is the marker and whose last line is not a
+          # review lane's <sub> footer. A loose `contains(marker)` also matched a
+          # review that merely quotes the marker, overwrote it with this notice and
+          # so turned its finding into a notice the findings detector leaves out
+          # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
           existing=$(gh api "/repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
-            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -1)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1)
           {
             echo "$marker"
             if [ "$VERDICT_SOURCE" = "risk-paths" ]; then
@@ -3878,8 +3896,14 @@ jobs:
         run: |
           set -euo pipefail
           marker="<!-- claude-author-automerge:risk-tier -->"
+          # Only this gate's OWN notice is updated in place: github-actions[bot]'s
+          # comment whose first line is the marker and whose last line is not a
+          # review lane's <sub> footer. A loose `contains(marker)` also matched a
+          # review that merely quotes the marker, overwrote it with this notice and
+          # so turned its finding into a notice the findings detector leaves out
+          # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
           existing=$(gh api "/repos/${{ github.repository }}/issues/$PR/comments" \
-            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -1)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1)
           {
             echo "$marker"
             echo "**Auto-merge blocked — risk-tier paths touched.**"

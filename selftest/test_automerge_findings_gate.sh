@@ -80,6 +80,9 @@
 #       Review's summary, Claude Adversarial Review's verdict) append a
 #       `<sub>` footer LAST, and no gate notice writes a `<sub>` line: the
 #       footer is what V24's review-lane case relies on
+#  V26. the four notice steps update only their OWN notice: the sticky
+#       lookup must not pick a review that quotes the marker, or the gate
+#       overwrites it and the detector then leaves its finding out
 #
 # Run from the repo root:
 #   bash selftest/test_automerge_findings_gate.sh
@@ -1408,6 +1411,54 @@ else
   v25_fail=1
 fi
 [ "$v25_fail" -eq 0 ] || failed=1
+
+# V26. The sticky lookup in each notice step. A loose `contains(marker)`
+# matched ANY comment holding the marker, so a review that quoted it (or a
+# model persuaded to open with it) was PATCHed into this gate's notice: its
+# footer gone, its text replaced by a 90-character excerpt, and from then on
+# a body the detector leaves out, so the next run on the same head could arm
+# over its finding (Codex pre-review round 2, P1). The filter is written out
+# here by hand, so the workflow cannot drift from it unnoticed, and then run
+# the way bash runs it.
+cat > "$T/lookup.pat" <<'EOF'
+--jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith("'"$marker"'\n") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id'
+EOF
+n_strict=$(grep -cF -f "$T/lookup.pat" "$WF" || true)
+n_loose=$(grep -cF 'contains(\"$marker\")' "$WF" || true)
+if [ "$n_strict" -eq 4 ] && [ "$n_loose" -eq 0 ]; then
+  echo "✓ V26 all 4 notice lookups use the strict own-notice filter, none the loose contains(marker)"
+else
+  echo "✗ V26 strict lookups: $n_strict (want 4); loose contains(marker) lookups left: $n_loose (want 0)"
+  failed=1
+fi
+lookup_arg=$(sed -n 's/^--jq //p' "$T/lookup.pat")
+v26_fail=0
+while IFS= read -r marker; do
+  [ -z "$marker" ] && continue
+  eval "lookup_jq=$lookup_arg"
+  picked=$(jq -n --arg m "$marker" '[
+    {id: 1, user: {login: "github-actions[bot]"},
+     body: "Flagged 1 issue inline: the notice reads \($m) here.\n\n<sub>Claude Review · [workflow run](u)</sub>\n"},
+    {id: 2, user: {login: "github-actions[bot]"},
+     body: "\($m)\nregression: src/w.py:41 - x\n\n<sub>Claude Adversarial Review · [workflow run](u)</sub>"},
+    {id: 3, user: {login: "topcoder1"}, body: "\($m)\nhand-written"},
+    {id: 4, user: {login: "claude[bot]"}, body: "\($m)\n- [P1] x"},
+    {id: 5, user: {login: "github-actions[bot]"}, body: "\($m) trailing\nx"},
+    {id: 6, user: null, body: "\($m)\nx"},
+    {id: 7, user: {login: "github-actions[bot]"},
+     body: "\($m)\n**Auto-merge withheld.**\n```\n    Flagged 1 issue inline: x <sub>Claude Review</sub>\n```\n- If a finding is wrong, merge manually."},
+    {id: 8, user: {login: "github-actions[bot]"}, body: null}
+  ]' | jq -r "$lookup_jq" | tr '\n' ' ')
+  if [ "$picked" != "7 " ]; then
+    echo "✗ V26 ${marker}: the lookup picked [${picked}] — want only 7, the gate's own notice"
+    v26_fail=1
+  fi
+done <<<"$markers"
+if [ "$v26_fail" -eq 0 ]; then
+  echo "✓ V26 the lookup picks only the gate's own notice for every marker (not a quoting review, a marker-opened review, a person, another bot, a same-line suffix, a null user or body)"
+else
+  failed=1
+fi
 
 echo
 if [ "$failed" -ne 0 ]; then
