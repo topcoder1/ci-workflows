@@ -121,6 +121,24 @@ const trailer = trailerMatch ? trailerMatch[1].toLowerCase() : null;
 // up empty.
 const NO_VERDICT_SENTINEL = /codex produced no parseable verdict/;
 
+// Codex's own answer when its review never finished. codex-cli 0.158.0
+// writes this fixed text when its review task ends without a review (the
+// task aborted, its events stopped, or it completed with no message:
+// codex-rs/core/src/tasks/review.rs, exit_review_mode), and the turn around
+// it still completes, so the CLI can exit 0 with the notice as its whole
+// answer. Matched on Codex's exact words as a whole line: a review that
+// mentions an interruption in its own prose, or quotes the notice inside a
+// sentence, classifies as before. A line and not the whole verdict, because
+// codex-review.yml before December 2026 handed the answer over twice, with
+// the CLI's own lines between the copies, and every version of the workflow
+// fetches this script from main. Accepted cost: a review that quotes the
+// notice on a line of its own reads no_verdict, which fails closed and loud.
+const INTERRUPTED_NOTICE =
+  'review was interrupted. please re-run /review and wait for it to complete.';
+const interrupted = contentLines.some(
+  (l) => l.replace(/\s+/g, ' ').toLowerCase() === INTERRUPTED_NOTICE
+);
+
 // STRICT_FINDINGS — used ONLY by codex-review.yml's comment step, when the
 // findings-DELIVERY comment could not be posted. The default signals above
 // accept residual misses explicitly because "the review comment still puts
@@ -194,6 +212,7 @@ const strictHits = strict
 //   - `regression:` findings. Three for three on real findings.
 //   - an explicit `VERDICT: REGRESSION` trailer, when the model does comply.
 //   - no output at all, which means the review did not happen.
+//   - Codex's own notice that its review was interrupted, which says so.
 //
 // Residual risk, accepted and documented: a finding phrased outside BOTH
 // forms is missed. That is a miss, and the review comment still puts it in
@@ -204,8 +223,9 @@ if (findings.length > 0 || trailer === 'regression' || strictHits.length > 0) {
   // Findings outrank a CLEAN trailer: the trailer may not retract its own
   // evidence. Strict-mode signals count as findings by the same rule.
   state = 'regression';
-} else if (text === '' || NO_VERDICT_SENTINEL.test(text)) {
-  // A review that produced nothing must never read as "nothing found".
+} else if (text === '' || NO_VERDICT_SENTINEL.test(text) || interrupted) {
+  // A review that produced nothing must never read as "nothing found", and
+  // Codex's interruption notice says the same in words.
   state = 'no_verdict';
 } else {
   state = 'clean';
@@ -345,7 +365,7 @@ const summary = {
       : '') +
     '.',
   no_verdict:
-    'Codex produced no verdict at all — the review did not happen, so nothing is vouched for.'
+    'Codex produced no verdict — the review did not happen or did not finish, so nothing is vouched for.'
 }[state];
 
 if (process.env.GITHUB_OUTPUT) {
@@ -371,7 +391,7 @@ if (enforce && state !== 'clean') {
   const hint =
     state === 'regression'
       ? 'Address the finding, or reply on the PR explaining why it is declined and re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review).'
-      : 'The review produced no verdict at all — re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review), and check the workflow logs if it keeps coming back empty.';
+      : 'The review produced no verdict — re-run all jobs of this run (where Codex runs in a job of its own, re-running only the failed job reuses the same review), and check the workflow logs if it keeps coming back empty or interrupted.';
   console.log(`::error::Codex review did not come back clean (${state}). ${hint}`);
   process.exit(1);
 }

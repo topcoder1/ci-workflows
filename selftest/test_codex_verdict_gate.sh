@@ -15,7 +15,8 @@
 #      must always exit 0 — 26 other repos consume this reusable and a
 #      default-on gate would start blocking their merges.
 #   2. Under enforcement it fails on evidence of a FINDING — a `regression:`
-#      line or a `VERDICT: REGRESSION` trailer — plus on no output at all.
+#      line or a `VERDICT: REGRESSION` trailer — plus on no output at all
+#      and on Codex's own notice that its review was interrupted.
 #      Requiring the trailer was tried and failed the first real PR it ran
 #      on (domain-rank#82, below): the model ignores the instruction, and a
 #      clean review went red. Requiring a recognizable CLEAN phrase failed
@@ -182,6 +183,36 @@ VERDICT_FILE="$tmp/does-not-exist" FAIL_ON_REGRESSION=true node "$script" >/dev/
 rc=$?
 set -e
 check "missing verdict file fails closed" "1" "$rc"
+
+# Codex's own notice that its review never finished. codex-cli 0.158.0
+# answers with this fixed text when its review task ends without a review
+# (codex-rs/core/src/tasks/review.rs, exit_review_mode), and the turn around
+# it still completes, so the CLI exits 0 with the notice as its whole answer.
+# That is a review that did not happen, in words: it fails closed like an
+# empty verdict.
+interrupted='Review was interrupted. Please re-run /review and wait for it to complete.'
+# As codex-review.yml writes it since December 2026: the answer alone.
+check "Codex's interrupted-review notice fails closed" "1 no_verdict" \
+  "$(run true "$interrupted
+")"
+# As older YAML cut it from Codex's merged output (every version of the
+# workflow fetches the classifier from main): the notice under its `codex`
+# heading, the CLI's token count, then the copy Codex printed on stdout.
+check "the notice handed over twice, as older YAML cut it, fails closed" "1 no_verdict" \
+  "$(run true "$interrupted
+tokens used
+12,345
+$interrupted
+")"
+# Only the notice itself counts, in Codex's exact words on a line of its own:
+# a review that mentions an interruption in its own prose, or quotes the
+# notice inside a sentence, classifies as before.
+check "a review mentioning an interruption in prose is unaffected" "0 clean" \
+  "$(run true 'The new handler resumes a review that was interrupted mid-run, and a test covers the resume path.
+VERDICT: CLEAN')"
+check "the notice quoted inside a sentence is unaffected" "0 clean" \
+  "$(run true "The classifier now reads \"$interrupted\" as no verdict.
+VERDICT: CLEAN")"
 
 # --- Mixed verdict: findings win -------------------------------------------
 # If Codex hedges with both phrasings, the finding must decide. Otherwise a
