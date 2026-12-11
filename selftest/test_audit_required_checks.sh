@@ -3598,11 +3598,12 @@ else
 fi
 for c in followed:513bc0be0000000000000000000000000000dead nosha:-; do
   gate_answer "${c%%:*}" "${c#*:}"
-  if [[ $VRC -eq 1 ]] && has "$T/v.out" "target/review-gate.yml is not a regular file" &&
-    has "$T/v.out" ".github/workflows/review-gate.yml must be a regular file" && ! grep -q "API error" "$T/v.err"; then
-    pass "m8e: ${c%%:*}: content that is not the file's own is refused naming the path (exit 1)"
+  # Round 10: an answer that is not the tree's blob is inconsistent, exit 3
+  # (it used to be refused by name, and a non-caller dropped without a trace).
+  if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer the blob the tree lists" && ! has "$T/v.out" "✓"; then
+    pass "m8e: ${c%%:*}: content that is not the tree's blob is exit 3, never credited"
   else
-    fail "m8e: ${c%%:*} should be refused, not credited and not exit 3 (got $VRC)"
+    fail "m8e: ${c%%:*} should be exit 3, not credited (got $VRC)"
     show "$T/v.out" "$T/v.err"
   fi
 done
@@ -3638,7 +3639,17 @@ tree_case symlink-sha-matches 120000 - - 1 "$REFUSED"
 tree_case submodule 160000 - - 1 "$REFUSED"
 tree_case directory 040000 - - 1 "$REFUSED"
 tree_case missing-entry 100644 - omit 1 "$REFUSED"
-tree_case sha-mismatch 100644 513bc0be00000000000000000000000000000000 - 1 "$REFUSED"
+# A tree sha that is not the answer's is exit 3 (round 10), checked below.
+fake_repo acme/m9a-sha-mismatch "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
+risk acme/m9a-sha-mismatch "review_gate: enforce"
+tree_for acme/m9a-sha-mismatch 100644 513bc0be00000000000000000000000000000000 -
+run_validator acme/m9a-sha-mismatch
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer the blob the tree lists"; then
+  pass "m9a: sha-mismatch: exit 3"
+else
+  fail "m9a: sha-mismatch should exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
 # A failed or malformed commit or tree read is exit 3, never a pass.
 tree_read_fails() { # case, how: fail404 | html | commit404
   local r="acme/m9a-$1"
@@ -3913,7 +3924,7 @@ fi
 fake_repo acme/m10-padded "$(rules_ids test: review-gate:15368 " review-gate :15368")" ci.yml gate-caller.yml
 risk acme/m10-padded "review_gate: enforce"
 run_validator acme/m10-padded
-if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && has "$T/v.out" "differs from review-gate only in blanks or case"; then
+if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && has "$T/v.out" "differs from review-gate only in blanks, other characters around it"; then
   pass "m10c: a padded review-gate requirement, which the gate can never satisfy, is exit 6"
 else
   fail "m10c: ' review-gate ' beside the pinned one should exit 6 (got $VRC)"
@@ -4059,7 +4070,7 @@ lookalike_case() { # case, context as a JSON string body (escapes allowed)
   fake_repo "$r" "$(rules_ids test: review-gate:15368 "$2:")" ci.yml gate-caller.yml
   risk "$r" "review_gate: enforce"
   run_validator "$r"
-  if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && has "$T/v.out" "differs from review-gate only in blanks or case"; then
+  if [[ $VRC -eq 6 ]] && has "$T/v.out" "$GATE_FAIL_LINE" && has "$T/v.out" "differs from review-gate only in blanks, other characters around it"; then
     pass "m11a: $1: flagged (exit 6)"
   elif [[ $VRC -eq 1 ]] && has "$T/v.out" "✗"; then
     pass "m11a: $1: kept and reported as a context with no producer (exit 1)"
@@ -4126,7 +4137,7 @@ fi
 fake_repo acme/m11b-esc "$(rules_ids 'a\u001b[31mred\nforged line:' 'x\n==> FAIL:')" ci.yml
 run_validator acme/m11b-esc
 if [[ $VRC -eq 1 ]] && ! grep -q $'\x1b' "$T/v.out" "$T/v.err" && ! grep -q '^forged line' "$T/v.out" &&
-  ! grep -qx '==> FAIL' "$T/v.out" && has "$T/v.out" '"a\u001b[31mred\nforged line"'; then
+  ! grep -qx '==> FAIL' "$T/v.out" && has "$T/v.out" '"a\u001b[31mred\u000aforged line"'; then
   pass "m11b: a name with ESC and a newline is printed escaped, on one line, forging no marker"
 else
   fail "m11b: a name with control characters must print as an escaped JSON string (got $VRC)"
@@ -4384,6 +4395,203 @@ if [[ $VRC -eq 0 ]] && [[ $(grep -c 'actions/workflows' "$T/gh/calls.log" || tru
 else
   fail "m11j: a creditable gate should make one state call (got $VRC)"
   show "$T/gh/calls.log" "$T/v.out"
+fi
+
+# m12. Fix round 10 (Codex round 8, re-review 9).
+# m12a. The gate workflow's state is asked for last, and only when everything
+# else credits the caller: no call beside another gate finding, or before the
+# default branch's caller is judged.
+state_calls() { grep -c 'actions/workflows' "$T/gh/calls.log" || true; }
+nocall_case() { # case, rules answer, expected exit
+  local r="acme/m12a-$1"
+  fake_repo "$r" "$2" ci.yml gate-caller.yml
+  risk "$r" "review_gate: enforce"
+  : > "$T/gh/calls.log"
+  run_validator "$r"
+  if [[ $VRC -eq $3 && $(state_calls) -eq 0 ]]; then
+    pass "m12a: $1: another gate finding stands, so no state call (exit $3)"
+  else
+    fail "m12a: $1 should exit $3 with no state call (got $VRC, $(state_calls) calls)"
+    show "$T/v.out" "$T/v.err"
+  fi
+}
+nocall_case unpinned "$(rules_ids test: review-gate:)" 6
+nocall_case other-app "$(rules_ids test: review-gate:15368 review-gate:42)" 6
+nocall_case lookalike "$(rules_ids test: review-gate:15368 'Review-Gate:')" 6
+fake_repo acme/m12a-default "$(rules_ids test: review-gate:15368)" ci.yml
+risk acme/m12a-default "review_gate: enforce"
+mkdir -p "$T/gh/acme/m12a-default/branch-rules/release" "$T/gh/acme/m12a-default/refs/release/workflows"
+rules_ids test: review-gate:15368 > "$T/gh/acme/m12a-default/branch-rules/release/rules.json"
+cp "$T/wf/ci.yml" "$T/gh/acme/m12a-default/refs/release/workflows/"
+cp "$T/wf/gate-caller.yml" "$T/gh/acme/m12a-default/refs/release/workflows/review-gate.yml"
+cp "$T/gh/acme/m12a-default/risk-paths.yml" "$T/gh/acme/m12a-default/refs/release/risk-paths.yml"
+: > "$T/gh/calls.log"
+run_validator acme/m12a-default --branch release
+if [[ $VRC -eq 1 && $(state_calls) -eq 0 ]] && has "$T/v.out" "has no caller"; then
+  pass "m12a: a default branch with no caller is judged before any state call (exit 1, no call)"
+else
+  fail "m12a: the default branch's missing caller should come first, with no state call (got $VRC, $(state_calls) calls)"
+  show "$T/v.out" "$T/v.err"
+fi
+: > "$T/gh/calls.log"
+run_validator acme/gate-ok
+if [[ $VRC -eq 0 && $(state_calls) -eq 1 ]]; then
+  pass "m12a: a clean repo makes exactly one state call"
+else
+  fail "m12a: a clean repo should make exactly one state call (got $VRC, $(state_calls))"
+fi
+
+# m12b. Names travel as JSON lists, by index: a name with a newline is one file
+# and one request, and no fragment of it reaches any output.
+NLNAME=$'a\nci.yml'
+fake_repo acme/m12b-newline "$(rules_json test)"
+mkdir -p "$T/gh/acme/m12b-newline/answers-h"
+jq -n --arg n "$NLNAME" --arg c "$(base64 < "$T/wf/ci.yml")" --arg s "$(git hash-object -- "$T/wf/ci.yml")" --argjson z "$(wc -c < "$T/wf/ci.yml" | tr -d ' ')" \
+  '{type: "file", name: $n, encoding: "base64", content: $c, sha: $s, size: $z}' \
+  > "$T/gh/acme/m12b-newline/answers-h/$(printf '%s' "$NLNAME" | shasum | cut -c1-16)"
+jq -n --arg n "$NLNAME" --arg s "$(git hash-object -- "$T/wf/ci.yml")" \
+  '{sha: "t", truncated: false, tree: [{path: $n, mode: "100644", type: "blob", sha: $s}]}' > "$T/gh/acme/m12b-newline/tree.json"
+jq -n --arg n "$NLNAME" '[{name: $n, type: "file"}]' > "$T/gh/acme/m12b-newline/listing.json"
+: > "$T/gh/calls.log"
+rm -f "$T/m12b.md"
+PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$FLEET" --repos "acme/m12b-newline" --out "$T/m12b.md" > "$T/m12b.out" 2> "$T/m12b.err" < /dev/null || true
+nreq=$(grep -c 'contents/.github/workflows/' "$T/gh/calls.log" || true)
+if [[ $nreq -ge 1 ]] && [[ $(grep -c 'workflows/a%0Aci.yml' "$T/gh/calls.log" || true) -eq 1 ]] && ! grep -q 'workflows/a?ref\|workflows/ci.yml' "$T/gh/calls.log" &&
+  ! grep -q 'ci\.yml' "$T/m12b.out" "$T/m12b.err" "$T/m12b.md" && grep -q "All 1 repos clean" "$T/m12b.md"; then
+  pass "m12b: a file name with a newline is one request and its fragments are printed nowhere"
+else
+  fail "m12b: a name with a newline must be one file and one request (requests: $nreq)"
+  show "$T/gh/calls.log" "$T/m12b.md" "$T/m12b.err"
+fi
+
+# m12c. A fetched workflow is never dropped unrecorded: a contents sha that is
+# not the tree entry's is an inconsistent answer (exit 3).
+fake_repo acme/m12c-caller '[]'
+printf 'name: Caller\non: [pull_request]\njobs:\n  review:\n    uses: topcoder1/ci-workflows/.github/workflows/claude-review.yml@main\n' > "$T/gh/acme/m12c-caller/workflows/caller.yml"
+jq -n '{sha: "t", truncated: false, tree: [{path: "caller.yml", mode: "100644", type: "blob", sha: "1111111111111111111111111111111111111111"}]}' > "$T/gh/acme/m12c-caller/tree.json"
+run_validator acme/m12c-caller
+if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer the blob the tree lists" && has "$T/v.err" "workflows/caller.yml?ref=" && ! has "$T/v.out" "does not run the fleet"; then
+  pass "m12c: the only caller with a mismatched sha is exit 3, not 'no workflow calls'"
+else
+  fail "m12c: a mismatched caller must exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+fake_repo acme/m12c-producer "$(rules_json test)" ci.yml
+jq -n '{sha: "t", truncated: false, tree: [{path: "ci.yml", mode: "100644", type: "blob", sha: "2222222222222222222222222222222222222222"}]}' > "$T/gh/acme/m12c-producer/tree.json"
+run_validator acme/m12c-producer
+if [[ $VRC -eq 3 ]] && ! has "$T/v.out" "✗"; then
+  pass "m12c: the only producer with a mismatched sha is exit 3, not a missing-producer finding"
+else
+  fail "m12c: a mismatched producer must exit 3 (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m12d. lim returns as soon as its child exits (20 calls took 3 s at a042340:
+# a 0.1 s poll each). Timed with 3x margin each way: about 0.4 s now.
+awk '/^lim\(\) \{/ { f = 1 } f { print } /^}$/ { if (f) exit }' "$VALIDATOR" > "$T/lim.sh"
+python3 - "$T/lim.sh" > "$T/lim.time" <<'PY'
+import subprocess, sys, time
+t = time.perf_counter()
+subprocess.run(["bash", "-c", "source \"$1\"; unset AUDIT_DEADLINE; for i in $(seq 1 20); do lim true; done", "x", sys.argv[1]], check=True, stdin=subprocess.DEVNULL)
+print(int((time.perf_counter() - t) * 1000))
+PY
+ms=$(cat "$T/lim.time")
+if [[ $ms -lt 1500 ]]; then
+  pass "m12d: 20 wrapped calls of a child that exits at once took ${ms} ms (under 1500)"
+else
+  fail "m12d: the wrapper must return promptly, 20 calls took ${ms} ms"
+fi
+
+# m12e. One escape rule: Cc (C0, DEL, C1), Cf (bidi controls among them), Zl
+# and Zp print as \uXXXX, in stdout and in --out.
+fake_repo acme/m12e-esc "$(rules_ids 'a\u007fb:' 'b\u0085:' 'c\u009b:' 'd\u2028:' 'e\u2066:' 'f\u202e:' 'g\u200b:')" ci.yml
+rm -f "$T/m12e.md"
+PATH="$T/bin:$PATH" GH_FAKE="$T/gh" bash "$FLEET" --repos "acme/m12e-esc" --out "$T/m12e.md" > "$T/m12e.out" 2> "$T/m12e.err" < /dev/null || true
+run_validator acme/m12e-esc
+rawbad=$(python3 - "$T/v.out" "$T/m12e.md" <<'PY'
+import sys, unicodedata
+bad = 0
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8").read()
+    bad += sum(1 for ch in text if unicodedata.category(ch) in ("Cf", "Zl", "Zp") or (unicodedata.category(ch) == "Cc" and ch not in "\n"))
+print(bad)
+PY
+)
+if [[ $rawbad -eq 0 ]] && has "$T/v.out" '"a\u007fb"' && has "$T/v.out" '"b\u0085"' && has "$T/v.out" '"c\u009b"' && has "$T/v.out" '"d\u2028"' &&
+  has "$T/v.out" '"e\u2066"' && has "$T/v.out" '"f\u202e"' && has "$T/v.out" '"g\u200b"' && has "$T/m12e.md" '"f\u202e"'; then
+  pass "m12e: DEL, C1, line separator, format and bidi characters print as \\uXXXX in stdout and --out"
+else
+  fail "m12e: control, format and separator characters must print escaped (raw: $rawbad)"
+  show "$T/v.out"
+fi
+
+# m12f. The risk file's answer is read as the gate's readRules reads it:
+# it needs `encoding: base64` and a string `content`, and no more (no `type`
+# check), so a symlink or directory answer without content is exit 3, and one
+# that does carry base64 content is read as the gate reads it.
+for shape in 'symlink:{"type":"symlink","name":"risk-paths.yml","target":"x.yml","size":9}' \
+  'dir:[{"name":"risk-paths.yml","type":"file"}]'; do
+  name="${shape%%:*}"
+  fake_repo "acme/m12f-$name" "$(rules_ids test:)" ci.yml
+  answer "acme/m12f-$name" risk-paths.yml "${shape#*:}"
+  run_validator "acme/m12f-$name"
+  if [[ $VRC -eq 3 ]] && has "$T/v.err" "did not answer base64 file content"; then
+    pass "m12f: a risk file answered as $name, with no content, is exit 3 (as the gate throws)"
+  else
+    fail "m12f: a $name answer should be exit 3 (got $VRC)"
+    show "$T/v.out" "$T/v.err"
+  fi
+done
+fake_repo acme/m12f-linkcontent "$(rules_ids test:)" ci.yml
+answer acme/m12f-linkcontent risk-paths.yml "$(jq -n --arg c "$(printf 'review_gate: enforce\n' | base64)" '{type: "symlink", name: "risk-paths.yml", encoding: "base64", size: 21, content: $c}')"
+run_validator acme/m12f-linkcontent
+if [[ $VRC -eq 6 ]]; then
+  pass "m12f: an answer of another type that carries base64 content is read as the gate reads it (enforce, exit 6)"
+else
+  fail "m12f: content under another type should be read as the gate does (got $VRC)"
+  show "$T/v.out" "$T/v.err"
+fi
+
+# m12g. A replacement digest keeps the mode --out has, or the one a plain > gives.
+mkdir -p "$T/d12"
+rm -f "$T/d12/"*
+printf 'old\n' > "$T/d12/keep.md"
+chmod 600 "$T/d12/keep.md"
+PATH="$T/stub9:$PATH" STUB_LOG="$T/stub9.log" bash "$FLEET" --repos "acme/ok-1" --out "$T/d12/keep.md" > /dev/null 2> /dev/null < /dev/null || true
+modeof() { perl -e 'printf "%o", (stat shift)[2] & 07777' "$1"; }
+if [[ $(modeof "$T/d12/keep.md") == 600 ]]; then
+  pass "m12g: an existing 0600 --out stays 0600"
+else
+  fail "m12g: an existing 0600 --out should stay 0600 (is $(modeof "$T/d12/keep.md"))"
+fi
+for um in 077 022; do
+  rm -f "$T/d12/new-$um.md"
+  (umask "$um"; PATH="$T/stub9:$PATH" STUB_LOG="$T/stub9.log" bash "$FLEET" --repos "acme/ok-1" --out "$T/d12/new-$um.md" > /dev/null 2> /dev/null < /dev/null) || true
+  want=600; [[ $um == 022 ]] && want=644
+  if [[ $(modeof "$T/d12/new-$um.md") == "$want" ]]; then
+    pass "m12g: a new --out under umask $um is $want"
+  else
+    fail "m12g: a new --out under umask $um should be $want (is $(modeof "$T/d12/new-$um.md"))"
+  fi
+done
+
+# m12h. Nothing sized by an API answer goes in the environment: 20,000 distinct
+# other apps' ids make a note over 131072 bytes, which is judged (exit 6).
+fake_repo acme/m12h-apps '[]' ci.yml gate-caller.yml
+jq -n '[{type: "required_status_checks", parameters: {required_status_checks:
+    ([{context: "test"}, {context: "review-gate", integration_id: 15368}]
+     + [range(10000; 30000) | {context: "review-gate", integration_id: .}])},
+   ruleset_source_type: "Repository", ruleset_source: "o/r", ruleset_id: 1}]' > "$T/gh/acme/m12h-apps/rules.json"
+risk acme/m12h-apps "review_gate: enforce"
+: > "$T/limlog"
+VRC=0
+LIMLOG="$T/limlog" PATH="$T/limshim:$T/bin:$PATH" GH_FAKE="$T/gh" bash "$VALIDATOR" acme/m12h-apps > "$T/v.out" 2> "$T/v.err" < /dev/null || VRC=$?
+if [[ $VRC -eq 6 && ! -s "$T/limlog" ]] && has "$T/v.out" "also required pinned to another app"; then
+  pass "m12h: 20,000 other apps' ids are judged (exit 6), none reaching an environment string over 131072 bytes"
+else
+  fail "m12h: a huge list of app ids must be judged, not crash (got $VRC)"
+  show "$T/limlog"
+  head -c 600 "$T/v.err"
 fi
 
 echo

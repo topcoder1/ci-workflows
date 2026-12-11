@@ -94,8 +94,8 @@
 #      with its content and no text in it is a file with no key.
 #      A risk-paths.yml the audit cannot judge is never read as "not
 #      enforce": a GitHub API error, an answer that is not base64 content
-#      (a submodule, a file over 1 MB), or no content for a size that is not
-#      0 exits 3, node missing exits 2, and everything else exit 4 lists.
+#      (a submodule, a file over 1 MB), or content whose decoded bytes are not
+#      as many as its stated `size` exits 3, node missing exits 2, and everything else exit 4 lists.
 #
 # What it checks for each context, against the audited repo's workflows as
 # the audited branch holds them (dotfiles included) and the central
@@ -224,6 +224,41 @@ trap 'rm -rf "$TMP"' EXIT
 # bash defers a trap while it waits on a foreground child (and on $(...)), so
 # `lim` waits on its child with `wait`, which a trapped signal interrupts, and
 # this handler passes the stop on and leaves with 128 plus the signal.
+# The one rule for printing repo-derived text that could forge or hide a line:
+# every character of the Unicode categories Cc (C0, DEL, C1), Cf (the
+# bidirectional overrides and isolates among them), Zl and Zp is printed as
+# \uXXXX, and the text then shows as a quoted string; other text is as it is.
+# Used by the bash step that lists the contexts and by the Python step, so
+# the two cannot differ.
+cat > "$TMP/ctxesc.py" <<'PY'
+import json, sys, unicodedata
+
+def _bad(ch):
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+
+def esc(text):
+    if not any(_bad(ch) for ch in text):
+        return text
+    out = ['"']
+    for ch in text:
+        n = ord(ch)
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif _bad(ch):
+            if n > 0xFFFF:
+                n -= 0x10000
+                out.append("\\u%04x\\u%04x" % (0xD800 + (n >> 10), 0xDC00 + (n & 0x3FF)))
+            else:
+                out.append("\\u%04x" % n)
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+if __name__ == "__main__":
+    for name in json.load(sys.stdin):
+        print(esc(name))
+PY
 LIM_PID=""
 on_signal() {
   if [[ -n "$LIM_PID" ]]; then
@@ -281,7 +316,9 @@ deadline_stop() {
 # wrapper does the same, and exits 128 plus the signal, when it is sent INT,
 # TERM or HUP, and when the validator itself is gone (the child's group is not
 # the validator's, so a kill of the validator's own group or pid would never
-# reach it): it looks for the validator's pid ($$) every 0.1 s. The child keeps
+# reach it): it looks for the validator's pid ($$) every 0.1 s at most, and
+# returns within milliseconds of its child's exit (SIGCHLD cuts the sleep, and
+# the sleep starts at 2 ms and doubles up to 0.1 s). The child keeps
 # stdin, stdout and stderr; its own exit status is passed on (a child killed by
 # a signal is 128 plus it, as bash reports). perl, not `timeout`, because
 # macOS bash 3.2 has none. With no AUDIT_DEADLINE there is no alarm.
@@ -291,7 +328,7 @@ lim() {
     left=$(( AUDIT_DEADLINE - $(date +%s) ))
     [[ $left -ge 1 ]] || left=1
   fi
-  perl -e 'use POSIX ":sys_wait_h"; my ($t, $owner) = (shift, shift); my $pid = fork; exit 127 unless defined $pid; if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 } my $stop = sub { my ($code) = @_; kill "TERM", -$pid; for (1 .. 10) { select(undef, undef, undef, 0.05); waitpid($pid, WNOHANG); last unless kill(0, -$pid) } kill "KILL", -$pid; exit $code }; $SIG{ALRM} = sub { $stop->(142) }; $SIG{INT} = sub { $stop->(130) }; $SIG{HUP} = sub { $stop->(129) }; $SIG{TERM} = sub { $stop->(143) }; alarm $t if $t; while (1) { if (waitpid($pid, WNOHANG) == $pid) { my $s = $?; exit($s & 127 ? 128 + ($s & 127) : $s >> 8) } $stop->(143) unless kill(0, $owner); select(undef, undef, undef, 0.1) }' "$left" "$$" "$@" <&0 &
+  perl -e 'use POSIX ":sys_wait_h"; my ($t, $owner) = (shift, shift); my $pid = fork; exit 127 unless defined $pid; if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 } my $stop = sub { my ($code) = @_; kill "TERM", -$pid; for (1 .. 10) { select(undef, undef, undef, 0.05); waitpid($pid, WNOHANG); last unless kill(0, -$pid) } kill "KILL", -$pid; exit $code }; $SIG{ALRM} = sub { $stop->(142) }; $SIG{INT} = sub { $stop->(130) }; $SIG{HUP} = sub { $stop->(129) }; $SIG{TERM} = sub { $stop->(143) }; $SIG{CHLD} = sub { }; alarm $t if $t; my $wait = 0.002; while (1) { if (waitpid($pid, WNOHANG) == $pid) { my $s = $?; exit($s & 127 ? 128 + ($s & 127) : $s >> 8) } $stop->(143) unless kill(0, $owner); select(undef, undef, undef, $wait); $wait = $wait * 2 > 0.1 ? 0.1 : $wait * 2 }' "$left" "$$" "$@" <&0 &
   LIM_PID=$!
   local rc=0
   wait "$LIM_PID" || rc=$?
@@ -625,7 +662,7 @@ fi
 # the rollback, so the line names the other way too.
 GATE_NOTE="  review_gate is enforce in $RISK_LABEL: require review-gate in the rules for $BRANCH, pinned to GitHub Actions ($GATE_INTEGRATION_ID), or, when rolling the gate back, set review_gate to shadow or remove it"
 if [[ "${GATE_LOOKALIKE:-0}" != 0 ]]; then
-  GATE_NOTE="  a required context differs from review-gate only in blanks or case, so the gate's check can never satisfy it and every PR would wait on it: require review-gate exactly, pinned to GitHub Actions ($GATE_INTEGRATION_ID)
+  GATE_NOTE="  a required context differs from review-gate only in blanks, other characters around it that are not letters or digits, or letter case, so the gate's check can never satisfy it and every PR would wait on it: require review-gate exactly, pinned to GitHub Actions ($GATE_INTEGRATION_ID)
 $GATE_NOTE"
 fi
 if [[ -n "${GATE_OTHER_APPS:-}" ]]; then
@@ -651,7 +688,7 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
   # own name travels as data beside them, in .names.json.
   echo '{}' > "$out_dir/.names.json"
   local cache_n=0 cache
-  local names f content endpoint q="" at=""
+  local f content endpoint q="" at=""
   if [[ -n "${3:-}" ]]; then
     q="?ref=$3"
     at=" on ${4:-$3}"
@@ -676,8 +713,7 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
   fi
   # An array of entries, or exit 3: `.[]` over `{}` yields nothing, which
   # would read as an empty directory and so as a missing producer.
-  if ! jq -e 'type == "array" and all(.[]; type == "object" and (.type | type) == "string")' >/dev/null 2>&1 <<< "$API_BODY" ||
-    ! names=$(jq -r '.[] | select(.name | endswith(".yml") or endswith(".yaml")) | select(.type == "file") | .name' 2>/dev/null <<< "$API_BODY"); then
+  if ! jq -e 'type == "array" and all(.[]; type == "object" and (.type | type) == "string")' >/dev/null 2>&1 <<< "$API_BODY"; then
     echo "  API error: GET $(shown_endpoint "$endpoint") did not answer a directory listing" >&2
     exit 3
   fi
@@ -739,22 +775,26 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
     if [[ $listed_gate == yes ]] && ! jq -e 'has("review-gate.yml")' > /dev/null 2>&1 < "$out_dir/.types.json"; then
       mark_type review-gate.yml tree-missing
     fi
-    names=$(jq -r 'to_entries[] | select(.value == "file") | .key' "$out_dir/.types.json")
+    jq -c '[to_entries[] | select(.value == "file") | .key]' "$out_dir/.types.json" > "$out_dir/.todo.json"
   else
     # An array of entries, or exit 3: `.[]` over `{}` yields nothing, which
     # would read as an empty directory and so as a missing producer.
     if ! jq -e 'type == "array" and all(.[]; type == "object" and (.type | type) == "string")' >/dev/null 2>&1 <<< "$API_BODY" ||
-      ! names=$(jq -r '.[] | select(.name | endswith(".yml") or endswith(".yaml")) | select(.type == "file") | .name' 2>/dev/null <<< "$API_BODY"); then
+      ! jq -c '[.[] | select(.name | endswith(".yml") or endswith(".yaml")) | select(.type == "file") | .name]' > "$out_dir/.todo.json" 2>/dev/null <<< "$API_BODY"; then
       echo "  API error: GET $(shown_endpoint "$endpoint") did not answer a directory listing" >&2
       exit 3
     fi
     jq -c 'map(select(.name | endswith(".yml") or endswith(".yaml")) | {key: .name, value: (.type | if type == "string" then . else "" end)}) | from_entries' \
       <<< "$API_BODY" > "$out_dir/.types.json"
   fi
-  # A here-string, not a pipe: the loop runs in this shell, so exit 3 ends
-  # the script.
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
+  # The names go over as a JSON list, by index, never as lines of text: a git
+  # file name may hold a newline, and read line by line it would become several
+  # requests whose fragments could look plain. The loop runs in this shell, so
+  # exit 3 ends the script.
+  local n_names i
+  n_names=$(jq 'length' "$out_dir/.todo.json")
+  for ((i = 0; i < n_names; i++)); do
+    f=$(jq -r --argjson i "$i" '.[$i]' "$out_dir/.todo.json")
     endpoint="/repos/$repo/contents/.github/workflows/$(uri "$f")$q"
     api_get "$endpoint"
     answer_type=$(jq -r 'if type == "array" then "dir" elif type == "object" and (.type | type) == "string" then .type else "none" end' 2>/dev/null <<< "$API_BODY" || echo none)
@@ -764,8 +804,16 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
       exit 3
     fi
     if [[ "$answer_type" != file ]]; then
-      mark_type "$f" "$answer_type"
-      continue
+      # A file the list holds (a regular tree entry, or a listed file) whose
+      # read answers another type is an inconsistent answer, and dropping it
+      # would read as "no such workflow": exit 3. Only the gate caller keeps
+      # its refusal by name (a symlink or submodule, as GitHub names it).
+      if [[ -n "${3:-}" && "$f" == review-gate.yml ]]; then
+        mark_type "$f" "$answer_type"
+        continue
+      fi
+      echo "  API error: GET $(shown_endpoint "$endpoint") did not answer a file for an entry the listing holds as one" >&2
+      exit 3
     fi
     # Base64 file content, or exit 3. A directory under that name, a file
     # over 1 MB (`encoding: none`, no inline content) and malformed base64
@@ -788,18 +836,20 @@ dump_workflows() { # repo, out_dir[, commit sha[, branch name]]
       echo "  API error: GET $(shown_endpoint "$endpoint") did not answer base64 file content of its stated size" >&2
       exit 3
     fi
-    jq -c --arg k "f$cache_n.yml" --arg v "$f" '.[$k] = $v' "$out_dir/.names.json" > "$out_dir/.names.tmp"
-    mv -- "$out_dir/.names.tmp" "$out_dir/.names.json"
-    # The content answer must be the tree entry's blob.
+    # The content answer must be the tree entry's blob: another sha is an
+    # answer that is not that file, and the file must not just drop out of the
+    # scan (the only CI caller would read as "no workflow calls").
     if [[ -s "$tree_file" ]]; then
       tree_sha=$(jq -r --arg n "$f" '[.tree[] | select(.path == $n)][0].sha // ""' "$tree_file")
       answer_sha=$(jq -r 'if (.sha | type) == "string" then .sha else "" end' <<< "$API_BODY")
       if [[ "$answer_sha" != "$tree_sha" ]]; then
-        mark_type "$f" mismatch
-        rm -f -- "$cache"
+        echo "  API error: GET $(shown_endpoint "$endpoint") did not answer the blob the tree lists (its sha is not the tree's)" >&2
+        exit 3
       fi
     fi
-  done <<< "$names"
+    jq -c --arg k "f$cache_n.yml" --arg v "$f" '.[$k] = $v' "$out_dir/.names.json" > "$out_dir/.names.tmp"
+    mv -- "$out_dir/.names.tmp" "$out_dir/.names.json"
+  done
 }
 
 # No required check applies to the branch. That is clean only for a repo that
@@ -922,9 +972,10 @@ PY
 fi
 
 echo "  found $CTX_N required context(s):"
-# A name with a control character is printed as a JSON string, so none can
-# start a line of its own or forge a marker line.
-jq -r '.[] | if test("[\u0001-\u001f\u007f-\u009f\u2028\u2029]") or index("\u0000") then tojson else . end' <<< "$CONTEXTS_JSON" | sed 's/^/    - /'
+# A name with a control, format or line-separator character is printed escaped
+# as a quoted string, so none can start a line of its own or forge a marker
+# line.
+python3 "$TMP/ctxesc.py" <<< "$CONTEXTS_JSON" | sed 's/^/    - /'
 echo
 
 dump_workflows "$REPO" "$TMP/target" "$BRANCH_SHA" "$BRANCH"
@@ -975,11 +1026,15 @@ gate_state() {
 # 3. For each context, parse YAML and look for a (workflow_name, job_name) match.
 #    Done in Python because shell-level YAML parsing is masochism.
 # shellcheck disable=SC2090 # GATE_NOTE and RISK_LABEL are display text, printed as they are
-export TMP CONTEXTS_FILE STRICT GATE_CTX GATE_REUSABLE GATE_BAD GATE_FAIL GATE_NOTE \
+export TMP CONTEXTS_FILE STRICT GATE_CTX GATE_REUSABLE GATE_BAD GATE_FAIL \
   GATE_MODE RISK_FOUND RISK_LABEL BRANCH DEFAULT_BRANCH GATE_WF_STATE
 CONTEXTS_FILE="$TMP/contexts.json"
 printf '%s\n' "$CONTEXTS_JSON" > "$CONTEXTS_FILE"
 export LOOKALIKES_FILE="$TMP/lookalikes.json"
+# The note holds the list of other apps' ids, which grows with the answer: it
+# goes through a file, never the environment.
+export GATE_NOTE_FILE="$TMP/gate-note.txt"
+printf '%s\n' "$GATE_NOTE" > "$GATE_NOTE_FILE"
 
 # The review-gate caller template and how a workflow is compared with it: a
 # self-contained block (it needs only re and PyYAML), written to a file and
@@ -1338,7 +1393,8 @@ contexts = [c for c in contexts if c not in lookalikes]
 gate_reusable = os.environ["GATE_REUSABLE"]
 gate_bad = os.environ["GATE_BAD"] == "1"
 gate_fail = os.environ["GATE_FAIL"]
-gate_note = os.environ["GATE_NOTE"]
+with open(os.environ["GATE_NOTE_FILE"], encoding="utf-8") as fh:
+    gate_note = fh.read().rstrip("\n")
 
 # External-service contexts we don't fail on if not found locally.
 KNOWN_EXTERNAL = {
@@ -1467,10 +1523,8 @@ def repo_name(path):
             _names[d] = {}
     return _names[d].get(os.path.basename(path), os.path.basename(path))
 
-def esc(text):
-    """A context name (or part of one) for output: control characters make it
-    a JSON string, so none can start a line of its own."""
-    return json.dumps(text, ensure_ascii=False) if re.search("[\x00-\x1f\x7f-\x9f\u2028\u2029]", text) else text
+sys.path.insert(0, tmp)
+from ctxesc import esc  # the one escape rule, shared with the contexts list
 
 def workflow_files(sub):
     """The workflow files dumped under $TMP/<sub>, sorted by name. Dotfiles
@@ -1668,17 +1722,6 @@ def gate_verdict():
             return (bad + f"{NO_GATE_CALLER}; install {GATE_CALLER_FILE}"
                     "\n        (never name a job review-gate)", False)
         return (bad + gate_refusal("target", *refused[0]), False)
-    wf_state = os.environ.get("GATE_WF_STATE", "")
-    if wf_state == "?":
-        # The caller would be credited: only now does the state matter, and the
-        # validator asks GitHub for it (exit 70) and runs this step again.
-        sys.exit(70)
-    if wf_state == "unregistered":
-        return (bad + f"GitHub has not registered review-gate.yml as a workflow (it reads the default branch), "
-                "so nothing runs it", False)
-    if wf_state and wf_state != "active":
-        return (bad + f"{GATE_CALLER_FILE} is not credited: the workflow's state is {wf_state}, so none of its "
-                "triggers run", False)
     line = (f"    ✓  {gate_ctx}\n        target/{credited[0]} (equals {GATE_CALLER_FILE} "
             "but for its holes, review_gate: enforce)")
     if os.path.isdir(os.path.join(tmp, "default")):
@@ -1692,6 +1735,24 @@ def gate_verdict():
                         f"{GATE_CALLER_FILE} there", False)
             return (bad + lead + gate_refusal("default", *default_refused[0]), False)
         line += f"\n        default/{default_credited[0]} too (workflow_run and schedule run the default branch's copy)"
+    # Last: only a caller that everything else credits needs its state, and the
+    # call needs a token with Actions: read. With another gate finding standing
+    # (an unpinned requirement, a pin to another app, a lookalike) no call is
+    # made, so that finding is reported instead of an exit 3.
+    wf_state = os.environ.get("GATE_WF_STATE", "")
+    if wf_state == "?":
+        if gate_bad:
+            wf_state = ""
+        else:
+            # The validator asks GitHub for the state (exit 70) and runs this
+            # step again.
+            sys.exit(70)
+    if wf_state == "unregistered":
+        return (bad + f"GitHub has not registered review-gate.yml as a workflow (it reads the default branch), "
+                "so nothing runs it", False)
+    if wf_state and wf_state != "active":
+        return (bad + f"{GATE_CALLER_FILE} is not credited: the workflow's state is {wf_state}, so none of its "
+                "triggers run", False)
     return line, True
 
 verdict_lines = []

@@ -287,11 +287,17 @@ begin_out() {
   if [[ $OUT != /dev/* ]]; then
     OUT_TMP=$(mktemp -- "$OUT.XXXXXX")
     WTARGET=$OUT_TMP
+    # The replacement has the mode --out has, or, for a new --out, the mode a
+    # plain `>` would give under this umask (mktemp's own is always 0600).
+    if [[ -f "$OUT" ]]; then
+      cp -p -- "$OUT" "$OUT_TMP"
+    else
+      chmod -- "$(printf '%o' $((0666 & ~$(umask))))" "$OUT_TMP"
+    fi
   fi
 }
 finish_out() {
   if [[ -n "$OUT_TMP" ]]; then
-    chmod -- 644 "$OUT_TMP"
     mv -- "$OUT_TMP" "$OUT"
     OUT_TMP=""
   fi
