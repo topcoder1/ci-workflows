@@ -1175,9 +1175,12 @@ def review_sees(checkout, tmp_path):
     stub = tmp_path / "bin" / "codex"
     stub.parent.mkdir()
     prompt_file = tmp_path / "prompt.txt"
+    # Like the CLI on a runner, the stub shows its run on stderr and the
+    # answer alone on stdout (selftest/test_codex_verdict_prints_once.py).
     stub.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         "for prompt; do :; done\n"
         f"printf '%s' \"$prompt\" > '{prompt_file}'\n"
         "base=$(printf '%s\\n' \"$prompt\" | grep -oE 'origin/[A-Za-z0-9._/-]+' | head -n 1)\n"
@@ -1193,6 +1196,7 @@ def review_sees(checkout, tmp_path):
         'git --no-pager diff --stat "$base"\n'
         'echo "== end"\n'
         "printf 'codex\\nVERDICT: CLEAN\\n'\n"
+        "printf 'VERDICT: CLEAN\\n' >&3\n"
     )
     stub.chmod(0o755)
     out = tmp_path / "out"

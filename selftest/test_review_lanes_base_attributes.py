@@ -339,15 +339,19 @@ def test_codex_step_hands_codex_the_base_attributes(checkout, tmp_path):
     stub = tmp_path / "bin" / "codex"
     stub.parent.mkdir()
     # Stands in for the Codex CLI: it diffs the way the review prompt asks.
+    # Like the CLI on a runner, it shows its run on stderr and the answer
+    # alone on stdout (selftest/test_codex_verdict_prints_once.py).
     stub.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         "for prompt; do :; done\n"
         "base=$(printf '%s\\n' \"$prompt\" | grep -oE 'origin/[A-Za-z0-9._/-]+' | head -n 1)\n"
         '[ -n "$base" ] || { echo "stub: the prompt names no origin/<base>" >&2; exit 1; }\n'
         'echo "model: $CODEX_MODEL"\n'
         'git --no-pager diff "$base...HEAD"\n'
         "printf 'codex\\nVERDICT: CLEAN\\n'\n"
+        "printf 'VERDICT: CLEAN\\n' >&3\n"
     )
     stub.chmod(0o755)
     out = tmp_path / "out"
