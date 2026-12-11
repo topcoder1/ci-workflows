@@ -549,9 +549,18 @@ check "quiet: \"nothing covers\" posts" "0 false" "$(run_quiet true 'No regressi
 check "quiet: \"P-1\" posts" "0 false" "$(run_quiet true 'No regressions found. P-1: rename the helper.')"
 check "quiet: \"(high)\" posts" "0 false" "$(run_quiet true 'No regressions found. (high) the cache key ignores the tenant.')"
 # The length backstop: an all-clear followed by a long elaboration posts,
-# whatever words it uses (all 85 quiet corpus verdicts are under 400 bytes).
-long_tail=$(awk 'BEGIN{for(i=0;i<12;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}')
+# whatever words it uses (all 85 quiet corpus verdicts are under 400 bytes,
+# Codex's summary printed twice). codex-review.yml has read one copy since
+# December 2026, so the cap is 300 bytes, as 600 was for two.
+tail_of() { awk -v n="$1" 'BEGIN{for(i=0;i<n;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}'; }
+long_tail=$(tail_of 12)
 check "quiet: an all-clear over 600 bytes posts" "0 false" "$(run_quiet true "No regressions found. $long_tail")"
+mid=$(printf 'No regressions found. %s' "$(tail_of 6)")
+short=$(printf 'No regressions found. %s' "$(tail_of 4)")
+check "quiet: the fixtures sit on either side of 300 bytes, under 600" "ok" \
+  "$([ "${#mid}" -gt 300 ] && [ "${#mid}" -lt 600 ] && [ "${#short}" -lt 300 ] && echo ok || echo "mid=${#mid} short=${#short}")"
+check "quiet: one copy of an all-clear over 300 bytes posts" "0 false" "$(run_quiet true "$mid")"
+check "quiet: one copy of an all-clear under 300 bytes is quiet (control)" "0 true" "$(run_quiet true "$short")"
 check "quiet: the same all-clear under the cap is quiet (control)" "0 true" "$(run_quiet true 'No regressions found. The 01-th changed helper keeps its documented contract intact.')"
 
 # The classifier prints each finding to the log of codex-review.yml's comment

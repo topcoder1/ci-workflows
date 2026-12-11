@@ -1158,9 +1158,12 @@ jobs:
           # until December 2026, the verdict held both copies, and any log
           # line Codex wrote between them (`ERROR codex_core::session: failed
           # to record rollout items`): every comment printed its review twice.
-          # A turn that failed or was interrupted leaves stdout empty, and
-          # then there is no verdict, never a half-written message read as
-          # one. Pinned by selftest/test_codex_verdict_prints_once.py.
+          # Codex prints on stdout only when its turn completes. A turn that
+          # fails or is interrupted prints nothing there and exits 1, which
+          # fails this step before a verdict exists. A run whose events stop
+          # before the turn ends prints nothing and exits 0: then there is no
+          # verdict, never a half-written message read as one. Pinned by
+          # selftest/test_codex_verdict_prints_once.py.
           python3 "${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor/redact_secrets.py" /tmp/codex.answer
           verdict=$(cat /tmp/codex.answer)
           # Codex names a file by its absolute path in this checkout

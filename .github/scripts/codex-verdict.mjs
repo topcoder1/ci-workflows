@@ -84,16 +84,19 @@ const findings = [...text.matchAll(/\bregression\s*:\s*([^;]*)/g)]
 // Scanned against markdown-stripped text that still has its line structure —
 // `text` above collapsed newlines for the finding scan, which would defeat a
 // line anchor.
-// DELIBERATELY NOT trimming trailing CLI telemetry here. codex-review.yml's
-// awk extraction keeps everything after the last `codex` marker, so anything
-// the CLI printed below the model's answer would become the final line, and
+// DELIBERATELY NOT trimming trailing CLI telemetry here. codex-review.yml
+// takes the verdict from Codex's stdout, which holds the final answer alone
+// (until December 2026 it cut the merged streams after the last `codex`
+// marker), so anything the CLI printed there below the model's answer would
+// become the final line, and
 // three successive attempts to filter that out were each shown to swallow a
 // real finding instead — "Usage: the token refresh path has no test.",
 // "Tokens used: 1 token can authorize every tenant". Every such filter is a
 // hole in the strict final-line rule, which is the actual security property.
 //
 // It was defending a footer that does not exist: codex-cli 0.145.0 prints
-// nothing after the response (verified against real output 2026-07-27).
+// nothing after the response (verified against real output 2026-07-27), and
+// 0.158.0 writes its log lines to stderr, never to stdout.
 //
 // If a future CLI does add one, the trailer stops being last, the gate reports
 // no_verdict, and enforcing repos go RED. That is loud, immediately
@@ -303,8 +306,13 @@ const SHORTFALL = new RegExp(
 // quiet corpus verdicts are at most 397 bytes, the CLI's doubled summary
 // included, while the posted ones run to 2,095; above the cap a verdict
 // posts, so a finding phrased in words no list anticipates has at most a
-// few sentences to hide in.
-const QUIET_MAX_BYTES = 600;
+// few sentences to hide in. The cap was 600 bytes while codex-review.yml
+// read Codex's answer twice; it has read one copy since December 2026, so
+// the cap is halved, the same room for one copy. Replayed on the 125
+// comments Codex posted Dec 7-10, 2026, one copy at this cap decides as
+// before, except 7 short all-clears that posted only for the log lines
+// Codex wrote between the copies ("failed to record rollout items").
+const QUIET_MAX_BYTES = 300;
 const everyLineClears =
   contentLines.length > 0 &&
   contentLines.every((l) => CLEAN_TRAILER_LINE.test(l) || ALL_CLEAR.test(l));

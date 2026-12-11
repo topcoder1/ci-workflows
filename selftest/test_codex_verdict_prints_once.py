@@ -56,8 +56,10 @@ ROLLOUT_ERROR = (
 
 # Codex 0.158.0 on a runner: the banner, the prompt, each command and the
 # answer under its `codex` heading go to stderr, then a log line, then the
-# answer alone once more on stdout. ANSWER_STDOUT=no is a turn that failed or
-# was interrupted: the CLI clears its final message and prints nothing there.
+# answer alone once more on stdout, which Codex prints only when its turn
+# completes. ANSWER_STDOUT=no is a run whose events stopped before the turn
+# ended: nothing on stdout, exit 0. CODEX_EXIT=1 is how a turn that failed or
+# was interrupted exits.
 CODEX_0158 = f"""#!/usr/bin/env bash
 if [ "$1" = "--version" ]; then echo "codex-cli 0.158.0"; exit 0; fi
 for prompt; do :; done
@@ -80,6 +82,7 @@ answer=${{answer//'{{checkout}}'/$PWD}}
   echo '{ROLLOUT_ERROR}'
 }} >&2
 if [ "${{ANSWER_STDOUT:-yes}}" = yes ]; then printf '%s\\n' "$answer"; fi
+exit "${{CODEX_EXIT:-0}}"
 """
 
 
@@ -94,11 +97,11 @@ def shipped(name):
     return run
 
 
-def review(tmp_path, answer, answer_stdout="yes"):
+def run_review(tmp_path, answer, answer_stdout="yes", codex_exit="0"):
     """Run the shipped review step against CODEX_0158 in a checkout.
 
-    Returns (verdict file, codex.out, the step's log, the checkout as the
-    step's shell names it)."""
+    Returns (the finished step, the directory it wrote in place of /tmp, the
+    checkout as the step's shell names it)."""
     checkout = tmp_path / "work" / "repo" / "repo"
     checkout.mkdir(parents=True)
     runner_temp = tmp_path / "runner_temp"
@@ -137,15 +140,27 @@ def review(tmp_path, answer, answer_stdout="yes"):
             "GIT_ATTR_SOURCE": "0" * 40,
             "ANSWER_FILE": str(answer_file),
             "ANSWER_STDOUT": answer_stdout,
+            "CODEX_EXIT": codex_exit,
         },
         capture_output=True,
         text=True,
     )
-    log = proc.stdout + proc.stderr
-    assert proc.returncode == 0, log
     # With no PWD handed down, bash takes the directory from getcwd(), as the
     # stub's own $PWD does: the physical path.
-    return (out / "codex.verdict.full").read_text(), (out / "codex.out").read_text(), log, os.path.realpath(checkout)
+    return proc, out, os.path.realpath(checkout)
+
+
+def review(tmp_path, answer, answer_stdout="yes"):
+    """Returns (verdict file, codex.out, the step's log, the checkout)."""
+    proc, out, checkout = run_review(tmp_path, answer, answer_stdout)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == 0, log
+    return (
+        (out / "codex.verdict.full").read_text(),
+        (out / "codex.out").read_text(),
+        log,
+        checkout,
+    )
 
 
 def test_the_verdict_is_the_answer_once_with_repository_paths(tmp_path):
@@ -189,21 +204,48 @@ def test_a_root_file_named_without_a_line_still_reads_as_a_file(tmp_path):
     # when its target looks like a file: a slash, an extension or a line
     # number. Codex's absolute path always had the slash; `Dockerfile` alone,
     # with no line number, has none of the three (Codex pre-review, round 1).
-    verdict, _, _, _ = review(tmp_path, "regression: {checkout}/Dockerfile - the base image is stale")
+    verdict, _, _, _ = review(
+        tmp_path, "regression: {checkout}/Dockerfile - the base image is stale"
+    )
     gate = (ROOT / ".github" / "scripts" / "unaddressed-findings.sh").read_text()
     marker = re.search(r"^_REGRESSION_MARKER='([^']*)'$", gate, re.M).group(1)
     found = subprocess.run(
-        ["jq", "-n", "--arg", "re", marker, "--arg", "s", verdict, '$s | test($re; "i")'],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        [
+            "jq",
+            "-n",
+            "--arg",
+            "re",
+            marker,
+            "--arg",
+            "s",
+            verdict,
+            '$s | test($re; "i")',
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert found.stdout.strip() == "true", verdict
     assert verdict == "regression: ./Dockerfile - the base image is stale\n", verdict
 
 
 def test_a_turn_that_ends_without_an_answer_has_no_verdict(tmp_path):
-    # A failed or interrupted turn: stdout is empty, while stderr still shows
-    # what Codex last said under a `codex` heading. That message is not a
-    # verdict: read as one, it has no findings and passes as clean.
-    verdict, stream, _, _ = review(tmp_path, "I'll start by reading the diff.", answer_stdout="no")
+    # A run whose events stop before its turn ends: stdout is empty and Codex
+    # exits 0, while stderr still shows what it last said under a `codex`
+    # heading. That message is not a verdict: read as one, it has no findings
+    # and passes as clean.
+    verdict, stream, _, _ = review(
+        tmp_path, "I'll start by reading the diff.", answer_stdout="no"
+    )
     assert "I'll start by reading the diff." in stream
     assert verdict == NO_VERDICT + "\n", verdict
+
+
+def test_a_codex_run_that_fails_leaves_no_verdict(tmp_path):
+    # A turn that fails or is interrupted exits 1. Even with an answer on
+    # stdout, the step fails before it writes the verdict that the comment
+    # and the gate read.
+    proc, out, _ = run_review(tmp_path, ANSWER, codex_exit="1")
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert not (out / "codex.verdict.full").exists()
