@@ -168,9 +168,9 @@ jobs:
           # ref, so it always serves current main even when a caller pins
           # this workflow to an older sha — deliberate, and safe because new
           # script capabilities ship behind env flags that default off
-          # (FAIL_ON_REGRESSION, STRICT_FINDINGS) or as an extra output line
-          # older YAML never reads (`quiet=`, WS2 step 3): older YAML + newer
-          # script is behavior-identical.
+          # (FAIL_ON_REGRESSION, STRICT_FINDINGS, VERDICT_ONE_COPY) or as an
+          # extra output line older YAML never reads (`quiet=`, WS2 step 3):
+          # older YAML + newer script is behavior-identical.
           # classifier-deps.mjs is the committed, version-pinned bundle of yaml
           # and minimatch that codex-gate.mjs imports relatively, so it has to
           # land in this same directory. It replaced an
@@ -1128,27 +1128,52 @@ jobs:
           # measurable change in regression-finding rate on the 3-axis prompt
           # above. Keep the door open to bumping back up if FN rate climbs.
           #
-          # The redactor between codex and tee: everything Codex prints is
-          # the model's text or a command's output read from the diff, and
-          # every surface it reaches derives from this stream: this log,
-          # /tmp/codex.out, the verdict file cut from it below, and from that
-          # the PR comment, the step summary and the Post and Evaluate log
-          # lines (see "Install the secret redactor"). It redacts line by
-          # line, so the log stays live. No placeholder matches a finding or
-          # clean marker, so the verdict classifies as it did. pipefail fails
-          # the step when the redactor fails, and nothing is posted.
+          # The redactors: everything Codex prints is the model's text or a
+          # command's output read from the diff. Codex's stderr, its running
+          # transcript, goes through the redactor between codex and tee: this
+          # log and /tmp/codex.out. Its stdout, the answer alone, goes to
+          # /tmp/codex.answer and through the same redactor below, before the
+          # verdict file is cut from it; from that file come the PR comment,
+          # the step summary and the Post and Evaluate log lines (see "Install
+          # the secret redactor"). The stream's redactor works line by line,
+          # so the log stays live. No placeholder matches a finding or clean
+          # marker, so the verdict classifies as it did. pipefail fails the
+          # step when the stream's redactor fails, set -e when the answer's
+          # does, and nothing is posted.
           codex \
             --dangerously-bypass-approvals-and-sandbox \
             -c model="$CODEX_MODEL" \
             -c model_reasoning_effort=low \
-            review "$PROMPT" 2>&1 \
+            review "$PROMPT" 2>&1 >/tmp/codex.answer \
             | python3 "${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor/redact_secrets.py" \
             | tee /tmp/codex.out
 
-          # Extract verdict: Codex streams reasoning, then prints the literal
-          # token `codex` on its own line followed by the verdict. Grab the
-          # LAST such block.
-          verdict=$(awk '/^codex$/{flag=1; v=""; next} flag{v = (v=="" ? $0 : v ORS $0)} END{print v}' /tmp/codex.out)
+          # The verdict is Codex's stdout and nothing else. Codex shows its
+          # whole run on stderr, its answer under a `codex` heading included.
+          # When a turn completes and neither stream is a terminal, it prints
+          # the answer once more, on stdout, as it shuts down (0.158.0:
+          # should_print_final_message_to_stdout in
+          # codex-rs/exec/src/event_processor_with_human_output.rs). Cut from
+          # the merged streams after the last `codex` line, as this step did
+          # until December 2026, the verdict held both copies, and any log
+          # line Codex wrote between them (`ERROR codex_core::session: failed
+          # to record rollout items`): every comment printed its review twice.
+          # Codex prints on stdout only when its turn completes. A turn that
+          # fails or is interrupted prints nothing there and exits 1, which
+          # fails this step before a verdict exists. A run whose events stop
+          # before the turn ends prints nothing and exits 0: then there is no
+          # verdict, never a half-written message read as one. Pinned by
+          # selftest/test_codex_verdict_prints_once.py.
+          python3 "${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor/redact_secrets.py" /tmp/codex.answer
+          verdict=$(cat /tmp/codex.answer)
+          # Codex names a file by its absolute path in this checkout
+          # (/home/runner/work/<repo>/<repo>/config/app.json:12); the reader
+          # wants it from the repository root (./config/app.json:12). The ./
+          # keeps a slash in every such name: the automerge findings gate
+          # (unaddressed-findings.sh) reads a `regression:` target as a file
+          # only when it has a slash, an extension or a line number, and a
+          # bare `Dockerfile` has none of the three.
+          verdict=${verdict//"$PWD/"/./}
           if [ -z "$verdict" ]; then
             verdict="(Codex produced no parseable verdict — see workflow logs)"
           fi
@@ -1400,9 +1425,13 @@ jobs:
           # carriage return becomes a line break, so every line gets the
           # `| ` that keeps `::` off its start, and the legacy `##[`, which
           # the runner reads anywhere in a line, becomes `#?[` (sec. 4c).
+          #
+          # VERDICT_ONE_COPY=true: the review step hands over Codex's answer
+          # once, so the classifier caps an all-clear at 300 bytes, where it
+          # keeps 600 for older YAML that handed the answer over twice.
           : > /tmp/comment.quiet
           if VERDICT_FILE=/tmp/codex.verdict.full FAIL_ON_REGRESSION=false \
-               STRICT_FINDINGS=true \
+               STRICT_FINDINGS=true VERDICT_ONE_COPY=true \
                GITHUB_OUTPUT=/tmp/comment.quiet GITHUB_STEP_SUMMARY='' \
                node "${CODEX_SCRIPTS:?}/codex-verdict.mjs" > /dev/null \
              && grep -qx 'quiet=true' /tmp/comment.quiet; then

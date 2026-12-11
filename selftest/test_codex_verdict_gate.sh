@@ -429,14 +429,16 @@ fi
 # from live in private repositories.
 # ===========================================================================
 
-# Usage: run_quiet <strict:true|false> <verdict-text>. Echoes "<rc> <quiet>".
+# Usage: [VERDICT_ONE_COPY=true] run_quiet <strict:true|false> <verdict-text>.
+# Echoes "<rc> <quiet>".
+unset VERDICT_ONE_COPY
 run_quiet() {
   local strict="$1" verdict="$2" rc quiet out
   printf '%s' "$verdict" > "$tmp/verdict"
   : > "$tmp/ghout"
   set +e
   out=$(VERDICT_FILE="$tmp/verdict" FAIL_ON_REGRESSION=false STRICT_FINDINGS="$strict" \
-    GITHUB_OUTPUT="$tmp/ghout" node "$script" 2>&1)
+    VERDICT_ONE_COPY="${VERDICT_ONE_COPY:-}" GITHUB_OUTPUT="$tmp/ghout" node "$script" 2>&1)
   rc=$?
   set -e
   quiet=$(sed -n 's/^quiet=//p' "$tmp/ghout" | head -1)
@@ -549,9 +551,26 @@ check "quiet: \"nothing covers\" posts" "0 false" "$(run_quiet true 'No regressi
 check "quiet: \"P-1\" posts" "0 false" "$(run_quiet true 'No regressions found. P-1: rename the helper.')"
 check "quiet: \"(high)\" posts" "0 false" "$(run_quiet true 'No regressions found. (high) the cache key ignores the tenant.')"
 # The length backstop: an all-clear followed by a long elaboration posts,
-# whatever words it uses (all 85 quiet corpus verdicts are under 400 bytes).
-long_tail=$(awk 'BEGIN{for(i=0;i<12;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}')
+# whatever words it uses (all 85 quiet corpus verdicts are under 400 bytes,
+# Codex's summary printed twice). The cap is 600 bytes for a verdict that
+# holds Codex's answer twice, as every codex-review.yml before December 2026
+# cut it, and 300 for one copy, which codex-review.yml announces with
+# VERDICT_ONE_COPY=true. Every version of the workflow fetches this script
+# from main, so without the flag the old cap holds.
+tail_of() { awk -v n="$1" 'BEGIN{for(i=0;i<n;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}'; }
+long_tail=$(tail_of 12)
 check "quiet: an all-clear over 600 bytes posts" "0 false" "$(run_quiet true "No regressions found. $long_tail")"
+mid=$(printf 'No regressions found. %s' "$(tail_of 6)")
+short=$(printf 'No regressions found. %s' "$(tail_of 4)")
+doubled=$(printf '%s\n%s' "$short" "$short")
+check "quiet: the fixtures sit on either side of 300 bytes, under 600" "ok" \
+  "$([ "${#mid}" -gt 300 ] && [ "${#mid}" -lt 600 ] && [ "${#short}" -lt 300 ] \
+     && [ "${#doubled}" -gt 300 ] && [ "${#doubled}" -lt 600 ] && echo ok \
+     || echo "mid=${#mid} short=${#short} doubled=${#doubled}")"
+check "quiet: one copy over 300 bytes posts (VERDICT_ONE_COPY=true)" "0 false" "$(VERDICT_ONE_COPY=true run_quiet true "$mid")"
+check "quiet: one copy under 300 bytes is quiet (VERDICT_ONE_COPY=true, control)" "0 true" "$(VERDICT_ONE_COPY=true run_quiet true "$short")"
+check "quiet: older YAML's doubled all-clear under 600 bytes stays quiet (no flag)" "0 true" "$(run_quiet true "$doubled")"
+check "quiet: only \"true\" switches to the one-copy cap" "0 true" "$(VERDICT_ONE_COPY=yes run_quiet true "$mid")"
 check "quiet: the same all-clear under the cap is quiet (control)" "0 true" "$(run_quiet true 'No regressions found. The 01-th changed helper keeps its documented contract intact.')"
 
 # The classifier prints each finding to the log of codex-review.yml's comment

@@ -1288,13 +1288,18 @@ def test_the_guard_without_the_redactor_posts_and_prints_nothing(tmp_path):
 
 
 def codex_stub(verdict):
+    # As Codex 0.158.0 on a runner: the transcript, the answer under its
+    # `codex` heading included, on stderr; the answer alone once more on
+    # stdout (selftest/test_codex_verdict_prints_once.py).
     return (
         "#!/usr/bin/env bash\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         'echo "model: $CODEX_MODEL"\n'
         "echo 'reasoning effort: low'\n"
         "echo 'codex'\n"
         f"cat <<'VERDICT'\n{verdict}\nVERDICT\n"
+        f"cat <<'VERDICT' >&3\n{verdict}\nVERDICT\n"
     )
 
 
@@ -1379,9 +1384,11 @@ def test_the_codex_log_never_shows_a_key_the_pr_removes(tmp_path):
         harness.bin / "codex",
         "#!/usr/bin/env bash\n"
         'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi\n'
+        "exec 3>&1 1>&2\n"
         'echo "model: $CODEX_MODEL"\n'
         f"cat <<'DIFF'\nexec git diff origin/main...HEAD\n--- a/deploy/key.pem\n+++ /dev/null\n@@ -1,6 +0,0 @@\n{removed}\n-apiKey={key}\nDIFF\n"
-        "printf 'codex\\nNo regressions found.\\nVERDICT: CLEAN\\n'\n",
+        "printf 'codex\\nNo regressions found.\\nVERDICT: CLEAN\\n'\n"
+        "printf 'No regressions found.\\nVERDICT: CLEAN\\n' >&3\n",
     )
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
@@ -1575,6 +1582,34 @@ def test_a_codex_review_step_without_its_redaction_is_caught(tmp_path):
     post_codex(harness, values, fixtures)
     with pytest.raises(AssertionError):
         assert_gone(harness.everything(), [key])
+
+
+def test_a_codex_review_step_without_its_answer_redaction_is_caught(tmp_path):
+    # Codex's answer comes on stdout, apart from the redacted stream, and the
+    # verdict file is cut from it (selftest/test_codex_verdict_prints_once.py).
+    script = shipped(find(CODEX, name="Run Codex adversarial review"))
+    stage = re.compile(
+        r'\n\s*python3 "\$\{RUNNER_TEMP:\?RUNNER_TEMP is not set\}/secret-redactor/redact_secrets\.py" /tmp/codex\.answer\n'
+    )
+    mutant = stage.sub("\n", script, count=1)
+    assert mutant != script, "the answer's redaction moved; update the mutation"
+    key = "at_" + rand(29)
+    harness = Harness(tmp_path)
+    write_executable(harness.bin / "codex", codex_stub(f"regression: config.py:12 - {key}\nVERDICT: REGRESSION"))
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    values = {
+        **VALUES,
+        "github.event.pull_request.base.ref": "main",
+        "github.event.pull_request.title": "t",
+        "github.event.pull_request.base.sha": "0" * 40,
+    }
+    env = {"CODEX_MODEL": load(CODEX[0])["jobs"][CODEX[1]]["env"]["CODEX_MODEL"], "CODEX_SCRIPTS": str(SCRIPTS)}
+    review = mutant.replace("/tmp/", f"{fixtures}/")
+    harness.run(find(CODEX, name="Run Codex adversarial review"), values, env, script=review)
+    post_codex(harness, values, fixtures)
+    with pytest.raises(AssertionError):
+        assert_gone("\n".join(harness.bodies()), [key])
 
 
 @pytest.mark.parametrize("mutation", ["settings-dropped", "settings-input-instead"])
