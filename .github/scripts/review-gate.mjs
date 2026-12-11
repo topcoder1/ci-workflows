@@ -114,6 +114,14 @@ const FLAGS = ['repo', 'event', 'run-url', 'scripts-sha', 'config', 'due-out', '
 class Unreadable extends Error {}
 // A lane's output the gate can't read: a lane error, posted with no new ledger.
 class LaneError extends Error {}
+// An earlier commit of the PR that GitHub no longer resolves (a 404 or 422 for its check runs), as
+// one force-pushed away can become: its ledger can't be read, by this run or any later one.
+class Gone extends Error {
+  constructor(sha, cause) {
+    super(cause.message);
+    this.sha = sha;
+  }
+}
 
 export function main(argv, deps = {}) {
   const stderr = deps.stderr ?? ((text) => process.stderr.write(text));
@@ -146,23 +154,29 @@ export function main(argv, deps = {}) {
   }
 }
 
-// One run stays inside GITHUB_TOKEN's request limit (1,000 an hour for the repository, shared by
-// every gate run and every other workflow of the repo). A sweep gates at most SWEEP_MAX_PRS pull
-// requests. Before each further pull request the run reads the hour's remaining requests (one try;
-// that read costs none and isn't counted) and stops once fewer than half of the limit it reports
-// are left, so one run never drains what the lanes and the event-driven gate runs need; when it
-// can't read them, it stops past RUN_BUDGET requests of its own (a lower bound: a paginated read
-// counts once). A pull request that shares a head with one already gated is a follow-up of one
-// cheap write and is never cut. A budget stop is a clean stop: nothing was held, the due files are
-// written, the run exits 0, and the next sweep gates what is left.
+// One run stays inside GITHUB_TOKEN's request limit for the repository, shared by every gate run
+// and every other workflow of the repo. In a trial, rate_limit reported 5,000 an hour, and gating
+// one pull request took about 17 requests. A sweep gates at most SWEEP_MAX_PRS pull requests.
+// Before each further pull request the run reads the hour's remaining requests (one try; that read
+// costs none and isn't counted) and stops once fewer than half of the limit it reports are left, so
+// one run never drains what the lanes and the event-driven gate runs need; when it can't read them,
+// it stops past RUN_BUDGET requests of its own (a lower bound: a paginated read counts once). The
+// floor is fixed at half the limit, so in an hour already below it each sweep gates only its first
+// pull request, which is never held back: a repo whose other workflows keep the hour below half is
+// swept one pull request at a time. A pull request that shares a head with one already gated is a
+// follow-up of one cheap write and is never cut. A budget stop is a clean stop: nothing was held,
+// the due files are written, the run exits 0, and the next sweep gates the rest.
 //
 // Where a sweep starts: the open list is one page of GitHub's 100 newest, so older open pull
 // requests past that page are never swept. Each sweep (a 3-hour slot) starts SWEEP_STEP(n) places
 // further along the list, wrapping, where SWEEP_STEP(n) is the largest step of 1 to 8 that shares no
-// factor with n, so the starts visit every place. Bounds, all pinned by a test over consecutive
-// slots: a repository of 40 or fewer open pull requests is gated whole every sweep unless a stop
-// cuts it; with a stop leaving at least `s` pull requests gated each time, every one is gated within
-// about n/s sweeps (n/step above the cap); with a stop after only one, within n sweeps.
+// factor with n, so the starts visit every place. Bounds, for a list that stays the same from sweep
+// to sweep, all pinned by a test over consecutive slots: a repository of 40 or fewer open pull
+// requests is gated whole every sweep unless a stop cuts it; with a stop leaving at least `s` pull
+// requests gated each time, every one is gated within about n/s sweeps (n/step above the cap); with
+// a stop after only one, as in such a busy hour, within n sweeps. When pull requests open or close
+// between sweeps, n and every place change and the start lands nowhere in particular: no pull
+// request is skipped by design, but none of these bounds holds.
 const SWEEP_MAX_PRS = 40;
 const SWEEP_SLOT_MS = 3 * 60 * 60 * 1000;
 const RUN_BUDGET = 350;
@@ -353,9 +367,18 @@ function runGate(ctx) {
       }
       if (!out.ok) ok = false;
       last.set(number, out);
+      // A shared head names the other open PRs on it. Each joins the end of the queue as a
+      // follow-up, unless one of three things holds:
+      // - it comes later in the queue anyway. It is then an ordinary entry that a budget stop
+      //   may cut, which costs nothing here: this gating wrote the shared-head failure on every
+      //   run of its check on the head, the sharing PRs' runs too;
+      // - it is in the queue twice already, so no PR is gated more than twice and the loop ends;
+      // - its own last gating found the head shared, and wrote the same failure.
       for (const other of out.shares ?? []) {
-        const queued = queue.indexOf(other, i + 1) >= 0 || queue.filter((n) => n === other).length > 1;
-        if (!queued && !last.get(other)?.shares) {
+        const comesLater = queue.indexOf(other, i + 1) >= 0;
+        const queuedTwice = queue.filter((n) => n === other).length >= 2;
+        const sawShare = Boolean(last.get(other)?.shares);
+        if (!comesLater && !queuedTwice && !sawShare) {
           queue.push(other);
           followUps.add(other);
         }
@@ -503,6 +526,11 @@ function gateHead(s) {
   } catch (e) {
     if (e instanceof Unreadable) return unreadable(e);
     if (e instanceof LaneError) return finish(s, own(s, 'failure', e.message, e.cause?.message ?? ''), true);
+    if (e instanceof Gone) {
+      // Still a hold: findings recorded on that commit may be open. No retry brings it back.
+      const what = `earlier commit ${e.sha.slice(0, 7)} no longer resolves on GitHub, so its findings can't be read`;
+      return hold(s, `waiting: ${what}; every gate run holds here until a person steps in`, e);
+    }
     return hold(s, READ_FAILED, e);
   }
   if (input.result) return finish(s, input.result, true);
@@ -657,8 +685,14 @@ function readRules(ctx, ref) {
       'parser reads as text and other readers as a line break. Save it with LF or CRLF line endings.';
     return { kind: 'broken', ref, message };
   }
+  // yaml's own messages quote the lines around the error: these name the error and where.
   const doc = parseDocument(text);
-  if (doc.errors.length > 0) return { kind: 'broken', ref, message: doc.errors[0].message };
+  if (doc.errors.length > 0) {
+    const e = doc.errors[0];
+    const at = e.linePos?.[0];
+    const where = at ? ` at line ${at.line}, column ${at.col}` : '';
+    return { kind: 'broken', ref, message: `${RULES_PATH} on ${ref}: the YAML parser failed (${e.code}${where}).` };
+  }
   // A warning is yaml carrying on with its best guess, and classify.mjs refuses the file for
   // one: an unquoted entry starting with '!' is a tag, kept as '', and a key written as a list
   // or mapping is turned into a string. yaml gives that last warning only through process
@@ -671,7 +705,9 @@ function readRules(ctx, ref) {
   try {
     data = doc.toJS();
   } catch (e) {
-    return { kind: 'broken', ref, message: e.message };
+    // an alias with no anchor before it, for one
+    const message = `${RULES_PATH} on ${ref}: the YAML parser failed while converting it (${e.name}).`;
+    return { kind: 'broken', ref, message };
   } finally {
     process.emitWarning = emitWarning;
   }
@@ -1080,12 +1116,20 @@ function ledgerOwner(run) {
 // The ledger to start from: the head's own; else the head's before a push; else every
 // ledger on the PR's commits and on heads a force-push dropped; else a fresh one. One
 // read from a check run is carried to the head when this run writes no ledger itself.
+// An earlier commit GitHub no longer resolves throws Gone.
 function startingLedger(s) {
   const { ctx, number, head } = s;
   const pick = (ledgers) => {
     const l = mergeLedgers(ledgers);
     s.carried = writeLedger(l);
     return l;
+  };
+  const runsOn = (sha) => {
+    try {
+      return gateRuns(ctx, sha);
+    } catch (e) {
+      throw e.status === 404 || e.status === 422 ? new Gone(sha, e) : e;
+    }
   };
   const here = ledgersOn(s.headRuns, number);
   if (here.length > 0) return pick(here);
@@ -1096,12 +1140,12 @@ function startingLedger(s) {
     ev.after === head &&
     SHA.test(ev.before ?? '')
   ) {
-    const before = ledgersOn(gateRuns(ctx, ev.before), number);
+    const before = ledgersOn(runsOn(ev.before), number);
     if (before.length > 0) return pick(before);
   }
   const shas = new Set([...commitsOf(s).map((c) => c?.sha), ...forcePushedAway(ctx, number)]);
   shas.delete(head);
-  const all = [...shas].filter((sha) => SHA.test(sha ?? '')).flatMap((sha) => ledgersOn(gateRuns(ctx, sha), number));
+  const all = [...shas].filter((sha) => SHA.test(sha ?? '')).flatMap((sha) => ledgersOn(runsOn(sha), number));
   return all.length > 0 ? pick(all) : blankLedger(number);
 }
 

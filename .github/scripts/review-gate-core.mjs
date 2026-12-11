@@ -507,14 +507,13 @@ function judge(input, findings, recheckFailed) {
     (reason(lane) !== 'docs_only' || riskClass === 'trivial');
   // Why each lane skips this PR by design, or null: Claude's `docs_only`, or `bot_pr` on a
   // dependency-bot PR; Codex not expected (its caller doesn't review the PR's class, or
-  // ignores every path) and not reviewing this head, or Codex's cost gate.
+  // ignores every path) and not reviewing this head, or Codex's cost gate. A Codex that is
+  // done but left no readable result is no skip: rule 6 names it.
   const laneSkip = (lane) => (outcome(lane) === 'skipped' && allowedSkip(lane) ? reason(lane) : null);
+  const codexNotReviewing = state('codex') !== 'done' || outcome('codex') === 'skipped';
   const byDesign = {
     claude: laneSkip('claude'),
-    codex:
-      codexKnown && !expected.codex && outcome('codex') !== 'reviewed'
-        ? named(input.codexExpected.reason)
-        : laneSkip('codex'),
+    codex: codexKnown && !expected.codex && codexNotReviewing ? named(input.codexExpected.reason) : laneSkip('codex'),
   };
   // Rule 3b: a skip by design passes only when no changed path is always-review. Decided
   // at once, never pending: a Codex that isn't expected never runs, so waiting for it would

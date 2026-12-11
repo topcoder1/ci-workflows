@@ -193,6 +193,7 @@ function fakeGh(w) {
       return '';
     }
     if (args[0] === 'api' && args[1] === 'rate_limit') {
+      if (w.rateBody !== undefined) return w.rateBody;
       if (w.rateRemaining === undefined) throw notFound('rate_limit');
       return JSON.stringify({ resources: { core: { remaining: w.rateRemaining, limit: w.rateLimit ?? 1000 } } });
     }
@@ -456,6 +457,33 @@ test('a risk-paths.yml the YAML parser warns on fails with a config error, as cl
   } finally {
     process.emitWarning = emitWarning;
   }
+});
+
+test("a risk-paths.yml that doesn't parse fails with a config error naming the parser's error and where, quoting none of the file", () => {
+  const canary = 'zq-canary-42';
+  const files = {
+    'a list item indented past the others': [
+      `review_gate: enforce\nblocked:\n  - 'a/**'\n   - '${canary}/**'\n`,
+      'the YAML parser failed (BAD_INDENT at line 4, column 4)',
+    ],
+    'a key given twice': [`review_gate: enforce\nblocked: []\nblocked: ['${canary}/**']\n`, 'the YAML parser failed (DUPLICATE_KEY at line 3, column 1)'],
+    'a tab as indentation': [`review_gate: enforce\nblocked:\n\t- '${canary}/**'\n`, 'the YAML parser failed (TAB_AS_INDENT at line 3, column 1)'],
+    // this one parses, and fails as the document is built
+    'an alias with no anchor': [`review_gate: enforce\nblocked: *${canary}\n`, 'the YAML parser failed while converting it (ReferenceError)'],
+  };
+  for (const [name, [text, said]] of Object.entries(files)) {
+    const r = gate(cleanWorld({ rules: { main: text } }));
+    const write = onlyWrite(r);
+    assert.equal(write.body.name, 'review-gate', name);
+    assert.deepEqual(verdict(write.body), done('failure', "config error: .github/risk-paths.yml on main doesn't parse"), name);
+    assert.ok(write.body.output.summary.includes(`\n\n.github/risk-paths.yml on main: ${said}.`), `${name}: ${write.body.output.summary}`);
+    const outputs = { stdout: r.stdout, log: r.stderr, 'check run': JSON.stringify(writes(r)) };
+    for (const [where, out] of Object.entries(outputs)) assert.ok(!out.includes(canary), `${name}: the ${where} quotes the file: ${out}`);
+  }
+  // the fixture test (d) reads: a flow list that never closes
+  const broken = onlyWrite(gate(world({ rules: { main: fixture('risk-paths-broken.yml') } })));
+  assert.ok(broken.body.output.summary.includes('the YAML parser failed (BAD_INDENT at line 4, column 1).'), broken.body.output.summary);
+  assert.ok(!broken.body.output.summary.includes('src/auth'), broken.body.output.summary);
 });
 
 test('a review_gate value other than shadow or enforce fails `review-gate`, naming the value and the two allowed', () => {
@@ -1225,6 +1253,28 @@ test('a PR that finds its head shared gates the other open PRs on it in the same
   assert.match(d.stdout, /^recheck_claude=false$/m);
 });
 
+test('a PR sharing the head that comes later in the queue is gated there, once; a budget stop that cuts it leaves the shared-head failure showing', () => {
+  // GitHub lists both PRs on B, so PR 7's gating finds PR 8, which the event names next
+  const both = () => cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, commitPulls: { [B]: [7, 8] } });
+  const w = both();
+  const r = gate(w, { event: runEvent(laneRun('codex', B), [7, 8]) });
+  assert.equal(r.code, 0, r.stderr);
+  // PR 7 posts its run; PR 8 posts its own and writes 7's; 8 is not gated again as a follow-up
+  assert.deepEqual(writes(r).map((x) => [x.method, x.id || null]), [['POST', null], ['POST', null], ['PATCH', 7000]]);
+  assert.deepEqual(
+    w.checkRuns[B].map((x) => [readLedger(x.output.text).pr, x.conclusion, x.output.title]),
+    [[7, 'failure', SHARED], [8, 'failure', SHARED]]
+  );
+  // a budget stop before PR 8 cuts it, and the head it shares with PR 7 reads the failure all the same
+  const cut = both();
+  cut.rateRemaining = 0;
+  const c = gate(cut, { event: runEvent(laneRun('codex', B), [7, 8]) });
+  assert.equal(c.code, 0, c.stderr);
+  assert.match(c.stderr, /request budget low: .*not gating #8 in this run/);
+  assert.equal(writes(c).length, 1);
+  assert.deepEqual(required(cut, B), { status: 'completed', conclusion: 'failure', title: SHARED });
+});
+
 test('every check run the gate posts names its PR, so another PR on the head never takes it for its own; the name hides no earlier ledger', () => {
   // a config error, posted before any ledger is read
   const broken = world({ rules: { main: fixture('risk-paths-broken.yml') } });
@@ -1573,15 +1623,26 @@ test('a dependency-bot PR with 250 commits, the most GitHub lists, is no proof',
   assert.deepEqual(verdictFor(250), pending('waiting: Claude review'));
 });
 
-test("a ledger walk that meets a commit GitHub can't list holds the check pending", () => {
+test("a ledger walk that meets a commit GitHub no longer resolves holds the check pending, naming the commit", () => {
+  const gone = pending(
+    "waiting: earlier commit fffffff no longer resolves on GitHub, so its findings can't be read; every gate run holds here until a person steps in"
+  );
+  // a commit force-pushed away, met in the walk
   const w = cleanWorld({ gone: [new RegExp(`commits/${F}/check-runs`)] });
   w.forcePushed[7] = [F];
   const r = gate(w);
   const write = onlyWrite(r);
-  assert.deepEqual(verdict(write.body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.deepEqual(verdict(write.body), gone);
   // the new check names its PR and nothing more: the next run walks the commits again
   assert.deepEqual(readLedger(write.body.output.text), freshLedger(7));
   assert.equal(r.code, 1);
+  // the commit a push event came from
+  const pushed = cleanWorld({ gone: [new RegExp(`commits/${F}/check-runs`)] });
+  assert.deepEqual(verdict(onlyWrite(gate(pushed, { event: syncEvent(F, B) })).body), gone);
+  // a read of that commit that fails another way is a read failure, retried
+  const flaky = cleanWorld({ fail: [new RegExp(`commits/${F}/check-runs`)] });
+  flaky.forcePushed[7] = [F];
+  assert.deepEqual(verdict(onlyWrite(gate(flaky)).body), pending('waiting: a GitHub read failed; the next gate run retries'));
 });
 
 test('--due-out writes both files and both lines even when the event or the PR list cannot be read', () => {
@@ -1666,7 +1727,7 @@ test('the real gh is retried three times, 5 s then 10 s apart, with stdin ignore
   assert.equal(existsSync(calls[0].args[5]), false, 'the body file is removed');
 });
 
-// --- one run stays inside GITHUB_TOKEN's 1,000 requests an hour ---------------------------
+// --- one run stays inside GITHUB_TOKEN's hourly request limit ---------------------------------
 
 // n open pull requests, numbered 101.., each at its own head, all under enforce rules.
 function crowd(n, over = {}) {
@@ -1765,6 +1826,31 @@ test("when the rate limit can't be read, the run counts its own requests against
   const free = gate(crowd(3), { event: sweepEvent() });
   assert.equal(free.code, 0, 'the default budget is far above three pull requests');
   assert.equal(writes(free).length, 3);
+});
+
+test('a rate-limit answer without a usable limit counts as unread: the run counts its own requests', () => {
+  const answers = {
+    'no limit': { resources: { core: { remaining: 4000 } } },
+    'a limit of 0': { resources: { core: { remaining: 0, limit: 0 } } },
+    'a limit as a string': { resources: { core: { remaining: 4000, limit: '5000' } } },
+    'a negative limit': { resources: { core: { remaining: 4000, limit: -5000 } } },
+    // an error GitHub sent with exit status 0
+    'an error body': { message: 'Bad credentials', status: '401' },
+  };
+  for (const [name, body] of Object.entries(answers)) {
+    const r = gate(crowd(3, { rateBody: JSON.stringify(body) }), { event: sweepEvent(), requestBudget: 1 });
+    assert.equal(r.code, 0, `${name}: ${r.stderr}`);
+    assert.equal(writes(r).length, 1, `${name}: the run's own count stops it after the first pull request`);
+    assert.match(r.stderr, /request budget low: this run has made \d+ requests; not gating #\d+, #\d+ in this run/, name);
+    assert.match(r.stderr, /^request budget: unread; /m, name);
+  }
+  // the control: the same answer with a usable limit is read
+  const read = gate(crowd(3, { rateBody: JSON.stringify({ resources: { core: { remaining: 4000, limit: 5000 } } }) }), {
+    event: sweepEvent(),
+    requestBudget: 1,
+  });
+  assert.equal(writes(read).length, 3);
+  assert.match(read.stderr, /^request budget: 4,000 of 5,000 left; /m);
 });
 
 test('a probe that fails once is not retried (one try, no waits)', () => {

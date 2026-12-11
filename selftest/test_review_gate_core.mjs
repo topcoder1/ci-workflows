@@ -852,6 +852,22 @@ test('rule 3b: a lane that reviewed this head did not skip it, expected or not',
   assert.deepEqual(verdict(decide(input({ ...hit }))), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' });
 });
 
+test('rule 3b: a Codex lane that is done but left no readable result is no skip, so rule 6 names it', () => {
+  const hit = { alwaysReviewHit: ['src/auth/login.py'] };
+  const notExpected = { expected: false, reason: 'class trivial is not reviewed by Codex' };
+  const judged = (codex) => verdict(decide(input({ ...hit, codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex } })));
+  const noResult = { conclusion: 'failure', title: 'lane error: Codex left no readable result; re-run it' };
+  assert.deepEqual(judged(codexReviewed('')), noResult);
+  assert.deepEqual(judged({ state: 'done', runId: 902, runAttempt: 1 }), noResult);
+  // a Codex that is not expected and has not run, or ran and failed or left nothing, still skips by design
+  const skips = {
+    conclusion: 'failure',
+    title: 'needs Jonathan: Codex skips this pull request (class trivial is not reviewed by Codex) but src/auth/login.py is always-review',
+  };
+  for (const state of ['none', 'error', 'unreadable']) assert.deepEqual(judged({ state }), skips, state);
+  assert.deepEqual(judged(skipped('codex', 'cost_gate_small')), skips);
+});
+
 test('rule 4: a due finding whose lane re-check failed is a lane error', () => {
   const due = finding();
   const out = decide(input({ ledger: ledger([due]), rechecks: { claude: 'failed' } }));

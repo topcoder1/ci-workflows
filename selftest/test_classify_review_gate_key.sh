@@ -5,6 +5,10 @@
 # .github/risk-paths.yml. classify.mjs must accept both values, ignore the key
 # when classifying, and reject any other value (or shape) naming the valid ones.
 #
+# The class each path must get is hardcoded. Read back from classify.mjs, a
+# wrong class (or a typo in a rule) would agree with itself and pass; the
+# negative control below shows the rules, not the paths, decide the class.
+#
 # Run from the repo root:
 #   bash selftest/test_classify_review_gate_key.sh
 set -euo pipefail
@@ -18,7 +22,20 @@ failed=0
 
 write() { printf '%s' "$1" > "$tmp/repo/.github/risk-paths.yml"; }
 
-classify() { printf '%s\n' "$@" | (cd "$tmp/repo" && node "$tmp/classify.mjs"); }
+# The class classify.mjs gives the paths; when it exits non-zero, "exit <rc>: " and
+# its first line on stderr, so the case fails naming why rather than ending the script.
+classify() {
+  local out rc
+  set +e
+  out=$(printf '%s\n' "$@" | (cd "$tmp/repo" && node "$tmp/classify.mjs" 2> "$tmp/stderr"))
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    printf '%s' "$out"
+  else
+    printf 'exit %s: %s' "$rc" "$(grep -m 1 . "$tmp/stderr" || true)"
+  fi
+}
 
 expect() { # expect <want> <got> <description>
   if [ "$2" = "$1" ]; then
@@ -53,16 +70,27 @@ safe_test:
   - '**/*_test.go'
 "
 
-# Same class with and without the key, for a path in each class.
-for path in cmd/svc/main.go foo_test.go README.md; do
+# The same class with and without the key, for a path in each class.
+for case in "cmd/svc/main.go sensitive" "foo_test.go safe_test" "README.md standard"; do
+  path=${case% *}
+  want=${case#* }
   write "$base"
-  want=$(classify "$path")
+  expect "$want" "$(classify "$path")" "without the key, $path is $want"
   for mode in shadow enforce; do
     write "${base}review_gate: $mode
 "
     expect "$want" "$(classify "$path")" "review_gate: $mode leaves $path as $want"
   done
 done
+
+# Negative control: a typo'd glob still parses and classifies every path. If
+# this ever reads 'sensitive', the checks above stopped discriminating.
+write "blocked: []
+sensitive:
+  - 'cmd/scv/**'
+review_gate: enforce
+"
+expect standard "$(classify cmd/svc/main.go)" "a typo'd glob ('cmd/scv/**') leaves cmd/svc/main.go standard"
 
 expect_fail "review_gate: on" "on is rejected"
 expect_fail "review_gate: Enforce" "Enforce (case) is rejected"
