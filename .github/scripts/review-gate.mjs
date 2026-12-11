@@ -23,10 +23,12 @@
 // Off by default: with no `review_gate:` key in the base branch's .github/risk-paths.yml,
 // the gate makes no check-runs call. Fail closed: a read that fails once the head's gate
 // checks are known holds the check pending, keeping every ledger it carries, and nothing
-// unreadable passes. A check run holding another PR's ledger is never written, and two open
-// PRs on one head commit both fail: their checks can't be told apart. A ledger another gate
-// run posts meanwhile sends the PR back to fresh reads. Exit 1 when a PR could not be
-// computed and posted; the next gate run retries.
+// unreadable passes. A check run holding the ledger of another PR open at the same head is
+// never written; one of a PR closed or moved off the head shows this PR's result and keeps
+// that ledger. Two open PRs on one head commit both fail, as their checks can't be told
+// apart, and the run gates each of them. A ledger another gate run posts meanwhile sends the
+// PR back to fresh reads. Exit 1 when a PR could not be computed and posted; the next gate
+// run retries.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -223,28 +225,43 @@ export function alwaysReviewHits(rules, paths) {
 }
 
 // --due-out's two files and two lines are written whatever happens, a failed run included.
+// A PR that finds its head shared has the other open PRs on that head gated in this run too,
+// one gated here before the share showed included, once more at most; findings come due from
+// each PR's last gating.
 function runGate(ctx) {
   const due = { claude: [], codex: [] };
+  const last = new Map();
   let ok = true;
   try {
     ctx.event = JSON.parse(readFileSync(ctx.eventPath, 'utf8'));
-    for (const number of pullRequests(ctx)) {
+    const queue = pullRequests(ctx);
+    for (let i = 0; i < queue.length; i += 1) {
+      const number = queue[i];
+      let out;
       try {
-        const out = gatePullRequest(ctx, number);
-        if (!out.ok) ok = false;
-        for (const lane of LANES) {
-          const room = DUE_LIMIT - due[lane].reduce((n, d) => n + d.findings.length, 0);
-          const findings = (out.due?.[lane] ?? []).slice(0, Math.max(room, 0));
-          if (findings.length > 0) due[lane].push({ pr: number, head_sha: out.head, findings });
-        }
+        out = gatePullRequest(ctx, number);
       } catch (e) {
         ok = false;
         ctx.log(`PR #${number}: ${e.message}`);
+        continue;
+      }
+      if (!out.ok) ok = false;
+      last.set(number, out);
+      for (const other of out.shares ?? []) {
+        const queued = queue.indexOf(other, i + 1) >= 0 || queue.filter((n) => n === other).length > 1;
+        if (!queued && !last.get(other)?.shares) queue.push(other);
       }
     }
   } catch (e) {
     ok = false;
     ctx.log(`could not tell which pull requests to gate: ${e.message}`);
+  }
+  for (const [number, out] of last) {
+    for (const lane of LANES) {
+      const room = DUE_LIMIT - due[lane].reduce((n, d) => n + d.findings.length, 0);
+      const findings = (out.due?.[lane] ?? []).slice(0, Math.max(room, 0));
+      if (findings.length > 0) due[lane].push({ pr: number, head_sha: out.head, findings });
+    }
   }
   if (ctx.dueOut) {
     mkdirSync(ctx.dueOut, { recursive: true });
@@ -309,13 +326,16 @@ function pullRequestState(ctx, number, last) {
   // A config error is the enforce name's: the mode it would name is unknown.
   const mode = rules.mode ?? 'enforce';
   const headRuns = last?.head === head ? last.headRuns : gateRuns(ctx, head);
-  return { ctx, pr, number, head, rules, mode, name: CHECK_NAME[mode], headRuns };
+  // What a new check run carries until a ledger is read: an empty one, naming the PR.
+  const carried = writeLedger(blankLedger(number));
+  return { ctx, pr, number, head, rules, mode, name: CHECK_NAME[mode], headRuns, carried };
 }
 
 // One try at the head: the ledger to start from, whether another open PR shares the head,
 // the GateInput and the result; then the head's gate checks once more. AGAIN when they show
 // this PR's ledger newer than the start, or another PR's ledger that wasn't there: the try
-// read stale state.
+// read stale state. A shared head names the other open PRs on it (`shares`), for this run
+// to gate them too.
 function gateHead(s) {
   const { ctx, rules } = s;
   if (rules.kind === 'broken') {
@@ -338,13 +358,16 @@ function gateHead(s) {
     start = startingLedger(s);
     others = otherPrs(s.headRuns, s.number);
     const open = openOnHead(s, others);
+    // The other PRs whose ledgers are on the head but which are closed or have moved off it:
+    // their check runs here show this PR's result.
+    s.departed = others.filter((n) => !open.includes(n));
     if (open.length > 1) {
       // The ledger it started from goes on unchanged; an empty one too, so that a check run
       // this posts names its PR to the other PR's gate.
       s.carried = writeLedger(start);
       const title = `needs Jonathan: ${open.length} open pull requests share this commit; the gate can't judge them apart`;
       const detail = `Pull requests ${open.map((n) => `#${n}`).join(', ')} all have head ${s.head}.`;
-      return finish(s, own(s, 'failure', title, detail), true);
+      return { ...finish(s, own(s, 'failure', title, detail), true), shares: open.filter((n) => n !== s.number) };
     }
     input = gateInput(s);
   } catch (e) {
@@ -483,11 +506,29 @@ function readRules(ctx, ref) {
   }
   const doc = parseDocument(text);
   if (doc.errors.length > 0) return { kind: 'broken', ref, message: doc.errors[0].message };
+  // A warning is yaml carrying on with its best guess, and classify.mjs refuses the file for
+  // one: an unquoted entry starting with '!' is a tag, kept as '', and a key written as a list
+  // or mapping is turned into a string. yaml gives that last warning only through process
+  // warnings, which would print it, key and all, in the log: it is caught here, as classify.mjs
+  // catches it. The message quotes none of the file.
+  const warned = doc.warnings.map((w) => w.code);
+  const emitWarning = process.emitWarning;
+  process.emitWarning = () => warned.push('while converting');
   let data;
   try {
     data = doc.toJS();
   } catch (e) {
     return { kind: 'broken', ref, message: e.message };
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+  if (warned.length > 0) {
+    const message =
+      `${RULES_PATH} on ${ref}: the YAML parser warned (${warned.join('; ')}) and carried on with its best ` +
+      "guess, so classify.mjs refuses the file: an unquoted entry starting with '!' is read as a tag and kept " +
+      'empty, and a key written as a list or mapping is turned into a string. Quote every pattern and write ' +
+      'each key as a plain name.';
+    return { kind: 'broken', ref, message };
   }
   if (!data || typeof data !== 'object' || Array.isArray(data) || !Object.hasOwn(data, 'review_gate'))
     return { kind: 'off' };
@@ -553,6 +594,16 @@ function codexExpected(ctx, pr, cls, paths) {
   return { expected: true, reason: `runs for class ${cls}` };
 }
 
+// A filter pattern GitHub and minimatch read alike: after one optional leading `!`, names of
+// letters, digits, `.`, `_`, `-` and `*` between single slashes, none of them `.` or `..`,
+// with `**` only as a whole name. GitHub reads `?`, `+` and a `**` inside a name otherwise;
+// minimatch reads braces, brackets, parentheses, `#` and `\` otherwise, and folds `//` and `..`.
+function plainPattern(p) {
+  return (p.startsWith('!') ? p.slice(1) : p)
+    .split('/')
+    .every((name) => /^[\w.*-]+$/.test(name) && !['.', '..'].includes(name) && (name === '**' || !name.includes('**')));
+}
+
 // As GitHub reads a path filter: the last pattern matching a path decides, a `!` pattern
 // taking it back; matched as codex-gate.mjs matches (minimatch, `dot: true`).
 function inFilter(path, patterns) {
@@ -572,10 +623,11 @@ function codexFilter(ctx, ref) {
 }
 
 // A caller that is missing, unreadable or unparseable, or isn't plain on the way to its
-// filter (a carriage return outside a CRLF line ending, as in readRules; an anchor, an alias
-// or a merge key; both filters, which GitHub refuses; an empty list; a pattern that isn't a
-// string or holds an expression), counts as no filter: Codex is then expected as its
-// classes say.
+// filter (a carriage return outside a CRLF line ending, as in readRules; an anchor, an alias,
+// a tag or a merge key; a pull_request_target trigger beside pull_request; both filters,
+// which GitHub refuses; an empty list; a pattern that isn't a string, or that GitHub and
+// minimatch read differently, plainPattern), counts as no filter: Codex is then expected
+// as its classes say.
 function readCodexFilter(ctx, ref) {
   const path = ctx.config.codex_workflow;
   const none = (why) => {
@@ -593,16 +645,18 @@ function readCodexFilter(ctx, ref) {
     return none(e.status === 404 ? 'missing' : `unread: ${e.message}`);
   }
   if (doc.errors.length > 0) return none(`unparseable: ${doc.errors[0].message}`);
-  const plain = (n) => !isAlias(n) && !n?.anchor;
+  const plain = (n) => !isAlias(n) && !n?.anchor && !n?.tag;
   const plainMap = (n) => plain(n) && n.items.every((p) => isScalar(p.key) && plain(p.key) && p.key.value !== '<<');
   const field = (map, key) => map.items.find((p) => p.key.value === key)?.value;
-  const notPlain = 'an anchor, alias or merge key on the way to its path filter';
+  const notPlain = 'an anchor, alias, tag or merge key on the way to its path filter';
   if (!isMap(doc.contents)) return none('not a workflow');
   if (!plainMap(doc.contents)) return none(notPlain);
   const on = field(doc.contents, 'on');
   if (!plain(on)) return none(notPlain);
   if (!isMap(on)) return null;
   if (!plainMap(on)) return none(notPlain);
+  // GitHub runs the caller on that event too, which this filter doesn't hold back.
+  if (field(on, 'pull_request_target') !== undefined) return none('a pull_request_target trigger beside it');
   const trigger = field(on, 'pull_request');
   if (!plain(trigger)) return none(notPlain);
   if (!isMap(trigger)) return null;
@@ -611,7 +665,7 @@ function readCodexFilter(ctx, ref) {
   if (keys.length === 0) return null;
   if (keys.length > 1) return none('both paths and paths-ignore');
   const list = field(trigger, keys[0]);
-  const pattern = (n) => isScalar(n) && plain(n) && typeof n.value === 'string' && !n.value.includes('${{');
+  const pattern = (n) => isScalar(n) && plain(n) && typeof n.value === 'string' && plainPattern(n.value);
   if (!isSeq(list) || !plain(list) || list.items.length === 0 || !list.items.every(pattern)) {
     return none(`${keys[0]} is not a plain list of patterns`);
   }
@@ -842,8 +896,16 @@ function ledgersIn(runs) {
   return ledgers;
 }
 
+// One PR's ledgers in the check runs, less the empty ones that only name the PR (blankLedger):
+// those stand in for no history.
 function ledgersOn(runs, number) {
-  return ledgersIn(runs).filter((l) => l.pr === number);
+  return ledgersIn(runs).filter((l) => l.pr === number && !(l.updated_at === FRESH && l.findings.length === 0));
+}
+
+// The ledger of a PR with no history yet; on a check run posted before the PR's ledger is
+// known, it names the PR to another PR's gate.
+function blankLedger(number) {
+  return { v: 1, pr: number, updated_at: FRESH, findings: [] };
 }
 
 // The other PRs whose ledgers the check runs hold.
@@ -851,13 +913,12 @@ function otherPrs(runs, number) {
   return [...new Set(ledgersIn(runs).map((l) => l.pr))].filter((n) => n !== number);
 }
 
-// Whether a check run holds another PR's ledger; text that doesn't read is nobody's.
-function heldByAnother(run, number) {
+// The PR whose ledger a check run holds; null for none, and for text that doesn't read.
+function ledgerOwner(run) {
   try {
-    const l = readLedger(run.output?.text);
-    return l !== null && l.pr !== number;
+    return readLedger(run.output?.text)?.pr ?? null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -886,7 +947,7 @@ function startingLedger(s) {
   const shas = new Set([...commitsOf(s).map((c) => c?.sha), ...forcePushedAway(ctx, number)]);
   shas.delete(head);
   const all = [...shas].filter((sha) => SHA.test(sha ?? '')).flatMap((sha) => ledgersOn(gateRuns(ctx, sha), number));
-  return all.length > 0 ? pick(all) : { v: 1, pr: number, updated_at: FRESH, findings: [] };
+  return all.length > 0 ? pick(all) : blankLedger(number);
 }
 
 function forcePushedAway(ctx, number) {
@@ -954,10 +1015,12 @@ function hold(s, title, error) {
   return { ...finish(s, own(s, null, title, error?.message ?? ''), true), ok: false };
 }
 
-// Every check run with the mode's name on the head is updated, but never one holding
-// another PR's ledger; with none, one is created. `keep`: no new ledger, so each run keeps
-// its own text, listed again just before (another gate run may have posted a newer one),
-// and a new run carries the one this run read.
+// The check runs with the mode's name on the head show this result: this PR's runs, any run
+// naming no PR, and the runs of PRs this try found closed or moved off the head (departed),
+// which keep their ledgers; never a run of another PR open at the head, or not looked up.
+// With no run of this PR, one is created. `keep`: no new ledger, so each run keeps its own
+// text, listed again just before (another gate run may have posted a newer one), and a new
+// run carries the one this run read.
 function finish(s, result, keep, due) {
   const { ctx } = s;
   if (keep) {
@@ -975,7 +1038,9 @@ function finish(s, result, keep, due) {
   const state =
     result.conclusion === null ? { status: 'in_progress' } : { status: 'completed', conclusion: result.conclusion };
   const withText = (text) => (typeof text === 'string' && bytes(text) <= OUTPUT_LIMIT ? { ...output, text } : output);
-  const mine = s.headRuns.filter((r) => r.name === s.name && !heldByAnother(r, s.number));
+  const named = s.headRuns.filter((r) => r.name === s.name);
+  const mine = named.filter((r) => [null, s.number].includes(ledgerOwner(r)));
+  const departed = named.filter((r) => s.departed?.includes(ledgerOwner(r)));
   if (mine.length === 0) {
     const body = {
       name: s.name,
@@ -986,10 +1051,12 @@ function finish(s, result, keep, due) {
     };
     ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/check-runs`], { body });
   }
-  for (const run of mine) {
-    const body = { details_url: ctx.runUrl, ...state, output: withText(keep ? run.output?.text : result.text) };
+  const patch = (run, text) => {
+    const body = { details_url: ctx.runUrl, ...state, output: withText(text) };
     ctx.gh(['api', '-X', 'PATCH', `repos/${ctx.repo}/check-runs/${run.id}`], { body });
-  }
+  };
+  for (const run of mine) patch(run, keep ? run.output?.text : result.text);
+  for (const run of departed) patch(run, run.output?.text);
   ctx.log(`PR #${s.number} at ${s.head.slice(0, 7)}: ${s.name}: ${result.conclusion ?? 'pending'}: ${output.title}`);
   return { ok: true, head: s.head, due };
 }

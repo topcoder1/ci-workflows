@@ -176,7 +176,8 @@ function cleanWorld(over = {}) {
 function fakeGh(w) {
   const calls = [];
   const listed = new Map();
-  let nextId = 7000;
+  // ids stay unique when several gate runs post to one world
+  const nextId = () => Math.max(7000, ...Object.values(w.checkRuns).flat().map((r) => r.id + 1));
   const pages = (value) => JSON.stringify([value]);
   const notFound = (what) => Object.assign(new Error(`gh: Not Found (HTTP 404): ${what}`), { status: 404 });
   const gh = (args, opts = {}) => {
@@ -202,7 +203,7 @@ function fakeGh(w) {
     }
     const path = endpoint.slice(`repos/${REPO}`.length);
     if (method === 'POST' && path === '/check-runs') {
-      const run = { id: nextId++, name: opts.body.name, head_sha: opts.body.head_sha, app: { id: 15368 }, ...opts.body };
+      const run = { id: nextId(), name: opts.body.name, head_sha: opts.body.head_sha, app: { id: 15368 }, ...opts.body };
       (w.checkRuns[opts.body.head_sha] ??= []).push(run);
       return JSON.stringify(run);
     }
@@ -398,6 +399,40 @@ test('a risk-paths.yml with a carriage return outside a CRLF line ending fails w
   assert.deepEqual(verdict(onlyWrite(gate(crlf)).body), done('success', 'clean: both reviews cleared bbbbbbb'));
 });
 
+test('a risk-paths.yml the YAML parser warns on fails with a config error, as classify.mjs refuses it, and nothing the gate writes or logs quotes it', () => {
+  const canary = 'zq-canary-41';
+  const files = {
+    // yaml turns a key written as a list into a string, and says so only through process warnings
+    'a key written as a list': `${fixture('risk-paths-enforce.yml')}[${canary}]: x\n`,
+    // an unquoted entry starting with '!' is a tag yaml can't resolve: it warns and keeps ''
+    'an unquoted entry starting with !': fixture('risk-paths-enforce.yml').replace("- 'docs/**'", `- !${canary}/**`),
+  };
+  const emitWarning = process.emitWarning;
+  const warned = [];
+  process.emitWarning = (w) => warned.push(String(w?.message ?? w));
+  try {
+    for (const [name, text] of Object.entries(files)) {
+      warned.length = 0;
+      const r = gate(cleanWorld({ rules: { main: text } }));
+      const write = onlyWrite(r);
+      assert.equal(write.body.name, 'review-gate', name);
+      assert.deepEqual(verdict(write.body), done('failure', "config error: .github/risk-paths.yml on main doesn't parse"), name);
+      assert.match(write.body.output.summary, /\.github\/risk-paths\.yml on main: the YAML parser warned/, name);
+      const outputs = { stdout: r.stdout, log: r.stderr, 'check run': JSON.stringify(writes(r)), 'process warnings': warned.join('\n') };
+      for (const [where, out] of Object.entries(outputs)) assert.ok(!out.includes(canary), `${name}: the ${where} quotes the file: ${out}`);
+      // classify.mjs refuses the same file
+      const dir = scratch();
+      mkdirSync(join(dir, '.github'));
+      writeFileSync(join(dir, '.github', 'risk-paths.yml'), text);
+      const classify = () =>
+        execFileSync(process.execPath, [join(SCRIPTS, 'classify.mjs')], { cwd: dir, input: 'src/app.py\n', stdio: ['pipe', 'pipe', 'pipe'] });
+      assert.throws(classify, (e) => e.status === 1, name);
+    }
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+});
+
 test('a review_gate value other than shadow or enforce fails `review-gate`, naming the value and the two allowed', () => {
   const values = [
     ['review_gate:', 'null'],
@@ -485,13 +520,13 @@ test('(h) a ledger over 65,535 characters fails with "needs Jonathan: ledger too
   const write = onlyWrite(r);
   assert.deepEqual(verdict(write.body), done('failure', 'needs Jonathan: ledger too large'));
   assert.equal(write.body.output.text, old);
-  // with no check run to keep, the new one carries no ledger rather than a cut one
+  // with no check run to keep, the new one carries only its PR's name, never a cut ledger
   const bare = cleanWorld();
   bare.reviewComments[7] = w.reviewComments[7];
   const post = onlyWrite(gate(bare));
   assert.equal(post.method, 'POST');
   assert.deepEqual(verdict(post.body), done('failure', 'needs Jonathan: ledger too large'));
-  assert.equal(post.body.output.text, undefined);
+  assert.deepEqual(readLedger(post.body.output.text), { v: 1, pr: 7, updated_at: '1970-01-01T00:00:00.000Z', findings: [] });
 });
 
 test("(i) a lost-findings comment's items count toward what Claude found", () => {
@@ -866,14 +901,19 @@ test("two open PRs on one head: another PR's failing check never turns to succes
   const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, open: [7, 8] });
   w.checkRuns[B] = [run8()];
   const r = gate(w, { event: runEvent(laneRun('codex', B), [7]) });
-  const write = onlyWrite(r);
+  // PR 7's own check, then PR 8's, which this run gates too: PR 8 shares the head
+  const [write, eight] = writes(r);
+  assert.equal(writes(r).length, 2);
   assert.deepEqual([write.method, write.body.name, write.body.head_sha], ['POST', 'review-gate', B]);
   assert.deepEqual(verdict(write.body), done('failure', SHARED));
   assert.match(write.body.output.summary, /#7, #8/);
   // with no earlier ledger, the empty one it started from, so the check names its PR
   assert.deepEqual(readLedger(write.body.output.text), freshLedger(7));
+  assert.deepEqual([eight.method, eight.id], ['PATCH', 3001]);
+  assert.deepEqual(verdict(eight.body), done('failure', SHARED));
   assert.deepEqual([w.checkRuns[B][0].conclusion, w.checkRuns[B][0].output.text], ['failure', L8]);
-  assert.ok(touched(r, 'pulls/8'), 'PR 8 is read again: GitHub listed no PR for the commit');
+  // PR 8 is read twice: by PR 7's gate, as GitHub listed no PR for the commit, then to gate it
+  assert.equal(r.calls.filter((c) => c.args.some((a) => a.endsWith('/pulls/8'))).length, 2);
   // Both PRs in one event: each fails closed on its own check run, keeping its own ledger.
   const both = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, open: [7, 8] });
   both.checkRuns[B] = [run8()];
@@ -889,35 +929,69 @@ test("a PR GitHub lists for the head shares it with no gate check there yet; the
   const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, open: [7, 8], commitPulls: { [B]: [7, 8] } });
   w.checkRuns[B] = [checkRun(3003, 'review-gate', B, l7)];
   const r = gate(w);
-  const write = onlyWrite(r);
+  const [write, eight] = writes(r);
+  assert.equal(writes(r).length, 2);
   assert.deepEqual([write.method, write.id], ['PATCH', 3003]);
   assert.deepEqual(verdict(write.body), done('failure', SHARED));
   assert.equal(write.body.output.text, l7);
-  assert.ok(!touched(r, 'pulls/8'));
+  // PR 8, gated in the same run, posts its own check, naming PR 8
+  assert.equal(eight.method, 'POST');
+  assert.deepEqual(verdict(eight.body), done('failure', SHARED));
+  assert.deepEqual(readLedger(eight.body.output.text), freshLedger(8));
+  // PR 8 is read once, to gate it: listed for the commit, it needs no second read to share it
+  assert.equal(r.calls.filter((c) => c.args.some((a) => a.endsWith('/pulls/8'))).length, 1);
 });
 
-test("another PR's check on the head is never patched, though it no longer shares the head", () => {
+test("a check run holding the ledger of a PR closed, moved off the head or unknown to GitHub shows this PR's result and keeps that ledger", () => {
   // PR 8 moved on to C, or closed; GitHub still lists it for B as a commit it holds
   for (const eight of [pr(8, C), pr(8, B, { state: 'closed' })]) {
     const w = cleanWorld({ prs: { 7: pr(7, B), 8: eight }, commitPulls: { [B]: [7, 8] } });
     w.checkRuns[B] = [run8()];
-    const write = onlyWrite(gate(w));
-    assert.deepEqual([write.method, write.body.head_sha], ['POST', B]);
-    assert.deepEqual(verdict(write.body), done('success', 'clean: both reviews cleared bbbbbbb'));
-    assert.equal(readLedger(write.body.output.text).pr, 7);
-    assert.deepEqual([w.checkRuns[B][0].conclusion, w.checkRuns[B][0].output.text], ['failure', L8]);
+    const all = writes(gate(w));
+    assert.deepEqual(all.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 3001]], eight.state);
+    for (const x of all) assert.deepEqual(verdict(x.body), done('success', 'clean: both reviews cleared bbbbbbb'));
+    assert.equal(readLedger(all[0].body.output.text).pr, 7);
+    assert.equal(w.checkRuns[B][0].output.text, L8);
   }
-  // a PR the ledger names that GitHub doesn't know (404) shares nothing; one it can't read holds
+  // a PR the ledger names that GitHub doesn't know (404) shares nothing either; one it can't
+  // read holds, and its check is left as it was
   const l9 = ledgerText([], '2026-12-10T17:20:00.000Z', 9);
   const unknown = cleanWorld();
   unknown.checkRuns[B] = [checkRun(3009, 'review-gate', B, l9)];
-  assert.deepEqual(verdict(onlyWrite(gate(unknown)).body), done('success', 'clean: both reviews cleared bbbbbbb'));
+  const u = writes(gate(unknown));
+  assert.deepEqual(u.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 3009]]);
+  assert.deepEqual(verdict(u[1].body), done('success', 'clean: both reviews cleared bbbbbbb'));
   assert.equal(unknown.checkRuns[B][0].output.text, l9);
   const flaky = cleanWorld({ prs: { 7: pr(7, B), 9: pr(9, B) }, fail: [/pulls\/9$/] });
   flaky.checkRuns[B] = [checkRun(3009, 'review-gate', B, l9)];
   const r = gate(flaky);
-  assert.deepEqual(verdict(onlyWrite(r).body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  const held = onlyWrite(r);
+  assert.equal(held.method, 'POST');
+  assert.deepEqual(verdict(held.body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.deepEqual([flaky.checkRuns[B][0].conclusion, flaky.checkRuns[B][0].output.text], ['failure', l9]);
   assert.equal(r.code, 1);
+});
+
+test("PRs 7 and 8 share a head and 8 closes: PR 7's next run replaces 8's failure with its own result; 8 reopening brings the shared-head failure back", () => {
+  const l7 = ledgerText([], '2026-12-10T17:10:00.000Z');
+  const failed = (id, text) => checkRun(id, 'review-gate', B, text, { output: { title: SHARED, summary: SHARED, text } });
+  const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B, { state: 'closed' }) }, commitPulls: { [B]: [7, 8] } });
+  w.checkRuns[B] = [failed(7001, l7), failed(3001, L8)];
+  const next = writes(gate(w, { event: runEvent(laneRun('codex', B), [7]) }));
+  assert.deepEqual(next.map((x) => [x.method, x.id]), [['PATCH', 7001], ['PATCH', 3001]]);
+  for (const x of next) assert.deepEqual(verdict(x.body), done('success', 'clean: both reviews cleared bbbbbbb'));
+  assert.deepEqual([readLedger(w.checkRuns[B][0].output.text).pr, readLedger(w.checkRuns[B][0].output.text).updated_at], [7, NOW]);
+  // PR 8's ledger stays on its check, for PR 8 to read if it comes back
+  assert.equal(w.checkRuns[B][1].output.text, L8);
+  // 8 reopens on B: its gate fails on the shared head, keeping its ledger, and gates PR 7,
+  // which fails too, keeping its own
+  w.prs[8] = pr(8, B);
+  const { before: _before, after: _after, ...reopened } = { ...syncEvent(A, B, 8), action: 'reopened' };
+  const back = writes(gate(w, { event: reopened }));
+  assert.deepEqual(back.map((x) => [x.method, x.id]), [['PATCH', 3001], ['PATCH', 7001]]);
+  for (const x of back) assert.deepEqual(verdict(x.body), done('failure', SHARED));
+  assert.equal(w.checkRuns[B][1].output.text, L8);
+  assert.equal(readLedger(w.checkRuns[B][0].output.text).pr, 7);
 });
 
 test("another open PR's check landing on the head while the gate ran sends it back, so it sees the shared head", () => {
@@ -930,11 +1004,87 @@ test("another open PR's check landing on the head while the gate ran sends it ba
       w.checkRuns[B].push(run8(3102));
     }
   };
-  const write = onlyWrite(gate(w));
-  assert.deepEqual([write.method, write.id], ['PATCH', 3101]);
-  assert.deepEqual(verdict(write.body), done('failure', SHARED));
-  assert.equal(write.body.output.text, l7);
+  const all = writes(gate(w));
+  // PR 7's check, then PR 8's, gated in the same run, each keeping its ledger
+  assert.deepEqual(all.map((x) => [x.method, x.id]), [['PATCH', 3101], ['PATCH', 3102]]);
+  for (const x of all) assert.deepEqual(verdict(x.body), done('failure', SHARED));
+  assert.equal(all[0].body.output.text, l7);
   assert.deepEqual([w.checkRuns[B][1].conclusion, w.checkRuns[B][1].output.text], ['failure', L8]);
+});
+
+test('a PR that finds its head shared gates the other open PRs on it in the same run, so an older success there turns to the shared-head failure', () => {
+  // PR 8 opens on PR 7's head, which had passed: only PR 8's event comes
+  const passed = ledgerText([], '2026-12-10T17:10:00.000Z');
+  const clean = { title: 'clean: both reviews cleared bbbbbbb', summary: 'clean', text: passed };
+  const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) }, commitPulls: { [B]: [7, 8] } });
+  w.checkRuns[B] = [checkRun(7101, 'review-gate', B, passed, { conclusion: 'success', output: clean })];
+  const { before: _before, after: _after, ...opened } = { ...syncEvent(A, B, 8), action: 'opened' };
+  const all = writes(gate(w, { event: opened }));
+  assert.deepEqual(all.map((x) => [x.method, x.id || null]), [['POST', null], ['PATCH', 7101]]);
+  for (const x of all) assert.deepEqual(verdict(x.body), done('failure', SHARED));
+  assert.equal(readLedger(all[0].body.output.text).pr, 8);
+  assert.equal(w.checkRuns[B][0].output.text, passed);
+  // One event for both, PR 7 gated first, before GitHub lists the commit's PRs: PR 7 passes,
+  // then PR 8 finds the share and PR 7 is gated again.
+  const lag = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B) } });
+  const r = gate(lag, { event: runEvent(laneRun('codex', B), [7, 8]) });
+  assert.deepEqual(
+    writes(r).map((x) => [x.method, verdict(x.body).conclusion]),
+    [['POST', 'success'], ['POST', 'failure'], ['PATCH', 'failure']]
+  );
+  assert.deepEqual(
+    lag.checkRuns[B].map((x) => [readLedger(x.output.text).pr, x.conclusion, x.output.title]),
+    [[7, 'failure', SHARED], [8, 'failure', SHARED]]
+  );
+  // A PR is gated again once at most: PR 8 can't be read, and both PRs sharing its head name it
+  const three = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B), 9: pr(9, B) }, commitPulls: { [B]: [7, 8, 9] }, fail: [/pulls\/8$/] });
+  const t = gate(three, { event: runEvent(laneRun('codex', B), [8, 7]) });
+  assert.equal(t.calls.filter((c) => c.args.some((a) => a.endsWith('/pulls/8'))).length, 2);
+  assert.deepEqual(three.checkRuns[B].map((x) => readLedger(x.output.text).pr), [7, 9]);
+  assert.equal(t.code, 1);
+  // Findings come due from a PR's last gating: PR 7's first gating has a re-check due, its
+  // second the shared-head failure, which has none.
+  const due = world({ prs: { 7: pr(7, C), 8: pr(8, C) } });
+  due.commits[7] = [commit(B), commit(C)];
+  due.checkRuns[B] = [checkRun(331, 'review-gate', B, ledgerText([finding('claude:21', { first_head: B })]))];
+  const dueOut = scratch();
+  const d = gate(due, { event: runEvent(laneRun('codex', C), [7, 8]), dueOut });
+  assert.deepEqual(
+    writes(d).map((x) => [x.method, x.body.output.title]),
+    [['POST', 'waiting: re-check of 1 earlier finding(s)'], ['POST', SHARED], ['PATCH', SHARED]]
+  );
+  assert.deepEqual(JSON.parse(readFileSync(join(dueOut, 'due-claude.json'), 'utf8')), []);
+  assert.match(d.stdout, /^recheck_claude=false$/m);
+});
+
+test('every check run the gate posts names its PR, so another PR on the head never takes it for its own; the name hides no earlier ledger', () => {
+  // a config error, posted before any ledger is read
+  const broken = world({ rules: { main: fixture('risk-paths-broken.yml') } });
+  assert.deepEqual(readLedger(onlyWrite(gate(broken)).body.output.text), freshLedger(7));
+  // PR 8's base branch has rules that don't parse, and GitHub doesn't list PR 8 for the commit
+  // yet: PR 8's config error names PR 8, so PR 7's gate finds the shared head instead of
+  // turning PR 8's failure to success.
+  const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B, { base: { ref: 'release-1' } }) } });
+  w.rules['release-1'] = fixture('risk-paths-broken.yml');
+  gate(w, { event: runEvent(laneRun('codex', B), [8]) });
+  gate(w, { event: runEvent(laneRun('codex', B), [7]) });
+  assert.deepEqual(
+    w.checkRuns[B].map((x) => [readLedger(x.output.text)?.pr ?? null, x.conclusion, x.output.title]),
+    [
+      [8, 'failure', "config error: .github/risk-paths.yml on release-1 doesn't parse"],
+      [7, 'failure', SHARED],
+    ]
+  );
+  // A run that only names its PR stands in for no ledger: the one on an earlier commit is
+  // still carried to the head.
+  const moved = world({ prs: { 7: pr(7, C) } });
+  moved.commits[7] = [commit(B), commit(C)];
+  moved.checkRuns[B] = [checkRun(321, 'review-gate', B, ledgerText([finding('claude:21', { first_head: B })]))];
+  moved.checkRuns[C] = [checkRun(322, 'review-gate', C, writeLedger(freshLedger(7)), { status: 'in_progress', conclusion: null })];
+  const write = onlyWrite(gate(moved, { event: runEvent(laneRun('codex', C)) }));
+  assert.equal(write.id, 322);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.deepEqual(ids(write.body), ['claude:21']);
 });
 
 test('a re-check result applies only to its own PR; a failed or doubled one fails the lane', () => {
@@ -1069,6 +1219,44 @@ test("Codex is expected for its classes, never on a draft, and as its caller's p
   assert.deepEqual(
     claudeOnly(['config/.env.local'], { caller: codexCaller('    paths-ignore: ["config/**"]\n') }).verdict,
     done('failure', 'needs Jonathan: Codex skips this pull request (paths-ignore covers every changed path) but config/.env.local is always-review')
+  );
+});
+
+test("a Codex path filter GitHub may read otherwise, or may run Codex past, counts as no filter, so the gate waits for Codex", () => {
+  const verdictFor = (filter, files = ['src/app.py']) => {
+    const w = world();
+    w.codex.main = codexCaller(filter);
+    w.files[7] = files.map((filename) => ({ filename, status: 'modified' }));
+    w.runs[B] = [laneRun('claude', B)];
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B);
+    return verdict(onlyWrite(gate(w)).body);
+  };
+  // each would make this gate skip Codex on src/app.py, where GitHub runs it (or the other way)
+  const unlike = {
+    // GitHub: ** anywhere crosses folders; minimatch reads **.py as *.py
+    '** inside a name': '    paths: ["**.py"]\n',
+    // GitHub: ? and + repeat the character before them; minimatch: any one character, a plain +
+    'a ?': '    paths: ["src/app.py?"]\n',
+    'a +': '    paths: ["src/ap+.py"]\n',
+    // minimatch only: braces, extglobs and [!...], and it folds // and ..
+    'braces': '    paths-ignore: ["src/{app,lib}.py"]\n',
+    'an extglob': '    paths-ignore: ["src/@(app).py"]\n',
+    'a negated class': '    paths-ignore: ["src/[!b]pp.py"]\n',
+    'an empty folder name': '    paths-ignore: ["src//app.py"]\n',
+    'a ..': '    paths-ignore: ["lib/../src/app.py"]\n',
+    // an unquoted ! starts a tag: yaml keeps an empty pattern
+    'a tag': '    paths:\n      - !src/**\n',
+    // a tag yaml can't resolve: it warns and reads on past it, where GitHub may not
+    'a tag on a pattern': '    paths:\n      - !foo lib/**\n',
+    'a tag on the key': '    !foo paths: ["lib/**"]\n',
+    // GitHub runs the caller on pull_request_target too, past the pull_request filter
+    'pull_request_target beside it': '    paths: ["lib/**"]\n  pull_request_target:\n',
+  };
+  for (const [name, filter] of Object.entries(unlike)) assert.deepEqual(verdictFor(filter), pending('waiting: Codex review'), name);
+  // plain patterns still read: ** as a whole folder name, * in a name, a leading !
+  assert.deepEqual(
+    verdictFor('    paths-ignore: ["**/*.md", "!docs/keep.md"]\n', ['src/README.md', 'notes/a.md']),
+    done('success', 'skipped by design: Codex: paths-ignore covers every changed path')
   );
 });
 
@@ -1221,7 +1409,8 @@ test("a ledger walk that meets a commit GitHub can't list holds the check pendin
   const r = gate(w);
   const write = onlyWrite(r);
   assert.deepEqual(verdict(write.body), pending('waiting: a GitHub read failed; the next gate run retries'));
-  assert.equal(write.body.output.text, undefined);
+  // the new check names its PR and nothing more: the next run walks the commits again
+  assert.deepEqual(readLedger(write.body.output.text), freshLedger(7));
   assert.equal(r.code, 1);
 });
 
