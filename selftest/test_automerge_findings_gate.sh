@@ -1450,6 +1450,25 @@ else
   echo "✗ V26 strict lookups: $n_strict (want 4); loose contains(marker) lookups left: $n_loose (want 0)"
   failed=1
 fi
+# Every lookup reads every page. On a PR with an old notice in its first 30
+# comments, the :v2 notice posted beside it lands on a later page, and a
+# lookup of the first page alone would miss it and post again on every run
+# (Codex pre-review round 4 on this change). A paginated read piped into
+# `head` must end in `|| true`: under pipefail, head exiting at the first id
+# kills gh mid-page (SIGPIPE) and fails the step.
+read -r pag_ok pag_n <<<"$(PAT="$(cat "$T/lookup.pat")" awk '
+  index($0, ENVIRON["PAT"]) {
+    n++
+    if (prev ~ /comments\?per_page=100" --paginate \\$/ && ($0 !~ /\| head/ || $0 ~ /\|\| true\)$/)) ok++
+  }
+  { prev = $0 }
+  END { printf "%d %d\n", ok, n }' "$WF")"
+if [ "$pag_n" -eq 4 ] && [ "$pag_ok" -eq 4 ]; then
+  echo "✓ V26 all 4 notice lookups read every page, none can fail the step on SIGPIPE"
+else
+  echo "✗ V26 notice lookups reading every page safely: $pag_ok of $pag_n (want 4 of 4) — a :v2 notice past the first page would be posted again on every run"
+  failed=1
+fi
 lookup_arg=$(sed -n 's/^--jq //p' "$T/lookup.pat")
 v26_fail=0
 while IFS= read -r marker; do
