@@ -1448,7 +1448,7 @@ jobs:
           REASON: ${{ steps.body_gate.outputs.reason }}
         run: |
           set -euo pipefail
-          marker="<!-- claude-author-automerge:body-gate -->"
+          marker="<!-- claude-author-automerge:body-gate:v2 -->"
           # Paginated: a marker first posted past the 30-comment default page
           # would otherwise read as absent and every refusal would post anew.
           # NOT piped into `head -1`: with duplicate markers on separate pages
@@ -1461,6 +1461,11 @@ jobs:
           # review that merely quotes the marker, overwrote it with this notice and
           # so turned its finding into a notice the findings detector leaves out
           # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
+          # The marker's `:v2` names this version: older ones wrote it without
+          # `:v2` by that loose lookup, so their notice may be an overwritten
+          # review. This lookup never takes one over (a fresh notice is posted
+          # beside it), and the detector judges it as any other comment (Codex
+          # pre-review round 4).
           existing_all=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/comments?per_page=100" --paginate \
             --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' || true)
           existing=${existing_all%%$'\n'*}
@@ -2771,12 +2776,7 @@ jobs:
           chmod +x "$work/unaddressed-findings.sh"
 
           set +e
-          # The opt-in says this workflow's four notice lookups match only the
-          # gate's own notice (the same test as the detector's GATE_NOTICE_RE),
-          # so the detector may leave those notices out. The copy fetched from
-          # main counts them for a caller that does not say so, an older
-          # version of this workflow included (Codex pre-review round 3).
-          report=$(UNADDRESSED_FINDINGS_SKIP_GATE_NOTICES=1 "$work/unaddressed-findings.sh" "${GITHUB_REPOSITORY}" "$PR" 2>&1)
+          report=$("$work/unaddressed-findings.sh" "${GITHUB_REPOSITORY}" "$PR" 2>&1)
           rc=$?
           set -e
           printf '%s\n' "$report"
@@ -2800,13 +2800,18 @@ jobs:
             exit 1
           fi
 
-          marker="<!-- claude-author-automerge:findings-gate -->"
+          marker="<!-- claude-author-automerge:findings-gate:v2 -->"
           # Only this gate's OWN notice is updated in place: github-actions[bot]'s
           # comment whose first line is the marker and whose last line is not a
           # review lane's <sub> footer. A loose `contains(marker)` also matched a
           # review that merely quotes the marker, overwrote it with this notice and
           # so turned its finding into a notice the findings detector leaves out
           # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
+          # The marker's `:v2` names this version: older ones wrote it without
+          # `:v2` by that loose lookup, so their notice may be an overwritten
+          # review. This lookup never takes one over (a fresh notice is posted
+          # beside it), and the detector judges it as any other comment (Codex
+          # pre-review round 4).
           existing=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/comments?per_page=100" --paginate \
             --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1 || true)
           {
@@ -3788,13 +3793,18 @@ jobs:
           VERDICT_SOURCE: ${{ steps.classifier_verdict.outputs.verdict_source }}
         run: |
           set -euo pipefail
-          marker="<!-- claude-author-automerge:classifier-blocked -->"
+          marker="<!-- claude-author-automerge:classifier-blocked:v2 -->"
           # Only this gate's OWN notice is updated in place: github-actions[bot]'s
           # comment whose first line is the marker and whose last line is not a
           # review lane's <sub> footer. A loose `contains(marker)` also matched a
           # review that merely quotes the marker, overwrote it with this notice and
           # so turned its finding into a notice the findings detector leaves out
           # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
+          # The marker's `:v2` names this version: older ones wrote it without
+          # `:v2` by that loose lookup, so their notice may be an overwritten
+          # review. This lookup never takes one over (a fresh notice is posted
+          # beside it), and the detector judges it as any other comment (Codex
+          # pre-review round 4).
           existing=$(gh api "/repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
             --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1)
           {
@@ -3900,13 +3910,18 @@ jobs:
           CODEX_STATE: ${{ steps.bypass_codex.outputs.state }}
         run: |
           set -euo pipefail
-          marker="<!-- claude-author-automerge:risk-tier -->"
+          marker="<!-- claude-author-automerge:risk-tier:v2 -->"
           # Only this gate's OWN notice is updated in place: github-actions[bot]'s
           # comment whose first line is the marker and whose last line is not a
           # review lane's <sub> footer. A loose `contains(marker)` also matched a
           # review that merely quotes the marker, overwrote it with this notice and
           # so turned its finding into a notice the findings detector leaves out
           # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
+          # The marker's `:v2` names this version: older ones wrote it without
+          # `:v2` by that loose lookup, so their notice may be an overwritten
+          # review. This lookup never takes one over (a fresh notice is posted
+          # beside it), and the detector judges it as any other comment (Codex
+          # pre-review round 4).
           existing=$(gh api "/repos/${{ github.repository }}/issues/$PR/comments" \
             --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1)
           {
