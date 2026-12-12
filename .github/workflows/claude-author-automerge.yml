@@ -1448,15 +1448,26 @@ jobs:
           REASON: ${{ steps.body_gate.outputs.reason }}
         run: |
           set -euo pipefail
-          marker="<!-- claude-author-automerge:body-gate -->"
+          marker="<!-- claude-author-automerge:body-gate:v2 -->"
           # Paginated: a marker first posted past the 30-comment default page
           # would otherwise read as absent and every refusal would post anew.
           # NOT piped into `head -1`: with duplicate markers on separate pages
           # the reader exits first, `gh --paginate` takes SIGPIPE writing the
           # next id, and pipefail would abort this step before it updates the
           # sticky comment. Take the first line with parameter expansion.
+          # Only this gate's OWN notice is updated in place: github-actions[bot]'s
+          # comment whose first line is the marker and whose last line is not a
+          # review lane's <sub> footer. A loose `contains(marker)` also matched a
+          # review that merely quotes the marker, overwrote it with this notice and
+          # so turned its finding into a notice the findings detector leaves out
+          # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
+          # The marker's `:v2` names this version: older ones wrote it without
+          # `:v2` by that loose lookup, so their notice may be an overwritten
+          # review. This lookup never takes one over (a fresh notice is posted
+          # beside it), and the detector judges it as any other comment (Codex
+          # pre-review round 4).
           existing_all=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/comments?per_page=100" --paginate \
-            --jq ".[] | select(.body | contains(\"$marker\")) | .id" || true)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' || true)
           existing=${existing_all%%$'\n'*}
           {
             echo "$marker"
@@ -2789,9 +2800,20 @@ jobs:
             exit 1
           fi
 
-          marker="<!-- claude-author-automerge:findings-gate -->"
+          marker="<!-- claude-author-automerge:findings-gate:v2 -->"
+          # Only this gate's OWN notice is updated in place: github-actions[bot]'s
+          # comment whose first line is the marker and whose last line is not a
+          # review lane's <sub> footer. A loose `contains(marker)` also matched a
+          # review that merely quotes the marker, overwrote it with this notice and
+          # so turned its finding into a notice the findings detector leaves out
+          # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
+          # The marker's `:v2` names this version: older ones wrote it without
+          # `:v2` by that loose lookup, so their notice may be an overwritten
+          # review. This lookup never takes one over (a fresh notice is posted
+          # beside it), and the detector judges it as any other comment (Codex
+          # pre-review round 4).
           existing=$(gh api "/repos/${GITHUB_REPOSITORY}/issues/$PR/comments?per_page=100" --paginate \
-            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -1 || true)
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id' | head -1 || true)
           {
             echo "$marker"
             echo "**Auto-merge withheld — review findings arrived after the last authored commit.**"
@@ -3771,9 +3793,27 @@ jobs:
           VERDICT_SOURCE: ${{ steps.classifier_verdict.outputs.verdict_source }}
         run: |
           set -euo pipefail
-          marker="<!-- claude-author-automerge:classifier-blocked -->"
-          existing=$(gh api "/repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
-            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -1)
+          marker="<!-- claude-author-automerge:classifier-blocked:v2 -->"
+          # Only this gate's OWN notice is updated in place: github-actions[bot]'s
+          # comment whose first line is the marker and whose last line is not a
+          # review lane's <sub> footer. A loose `contains(marker)` also matched a
+          # review that merely quotes the marker, overwrote it with this notice and
+          # so turned its finding into a notice the findings detector leaves out
+          # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
+          # The marker's `:v2` names this version: older ones wrote it without
+          # `:v2` by that loose lookup, so their notice may be an overwritten
+          # review. This lookup never takes one over (a fresh notice is posted
+          # beside it), and the detector judges it as any other comment (Codex
+          # pre-review round 4).
+          # Every page: beside an old notice in a PR's first 30 comments, the
+          # :v2 notice lands on a later page, and a one-page read would miss it
+          # and post again on every run (Codex pre-review round 4). The first id
+          # is taken by parameter expansion, not `head -1`: under pipefail a
+          # head exiting early kills gh mid-page and would fail this step. A
+          # comments API that fails every read still fails it, as before.
+          existing_all=$(gh api "/repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id')
+          existing=${existing_all%%$'\n'*}
           {
             echo "$marker"
             if [ "$VERDICT_SOURCE" = "risk-paths" ]; then
@@ -3813,9 +3853,7 @@ jobs:
           # this step's or after it, by up to 43 s — so this looks again
           # every 15 s for up to 90 s before giving up. A repo without
           # pr-classify pays that wait on every run that finds no comment of
-          # this step's own — normally just the first; on a PR that first went
-          # blocked after its 30th comment, every run, since the own-comment
-          # lookup above reads one page (pre-existing). A push or label event
+          # this step's own — normally just the first. A push or label event
           # during the wait cancels the run through the callers'
           # cancel-in-progress groups, and the next run starts the wait over;
           # the auto-merge revoke ran before this step, so nothing is held
@@ -3877,9 +3915,27 @@ jobs:
           CODEX_STATE: ${{ steps.bypass_codex.outputs.state }}
         run: |
           set -euo pipefail
-          marker="<!-- claude-author-automerge:risk-tier -->"
-          existing=$(gh api "/repos/${{ github.repository }}/issues/$PR/comments" \
-            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -1)
+          marker="<!-- claude-author-automerge:risk-tier:v2 -->"
+          # Only this gate's OWN notice is updated in place: github-actions[bot]'s
+          # comment whose first line is the marker and whose last line is not a
+          # review lane's <sub> footer. A loose `contains(marker)` also matched a
+          # review that merely quotes the marker, overwrote it with this notice and
+          # so turned its finding into a notice the findings detector leaves out
+          # (unaddressed-findings.sh, GATE_NOTICE_RE; Codex pre-review round 2).
+          # The marker's `:v2` names this version: older ones wrote it without
+          # `:v2` by that loose lookup, so their notice may be an overwritten
+          # review. This lookup never takes one over (a fresh notice is posted
+          # beside it), and the detector judges it as any other comment (Codex
+          # pre-review round 4).
+          # Every page: beside an old notice in a PR's first 30 comments, the
+          # :v2 notice lands on a later page, and a one-page read would miss it
+          # and post again on every run (Codex pre-review round 4). The first id
+          # is taken by parameter expansion, not `head -1`: under pipefail a
+          # head exiting early kills gh mid-page and would fail this step. A
+          # comments API that fails every read still fails it, as before.
+          existing_all=$(gh api "/repos/${{ github.repository }}/issues/$PR/comments?per_page=100" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id')
+          existing=${existing_all%%$'\n'*}
           {
             echo "$marker"
             echo "**Auto-merge blocked — risk-tier paths touched.**"

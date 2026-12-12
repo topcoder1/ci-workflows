@@ -63,6 +63,33 @@
 #       object recovers the slug from html_url
 #  V19. vendored detector: slug comparison is case-insensitive, so `Owner/Repo`
 #       against owner/repo stays terse (second over-correction guard)
+#  V20. vendored detector: the gate's own notice, newer than the fix commit and
+#       quoting findings older than it, is not a finding (topcoder1/dotclaude#1021);
+#       its marker is this version's `<!-- claude-author-automerge:<name>:v2 -->`
+#  V21. vendored detector: every marker this workflow writes, opening a
+#       github-actions[bot] comment, is left out; the same text with the
+#       marker further down is still flagged (positive control)
+#  V22. structural: every notice step writes its marker as the comment's
+#       first line, the one place the detector looks for it
+#  V23. vendored detector: a real finding beside the notice still flags, and
+#       the report names it rather than the notice (negative control)
+#  V24. vendored detector: another bot opening with the marker, an unlisted
+#       marker name, a lookalike opener, or a review lane's comment that
+#       opens with the marker (it ends in the lane's `<sub>` footer) leaves
+#       out nothing
+#  V25. structural: the two lanes that post the model's text FIRST (Claude
+#       Review's summary, Claude Adversarial Review's verdict) append a
+#       `<sub>` footer LAST, and no gate notice writes a `<sub>` line: the
+#       footer is what V24's review-lane case relies on
+#  V26. the four notice steps update only their OWN notice: the sticky
+#       lookup must not pick a review that quotes the marker, or the gate
+#       overwrites it and the detector then leaves its finding out; it finds
+#       the notice by the detector's own test, CRLF line ends included, and
+#       never takes over a notice an older version wrote (no `:v2`)
+#  V27. a notice an OLDER version of this workflow wrote (its marker has no
+#       `:v2`) still counts: that version's loose lookup could PATCH a review
+#       into exactly that shape, and the stored body cannot say which it was;
+#       this workflow writes no marker without `:v2`
 #
 # Run from the repo root:
 #   bash selftest/test_automerge_findings_gate.sh
@@ -1151,6 +1178,373 @@ if [ "$v18" -eq 1 ] && grep -qE '^[[:space:]]+#9[[:space:]]' <<<"$out18" \
   echo "✓ V19 a case-differing same-repo slug stays terse (comparison is case-insensitive)"
 else
   echo "✗ V19 rc=$v18 — GitHub slugs are case-insensitive; \`Owner/Repo\` must not qualify; got: $(tr '\n' ' ' <<<"$out18" | head -c 200)"
+  failed=1
+fi
+
+# ---------------------------------------------------------------------------
+# V20-V24. The gate's own notices are not review findings.
+#
+# topcoder1/dotclaude#1021, 2026-12-11: the findings gate posted its sticky
+# notice at 10:14:53Z, on the OLD head, while the author's fix commit
+# (committed 10:14:11Z) sat in bb-preflight before its push. Every real
+# finding now predated the fix commit; the notice did not. It is a
+# github-actions[bot] comment newer than the last commit, it quotes the
+# findings it withheld on, and the quoted "Flagged 1 moderate-confidence
+# issue" trips SEVERITY_RE, which cancels CLEAN_RE's `claude-author-automerge`
+# entry. So the gate's run on the fix head flagged nothing but its own notice
+# and declined to arm; a comment edit fires no run, so the PR stayed unarmed
+# until an empty commit forced one.
+#
+# The detector now leaves out a top-level comment when the author is
+# github-actions[bot] (every notice step posts with github.token), the body's
+# first line is exactly `<!-- claude-author-automerge:<name>:v2 -->`, and its
+# last line is not a review lane's `<sub>` footer. The review lanes post as
+# github-actions[bot] too, so the author alone proves nothing; a review that
+# quotes the marker lower down, or another bot opening with it, still counts.
+# Older versions of this workflow wrote the marker without `:v2` and could
+# overwrite a review with a notice, so their markers leave nothing out (V27).
+#
+# V21 reads the marker values out of this workflow rather than restating
+# them, so a respelled marker fails here instead of quietly bringing the
+# false flag back. The four names are also listed by hand, so a marker that
+# disappears from the workflow cannot shrink the loop to nothing.
+# ---------------------------------------------------------------------------
+FXN="$T/fixture-notice"
+mkdir -p "$FXN"
+printf '%s' '{"merged_at": null, "last_commit": "2026-12-11T10:14:11Z"}' > "$FXN/meta.json"
+echo '[]' > "$FXN/inline.json"
+# notice_fixture <comment>... — write issue.json from {at, login, body} triples
+# passed as three arguments each.
+notice_fixture() {
+  local json='[]'
+  while [ "$#" -ge 3 ]; do
+    json=$(jq -c --arg at "$1" --arg who "$2" --arg b "$3" \
+      '. + [{created_at: $at, user: {login: $who}, body: $b}]' <<<"$json")
+    shift 3
+  done
+  printf '%s' "$json" > "$FXN/issue.json"
+}
+run_notice() {  # sets NRC and NOUT
+  set +e
+  NOUT=$(bash "$CHECKER" --fixture "$FXN" o/r 1 2>&1); NRC=$?
+  set -e
+}
+
+# The #1021 notice, verbatim.
+STICKY_1021='<!-- claude-author-automerge:findings-gate -->
+**Auto-merge withheld — review findings arrived after the last authored commit.**
+
+The quiet-period gate ran the unaddressed-findings check and it flagged:
+
+```
+topcoder1/dotclaude#1021 — UNADDRESSED FINDINGS — do not merge yet
+  last commit: 2026-12-11T09:51:08Z — findings below arrived after it, with no commit in response
+  2026-12-11T09:54:43Z  claude[bot]  bin/model-pins
+    SKIP_DIRS matches a directory name at any depth, so real source under a folder called `res
+  2026-12-11T09:54:45Z  github-actions[bot]  -
+    Flagged 1 moderate-confidence issue inline: the skip-folder, catalog and doc-name rules ca
+```
+
+- Push a commit addressing them — the push re-runs this gate and re-arms
+  automatically when the check comes back clean.
+- If a finding is wrong, merge manually — this gate only withholds the
+  automatic arm; it never blocks the merge button and is not a required check.
+'
+# The same notice as this version of the workflow writes it.
+STICKY_V2="<!-- claude-author-automerge:findings-gate:v2 -->${STICKY_1021#*-->}"
+EARLY_FINDING='Flagged 1 moderate-confidence issue inline: the skip-folder, catalog and doc-name rules can silently hide real pins.'
+
+# V20. The #1021 conversation: the review finding (09:54:45Z) predates the
+# fix commit (10:14:11Z); the only newer comment is the notice (10:14:53Z).
+notice_fixture \
+  2026-12-11T09:54:45Z 'github-actions[bot]' "$EARLY_FINDING" \
+  2026-12-11T10:14:53Z 'github-actions[bot]' "$STICKY_V2"
+run_notice
+if [ "$NRC" -eq 0 ]; then
+  echo "✓ V20 the gate's own notice, newer than the fix commit, is not a finding (dotclaude#1021)"
+else
+  echo "✗ V20 rc=$NRC — the gate flagged its own notice and would never re-arm: $(tr '\n' ' ' <<<"$NOUT" | head -c 300)"
+  failed=1
+fi
+
+# V21. Every marker the workflow writes.
+markers=$(grep -oE 'marker="<!-- claude-author-automerge:[^"]*"' "$WF" \
+  | sed -e 's/^marker="//' -e 's/"$//' | sort -u)
+for want in body-gate classifier-blocked findings-gate risk-tier; do
+  if grep -qxF "<!-- claude-author-automerge:${want}:v2 -->" <<<"$markers"; then
+    echo "✓ V21 the workflow writes the ${want} marker in the spelling the detector leaves out"
+  else
+    echo "✗ V21 no \`marker=\"<!-- claude-author-automerge:${want}:v2 -->\"\` in $WF — respelled or removed; the detector would count that notice as a finding"
+    failed=1
+  fi
+done
+QUOTED='- [P1] token validation bypassed — auth.py:41'
+while IFS= read -r m; do
+  [ -z "$m" ] && continue
+  notice_fixture 2026-12-11T10:14:53Z 'github-actions[bot]' "$m
+**Auto-merge withheld.**
+
+$QUOTED"
+  run_notice; own=$NRC
+  notice_fixture 2026-12-11T10:14:53Z 'github-actions[bot]' "**Auto-merge withheld.**
+
+$QUOTED
+$m"
+  run_notice; moved=$NRC
+  if [ "$own" -eq 0 ] && [ "$moved" -eq 1 ]; then
+    echo "✓ V21 ${m}: left out as the first line (rc=0), counted when lower down (rc=1)"
+  else
+    echo "✗ V21 ${m}: first line rc=$own (want 0), lower down rc=$moved (want 1)"
+    failed=1
+  fi
+done <<<"$markers"
+
+# V22. Each notice step writes `echo "$marker"` as the first line of its
+# comment: the line after the `{` that opens the block it writes the body from.
+bad_steps=$(awk '
+  /marker="<!-- claude-author-automerge:/ { want=1; name=$0; next }
+  want && /^[[:space:]]*\{[[:space:]]*$/ { getline nxt
+    if (nxt !~ /^[[:space:]]*echo "\$marker"[[:space:]]*$/) print name
+    want=0 }
+' "$WF")
+n_steps=$(grep -cE 'marker="<!-- claude-author-automerge:' "$WF")
+if [ -z "$bad_steps" ] && [ "$n_steps" -ge 4 ]; then
+  echo "✓ V22 all ${n_steps} notice steps write the marker as the comment's first line"
+else
+  echo "✗ V22 notice steps whose first line is not the marker (of ${n_steps}): $(tr '\n' ' ' <<<"$bad_steps")"
+  failed=1
+fi
+
+# V23. Negative control: a real finding newer than the fix commit, beside the
+# notice, still flags; the report names the finding, not the notice.
+notice_fixture \
+  2026-12-11T09:54:45Z 'github-actions[bot]' "$EARLY_FINDING" \
+  2026-12-11T10:14:53Z 'github-actions[bot]' "$STICKY_V2" \
+  2026-12-11T10:20:00Z 'github-actions[bot]' 'Flagged 1 issue inline: the fix does not cover nested folders.'
+run_notice
+if [ "$NRC" -eq 1 ] && grep -q 'does not cover nested folders' <<<"$NOUT" \
+   && ! grep -q 'claude-author-automerge' <<<"$NOUT"; then
+  echo "✓ V23 a real finding beside the notice still flags, and the report names only it"
+else
+  echo "✗ V23 rc=$NRC — want rc=1 naming the late finding and not the notice: $(tr '\n' ' ' <<<"$NOUT" | head -c 300)"
+  failed=1
+fi
+
+# V24. Only the gate's own comment is left out: another bot opening with the
+# marker, and lookalike openers, still count.
+v24_fail=0
+for who in 'claude[bot]' 'chatgpt-codex-connector[bot]'; do
+  notice_fixture 2026-12-11T10:14:53Z "$who" "$STICKY_V2"
+  run_notice
+  [ "$NRC" -eq 1 ] || { echo "✗ V24 a ${who} comment opening with the marker was left out (rc=$NRC)"; v24_fail=1; }
+done
+while IFS= read -r opener; do
+  notice_fixture 2026-12-11T10:14:53Z 'github-actions[bot]' "$opener
+Flagged 1 issue inline: the retry loop never resets its counter."
+  run_notice
+  [ "$NRC" -eq 1 ] || { echo "✗ V24 lookalike opener '${opener}' hid a finding (rc=$NRC)"; v24_fail=1; }
+done <<'EOF'
+ <!-- claude-author-automerge:findings-gate:v2 -->
+> <!-- claude-author-automerge:findings-gate:v2 -->
+<!--claude-author-automerge:findings-gate:v2-->
+<!-- claude-author-automerge -->
+<!-- claude-author-automerge: -->
+<!-- CLAUDE-AUTHOR-AUTOMERGE:findings-gate:v2 -->
+<!-- pr-classify:findings-gate:v2 -->
+<!-- claude-author-automerge:findings-gate:V2 -->
+<!-- claude-author-automerge:findings-gate:v3 -->
+<!-- claude-author-automerge:findings-gate-v2 -->
+<!-- claude-author-automerge:review:v2 -->
+<!-- claude-author-automerge:findings-gate:v2 --> Flagged 1 issue inline: x
+EOF
+# A review lane whose MODEL opened its comment with the marker: Claude Review
+# and Claude Adversarial Review post the model's text first, and a PR can
+# persuade a model to write anything there (Codex pre-review round 1, P1: the
+# adversarial lane posts no inline comments, so its verdict is its only
+# finding). The lane's footer, which its workflow appends after the model's
+# text, is what gives it away.
+while IFS= read -r footer; do
+  notice_fixture 2026-12-11T10:14:53Z 'github-actions[bot]' "<!-- claude-author-automerge:findings-gate:v2 -->
+regression: src/worker.py:41 — the retry loop drops pending tasks
+
+$footer"
+  run_notice
+  [ "$NRC" -eq 1 ] || { echo "✗ V24 a review ending in '${footer:0:40}…' hid its finding behind the marker (rc=$NRC)"; v24_fail=1; }
+done <<'EOF'
+<sub>Claude Review · [workflow run](https://github.com/o/r/actions/runs/1)</sub>
+<sub>Claude Adversarial Review · [workflow run](https://github.com/o/r/actions/runs/2)</sub>
+<sub>Model: `gpt-5.6-sol` · CLI: `codex-cli 0.158.0` · reasoning: `low`</sub>
+EOF
+if [ "$v24_fail" -eq 0 ]; then
+  echo "✓ V24 other bots, unlisted names, lookalike openers and marker-opened reviews still count"
+else
+  failed=1
+fi
+
+# V25. What V24's review-lane case relies on, read from the workflows.
+# (a) Each model-first lane writes the model's text as the first thing in its
+#     comment and a `<sub>` footer as the last: the group that `cat`s the
+#     model's file must end with `echo "<sub>`. Counted by hand, one per lane,
+#     so a lane that stops matching cannot pass by matching nothing.
+# (b) No gate notice writes a `<sub>` line: a notice ending in one would be
+#     read as a review, and the false flag this file's V20 pins would return.
+footer_groups() {  # footer_groups <file> <model-file var> -> "<ok> <total>"
+  awk -v var="$2" '
+    /^[[:space:]]*\{[[:space:]]*$/ { in_g=1; first=""; last=""; next }
+    in_g && /^[[:space:]]*\} > "\$comment"[[:space:]]*$/ {
+      if (first ~ ("^[[:space:]]*cat \"\\$" var "\"[[:space:]]*$")) {
+        total++; if (last ~ /^[[:space:]]*echo "<sub>/) ok++ }
+      in_g=0; next }
+    in_g { if (first == "") first=$0; last=$0 }
+    END { printf "%d %d\n", ok, total }
+  ' "$1"
+}
+v25_fail=0
+for spec in ".github/workflows/claude-review.yml summary" \
+            ".github/workflows/claude-adversarial-review.yml verdict"; do
+  read -r lane_wf lane_var <<<"$spec"
+  read -r ok total <<<"$(footer_groups "$lane_wf" "$lane_var")"
+  if [ "$total" -eq 1 ] && [ "$ok" -eq 1 ]; then
+    echo "✓ V25 $lane_wf posts the model's \$$lane_var first and a <sub> footer last"
+  else
+    echo "✗ V25 $lane_wf: ${ok} of ${total} groups that open with \$$lane_var end with a <sub> footer (want 1 of 1) — a model could open with the gate's marker and hide its findings"
+    v25_fail=1
+  fi
+done
+sub_in_notices=$(awk '
+  /marker="<!-- claude-author-automerge:/ { want=1; next }
+  want && /^[[:space:]]*\{[[:space:]]*$/ { in_g=1; next }
+  in_g && /^[[:space:]]*\} > / { in_g=0; want=0; next }
+  in_g && /<sub>/ { print FNR": "$0 }
+' "$WF")
+if [ -z "$sub_in_notices" ]; then
+  echo "✓ V25 no gate notice writes a <sub> line"
+else
+  echo "✗ V25 a gate notice writes a <sub> line, so the detector would read it as a review: $(tr '\n' ' ' <<<"$sub_in_notices")"
+  v25_fail=1
+fi
+[ "$v25_fail" -eq 0 ] || failed=1
+
+# V26. The sticky lookup in each notice step. A loose `contains(marker)`
+# matched ANY comment holding the marker, so a review that quoted it (or a
+# model persuaded to open with it) was PATCHed into this gate's notice: its
+# footer gone, its text replaced by a 90-character excerpt, and from then on
+# a body the detector leaves out, so the next run on the same head could arm
+# over its finding (Codex pre-review round 2, P1). The filter is written out
+# here by hand, so the workflow cannot drift from it unnoticed, and then run
+# the way bash runs it. Its first-line test is the detector's GATE_NOTICE_RE
+# for one name, so a notice with CRLF line ends (an edit in the browser) is
+# still found and updated rather than duplicated (Codex pre-review round 3).
+# A notice an older version wrote (no `:v2`) may be a review that version
+# overwrote, so it is never taken over: updating it would give it the `:v2`
+# that the detector leaves out (Codex pre-review round 4). A fresh notice is
+# posted beside it instead.
+cat > "$T/lookup.pat" <<'EOF'
+--jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | test("^'"$marker"'(\r?\n|$)") and (test("(^|\n)<sub>[^\n]*</sub>[[:space:]]*$") | not))) | .id'
+EOF
+n_strict=$(grep -cF -f "$T/lookup.pat" "$WF" || true)
+n_loose=$(grep -cF 'contains(\"$marker\")' "$WF" || true)
+if [ "$n_strict" -eq 4 ] && [ "$n_loose" -eq 0 ]; then
+  echo "✓ V26 all 4 notice lookups use the strict own-notice filter, none the loose contains(marker)"
+else
+  echo "✗ V26 strict lookups: $n_strict (want 4); loose contains(marker) lookups left: $n_loose (want 0)"
+  failed=1
+fi
+# Every lookup reads every page. On a PR with an old notice in its first 30
+# comments, the :v2 notice posted beside it lands on a later page, and a
+# lookup of the first page alone would miss it and post again on every run
+# (Codex pre-review round 4 on this change). A paginated read piped into
+# `head` must end in `|| true`: under pipefail, head exiting at the first id
+# kills gh mid-page (SIGPIPE) and fails the step.
+read -r pag_ok pag_n <<<"$(PAT="$(cat "$T/lookup.pat")" awk '
+  index($0, ENVIRON["PAT"]) {
+    n++
+    if (prev ~ /comments\?per_page=100" --paginate \\$/ && ($0 !~ /\| head/ || $0 ~ /\|\| true\)$/)) ok++
+  }
+  { prev = $0 }
+  END { printf "%d %d\n", ok, n }' "$WF")"
+if [ "$pag_n" -eq 4 ] && [ "$pag_ok" -eq 4 ]; then
+  echo "✓ V26 all 4 notice lookups read every page, none can fail the step on SIGPIPE"
+else
+  echo "✗ V26 notice lookups reading every page safely: $pag_ok of $pag_n (want 4 of 4) — a :v2 notice past the first page would be posted again on every run"
+  failed=1
+fi
+lookup_arg=$(sed -n 's/^--jq //p' "$T/lookup.pat")
+v26_fail=0
+while IFS= read -r marker; do
+  [ -z "$marker" ] && continue
+  eval "lookup_jq=$lookup_arg"
+  old="${marker%:v2 -->} -->"
+  picked=$(jq -n --arg m "$marker" --arg old "$old" '[
+    {id: 1, user: {login: "github-actions[bot]"},
+     body: "Flagged 1 issue inline: the notice reads \($m) here.\n\n<sub>Claude Review · [workflow run](u)</sub>\n"},
+    {id: 2, user: {login: "github-actions[bot]"},
+     body: "\($m)\nregression: src/w.py:41 - x\n\n<sub>Claude Adversarial Review · [workflow run](u)</sub>"},
+    {id: 3, user: {login: "topcoder1"}, body: "\($m)\nhand-written"},
+    {id: 4, user: {login: "claude[bot]"}, body: "\($m)\n- [P1] x"},
+    {id: 5, user: {login: "github-actions[bot]"}, body: "\($m) trailing\nx"},
+    {id: 6, user: null, body: "\($m)\nx"},
+    {id: 7, user: {login: "github-actions[bot]"},
+     body: "\($m)\n**Auto-merge withheld.**\n```\n    Flagged 1 issue inline: x <sub>Claude Review</sub>\n```\n- If a finding is wrong, merge manually."},
+    {id: 8, user: {login: "github-actions[bot]"}, body: null},
+    {id: 10, user: {login: "github-actions[bot]"}, body: "\($old)\n**Auto-merge withheld.**\n- [P1] x"},
+    {id: 11, user: {login: "github-actions[bot]"}, body: "\($old)\r\n**Auto-merge withheld.**"}
+  ]' | jq -r "$lookup_jq" | tr '\n' ' ')
+  if [ "$picked" != "7 " ]; then
+    echo "✗ V26 ${marker}: the lookup picked [${picked}] — want only 7, the gate's own notice"
+    v26_fail=1
+  fi
+  for own in '\($m)\r\n**Auto-merge withheld.**\r\n' '\($m)'; do
+    picked=$(jq -n --arg m "$marker" "[{id: 9, user: {login: \"github-actions[bot]\"}, body: \"$own\"}]" \
+      | jq -r "$lookup_jq" | tr '\n' ' ')
+    if [ "$picked" != "9 " ]; then
+      echo "✗ V26 ${marker}: the lookup missed the gate's own notice written as [${own}] (picked [${picked}])"
+      v26_fail=1
+    fi
+  done
+done <<<"$markers"
+if [ "$v26_fail" -eq 0 ]; then
+  echo "✓ V26 the lookup picks only the gate's own notice for every marker (not a quoting review, a marker-opened review, a person, another bot, a same-line suffix, a null user or body, or an older version's notice), CRLF and marker-only notices included"
+else
+  failed=1
+fi
+
+# V27. Older versions of this workflow found their notice by a loose
+# `contains(marker)`, any author and any line, so a review that quoted the
+# marker could be PATCHed into a notice: marker first, the lane's footer gone.
+# Such a comment stays on its PR after this ships, and a re-run of an older
+# run can still write one. Its body cannot say which it was, so a marker
+# without `:v2` leaves nothing out, whichever version runs the detector
+# (Codex pre-review round 4). Checked with the verbatim #1021 notice in the
+# #1021 conversation, and every name, LF and CRLF.
+v27_fail=0
+notice_fixture \
+  2026-12-11T09:54:45Z 'github-actions[bot]' "$EARLY_FINDING" \
+  2026-12-11T10:14:53Z 'github-actions[bot]' "$STICKY_1021"
+run_notice
+if [ "$NRC" -ne 1 ]; then
+  echo "✗ V27 the verbatim #1021 notice, as an older version wrote it, was left out (rc=$NRC)"
+  v27_fail=1
+fi
+for name in body-gate classifier-blocked findings-gate risk-tier; do
+  for nl in $'\n' $'\r\n'; do
+    notice_fixture 2026-12-11T10:14:53Z 'github-actions[bot]' \
+      "<!-- claude-author-automerge:${name} -->${nl}**Auto-merge withheld.**${nl}${nl}${QUOTED}"
+    run_notice
+    if [ "$NRC" -ne 1 ]; then
+      echo "✗ V27 an older ${name} notice ($( [ "$nl" = $'\n' ] && echo LF || echo CRLF )) was left out (rc=$NRC)"
+      v27_fail=1
+    fi
+  done
+done
+n_old=$(grep -cE 'marker="<!-- claude-author-automerge:[a-z-]+ -->"' "$WF" || true)
+if [ "$n_old" -ne 0 ]; then
+  echo "✗ V27 $WF still writes $n_old marker(s) without :v2, which the detector counts"
+  v27_fail=1
+fi
+if [ "$v27_fail" -eq 0 ]; then
+  echo "✓ V27 an older version's notice (no :v2) counts, LF and CRLF, every name; this workflow writes no such marker"
+else
   failed=1
 fi
 

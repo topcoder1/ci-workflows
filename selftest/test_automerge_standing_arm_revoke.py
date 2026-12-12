@@ -128,7 +128,7 @@ BYPASS_LABEL = INPUT_DEFAULTS["risk_bypass_label"]
 HOLD_LABEL = INPUT_DEFAULTS["hold_label"]
 CODEX_CHECK = "review / Codex Review"
 RISK_LABEL = "automerge:blocked-risk-tier"
-RISK_MARKER = "<!-- claude-author-automerge:risk-tier -->"
+RISK_MARKER = "<!-- claude-author-automerge:risk-tier:v2 -->"
 
 REVOKE = "risk_revoke"
 ARM = "arm"

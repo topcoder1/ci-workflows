@@ -516,6 +516,63 @@ _NOT_EMPTY='(?![[:blank:]]*(none|nothing|n/a|not applicable|no findings|no issue
 # semantically one more alternative in this alternation.
 SEVERITY_RE="(\bP[012]:${_NOT_EMPTY}|(^|\n)[[:space:]]*([-*+][[:space:]]*)?(\[P[012]\]|\*\*P[012]\*\*|P[012][[:space:]]*[-—:])${_NOT_EMPTY}|\b(but|however|except|although|though|yet)\b((?!\b(no|not|zero|none|neither|without)\b)[^.!?\n]){0,30}?\bP[012]\b|flagged [1-9][0-9]*[^.!?\n]{0,60}? issue|VERDICT: REGRESSION)"
 
+# The auto-merge gate's OWN notices are not review findings, and CLEAN_RE's
+# `claude-author-automerge` entry is not enough to keep them out: the gate's
+# findings notice QUOTES the report it withheld on, and a quoted finding trips
+# SEVERITY_RE, which exists to cancel CLEAN_RE. Its risk-tier notice lists the
+# PR's own file names (a `P1-notes.md` line reads as a P-label) and its
+# body-gate notice quotes the PR body's closing line, so those can trip it too.
+#
+# THE BURN. topcoder1/dotclaude#1021, 2026-12-11: the author's fix commit was
+# committed at 10:14:11Z and then sat in pre-push checks; the gate, still
+# running on the OLD head, posted its findings notice at 10:14:53Z, and the
+# push landed after that. Every real finding now predated the fix commit and
+# the notice did not, so the gate's run on the fix head flagged nothing but
+# its own notice and declined to arm. A comment edit fires no workflow run, so
+# the PR stayed unarmed until an empty commit forced a fresh one.
+#
+# A top-level comment is the gate's notice when ALL THREE hold, and only then:
+#   * github-actions[bot] wrote it. Every notice step posts with github.token.
+#     The review lanes post as github-actions[bot] too, so this alone proves
+#     nothing, but a comment by claude[bot] or any other bot is never left out.
+#   * its FIRST LINE is exactly `<!-- claude-author-automerge:<name>:v2 -->`
+#     for one of the four names the gate writes, which is how every notice step
+#     writes it (`echo "$marker"` first). Anchored at the start of the body
+#     (`^` is string-anchored in jq) and closed by the line end, so a review
+#     that quotes the marker further down, or after other text on that line,
+#     still counts. The names are a closed set, listed rather than matched by
+#     shape: a fifth notice falls back to the ordinary tests below until it is
+#     added here (the ci-workflows selftest reads the workflow's markers and
+#     fails until it is). No case folding and no normalizer: the workflow
+#     prints this literal, and this test LEAVES COMMENTS OUT, which is the
+#     false-negative direction this file argues against twice already.
+#   * its LAST line is NOT a `<sub>...</sub>` footer. The first line is not
+#     enough, because two review lanes open their comment with the MODEL'S OWN
+#     TEXT: Claude Review posts its summary and Claude Adversarial Review its
+#     verdict as written, so a model persuaded by the PR under review to open
+#     with the marker would hide its findings, and the adversarial lane posts
+#     no inline comments to fall back on (Codex pre-review, both twins,
+#     2026-12-11). What the model cannot write is the line AFTER its text: each
+#     lane's workflow appends `<sub>Claude Review · [workflow run](...)</sub>`
+#     or `<sub>Claude Adversarial Review · ...</sub>`, and Codex's appends
+#     `<sub>Model: ...</sub>` (its comment opens with `### Codex review`
+#     anyway). None of the gate's notices writes a `<sub>` line. Same idea as
+#     claude-review.yml's own not-reviewed sticky, which carries an end marker
+#     because "no summary can end with" it. A future lane that posts model text
+#     FIRST and no footer LAST would reopen this hole: give it a footer.
+# Why `:v2`: older versions of the workflow wrote the marker without it and
+# found the notice to update by a loose `contains(marker)`, any author and any
+# line, so they could PATCH a review that quoted the marker into a body of
+# exactly a notice's shape (marker first, footer gone). Such a comment stays
+# that way after this change ships, and a re-run of an older run can still
+# write one. Only the version whose own lookup applies the three tests above
+# writes `:v2`, so a marker without it leaves nothing out: that comment is
+# judged by the ordinary tests below, as before (Codex pre-review round 4).
+# The quiet-period clock in claude-author-automerge.yml skips these notices by
+# a looser substring test; that is right for a clock and wrong here.
+GATE_NOTICE_RE='^<!-- claude-author-automerge:(body-gate|classifier-blocked|findings-gate|risk-tier):v2 -->(\r?\n|$)'
+REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
+
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
 # merges main into every open PR on each push to main, and those merge commits
@@ -790,10 +847,14 @@ check_pr() {
   late_issue=$(printf '%s' "$issue" | jq -r --arg cutoff "$cutoff" \
                  --arg find "$FINDING_RE" --arg clean "$CLEAN_RE" \
                  --arg sev "$SEVERITY_RE" --arg rmark "$_REGRESSION_MARKER_RAW" \
+                 --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
                  --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
+          | select((.user.login == "github-actions[bot]"
+                    and ((.body // "") | test($notice))
+                    and ((.body // "") | test($footer) | not)) | not)
           | select(((.body // "") | canon) as $body
                    | ((.body // "")) as $raw
                    | ($body | test($find; "i"))
