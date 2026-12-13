@@ -266,12 +266,11 @@ def test_every_step_is_hardened():
 def run_gate_step(tmp_path, exit_code, classes, log="", merged=False):
     """Run the `gate` step's shell with a stand-in review-gate.mjs; return its outputs.
 
-    The stand-in writes `log` to stderr, as the script logs. `merged` sends the step's stderr
-    into its stdout, one stream in the order written, as the runner's log shows them.
+    The stand-in writes `log` to stderr, as the script logs, and both due files, as runGate
+    writes them before it returns. `merged` sends the step's stderr into its stdout, one stream
+    in the order written, as the runner's log shows them.
     """
 
-    if shutil.which("node") is None or shutil.which("jq") is None:
-        pytest.fail("node and jq are needed to run the gate step")
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     (scripts / "review-gate.mjs").write_text(
@@ -279,10 +278,22 @@ def run_gate_step(tmp_path, exit_code, classes, log="", merged=False):
         "const a = process.argv.slice(2);\n"
         "const at = (f) => a[a.indexOf(f) + 1];\n"
         "writeFileSync(at('--due-out') + '/argv.json', JSON.stringify(a));\n"
+        "for (const lane of ['claude', 'codex']) writeFileSync(at('--due-out') + `/due-${lane}.json`, '[]\\n');\n"
         f"process.stderr.write({json.dumps(log)});\n"
         "process.stdout.write('recheck_claude=true\\nrecheck_codex=false\\n');\n"
         f"process.exitCode = {exit_code};\n"
     )
+    proc, outputs, runner = gate_step(tmp_path, scripts, classes, merged)
+    argv = json.loads(next(runner.glob("review-gate-due.*/argv.json")).read_text())
+    return proc, outputs, argv
+
+
+def gate_step(tmp_path, scripts, classes, merged=False):
+    """Run the `gate` step's shell on the scripts in `scripts`; return the process, the outputs
+    and the runner's temp directory."""
+
+    if shutil.which("node") is None or shutil.which("jq") is None:
+        pytest.fail("node and jq are needed to run the gate step")
     out = tmp_path / "output.txt"
     out.write_text("")
     runner = tmp_path / "runner"
@@ -312,8 +323,7 @@ def run_gate_step(tmp_path, exit_code, classes, log="", merged=False):
         text=True,
     )
     outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
-    argv = json.loads(next(runner.glob("review-gate-due.*/argv.json")).read_text())
-    return proc, outputs, argv
+    return proc, outputs, runner
 
 
 @pytest.mark.parametrize("code", [0, 1])
@@ -371,6 +381,34 @@ def test_gate_step_stops_workflow_commands_while_the_script_runs(tmp_path, code)
         assert not any(token in a for a in argv)
         tokens.append(token)
     assert tokens[0] != tokens[1]
+
+
+@pytest.mark.parametrize("script", ["declares-only", "cut-before-its-call"])
+def test_gate_step_fails_a_script_that_exits_0_without_its_due_files(tmp_path, script):
+    """The script exits 0 only after writing both due files, so one that exits 0 without them
+    never started gating: a module that only declares, or review-gate.mjs cut before the lines
+    that call main (it parses, and gates nothing). The step keeps the exit, then fails, once
+    workflow commands are back on, so the runner reads its error."""
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    if script == "declares-only":
+        (scripts / "review-gate.mjs").write_text("export const x = 1;\n")
+    else:
+        source = (ROOT / ".github" / "scripts" / "review-gate.mjs").read_text()
+        (scripts / "review-gate.mjs").write_text(source[: source.index("\nlet invoked") + 1])
+        # its only local imports
+        for name in ("review-gate-core.mjs", "classifier-deps.mjs"):
+            shutil.copy(ROOT / ".github" / "scripts" / name, scripts / name)
+    proc, outputs, runner = gate_step(tmp_path, scripts, "standard")
+    assert outputs["gate_rc"] == "0"
+    assert proc.returncode != 0, proc.stdout
+    assert not list(runner.glob("review-gate-due.*/*"))
+    lines = proc.stdout.splitlines()
+    error = [i for i, line in enumerate(lines) if line.startswith("::error::")]
+    assert error and "without writing its due files" in lines[error[0]], proc.stdout
+    resume = re.compile(r"::[0-9a-f]{32,}::")
+    assert any(resume.fullmatch(line) for line in lines[: error[0]]), proc.stdout
 
 
 def run_resolve_step(tmp_path, ref, gh_says):
@@ -444,6 +482,37 @@ def test_the_due_upload_may_replace_an_earlier_attempts():
 # --- the fetch step, run for real against a stand-in `gh` -----------------------------
 
 SCRIPT_BODY = "export const x = 1;\n"
+# Two statements: cut after the first, the file still parses.
+TWO_STATEMENTS = "export const x = 1;\nexport const y = 2;\n"
+
+
+def contents_answer(body, **change):
+    """A contents-API answer for the file `body`, as GitHub sends one: its bytes in base64, a
+    line break after every 60 characters, and `size` in bytes. A change to None drops that field."""
+    data = body.encode()
+    packed = base64.b64encode(data).decode()
+    answer = {
+        "type": "file",
+        "encoding": "base64",
+        "size": len(data),
+        "content": "".join(packed[i : i + 60] + "\n" for i in range(0, len(packed), 60)),
+    }
+    answer.update(change)
+    return {k: v for k, v in answer.items() if v is not None}
+
+
+def answering_gh(tmp_path, answer):
+    """The body of a stand-in `gh` that answers as GitHub does: `answer` as JSON, or, called with
+    `--jq <filter>`, that filter's result over it, a string printed raw, as gh prints it."""
+    if shutil.which("jq") is None:
+        pytest.fail("jq is needed to fetch the scripts")
+    path = tmp_path / "answer.json"
+    path.write_text(json.dumps(answer))
+    return (
+        'filter=""; prev=""\n'
+        'for a in "$@"; do [ "$prev" = "--jq" ] && filter="$a"; prev="$a"; done\n'
+        f"if [ -n \"$filter\" ]; then jq -r \"$filter\" '{path}'; else cat '{path}'; fi\n"
+    )
 
 
 def run_fetch_step(tmp_path, gh_body):
@@ -475,9 +544,9 @@ def run_fetch_step(tmp_path, gh_body):
 
 
 def test_fetch_step_gets_all_four_scripts_at_the_resolved_commit(tmp_path):
-    content = base64.b64encode(SCRIPT_BODY.encode()).decode()
     log = tmp_path / "gh-calls"
-    proc, output, runner = run_fetch_step(tmp_path, f"echo \"$@\" >> '{log}'\necho '{content}'\n")
+    gh = f"echo \"$@\" >> '{log}'\n" + answering_gh(tmp_path, contents_answer(SCRIPT_BODY))
+    proc, output, runner = run_fetch_step(tmp_path, gh)
     assert proc.returncode == 0, proc.stderr
     directory = Path(output.strip().removeprefix("dir="))
     assert directory.parent == runner
@@ -493,29 +562,61 @@ def test_fetch_step_gets_all_four_scripts_at_the_resolved_commit(tmp_path):
 @pytest.mark.parametrize(
     "gh_body",
     [
-        "exit 0\n",  # an empty answer
-        "echo ''\n",  # an empty file
-        "exit 1\n",  # gh fails every time
-        "echo '!!!not base64!!!'\n",  # undecodable
+        lambda tmp_path: "exit 0\n",  # an empty answer
+        lambda tmp_path: answering_gh(tmp_path, contents_answer("")),  # an empty file
+        lambda tmp_path: "exit 1\n",  # gh fails every time
+        lambda tmp_path: answering_gh(tmp_path, contents_answer(SCRIPT_BODY, content="!!!not base64!!!\n")),
     ],
+    ids=["empty-answer", "empty-file", "gh-fails", "undecodable"],
 )
 def test_fetch_step_refuses_an_empty_or_failing_fetch(tmp_path, gh_body):
-    proc, output, _ = run_fetch_step(tmp_path, gh_body)
+    proc, output, _ = run_fetch_step(tmp_path, gh_body(tmp_path))
+    assert proc.returncode != 0
+    assert "refusing to run the gate" in proc.stdout + proc.stderr
+    assert output == ""
+
+
+def test_fetch_step_takes_a_whole_answer_byte_for_byte_across_its_lines(tmp_path):
+    # 111 bytes, four of them in two non-ASCII letters: 148 base64 characters, in three lines
+    body = "export const note = 'café, naïve';\n" * 3
+    answer = contents_answer(body)
+    assert answer["size"] == 111 and answer["content"].count("\n") == 3
+    proc, output, _ = run_fetch_step(tmp_path, answering_gh(tmp_path, answer))
+    assert proc.returncode == 0, proc.stderr
+    directory = Path(output.strip().removeprefix("dir="))
+    for name in SCRIPTS:
+        assert (directory / name).read_bytes() == body.encode()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # cut between its two statements: the first alone, still valid base64, beside the file's size
+        pytest.param(contents_answer(TWO_STATEMENTS[:20], size=len(TWO_STATEMENTS)), id="short-content"),
+        pytest.param(contents_answer(TWO_STATEMENTS, encoding="none"), id="encoding-none"),
+        pytest.param(contents_answer(TWO_STATEMENTS, size=None), id="no-size"),
+        pytest.param(contents_answer(TWO_STATEMENTS, size=str(len(TWO_STATEMENTS))), id="size-a-string"),
+    ],
+)
+def test_fetch_step_refuses_an_answer_that_is_not_whole(tmp_path, answer):
+    """A contents answer counts only when whole: `encoding` base64, a string `content` decoding to
+    exactly `size` bytes, `size` a whole number. A copy of review-gate.mjs cut between two
+    statements can still run and exit 0, having gated nothing."""
+
+    proc, output, _ = run_fetch_step(tmp_path, answering_gh(tmp_path, answer))
     assert proc.returncode != 0
     assert "refusing to run the gate" in proc.stdout + proc.stderr
     assert output == ""
 
 
 def test_fetch_step_retries_a_flaky_gh_three_times(tmp_path):
-    content = base64.b64encode(SCRIPT_BODY.encode()).decode()
     counter = tmp_path / "count"
     counter.write_text("0")
     # every file's first two tries fail: the counter is per call, so fail on calls 1, 2 of each file
     body = (
         f"n=$(($(cat '{counter}') + 1)); echo $n > '{counter}'\n"
         "[ $((n % 3)) -ne 0 ] && exit 1\n"
-        f"echo '{content}'\n"
-    )
+    ) + answering_gh(tmp_path, contents_answer(SCRIPT_BODY))
     proc, output, _ = run_fetch_step(tmp_path, body)
     assert proc.returncode == 0, proc.stderr
     assert counter.read_text().strip() == "12"

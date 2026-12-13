@@ -3494,6 +3494,29 @@ test('--due-out writes both files and both lines even when the event or the PR l
   assert.deepEqual(writes(r), []);
 });
 
+// The workflow fails a run that exits 0 without its due files, as one that never started: so
+// every run that exits 0 writes them, one that gates nothing included.
+test('--due-out writes both files and both lines on every run that exits 0, one that gates nothing included', () => {
+  const none = 'recheck_claude=false\nrecheck_codex=false\n';
+  const dueFiles = (dir) => ['due-claude.json', 'due-codex.json'].map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')));
+  const runs = [
+    // a lane run naming no pull request, on a commit GitHub lists none for (a fork's head)
+    ['a lane run naming no pull request', world(), runEvent(laneRun('codex', B), []), 0],
+    ['a sweep with no open pull request', world({ open: [] }), sweepEvent(), 0],
+    ['the gate off on the base', world({ rules: { main: fixture('risk-paths-no-key.yml') } }), syncEvent(A, B), 0],
+    ['the pull request found closed', world({ prs: { 7: pr(7, B, { state: 'closed' }) } }), syncEvent(A, B), 0],
+    ['a config error', world({ rules: { main: fixture('risk-paths-broken.yml') } }), syncEvent(A, B), 1],
+  ];
+  for (const [name, w, event, written] of runs) {
+    const dueOut = scratch();
+    const r = gate(w, { event, dueOut });
+    assert.equal(r.code, 0, `${name}: ${r.stderr}`);
+    assert.equal(writes(r).length, written, name);
+    assert.equal(r.stdout, none, name);
+    assert.deepEqual(dueFiles(dueOut), [[], []], name);
+  }
+});
+
 test('a bad command line exits 2 before any GitHub call', () => {
   const eventPath = join(scratch(), 'event.json');
   writeFileSync(eventPath, JSON.stringify(syncEvent(A, B)));
