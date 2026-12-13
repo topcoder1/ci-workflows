@@ -1,0 +1,3 @@
+# Test fixtures read byte for byte: some mirror real output prettier would reformat, and
+# risk-paths-broken.yml must not parse.
+selftest/fixtures/review-gate/
