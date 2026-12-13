@@ -907,28 +907,42 @@ test("decide keeps a finding's detail in the ledger and in its due entry; one po
   );
 });
 
+// A ledger entry without the flag the ledger sets on an explanation it cut to fit.
+const uncut = ({ cut, ...f }) => f;
+
 test("a finding already recorded takes only its explanation from this run's reading; its identity and state stay as recorded", () => {
-  // The ledger's copies, their explanations cut to fit a check run (review-gate.mjs), one
-  // closed and one open; this run reads the review again, whole. The comment was edited since:
-  // the same item, its text line unchanged, reads with another priority.
+  // The ledger's copies, their explanations cut to fit a check run (review-gate.mjs), so
+  // flagged as cut, one closed and one open; this run reads the review again, whole. The
+  // comment was edited since: the same item, its text line unchanged, reads with another
+  // priority. Each restored entry comes back without the flag.
   const why = 'The loop retries every status, so a rejected request goes out five times.';
-  const closed = codexFinding({ id: 'codex:c55:0', first_head: A, state: 'closed', closed_head: A, evidence: 'fixed', rechecks: 1, last_rechecked_head: A, detail: 'The loop retri…' });
-  const open = codexFinding({ id: 'codex:c56:0', first_head: A, detail: 'The loop retri…' });
+  const closed = codexFinding({
+    id: 'codex:c55:0',
+    first_head: A,
+    state: 'closed',
+    closed_head: A,
+    evidence: 'fixed',
+    rechecks: 1,
+    last_rechecked_head: A,
+    detail: 'The loop retri…',
+    cut: true,
+  });
+  const open = codexFinding({ id: 'codex:c56:0', first_head: A, detail: 'The loop retri…', cut: true });
   const reread = (id) => codexFinding({ id, first_head: null, prio: 2, detail: why });
   const out = decide(input({ posted: [reread('codex:c55:0'), reread('codex:c56:0')], ledger: ledger([closed, open]) }));
   assert.deepEqual(out.ledger.findings, [
-    { ...closed, detail: why },
-    { ...open, detail: why },
+    { ...uncut(closed), detail: why },
+    { ...uncut(open), detail: why },
   ]);
   assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
-  assert.deepEqual(out.due.codex, [{ ...open, detail: why }]);
+  assert.deepEqual(out.due.codex, [{ ...uncut(open), detail: why }]);
 });
 
 test("a recorded finding's explanation is refreshed only from an item with its own text line: an edit that reorders a comment's items hands no finding another item's explanation", () => {
   // A finding's id is its item's place in the comment (codexFindings), so after an edit that
   // swaps the first two items, id :0 reads the other item. Each keeps the explanation recorded
-  // for it; the third item, in its place with its text line unchanged, takes its whole
-  // explanation again.
+  // for it, and its flag; the third item, in its place with its text line unchanged, takes its
+  // whole explanation again and comes back without the flag.
   const items = [
     ['[P1] Stop retrying on a 4xx reply — src/app.py:40-42', 'The loop retries every status, so a rejected request goes out five times.'],
     ['[P2] Add a test for the empty input — src/a.py:5-6', 'Nothing exercises the new branch, so a break there goes unseen.'],
@@ -936,12 +950,12 @@ test("a recorded finding's explanation is refreshed only from an item with its o
   ];
   const review = (order) => [...order.map((i) => `- ${items[i][0]}\n  ${items[i][1]}`), 'VERDICT: REGRESSION'].join('\n');
   const first = review([0, 1, 2]);
-  // the ledger's copies, their explanations cut to fit a check run
-  const recorded = codexFindings(parseCodexItems(first), 'codex:c55', null, first).map((f) => ({ ...f, detail: cutDetail(f.detail, 15) }));
+  // the ledger's copies, their explanations cut to fit a check run, so flagged
+  const recorded = codexFindings(parseCodexItems(first), 'codex:c55', null, first).map((f) => ({ ...f, detail: cutDetail(f.detail, 15), cut: true }));
   assert.deepEqual(recorded.map((f) => f.detail), ['The loop retri…', 'Nothing exerci…', 'The handle lea…']);
   const edited = review([1, 0, 2]);
   const out = decide(input({ posted: codexFindings(parseCodexItems(edited), 'codex:c55', null, edited), ledger: ledger(recorded) }));
-  const expected = [recorded[0], recorded[1], { ...recorded[2], detail: items[2][1] }];
+  const expected = [recorded[0], recorded[1], { ...uncut(recorded[2]), detail: items[2][1] }];
   assert.deepEqual(out.ledger.findings, expected);
   assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 3 earlier finding(s)' });
   assert.deepEqual(out.due.codex, expected);
@@ -966,14 +980,132 @@ test("a later comment with a recorded finding's item line never rewrites its who
   }
 });
 
-test("an explanation recorded empty, as a ledger cut to fit or written before findings kept one holds it, comes back from the comment's item", () => {
+test("an explanation the ledger cut to nothing comes back from the comment's item, without the flag", () => {
   const review = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\n  The loop sends a rejected request again, five times over.\nVERDICT: REGRESSION';
   const atB = decide(input({ posted: markedComment(review), lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } }));
   const recorded = atB.ledger.findings[0];
-  const emptied = { ...atB.ledger, findings: [{ ...recorded, detail: '' }] };
+  const emptied = { ...atB.ledger, findings: [{ ...recorded, detail: '', cut: true }] };
   const out = decide(atC({ ledger: emptied, posted: markedComment(review) }));
   assert.deepEqual(out.ledger.findings, [recorded]);
   assert.deepEqual(out.due.codex, [recorded]);
+});
+
+test('an explanation recorded empty and not flagged, as a ledger written before findings kept one holds it, stays empty whatever a comment says', () => {
+  const review = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\n  The loop sends a rejected request again, five times over.\nVERDICT: REGRESSION';
+  const atB = decide(input({ posted: markedComment(review), lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } }));
+  const emptied = { ...atB.ledger, findings: [{ ...atB.ledger.findings[0], detail: '' }] };
+  const out = decide(atC({ ledger: emptied, posted: markedComment(review) }));
+  assert.deepEqual(out.ledger.findings, emptied.findings);
+  assert.deepEqual(out.due.codex, emptied.findings);
+});
+
+// A Codex review of one [P1] item: its explanation, when given, on the indented line below.
+const P1_ITEM = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42';
+const p1Review = (why) => [P1_ITEM, ...(why === undefined ? [] : [`  ${why}`]), 'VERDICT: REGRESSION'].join('\n');
+
+// The item recorded at B from the run's comment and its result, both carrying `why`.
+function recordedAtB(why) {
+  const review = p1Review(why);
+  return decide(input({ posted: markedComment(review), lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } })).ledger;
+}
+
+test("an explanation recorded whole that ends in … is no cut: a later comment with a longer one that begins with it never replaces it", () => {
+  // The reviewer's own explanation ends in an ellipsis. At C a later comment carries the run's
+  // marker and the item's line, and goes on from the part before the ellipsis.
+  const why = 'The loop sends the request again…';
+  const atB = recordedAtB(why);
+  const recorded = atB.findings[0];
+  assert.equal(recorded.detail, why);
+  const later = p1Review('The loop sends the request again, five times over, on every rejected reply.');
+  const out = decide(atC({ ledger: atB, posted: [...markedComment(p1Review(why)), ...markedComment(later)] }));
+  assert.deepEqual(out.ledger.findings, [recorded]);
+  assert.deepEqual(out.due.codex, [recorded]);
+});
+
+test('an item recorded with no explanation stays without one: a later comment that gives it one restores nothing', () => {
+  const atB = recordedAtB(undefined);
+  const recorded = atB.findings[0];
+  assert.equal(recorded.detail, '');
+  const later = p1Review('The loop sends a rejected request again, five times over.');
+  const out = decide(atC({ ledger: atB, posted: [...markedComment(p1Review(undefined)), ...markedComment(later)] }));
+  assert.deepEqual(out.ledger.findings, [recorded]);
+  assert.deepEqual(out.due.codex, [recorded]);
+});
+
+test('a flagged explanation comes back only from a longer one: a comment giving the part kept, as many characters, or the cut itself leaves it flagged', () => {
+  const why = 'The loop sends a rejected request again, five times over.';
+  const atB = recordedAtB(why);
+  const flagged = { ...atB.findings[0], detail: cutDetail(why, 20), cut: true };
+  assert.equal(flagged.detail, 'The loop sends a re…');
+  for (const short of ['The loop sends a re', 'The loop sends a rej', 'The loop sends a re…']) {
+    const out = decide(atC({ ledger: { ...atB, findings: [flagged] }, posted: markedComment(p1Review(short)) }));
+    assert.deepEqual(out.ledger.findings, [flagged], short);
+    assert.deepEqual(out.due.codex, [flagged], short);
+  }
+});
+
+test('once a comment restores a flagged explanation, a later comment with a longer one that begins with the part kept never rewrites it', () => {
+  // Read in the comments' order: the run's own comment restores the explanation, then a later
+  // one goes on otherwise from the part the ledger kept, or from the whole explanation when
+  // that ends in an ellipsis of its own.
+  const cases = [
+    ['The loop sends a rejected request again, five times over.', 'The loop sends a request only once, so nothing here is wrong.'],
+    ['The loop sends a rejected request again…', 'The loop sends a rejected request again, but only once, so nothing here is wrong.'],
+  ];
+  for (const [why, otherwise] of cases) {
+    const atB = recordedAtB(why);
+    const whole = atB.findings[0];
+    const flagged = { ...whole, detail: cutDetail(why, 20), cut: true };
+    const posted = [...markedComment(p1Review(why)), ...markedComment(p1Review(otherwise))];
+    const out = decide(atC({ ledger: { ...atB, findings: [flagged] }, posted }));
+    assert.deepEqual(out.ledger.findings, [whole], why);
+    assert.deepEqual(out.due.codex, [whole], why);
+  }
+});
+
+test('an explanation the ledger cut to nothing comes back from the first comment that gives one: an item without one before it restores nothing', () => {
+  const why = 'The loop sends a rejected request again, five times over.';
+  const atB = recordedAtB(why);
+  const whole = atB.findings[0];
+  const flagged = { ...whole, detail: '', cut: true };
+  const posted = [...markedComment(p1Review(undefined)), ...markedComment(p1Review(why))];
+  const out = decide(atC({ ledger: { ...atB, findings: [flagged] }, posted }));
+  assert.deepEqual(out.ledger.findings, [whole]);
+  assert.deepEqual(out.due.codex, [whole]);
+});
+
+test("on its head, the Codex run's own result sets a flagged explanation whole and drops the flag", () => {
+  // no comment is read: it was deleted since
+  const why = 'The loop sends a rejected request again, five times over.';
+  const atB = recordedAtB(why);
+  const whole = atB.findings[0];
+  const flagged = { ...whole, detail: cutDetail(why, 20), cut: true };
+  const out = decide(input({ ledger: { ...atB, findings: [flagged] }, lanes: { claude: claudeReviewed(), codex: codexReviewed(p1Review(why)) } }));
+  assert.deepEqual(out.ledger.findings, [whole]);
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
+test('readLedger refuses a cut flag other than true: the ledger reads as unreadable', () => {
+  for (const cut of [false, 'yes', 1, null]) {
+    assert.throws(() => readLedger(writeLedger(ledger([codexFinding({ detail: 'The loop retri…', cut })]))), /has a bad cut/, String(cut));
+  }
+  // flagged, it reads as written; with no flag, as before
+  const flagged = codexFinding({ detail: 'The loop retri…', cut: true });
+  assert.deepEqual(readLedger(writeLedger(ledger([flagged]))), ledger([flagged]));
+  assert.deepEqual(readLedger(writeLedger(ledger([uncut(flagged)]))), ledger([uncut(flagged)]));
+});
+
+test("mergeLedgers takes a finding's cut flag from its newest copy, and the flag's absence too", () => {
+  const at = (time, over) => ledger([codexFinding(over)], { updated_at: time });
+  const flagged = { detail: 'The loop retri…', cut: true };
+  const whole = { detail: 'The loop retries every status.' };
+  for (const [older, newer] of [
+    [flagged, whole],
+    [whole, flagged],
+  ]) {
+    const merged = mergeLedgers([at('2026-12-05T19:00:00Z', newer), at('2026-12-05T17:00:00Z', older)]);
+    assert.deepEqual(merged.findings, [codexFinding(newer)], JSON.stringify(newer));
+  }
 });
 
 test('mergeLedgers keeps an id present only in an older ledger', () => {

@@ -35,12 +35,15 @@
 // run wrote the head while this one read it (see finish). A check run holding the ledger of
 // a PR closed or moved off the head (read again just before a success) shows this PR's
 // result when it is the newest, and keeps that ledger. Two open PRs on one head commit both
-// fail, as their checks can't be told apart: a PR that finds its head shared marks the
-// other PRs' check runs there that show no failure yet, each keeping its own ledger, and
-// the run gates each of them that no budget stop or sweep's cap cuts; a check run of
-// another open PR is never written otherwise. A ledger another gate run posts meanwhile
-// sends the PR back to fresh reads. Exit 1 when a PR could not be computed and posted; the
-// next gate run retries.
+// fail, as their checks can't be told apart: in enforce mode a PR that finds its head shared
+// marks the other PRs' check runs there of its own check's name that show no failure yet,
+// each keeping its own ledger (a shadow result is a success: it marks no run failure), and
+// the run gates each of them that no budget stop or sweep's cap cuts; a check run of another
+// open PR is never written otherwise. Where their bases set different modes, each PR's
+// check is written only by its own gating, so a cut leaves the other's as its last gating
+// left it, a pass included (review-gate.yml's known limits). A ledger another gate run posts
+// meanwhile sends the PR back to fresh reads. Exit 1 when a PR could not be computed and
+// posted; the next gate run retries.
 // A request-budget stop leaves the rest to later runs and exits 0. A sweep, and a run a
 // budget stop cut, ends with one `request budget:` log line.
 
@@ -217,11 +220,14 @@ export function main(argv, deps = {}) {
 // sweep gates only its first pull request, which is never held back: a repo whose other workflows
 // keep the hour below half is swept one pull request at a time. A pull request that shares a head
 // with one already gated is queued as a follow-up, a whole gating: the floor is read before it,
-// and the stop and a sweep's cap cut it like any other, which costs nothing on that head: the
-// gated pull request's shared-head failure is the newest run of the check there, and finish
-// marked failure every other run of the name there that showed none. A budget stop is a clean
-// stop: nothing was held, the due files are written, the run exits 0, and later sweeps gate the
-// rest.
+// and the stop and a sweep's cap cut it like any other. Where the two have one check name, that
+// costs nothing on that head: in enforce mode the gated pull request's shared-head failure is
+// the newest run of the check there, and finish marked failure every other run of the name there
+// that showed none; in shadow mode the check passes everything anyway. Where their bases set
+// different modes, the two checks differ, and the cut one's shows what its last gating left, a
+// pass included, until a later gate run (review-gate.yml's known limits). A budget stop is a
+// clean stop: nothing was held, the due files are written, the run exits 0, and later sweeps
+// gate the rest.
 //
 // Where a sweep starts: the open list is one page of GitHub's 100 newest, so older open pull
 // requests past that page are never swept. Each sweep (a 3-hour slot) starts SWEEP_STEP(n) places
@@ -391,9 +397,10 @@ export function alwaysReviewHits(rules, paths) {
 }
 
 // --due-out's two files and two lines are written whatever happens, a failed run included.
-// A PR that finds its head shared has the other open PRs on that head gated in this run too,
-// one gated here before the share showed included, once more at most; findings come due from
-// each PR's last gating.
+// A PR that finds its head shared queues the other open PRs on that head to be gated in this run
+// too, one gated here before the share showed included, once more at most; a budget stop or a
+// sweep's cap can cut them, and a stop's log line names one gated once already as such.
+// Findings come due from each PR's last gating.
 function runGate(ctx) {
   const due = { claude: [], codex: [] };
   const last = new Map();
@@ -411,8 +418,8 @@ function runGate(ctx) {
         // A clean stop: nothing is held, so `ok` stays. Nothing more is gated, the follow-ups
         // queued for shared heads included.
         stopped = true;
-        const left = [...new Set(queue.slice(i))];
-        ctx.log(`request budget low: ${low}; not gating ${left.map((n) => `#${n}`).join(', ')} in this run`);
+        const left = [...new Set(queue.slice(i))].map((n) => (gated.has(n) ? `#${n} again` : `#${n}`));
+        ctx.log(`request budget low: ${low}; not gating ${left.join(', ')} in this run`);
         break;
       }
       let out;
@@ -435,9 +442,11 @@ function runGate(ctx) {
       // - it is in the queue twice already, so no PR is gated more than twice and the loop ends;
       // - its own last gating found the head shared, and wrote the same failure;
       // - this run is a sweep whose queue already holds SWEEP_MAX_PRS pull requests.
-      // A sharing PR left ungated so costs nothing here: this gating's shared-head failure is
-      // the newest run of its check on the head, and finish marked failure every other run of
-      // the name there that showed none.
+      // A sharing PR left ungated so costs nothing here when it has this PR's check name: in
+      // enforce mode this gating's shared-head failure is the newest run of its check on the
+      // head, and finish marked failure every other run of the name there that showed none; in
+      // shadow mode the check passes everything anyway. Under the other mode's name, its check
+      // shows what its last gating left (see the budget comment).
       for (const other of out.shares ?? []) {
         const comesLater = queue.indexOf(other, i + 1) >= 0;
         const queuedTwice = queue.filter((n) => n === other).length >= 2;
@@ -482,7 +491,9 @@ function pullRequests(ctx) {
     return [event.pull_request.number];
   }
   ctx.sweep = { open: null };
-  const open = api(ctx, `repos/${ctx.repo}/pulls?state=open&per_page=100`).map((p) => p.number);
+  const listing = api(ctx, `repos/${ctx.repo}/pulls?state=open&per_page=100`);
+  if (!Array.isArray(listing) || !listing.every(isPull)) throw new Error('the open pull requests came back unread');
+  const open = listing.map((p) => p.number);
   ctx.sweep.open = open.length;
   const slot = Math.floor(Date.parse(ctx.now()) / SWEEP_SLOT_MS);
   const turn = sweepOrder(open, slot).slice(0, SWEEP_MAX_PRS);
@@ -675,10 +686,19 @@ function gateHead(s) {
   return finish(s, computed.result, computed.keep, computed.due);
 }
 
-// A pull request as the gate reads one, alone or in a commit's listing: its number, its state
-// (open or closed) and its head commit. An answer of another shape is a failed read.
+// A pull request as the gate reads one, alone, in a commit's listing or in the sweep's list of
+// open ones: its number, its state (open or closed), its head commit, its base branch (a name,
+// not empty) and its draft flag (a boolean, or absent: not a draft). An answer of another shape
+// is a failed read.
 function isPull(p) {
-  return Number.isInteger(p?.number) && ['open', 'closed'].includes(p.state) && SHA.test(p.head?.sha ?? '');
+  return (
+    Number.isInteger(p?.number) &&
+    ['open', 'closed'].includes(p.state) &&
+    SHA.test(p.head?.sha ?? '') &&
+    typeof p.base?.ref === 'string' &&
+    p.base.ref !== '' &&
+    (p.draft === undefined || typeof p.draft === 'boolean')
+  );
 }
 
 function readPull(ctx, number) {
@@ -747,19 +767,21 @@ function compute(s, input, ledger) {
 // block (writeLedger), which a check run holds at most OUTPUT_LIMIT of. When the ledger doesn't
 // fit, the Codex explanations (each finding's `detail`) are cut to one length, as long as still
 // fits, so the longest are cut first and no finding is dropped to make room; a line above the
-// ledger says so. Too large even with every explanation empty, the ledger comes back whole,
-// and compute fails the run as too large. The due files take their findings from the core's
-// result, not from this text, and on every run the core restores an explanation the ledger cut
-// from the reviews (decide): from an item with the recorded text line whose explanation, cut at
-// the recorded one's length, is the recorded one, or from the Codex run's own result on its
-// head. So a re-check reads each explanation up to DETAIL_LIMIT after a ledger was cut too,
-// while its review is still there.
+// ledger says so. Each finding whose explanation is cut is flagged `cut: true` (one flagged
+// already keeps its flag), and the flags' bytes count in the fit. Too large even with every
+// explanation empty, the ledger comes back whole, and compute fails the run as too large. The
+// due files take their findings from the core's result, not from this text, and on every run
+// the core restores only a flagged explanation from the reviews (decide): from the first item
+// with the recorded text line whose explanation is longer and, cut at the recorded one's
+// length, is the recorded one, or from the Codex run's own result on its head. So a re-check
+// reads each explanation up to DETAIL_LIMIT after a ledger was cut too, while its review is
+// still there.
 function ledgerText(l) {
   const whole = writeLedger(l);
   if (bytes(whole) <= OUTPUT_LIMIT) return whole;
   const cutTo = (cap) => {
     const cut = l.findings.filter((f) => [...f.detail].length > cap).length;
-    const findings = l.findings.map((f) => ({ ...f, detail: cutDetail(f.detail, cap) }));
+    const findings = l.findings.map((f) => ([...f.detail].length > cap ? { ...f, detail: cutDetail(f.detail, cap), cut: true } : f));
     const note =
       `Cut to fit: a check run's text holds at most ${OUTPUT_LIMIT} bytes, so the explanations of ${cut} ` +
       `finding(s) were cut to ${cap} characters each, the longest first; no finding was dropped.`;
@@ -1089,13 +1111,14 @@ function commitsOf(s) {
 // --- the lanes ---------------------------------------------------------------------------
 
 // Each lane's newest run of its configured workflow file on this head. Each page is an object
-// with a list of runs, each with an id; an answer of another shape is a failed read.
+// with a list of runs, each a workflow run as the gate reads one (isWorkflowRun); zero pages
+// (see pages) or an answer of another shape is a failed read.
 function laneStates(s) {
   const { ctx, head } = s;
   const runs = pages(ctx, `repos/${ctx.repo}/actions/runs?head_sha=${head}&event=pull_request&per_page=100`).flatMap(
     (p) => {
       const page = p?.workflow_runs;
-      if (!Array.isArray(page) || !page.every((r) => Number.isInteger(r?.id))) {
+      if (!Array.isArray(page) || !page.every(isWorkflowRun)) {
         throw new Error(`the workflow runs on ${head.slice(0, 7)} came back unread`);
       }
       return page;
@@ -1112,16 +1135,37 @@ function laneStates(s) {
   return lanes;
 }
 
+// A workflow run with every field the gate reads typed as GitHub's reference types it: an
+// integer id; a string path, event, head_sha and updated_at; status and conclusion each a string
+// or null; run_attempt absent or an integer; run_started_at absent or a string.
+function isWorkflowRun(r) {
+  return (
+    Number.isInteger(r?.id) &&
+    typeof r.path === 'string' &&
+    typeof r.event === 'string' &&
+    typeof r.head_sha === 'string' &&
+    typeof r.updated_at === 'string' &&
+    stringOrNull(r.status) &&
+    stringOrNull(r.conclusion) &&
+    (r.run_attempt === undefined || Number.isInteger(r.run_attempt)) &&
+    (r.run_started_at === undefined || typeof r.run_started_at === 'string')
+  );
+}
+
 // A finished run is `done` only with its lane result: this lane's, for this PR, head,
 // run and attempt, and not an error. A run that did not conclude success is in `error`, with
-// its conclusion; one that did, with no such result, is `unreadable`.
+// its conclusion; one that did, with no such result, is `unreadable`. A listing of its
+// artifacts is read only when each artifact has a string name and a boolean `expired`.
 function laneState(s, lane, run) {
   if (run.status !== 'completed') return { state: 'running' };
   if (run.conclusion !== 'success') return { state: 'error', conclusion: run.conclusion };
   const { ctx } = s;
   const name = `review-gate-lane-${lane}`;
   const listing = api(ctx, `repos/${ctx.repo}/actions/runs/${run.id}/artifacts?name=${name}&per_page=100`);
-  if (!Array.isArray(listing?.artifacts)) throw new Error(`the artifacts of run ${run.id} came back unread`);
+  const isArtifact = (a) => typeof a?.name === 'string' && typeof a.expired === 'boolean';
+  if (!Array.isArray(listing?.artifacts) || !listing.artifacts.every(isArtifact)) {
+    throw new Error(`the artifacts of run ${run.id} came back unread`);
+  }
   if (!listing.artifacts.some((a) => a?.name === name && a.expired !== true)) return { state: 'unreadable' };
   const dir = mkdtempSync(join(ctx.tmpRoot, 'review-gate-lane-'));
   try {
@@ -1164,13 +1208,31 @@ function withFound(lane, posted, head) {
   return { ...lane, found };
 }
 
-// A PR's comments of one kind, each an object with its id (its user may be null: a deleted
-// account). A listing of another shape is a failed read: a finding's id is made from its
-// comment's.
-function commentsOf(ctx, number, kind, endpoint) {
+// A PR's comments of one kind, each of the shape `shaped` reads: an object with an integer id (a
+// finding's id is made from its comment's), its user null (a deleted account) or an object with
+// a string login, and its other fields as isReviewComment or isIssueComment says. Zero pages (see
+// pages) or a listing of another shape is a failed read.
+function commentsOf(ctx, number, kind, endpoint, shaped) {
   const comments = listed(ctx, endpoint);
-  if (!comments.every((c) => Number.isInteger(c?.id))) throw new Error(`the ${kind} of #${number} came back unread`);
+  const read = (c) => Number.isInteger(c?.id) && (c.user === null || typeof c.user?.login === 'string') && shaped(c);
+  if (!comments.every(read)) throw new Error(`the ${kind} of #${number} came back unread`);
   return comments;
+}
+
+// A review comment's other fields as GitHub's reference types them: a string body, created_at
+// and original_commit_id, and in_reply_to_id absent, null (read as absent) or an integer.
+function isReviewComment(c) {
+  return (
+    typeof c.body === 'string' &&
+    typeof c.created_at === 'string' &&
+    typeof c.original_commit_id === 'string' &&
+    (c.in_reply_to_id == null || Number.isInteger(c.in_reply_to_id))
+  );
+}
+
+// An issue comment's: its body absent or a string, and a string created_at.
+function isIssueComment(c) {
+  return (c.body === undefined || typeof c.body === 'string') && typeof c.created_at === 'string';
 }
 
 // Every finding the lanes ever posted on the PR, oldest comment first.
@@ -1180,7 +1242,8 @@ function postedFindings(s) {
   const add = (c, kind, findings, run = null) => {
     for (const finding of findings) entries.push({ at: Date.parse(c.created_at) || 0, kind, cid: c.id, run, finding });
   };
-  for (const c of commentsOf(ctx, number, 'review comments', `repos/${ctx.repo}/pulls/${number}/comments?per_page=100`)) {
+  const reviewComments = `repos/${ctx.repo}/pulls/${number}/comments?per_page=100`;
+  for (const c of commentsOf(ctx, number, 'review comments', reviewComments, isReviewComment)) {
     if (!CLAUDE_AUTHORS.includes(c?.user?.login) || c.in_reply_to_id != null) continue;
     const text = String(c.body ?? '');
     add(c, 'review', [
@@ -1194,7 +1257,8 @@ function postedFindings(s) {
       },
     ]);
   }
-  for (const c of commentsOf(ctx, number, 'comments', `repos/${ctx.repo}/issues/${number}/comments?per_page=100`)) {
+  const issueComments = `repos/${ctx.repo}/issues/${number}/comments?per_page=100`;
+  for (const c of commentsOf(ctx, number, 'comments', issueComments, isIssueComment)) {
     const body = String(c?.body ?? '').replace(/\r\n?/g, '\n');
     const opening = body.trimStart();
     if (c?.user?.login === CODEX_AUTHOR && opening.split('\n', 1)[0].trimEnd() === CODEX_HEADER) {
@@ -1295,18 +1359,43 @@ function recheckFor(ctx, lane, number) {
 // --- the ledger ---------------------------------------------------------------------------
 
 // The gate's check runs on a commit, both names, written by GitHub Actions. Each page is an
-// object with a list of runs, each with an id and a name; an answer of another shape is a failed
-// read, never a commit with no gate history.
+// object with a list of runs, each a check run as the gate reads one (isCheckRun); zero pages
+// (see pages) or an answer of another shape is a failed read, never a commit with no gate
+// history. A run whose app is null, a run of no app GitHub names, is another app's: skipped.
 function gateRuns(ctx, sha) {
   return pages(ctx, `repos/${ctx.repo}/commits/${sha}/check-runs?filter=all&app_id=${ACTIONS_APP}&per_page=100`)
     .flatMap((p) => {
       const runs = p?.check_runs;
-      if (!Array.isArray(runs) || !runs.every((r) => Number.isInteger(r?.id) && typeof r.name === 'string')) {
+      if (!Array.isArray(runs) || !runs.every(isCheckRun)) {
         throw new Error(`the check runs on ${sha.slice(0, 7)} came back unread`);
       }
       return runs;
     })
     .filter((r) => r.app?.id === ACTIONS_APP && GATE_NAMES.includes(r.name));
+}
+
+// A check run with every field the gate reads typed as GitHub's reference types it: an integer
+// id; a string name and status; app null, or an object whose id is an integer; conclusion,
+// started_at and completed_at each a string or null; and output an object whose title, summary
+// and text are each a string or null. Types only: GitHub sends words its schema lacks (a
+// conclusion of `stale`).
+function isCheckRun(r) {
+  return (
+    Number.isInteger(r?.id) &&
+    typeof r.name === 'string' &&
+    (r.app === null || Number.isInteger(r.app?.id)) &&
+    typeof r.status === 'string' &&
+    stringOrNull(r.conclusion) &&
+    stringOrNull(r.started_at) &&
+    stringOrNull(r.completed_at) &&
+    stringOrNull(r.output?.title) &&
+    stringOrNull(r.output?.summary) &&
+    stringOrNull(r.output?.text)
+  );
+}
+
+function stringOrNull(value) {
+  return value === null || typeof value === 'string';
 }
 
 // The ledgers the check runs hold, every PR's; one that doesn't read is "needs Jonathan".
@@ -1413,8 +1502,9 @@ function startingLedger(s) {
 // The heads force-pushes dropped, as the PR's timeline names them. GitHub's schema gives each
 // event's beforeCommit as a commit or null. A node naming a commit by its full id gives that head;
 // a null beforeCommit is GitHub giving no commit for a head that may hold findings, so it throws
-// Gone; any other node is an answer of another shape, a failed read. Every node is checked before
-// one is taken as gone, so an answer of another shape is retried, never held for good.
+// Gone; any other node is an answer of another shape, a failed read, and so are zero pages (see
+// pages); a page with no node is no force-push. Every node is checked before one is taken as
+// gone, so an answer of another shape is retried, never held for good.
 function forcePushedAway(ctx, number) {
   const [owner, name] = ctx.repo.split('/');
   const args = [
@@ -1430,7 +1520,7 @@ function forcePushedAway(ctx, number) {
     `name=${name}`,
   ];
   const pagesRead = JSON.parse(ctx.gh([...args, '-F', `number=${number}`]));
-  if (!Array.isArray(pagesRead)) throw new Error('the force-push timeline came back unread');
+  if (!Array.isArray(pagesRead) || pagesRead.length === 0) throw new Error('the force-push timeline came back unread');
   const nodes = pagesRead.flatMap((page) => {
     const nodes = page?.data?.repository?.pullRequest?.timelineItems?.nodes;
     if (!Array.isArray(nodes)) throw new Error('the force-push timeline came back unread');
@@ -1529,18 +1619,18 @@ function hold(s, title, error, next = '') {
 //   holds: a success another gate run wrote from older reads after this one listed, a lane
 //   re-run's copy of an old pass, a pass an earlier success left on the run of a PR that has
 //   left the head, which a try that ended early (a config error, a read that failed) never
-//   looked up. No PR on this commit may show a pass beside this result: a second open PR on
-//   it shares the commit, which fails both. It also tries once more a mark that failed above;
-//   when that listing or a mark after it keeps failing, its due re-checks still go out. A
-//   success that finds a run newer than the newest it was decided on, other than one it
-//   created, withdraws: the runs it passed, and any newer run that shows a pass, are marked
-//   failure, "superseded", and the next gate run decides. Neither can tell a fresh pass from a
-//   stale one or a copy, so a fresh pass caught in that moment is marked too, failing closed.
-//   A mark keeps the run's own text, which may hold a newer ledger than this run's. Each of
-//   these marks is tried even when one before it fails, so the newest run is marked whatever
-//   the order of the listing; then the gate run fails. A success in shadow mode lists nothing
-//   more: that check passes everything anyway, and a mark would show it failing. What stays
-//   open is in review-gate.yml's header.
+//   looked up. No PR on this commit may show a pass under this check's name beside this
+//   result: a second open PR on it shares the commit, which fails both. It also tries once
+//   more a mark that failed above; when that listing or a mark after it keeps failing, its
+//   due re-checks still go out. A success that finds a run newer than the newest it was
+//   decided on, other than one it created, withdraws: the runs it passed, and any newer run
+//   that shows a pass, are marked failure, "superseded", and the next gate run decides.
+//   Neither can tell a fresh pass from a stale one or a copy, so a fresh pass caught in that
+//   moment is marked too, failing closed. A mark keeps the run's own text, which may hold a
+//   newer ledger than this run's. Each of these marks is tried even when one before it
+//   fails, so the newest run is marked whatever the order of the listing; then the gate run
+//   fails. A success in shadow mode lists nothing more: that check passes everything anyway,
+//   and a mark would show it failing. What stays open is in review-gate.yml's header.
 // The reverse stays, failing closed: a result that is not a success, read before a newer
 // success was written, comes on a new run and shows until the next gate run; and the ledger
 // it writes on this PR's runs (write, below) can replace the one that success wrote, so a
@@ -1687,9 +1777,10 @@ function api(ctx, endpoint) {
   return JSON.parse(ctx.gh(['api', endpoint]));
 }
 
+// Zero pages is no answer: gh opens a page before each answer it writes, an empty list's too.
 function pages(ctx, endpoint) {
   const all = JSON.parse(ctx.gh(['api', '--paginate', '--slurp', endpoint]));
-  if (!Array.isArray(all)) throw new Error(`${endpoint} came back without pages`);
+  if (!Array.isArray(all) || all.length === 0) throw new Error(`${endpoint} came back without pages`);
   return all;
 }
 

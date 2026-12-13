@@ -81,6 +81,8 @@ function laneResult(lane, head, over = {}) {
   return { ...JSON.parse(fixture(`lane-result-${lane}.json`, { HEAD_SHA: head })), ...over };
 }
 
+// A check run as GitHub lists one: started_at and completed_at are always sent, each a string or
+// null (the REST reference's check-run).
 function checkRun(id, name, sha, text, over = {}) {
   return {
     id,
@@ -90,6 +92,8 @@ function checkRun(id, name, sha, text, over = {}) {
     status: 'completed',
     conclusion: 'failure',
     output: { title: 'earlier result', summary: 'earlier result', text },
+    started_at: null,
+    completed_at: null,
     ...over,
   };
 }
@@ -219,8 +223,10 @@ function fakeGh(w) {
     }
     if (args[0] === 'api' && args[1] === 'rate_limit') {
       if (w.rateBody !== undefined) return w.rateBody;
-      if (w.rateRemaining === undefined) throw notFound('rate_limit');
-      return JSON.stringify({ resources: { core: { remaining: w.rateRemaining, limit: w.rateLimit ?? 1000 } } });
+      // read once a call, so a getter can serve each call its own answer
+      const remaining = w.rateRemaining;
+      if (remaining === undefined) throw notFound('rate_limit');
+      return JSON.stringify({ resources: { core: { remaining, limit: w.rateLimit ?? 1000 } } });
     }
     assert.equal(args[0], 'api', `fake gh: unexpected call ${line}`);
     const method = args.includes('-X') ? args[args.indexOf('-X') + 1] : 'GET';
@@ -236,7 +242,10 @@ function fakeGh(w) {
     if (method === 'POST' && path === '/check-runs') {
       w.onWrite?.();
       const at = tick();
-      const run = { id: nextId(), name: opts.body.name, head_sha: opts.body.head_sha, app: { id: 15368 }, ...opts.body };
+      // As GitHub answers a created run: its conclusion null when the body names none, and its
+      // output's text null when the body's output has none (the REST reference's check-run).
+      const run = { id: nextId(), name: opts.body.name, head_sha: opts.body.head_sha, app: { id: 15368 }, conclusion: null, ...opts.body };
+      run.output = { text: null, ...run.output };
       Object.assign(run, { started_at: at, completed_at: run.status === 'completed' ? at : null });
       (w.checkRuns[opts.body.head_sha] ??= []).push(run);
       return JSON.stringify(run);
@@ -249,6 +258,8 @@ function fakeGh(w) {
       // returns 200 and leaves it completed, its conclusion too; the rest of the body applies.
       const { status, ...rest } = opts.body;
       Object.assign(run, run.status === 'completed' && ['in_progress', 'queued'].includes(status) ? rest : opts.body);
+      // an output sent without text reads text null after, as on a create
+      if (opts.body.output) run.output = { text: null, ...opts.body.output };
       if (run.status === 'completed') run.completed_at ??= tick();
       return JSON.stringify(run);
     }
@@ -920,12 +931,60 @@ test('an answer not of the shape the gate reads is a failed read where it is rea
   const codexItem = (n) => codexComment(70 + n, `- [P1] Close the handle on path ${n} — src/io.py:${n}`);
   const json = (value) => JSON.stringify(value);
   const event = runEvent(laneRun('codex', B));
+  // An object without one of its keys.
+  const less = (o, key) => Object.fromEntries(Object.entries(o).filter(([k]) => k !== key));
+  // Zero pages, then a listing of the run with one field the gate reads gone or of another type.
+  // GitHub sends each field, typed as its REST reference's check-run says; app may be null.
+  const runShapes = (run) => {
+    const output = (over) => ({ ...run, output: { ...run.output, ...over } });
+    const shapes = [
+      less(run, 'id'),
+      { ...run, id: '4801' },
+      less(run, 'name'),
+      { ...run, name: 7 },
+      less(run, 'app'),
+      { ...run, app: 15368 },
+      { ...run, app: {} },
+      { ...run, app: { id: '15368' } },
+      less(run, 'status'),
+      { ...run, status: 7 },
+      less(run, 'conclusion'),
+      { ...run, conclusion: 7 },
+      less(run, 'started_at'),
+      { ...run, started_at: 7 },
+      less(run, 'completed_at'),
+      { ...run, completed_at: 7 },
+      less(run, 'output'),
+      { ...run, output: null },
+      { ...run, output: less(run.output, 'title') },
+      output({ title: 7 }),
+      { ...run, output: less(run.output, 'summary') },
+      output({ summary: 7 }),
+      { ...run, output: less(run.output, 'text') },
+      output({ text: 7 }),
+    ];
+    return ['[]', ...shapes.map((r) => json([{ total_count: 1, check_runs: [r] }]))];
+  };
+  // a Claude finding raised at A, and a Codex [P1], each as its comment listing gives it
+  const raised = reviewComment(41, { original_commit_id: A, commit_id: A });
+  const item = codexItem(1);
+  const claudeRun = laneRun('claude', B);
+  const codexRun = laneRun('codex', B);
+  const laneRuns = (claude, codex) => json([{ total_count: 2, workflow_runs: [claude, codex] }]);
+  const artifact = { id: 9020, name: 'review-gate-lane-codex', expired: false };
   const cases = [
     {
       name: 'the check runs on the head',
       world: make((w) => (w.checkRuns[B] = openOn(B, A))),
       call: [new RegExp(`commits/${B}/check-runs`), 1],
-      bodies: ['[{}]', '[{"total_count":1}]', '[{"check_runs":[null]}]', '[{"check_runs":[{"id":4801}]}]', '[{"check_runs":[{"name":"review-gate"}]}]'],
+      bodies: [
+        '[{}]',
+        '[{"total_count":1}]',
+        '[{"check_runs":[null]}]',
+        '[{"check_runs":[{"id":4801}]}]',
+        '[{"check_runs":[{"name":"review-gate"}]}]',
+        ...runShapes(openOn(B, A)[0]),
+      ],
     },
     {
       name: 'the check runs on a commit the walk reads',
@@ -934,7 +993,7 @@ test('an answer not of the shape the gate reads is a failed read where it is rea
         w.checkRuns[E] = openOn(E, E);
       }),
       call: [new RegExp(`commits/${E}/check-runs`), 1],
-      bodies: ['[{}]', '[{"check_runs":[null]}]'],
+      bodies: ['[{}]', '[{"check_runs":[null]}]', ...runShapes(openOn(E, E)[0])],
     },
     {
       name: "the check runs on a push's before",
@@ -943,8 +1002,28 @@ test('an answer not of the shape the gate reads is a failed read where it is rea
         w.checkRuns[A] = openOn(A, A);
       }),
       call: [new RegExp(`commits/${A}/check-runs`), 1],
-      bodies: ['[{}]', '[{"check_runs":[null]}]'],
+      bodies: ['[{}]', '[{"check_runs":[null]}]', ...runShapes(openOn(A, A)[0])],
       event: syncEvent(A, B),
+    },
+    {
+      // Codex still runs, so the result is pending: its run is posted, then the head's runs are
+      // listed a third time, where a pass would be marked superseded
+      name: "the check runs on the head, listed again after a pending result's writes",
+      world: make((w) => {
+        w.runs[B][1] = laneRun('codex', B, { status: 'in_progress', conclusion: null });
+        w.checkRuns[B] = [checkRun(4807, 'review-gate', B, ledgerText([]))];
+      }),
+      call: [new RegExp(`commits/${B}/check-runs`), 3],
+      bodies: runShapes(passedRun(4808)),
+    },
+    {
+      name: 'the force-push timeline, in the walk',
+      world: make((w) => {
+        w.forcePushed[7] = [E];
+        w.checkRuns[E] = openOn(E, E);
+      }),
+      call: [/^api graphql /, 1],
+      bodies: ['[]'],
     },
     ...[2, 5].map((rechecks) => ({
       name: `a compare, the finding closed at re-check ${rechecks}`,
@@ -957,7 +1036,7 @@ test('an answer not of the shape the gate reads is a failed read where it is rea
       name: "the pull request's commits, in the walk",
       world: make((w) => (w.checkRuns[E] = openOn(E, E))),
       call: [/pulls\/7\/commits/, 1],
-      bodies: [json([[{}, commit(B)]]), json([[null, commit(B)]]), json([[commit(E.slice(0, 7)), commit(B)]])],
+      bodies: [json([[{}, commit(B)]]), json([[null, commit(B)]]), json([[commit(E.slice(0, 7)), commit(B)]]), '[]'],
     },
     {
       name: "the pull request's commits, for the dependency-bot check",
@@ -976,41 +1055,157 @@ test('an answer not of the shape the gate reads is a failed read where it is rea
         json([[null]]),
         json([[{ filename: 'src/app.py', status: 'renamed', previous_filename: 7 }]]),
         json([[{ filename: 'src/app.py', status: 'renamed', previous_filename: '' }]]),
+        '[]',
       ],
     },
     {
       name: 'the pull request, first read',
       world: make((w) => (w.checkRuns[B] = [passedRun(4806)])),
       call: [/pulls\/7$/, 1],
-      bodies: ['{}', json({ ...pr(7, B), state: undefined }), json({ ...pr(7, B), state: 'merged' }), json({ ...pr(7, B), number: '7' })],
+      bodies: [
+        '{}',
+        json({ ...pr(7, B), state: undefined }),
+        json({ ...pr(7, B), state: 'merged' }),
+        json({ ...pr(7, B), number: '7' }),
+        json(pr(7, B, { draft: 'true' })),
+        json(pr(7, B, { base: {} })),
+        json(pr(7, B, { base: { ref: '' } })),
+      ],
     },
-    { name: 'the pull request, read again before a pass', world: make(), call: [/pulls\/7$/, 2], bodies: ['{}', json({ ...pr(7, B), state: undefined })] },
-    { name: 'a pull request that left the head, read again before a pass', world: departed, call: [/pulls\/8$/, 2], bodies: ['{}'] },
-    { name: "a pull request a check run on the head names, read", world: departed, call: [/pulls\/8$/, 1], bodies: ['{}'] },
-    { name: "the head's pull requests", world: make(), call: [new RegExp(`commits/${B}/pulls`), 1], bodies: [json([[pr(7, B), { number: 8 }]]), json([[pr(7, B), null]])] },
+    {
+      name: 'the pull request, read again before a pass',
+      world: make(),
+      call: [/pulls\/7$/, 2],
+      bodies: ['{}', json({ ...pr(7, B), state: undefined }), json(pr(7, B, { draft: 'true' })), json(pr(7, B, { base: {} })), json(pr(7, B, { base: { ref: '' } }))],
+    },
+    {
+      name: 'a pull request that left the head, read again before a pass',
+      world: departed,
+      call: [/pulls\/8$/, 2],
+      bodies: ['{}', json(pr(8, B, { state: 'closed', draft: 'true' })), json(pr(8, B, { state: 'closed', base: {} }))],
+    },
+    { name: "a pull request a check run on the head names, read", world: departed, call: [/pulls\/8$/, 1], bodies: ['{}', json(pr(8, B, { state: 'closed', draft: 'true' }))] },
+    {
+      name: "the head's pull requests",
+      world: make(),
+      call: [new RegExp(`commits/${B}/pulls`), 1],
+      bodies: [
+        json([[pr(7, B), { number: 8 }]]),
+        json([[pr(7, B), null]]),
+        '[]',
+        // PR 8 as GitHub lists it but for its head commit: read, it would be passed over
+        json([[pr(7, B), pr(8, B, { head: { ref: 'feature-8' } })]]),
+        json([[pr(7, B), pr(8, B, { draft: 'true' })]]),
+        json([[pr(7, B), pr(8, B, { base: {} })]]),
+      ],
+    },
     {
       name: "the head's pull requests, for a lane run that names none",
       world: make(),
       call: [new RegExp(`commits/${B}/pulls`), 1],
-      bodies: [json([[{ number: 7 }]])],
+      bodies: [json([[{ number: 7 }]]), '[]'],
       event: runEvent(laneRun('codex', B), []),
     },
-    { name: 'the review comments', world: make(), call: [/pulls\/7\/comments/, 1], bodies: [json([[noId(reviewComment(41))]]), json([[null]])] },
-    { name: 'the issue comments', world: make(), call: [/issues\/7\/comments/, 1], bodies: [json([[noId(codexItem(1)), noId(codexItem(2))]]), json([[null]])] },
+    {
+      name: 'the review comments',
+      world: make(),
+      call: [/pulls\/7\/comments/, 1],
+      bodies: [
+        json([[noId(reviewComment(41))]]),
+        json([[null]]),
+        '[]',
+        ...[
+          less(raised, 'user'),
+          { ...raised, user: 'claude[bot]' },
+          { ...raised, user: {} },
+          { ...raised, user: { login: 7 } },
+          less(raised, 'body'),
+          { ...raised, body: 7 },
+          less(raised, 'created_at'),
+          { ...raised, created_at: 7 },
+          less(raised, 'original_commit_id'),
+          { ...raised, original_commit_id: 7 },
+          { ...raised, in_reply_to_id: '40' },
+        ].map((c) => json([[c]])),
+      ],
+    },
+    {
+      name: 'the issue comments',
+      world: make(),
+      call: [/issues\/7\/comments/, 1],
+      bodies: [
+        json([[noId(codexItem(1)), noId(codexItem(2))]]),
+        json([[null]]),
+        '[]',
+        ...[
+          less(item, 'user'),
+          { ...item, user: 'github-actions[bot]' },
+          { ...item, user: {} },
+          { ...item, user: { login: 7 } },
+          { ...item, body: { text: item.body } },
+          { ...item, body: 7 },
+          less(item, 'created_at'),
+          { ...item, created_at: 7 },
+        ].map((c) => json([[c]])),
+      ],
+    },
     { name: 'the run that posted lost findings', world: lostFindings, call: [/actions\/runs\/556$/, 1], bodies: ['{}', json({ id: 556, head_sha: 'abc1234' })] },
     {
       name: 'the lane runs on the head',
       world: make(),
       call: [/actions\/runs\?head_sha/, 1],
-      bodies: ['[{}]', '[{"workflow_runs":[null]}]', json([{ workflow_runs: [{ ...laneRun('claude', B, { status: 'in_progress' }), id: 'x' }] }])],
+      bodies: [
+        '[{}]',
+        '[{"workflow_runs":[null]}]',
+        json([{ workflow_runs: [{ ...laneRun('claude', B, { status: 'in_progress' }), id: 'x' }] }]),
+        '[]',
+        laneRuns(less(claudeRun, 'path'), codexRun),
+        laneRuns({ ...claudeRun, path: 7 }, codexRun),
+        laneRuns(less(claudeRun, 'event'), codexRun),
+        laneRuns({ ...claudeRun, event: 7 }, codexRun),
+        laneRuns(less(claudeRun, 'head_sha'), codexRun),
+        laneRuns({ ...claudeRun, head_sha: 7 }, codexRun),
+        laneRuns(less(claudeRun, 'updated_at'), codexRun),
+        laneRuns({ ...claudeRun, updated_at: 7 }, codexRun),
+        laneRuns({ ...claudeRun, run_started_at: 7 }, codexRun),
+        laneRuns(claudeRun, less(codexRun, 'status')),
+        laneRuns(claudeRun, { ...codexRun, status: 7 }),
+        laneRuns(claudeRun, less(codexRun, 'conclusion')),
+        laneRuns(claudeRun, { ...codexRun, conclusion: 7 }),
+        laneRuns(claudeRun, { ...codexRun, run_attempt: '1' }),
+      ],
     },
-    { name: "a lane run's artifacts", world: make(), call: [/actions\/runs\/902\/artifacts/, 1], bodies: ['{}', '{"total_count":1}'] },
+    {
+      name: "a lane run's artifacts",
+      world: make(),
+      call: [/actions\/runs\/902\/artifacts/, 1],
+      bodies: [
+        '{}',
+        '{"total_count":1}',
+        ...[less(artifact, 'name'), { ...artifact, name: 7 }, null, less(artifact, 'expired'), { ...artifact, expired: 'false' }].map((a) =>
+          json({ total_count: 1, artifacts: [a] })
+        ),
+      ],
+    },
     {
       name: "the repository's default branch",
       world: make((w) => (w.prs[7] = pr(7, B, { base: { ref: 'release-1' } }))),
       call: [/^api repos\/example\/app$/, 1],
       bodies: ['{}', '{"default_branch":""}'],
       event: { ...event, repository: { full_name: REPO } },
+    },
+    {
+      name: "the sweep's list of open pull requests",
+      world: make(),
+      call: [/pulls\?state=open/, 1],
+      bodies: [
+        json([pr(7, B, { number: '7' })]),
+        json([pr(7, B, { state: 'merged' })]),
+        json([pr(7, B, { head: { ref: 'feature-7' } })]),
+        json([pr(7, B, { draft: 'true' })]),
+        json([pr(7, B, { base: {} })]),
+      ],
+      event: sweepEvent(),
     },
   ];
   const outcome = (w, r) => ({
@@ -1054,12 +1249,30 @@ test('an answer not of the shape the gate reads is a failed read where it is rea
   const reopened = onlyWrite(gate(behind, { event }));
   assert.deepEqual(verdict(reopened.body), pending('waiting: re-check of 1 earlier finding(s)'));
   assert.equal(entry(reopened.body, 'claude:48').state, 'open');
-  // control: a comment by a deleted account (no user) is read, and passed over
+  // control: a comment by a deleted account (no user) is read, and passed over; so is an issue
+  // comment without a body, which GitHub's reference makes optional
   const deleted = make((w) => {
-    w.issueComments[7] = [{ ...comment(77, 'someone', 'Thanks!'), user: null }];
+    w.issueComments[7] = [{ ...comment(77, 'someone', 'Thanks!'), user: null }, less(comment(79, 'someone', ''), 'body')];
     w.reviewComments[7] = [{ ...reviewComment(78), user: null }];
   })();
   assert.deepEqual(verdict(onlyWrite(gate(deleted, { event })).body), CLEAN);
+  // Controls: answers GitHub gives, each read as itself, never as a failed read.
+  // - A check run of no app GitHub names (app null) is another app's, skipped: its ledger with
+  //   an open finding is not this gate's.
+  const appless = make((w) => (w.checkRuns[B] = [{ ...openOn(B, A)[0], app: null }]))();
+  assert.deepEqual(verdict(onlyWrite(gate(appless, { event })).body), CLEAN);
+  // - One empty page is an empty list: no comment.
+  const emptyPage = make((w) => (w.raw = [[/issues\/7\/comments/, '[[]]']]))();
+  assert.deepEqual(verdict(onlyWrite(gate(emptyPage, { event })).body), CLEAN);
+  // - A timeline page with no node is no force-push.
+  const timeline = { data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } };
+  const unpushed = make((w) => (w.raw = [[/^api graphql /, json([timeline])]]))();
+  const walked = gate(unpushed, { event });
+  assert.ok(touched(walked, 'graphql'), 'the timeline was read');
+  assert.deepEqual(verdict(onlyWrite(walked).body), CLEAN);
+  // - A pull request without a draft flag is not a draft.
+  const flagless = make((w) => (w.raw = [[/pulls\/7$/, json(less(pr(7, B), 'draft'))]]))();
+  assert.deepEqual(verdict(onlyWrite(gate(flagless, { event })).body), CLEAN);
 });
 
 test('(n) a marked Codex comment and its run\'s artifact give the same ids', () => {
@@ -3485,6 +3698,27 @@ test('a budget stop cuts a follow-up too, and the shared head still reads the sh
   assert.deepEqual(required(w, B), done('failure', SHARED));
 });
 
+test('a budget stop names a pull request gated once already in this run as such', () => {
+  // The event names PR 8, then PR 7. PR 8 is gated first, alone on B. While it writes, PR 7 is
+  // pushed to B, so PR 7's gating finds the head shared and queues PR 8 again; the hour's budget
+  // is plenty at the first read and spent from the second on.
+  const w = cleanWorld({ prs: { 7: pr(7, C), 8: pr(8, B) }, open: [7, 8], commitPulls: { [B]: [8] } });
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { pr: 8 });
+  w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B, { pr: 8 });
+  w.onWrite = () => {
+    w.onWrite = null;
+    w.prs[7] = pr(7, B);
+    w.commitPulls[B] = [7, 8];
+  };
+  let reads = 0;
+  Object.defineProperty(w, 'rateRemaining', { get: () => ((reads += 1) === 1 ? 1000 : 0) });
+  const r = gate(w, { event: runEvent(laneRun('codex', B), [8, 7]) });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(postedFor(r), [8, 7]);
+  assert.match(r.stderr, /^request budget low: 0 of 1000 requests left this hour; not gating #8 again in this run$/m);
+  assert.deepEqual(required(w, B), done('failure', SHARED));
+});
+
 test("a sweep's follow-ups count against its cap: one past 40 is left, and the head it shares reads the shared-head failure", () => {
   // 41 open PRs: the one outside this sweep's turn shares the head of the turn's first
   const w = crowd(41, { rateRemaining: 1000 });
@@ -3625,6 +3859,9 @@ test('a ledger too large for its check run cuts explanations, the longest first,
     else if (i === 21) assert.equal(f.detail, 'x'.repeat(500));
     else assert.equal(f.detail, `${long(i).slice(0, cap - 1)}…`, f.id);
   }
+  // the ledger flags exactly the explanations it cut: the 40 long ones
+  const flagged = (list) => list.filter((f) => f.cut === true).map((f) => f.id);
+  assert.deepEqual(flagged(findings), ids.filter((id) => !['codex:c81:20', 'codex:c81:21'].includes(id)));
   // the due file is no check run's text: its details are cut only to 2000 characters
   const [, codex] = dueFiles(dueOut);
   assert.deepEqual(codex.map((d) => d.findings.length), [20]);
@@ -3643,7 +3880,10 @@ test('a ledger too large for its check run cuts explanations, the longest first,
   }
   const without = ({ detail, ...rest }) => rest;
   const posted = writes(next).find((x) => x.method === 'POST');
-  assert.deepEqual(readLedger(posted.body.output.text).findings.map(without), findings.map(without));
+  const reposted = readLedger(posted.body.output.text).findings;
+  assert.deepEqual(reposted.map(without), findings.map(without));
+  // restored whole, the same 40 are cut and flagged again
+  assert.deepEqual(flagged(reposted), flagged(findings));
 });
 
 test('a ledger a run carries over, merged from two check runs, is cut to fit the same way, every finding kept', () => {

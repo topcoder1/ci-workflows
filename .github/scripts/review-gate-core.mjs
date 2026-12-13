@@ -366,6 +366,8 @@ function badField(f) {
   for (const key of ['where', 'text']) if (typeof f[key] !== 'string') return key;
   // absent in a ledger written before findings kept one; else what the re-check reads
   if (f.detail !== undefined && (typeof f.detail !== 'string' || [...f.detail].length > DETAIL_LIMIT)) return 'detail';
+  // set only by the ledger on an explanation it cut to fit its check run (review-gate.mjs)
+  if (f.cut !== undefined && f.cut !== true) return 'cut';
   for (const key of ['first_head', 'last_rechecked_head', 'closed_head', 'evidence']) {
     if (f[key] !== null && typeof f[key] !== 'string') return key;
   }
@@ -549,28 +551,37 @@ export function decide(input) {
   const at = new Map(findings.map((f, i) => [f.id, i]));
   // A finding already recorded keeps its identity and state. A posted finding never replaces
   // or rewords a recorded one, so an edit neither drops nor rewords a recorded finding. It
-  // only restores the recorded explanation where the ledger cut it to fit its check run
-  // (review-gate.mjs, ledgerText): the recorded one must be this reading's, cut at its own
-  // length (cutDetail; an empty one is a cut at length 0). It comes only from an item with
-  // the recorded text line: a Codex item's id is its place in its review, so after an edit
-  // that reorders or replaces a comment's items, the id may name another item, whose
-  // explanation isn't this finding's. A Codex run's own result (`own`) holds the run's
-  // findings whole, on the head the run reviewed: at one of its ids it replaces an entry that
-  // isn't the same finding (sameFinding), and sets the text and explanation of one that is,
-  // which keeps its state. The gate takes a comment for the Codex lane's by its author,
-  // github-actions[bot], as which every workflow's job token posts, so a comment carrying the
-  // run's marker may be another workflow's, posted before the run's own, or the run's own
-  // edited since; the result is written only by the run. A comment may add findings, never
-  // hide or reword the run's.
+  // only restores an explanation the ledger cut to fit its check run, which the ledger flags
+  // (`cut`; review-gate.mjs, ledgerText). An item restores it when it has the recorded text
+  // line and an explanation longer than the recorded one that, cut at the recorded one's
+  // length (cutDetail), is the recorded one; the first such item restores it and drops the
+  // flag, so no later item rewrites it. An explanation the ledger didn't cut, an empty one
+  // included, stays as recorded whatever an item says. The text line must match: a Codex
+  // item's id is its place in its review, so after an edit that reorders or replaces a
+  // comment's items, the id may name another item, whose explanation isn't this finding's.
+  // A Codex run's own result (`own`) holds the run's findings whole, on the head the run
+  // reviewed: at one of its ids it replaces an entry that isn't the same finding
+  // (sameFinding), and sets the text and explanation of one that is, which keeps its state,
+  // its flag dropped. The gate takes a comment for the Codex lane's by its author,
+  // github-actions[bot], as which every workflow's job token posts, so a comment carrying
+  // the run's marker may be another workflow's, posted before the run's own, or the run's
+  // own edited since; the result is written only by the run. So on the head the run reviewed,
+  // once a gate run holds the run's result, a comment can only add findings, never hide or
+  // reword the run's; elsewhere a comment's findings can stand in for the run's
+  // (review-gate.yml's known limits).
   const record = (f, own = false) => {
     const i = at.get(f.id);
     if (i === undefined) {
       at.set(f.id, findings.length);
       findings.push(f);
-    } else if (own) {
-      findings[i] = sameFinding(findings[i], f) ? { ...findings[i], text: f.text, detail: f.detail } : f;
-    } else if (findings[i].text === f.text && cutDetail(f.detail, [...findings[i].detail].length) === findings[i].detail) {
-      findings[i] = { ...findings[i], detail: f.detail };
+      return;
+    }
+    const { cut, ...entry } = findings[i];
+    const kept = [...entry.detail].length;
+    if (own) {
+      findings[i] = sameFinding(entry, f) ? { ...entry, text: f.text, detail: f.detail } : f;
+    } else if (cut === true && entry.text === f.text && [...f.detail].length > kept && cutDetail(f.detail, kept) === entry.detail) {
+      findings[i] = { ...entry, detail: f.detail };
     }
   };
   for (const f of input.posted) record(newFinding(f));
