@@ -11,6 +11,11 @@ in a fixture checkout with a stub `gh` that serves this repository's scripts:
 1. A PR that commits entries at the scripts' own paths: only this
    repository's scripts run, and the verdict is theirs.
 2. Control: without those entries, the same verdict.
+
+The review gate's steps in both lanes fetch review-gate-lane.mjs and the
+review-gate-core.mjs it imports (which Codex's cost gate, with a mode, imports
+too) the same way, so they run here too, with the gate on in the base branch's
+.github/risk-paths.yml, which the stub serves through the contents API.
 """
 
 import os
@@ -26,12 +31,18 @@ SCRIPTS = ROOT / ".github" / "scripts"
 
 STUB_GH = """#!/usr/bin/env bash
 # Serves this repository's scripts for the contents API and a fixed file list
-# for the pulls API; anything else is a call the test does not model.
+# for the pulls API (and, for the review gate's steps, the base branch's rules
+# and an empty comment listing); anything else is a call the test does not
+# model.
 args="$*"
 case "$args" in
   *"/contents/.github/scripts/"*)
     name="${args##*/contents/.github/scripts/}"
     base64 < "$SCRIPTS_SOURCE/${name%% *}" | tr -d '\\n' ;;
+  *"/contents/.github/risk-paths.yml"*)
+    # The base branch's rules, as the contents API returns a file.
+    printf '{"encoding":"base64","content":"%s"}' "$(base64 < "$STUB_BASE_RULES" | tr -d '\\n')" ;;
+  *"/issues/"*"/comments"*) echo '[[]]' ;;  # --paginate --slurp: one empty page
   *previous_filename*) ;;
   *"/pulls/"*"/files"*) printf '%s\\n' "$STUB_CHANGED" ;;
   *) echo "gh stub: unexpected call: $*" >&2; exit 64 ;;
@@ -61,7 +72,37 @@ LANES = {
         "risk_paths": "always_review:\n  - 'src/auth/**'\n",
         "verdict": "should_run=true",
     },
+    # With the gate on, the cost gate reads always_review from the base
+    # branch's file, which the mode step fetched: the checkout's lists
+    # nothing, so only the base file's entry can run Codex.
+    "codex-review, review gate on": {
+        "workflow": "codex-review.yml",
+        "fetch": "Fetch gate scripts",
+        "between": [
+            "Read the review gate's mode",
+            "Read the PR's earlier Codex reviews",
+        ],
+        "run": "Codex cost gate",
+        "script": "review-gate-lane.mjs",
+        "also": ["review-gate-core.mjs"],
+        "risk_paths": "always_review: []\n",
+        "verdict": "skip_reason=always_review match (src/auth/session.py) — running Codex",
+        "gate_on": True,
+    },
+    # The Claude lane's mode step fetches and runs the lane script itself.
+    "claude-review, review gate on": {
+        "workflow": "claude-review.yml",
+        "fetch": "Read the review gate's mode",
+        "run": None,
+        "script": "review-gate-lane.mjs",
+        "also": ["review-gate-core.mjs"],
+        "risk_paths": "always_review: []\n",
+        "verdict": "mode=enforce",
+        "gate_on": True,
+    },
 }
+
+BASE_RULES = "review_gate: enforce\nalways_review:\n  - 'src/auth/**'\n"
 
 
 def find_step(document, name):
@@ -97,6 +138,18 @@ def run_lane(tmp_path, lane, entries):
     github_env = tmp_path / "github-env"
     github_env.write_text("")
     marker = tmp_path / "other-module-ran"
+    base_rules = tmp_path / "base-risk-paths.yml"
+    base_rules.write_text(BASE_RULES)
+    gate_on = {}
+    if spec.get("gate_on"):
+        # What the steps' env expressions give with a mode (see each step's env).
+        gate_on = {
+            "REPO": "acme/fixture",
+            "BASE_REF": "main",
+            "DEFAULT_BRANCH": "main",
+            "RISK_PATHS_FILE": str(runner_temp / "review-gate" / "risk-paths.yml"),
+            "CODEX_COMMENTS_FILE": str(runner_temp / "review-gate" / "codex-comments.json"),
+        }
     environment = {
         **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -112,9 +165,12 @@ def run_lane(tmp_path, lane, entries):
         "CHANGED_FILES_FILE": str(runner_temp / "codex-gate-paths.txt"),
         "DIFF_LINES": "100",
         "SIZE_THRESHOLD": "30",
+        "STUB_BASE_RULES": str(base_rules),
+        **gate_on,
     }
     output = tmp_path / "github-output"
-    for name in (spec["fetch"], spec["run"]):
+    names = [spec["fetch"], *spec.get("between", []), spec["run"]]
+    for name in [n for n in names if n is not None]:
         script = find_step(document, name)["run"]
         assert "${{" not in script, "an expression the fixture does not substitute"
         exported = dict(
@@ -136,14 +192,21 @@ def run_lane(tmp_path, lane, entries):
 
 def entries_at_the_script_paths(lane):
     """The PR commits the script's own path as a link into a directory of its
-    own, which also holds a classifier-deps.mjs."""
-    script = LANES[lane]["script"]
-    return {
-        f".github/scripts/{script}": lambda path: path.symlink_to(
-            f"../../elsewhere/{script}"
-        ),
+    own, which also holds a classifier-deps.mjs (and any other module the
+    lane's scripts import, each a module that marks it ran)."""
+    entries = {
         "elsewhere/classifier-deps.mjs": lambda path: path.write_text(OTHER_MODULE),
     }
+    for script in [LANES[lane]["script"], *LANES[lane].get("also", [])]:
+        entries[f".github/scripts/{script}"] = (
+            lambda path, script=script: path.symlink_to(f"../../elsewhere/{script}")
+        )
+        if script != LANES[lane]["script"]:
+            entries[f"elsewhere/{script}"] = lambda path: path.write_text(OTHER_MODULE)
+    entries[f"elsewhere/{LANES[lane]['script']}"] = lambda path: path.write_text(
+        OTHER_MODULE
+    )
+    return entries
 
 
 @pytest.mark.parametrize("lane", sorted(LANES))

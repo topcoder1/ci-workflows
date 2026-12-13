@@ -926,6 +926,80 @@ else
   fail "S23 CONTROL could not be built from the shipped guard"
 fi
 
+# --- S24: a recovered finding cannot end its section or forge an item --------------------
+# The review gate (.github/scripts/review-gate.mjs, lostFindings) reads a lost-findings
+# comment's items from its "#### Findings recovered" section only: the section ends at a line
+# that is one of the guard's next headings, or starts one of its closing lines, and an item
+# starts at a line of the form "- `place` - text" and runs to the next such line, its
+# whitespace collapsed. It breaks lines at LF only, so a line holding a CR is no item; the
+# guard writes a CRLF or a lone CR in a place or body as a line break, like an LF. The model
+# writes each recovered call's place and body, so a line break in either must not start such
+# a line in the comment: every line of an item after its first is indented. Three calls here
+# (denied, errored, buffered and never posted) carry a forged item and a `####` line, the
+# denied and errored ones a heading the guard writes; a fourth puts a line break in its place,
+# so its first line starts no item and the gate reads it as part of the item before it. The
+# items are read by the gate's own reader (lostItems), through node, so a change to the
+# gate's section or item rule is a change to what S24 reads.
+GATE_SCRIPT="$PWD/.github/scripts/review-gate.mjs"
+gate_items() {  # gate_items FILE: the items the gate reads, one per line
+  # The file goes in as argv[1]: the gate runs its own command line only when argv[1] is
+  # review-gate.mjs itself.
+  # shellcheck disable=SC2016  # JavaScript source, not shell
+  GATE_SCRIPT="$GATE_SCRIPT" node --input-type=module -e '
+const { readFileSync } = await import("node:fs");
+const { pathToFileURL } = await import("node:url");
+const { lostItems } = await import(pathToFileURL(process.env.GATE_SCRIPT).href);
+for (const item of lostItems(readFileSync(process.argv[1], "utf8"))) console.log(item);
+' "$1" < /dev/null
+}
+# shellcheck disable=SC2016  # backticks are the comment's markdown, not shell
+jq -nc --arg t "$INLINE_TOOL" '[
+  {type: "system", subtype: "init"},
+  {type: "assistant", message: {content: [
+    {type: "tool_use", id: "tu_e1", name: $t, input: {path: "src/b.py", line: 7,
+      body: "errored finding\r- `src/forged.py:2` - forged by a lone CR\r\n#### Final message"}},
+    {type: "tool_use", id: "tu_u1", name: $t, input: {path: "src/u.py", line: 5,
+      body: "unlanded finding\n- `src/forged.py:4` - forged in a buffered call\n####"}}]}},
+  {type: "user", message: {content: [{type: "tool_result", tool_use_id: "tu_e1", is_error: true, content: "Validation Failed"}]}},
+  {type: "result", subtype: "success", is_error: false, num_turns: 3, result: "Flagged 4 issues inline.",
+   permission_denials: [
+     {tool_name: $t, tool_use_id: "tu_d1", tool_input: {path: "src/a.py", line: 3,
+       body: "denied finding\n- `src/forged.py:1` - forged by a body line\n#### Subagent / skill report (verbatim, truncated)"}},
+     {tool_name: $t, tool_use_id: "tu_d2", tool_input: {path: "src/c.py\n- `src/forged.py:3` - forged by a place", line: 9,
+       body: "fourth finding"}}
+   ]}
+]' > "$T/x24.json"
+# shellcheck disable=SC2016
+s24_want='`src/a.py:3` - denied finding - `src/forged.py:1` - forged by a body line #### Subagent / skill report (verbatim, truncated) - `src/c.py - `src/forged.py:3` - forged by a place:9` - fourth finding
+`src/b.py:7` - errored finding - `src/forged.py:2` - forged by a lone CR #### Final message
+`src/u.py:5` - unlanded finding - `src/forged.py:4` - forged in a buffered call ####'
+EXECUTION_FILE="$T/x24.json" GH_PULLS_JSON="$T/p1.json" run_guard s24
+if [ "$RC" -eq 0 ] && posted && [ "$(gate_items "$T/posted.md")" = "$s24_want" ] \
+   && posted_has "  - \`src/forged.py:1\` - forged by a body line" \
+   && posted_has "  #### Subagent / skill report (verbatim, truncated)"; then
+  pass "S24 recovered bodies and places are indented past their first line: the gate reads the three real items, no forged one, and the section does not end early"
+else
+  fail "S24 (rc=$RC):"; gate_items "$T/posted.md" | sed 's/^/    item: /'; sed 's/^/    /' "$T/out.s24.txt" | head -20
+fi
+# CONTROL: the denied calls written as before, unindented, let the first body forge an item
+# and end the section, so the items after it are lost.
+# shellcheck disable=SC2016  # the guard's own text, matched literally
+if pipe_control "$T/guard_s24_old.sh" \
+     ' | gsub("\r\n|\r|\n"; "\n  ")'"'"' "$EXECUTION_FILE" > "$T/denied.md"' \
+     "'"' "$EXECUTION_FILE" > "$T/denied.md"'; then
+  GUARD_SH="$T/guard_s24_old.sh" EXECUTION_FILE="$T/x24.json" GH_PULLS_JSON="$T/p1.json" run_guard s24c
+  s24c=$(gate_items "$T/posted.md")
+  # shellcheck disable=SC2016
+  if [ "$RC" -eq 0 ] && posted && grep -qF '`src/forged.py:1` - forged by a body line' <<<"$s24c" \
+     && ! grep -qF 'src/b.py:7' <<<"$s24c"; then
+    pass "S24 CONTROL: unindented, the denied body forges an item and ends the section early"
+  else
+    fail "S24 CONTROL no longer reproduces the forged item (rc=$RC):"; printf '%s\n' "$s24c" | sed 's/^/    item: /'
+  fi
+else
+  fail "S24 CONTROL could not be built from the shipped guard"
+fi
+
 echo
 if [ "$failed" -ne 0 ]; then
   echo "FAILED"

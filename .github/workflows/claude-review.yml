@@ -1818,6 +1818,15 @@ jobs:
           fi
 
           # ---- 4. losing direction: recover, report, decide ------------------
+          # Each recovered call is one item, "- `place` - body", and every line
+          # of it after its first is indented: the review gate
+          # (review-gate.mjs) reads the items from the "Findings recovered"
+          # section below, one per line of that form, and ends the section at
+          # the next line starting with `####`. It reads a CRLF or a lone
+          # carriage return as a line break too. The model wrote each place
+          # and body, so a line break in either, unindented, could forge an
+          # item or end the section early and drop the items after it. Pinned
+          # by selftest/test_claude_review_lost_findings_guard.sh (S24).
           : > "$T/denied.md"; : > "$T/errored.md"; : > "$T/unlanded.md"; : > "$T/subagents.full.md"; : > "$T/final.full.md"
           if [ "$HAVE_TRANSCRIPT" -eq 1 ]; then
             # (a) inline-comment calls denied at the permission layer: the
@@ -1826,7 +1835,7 @@ jobs:
             jq -r --arg t "$INLINE_TOOL" '.[] | objects | select(.type == "result") | .permission_denials[]? | objects
                    | select(.tool_name == $t) | .tool_input | objects
                    | select((.body | type) == "string" and (.body | length) > 0)
-                   | "- `\(.path // "?"):\(if .startLine then "\(.startLine)-" else "" end)\(.line // "?")` - \(.body // "")"' "$EXECUTION_FILE" > "$T/denied.md" 2>/dev/null \
+                   | "- `\(.path // "?"):\(if .startLine then "\(.startLine)-" else "" end)\(.line // "?")` - \(.body // "")" | gsub("\r\n|\r|\n"; "\n  ")' "$EXECUTION_FILE" > "$T/denied.md" 2>/dev/null \
               || warn "transcript: could not read denied inline-comment calls (unexpected shape)"
             # (b) inline-comment calls that ran but errored (422 line-not-in-diff etc.).
             jq -r --arg t "$INLINE_TOOL" '
@@ -1834,7 +1843,7 @@ jobs:
                    | .[] | objects | select(.type == "assistant") | .message.content[]? | objects
                    | select(.type == "tool_use" and .name == $t and ((.id as $i | $err | index($i)) != null)) | .input | objects
                    | select((.body | type) == "string" and (.body | length) > 0)
-                   | "- `\(.path // "?"):\(if .startLine then "\(.startLine)-" else "" end)\(.line // "?")` - \(.body // "")"' "$EXECUTION_FILE" > "$T/errored.md" 2>/dev/null \
+                   | "- `\(.path // "?"):\(if .startLine then "\(.startLine)-" else "" end)\(.line // "?")` - \(.body // "")" | gsub("\r\n|\r|\n"; "\n  ")' "$EXECUTION_FILE" > "$T/errored.md" 2>/dev/null \
               || warn "transcript: could not read errored inline-comment calls (unexpected shape)"
             # (b2) inline-comment calls that SUCCEEDED but never landed: with
             #      classify_inline_comments the first call is only buffered, and
@@ -1857,7 +1866,7 @@ jobs:
                      ($posted[0] | map(.body)) as $bodies
                      | [.[] | select(.body as $b | any($bodies[]; . == $b) | not)]
                      | unique_by([.path, .startLine, .line, .body]) | .[]
-                     | "- `\(.path // "?"):\(if .startLine then "\(.startLine)-" else "" end)\(.line // "?")` - \(.body)"' "$T/calls.json" > "$T/unlanded.md" 2>/dev/null \
+                     | "- `\(.path // "?"):\(if .startLine then "\(.startLine)-" else "" end)\(.line // "?")` - \(.body)" | gsub("\r\n|\r|\n"; "\n  ")' "$T/calls.json" > "$T/unlanded.md" 2>/dev/null \
                 || warn "transcript: could not read buffered-but-unposted inline-comment calls (unexpected shape)"
             else
               warn "transcript: could not read buffered-but-unposted inline-comment calls (unexpected shape, or the redactor failed)"
@@ -2056,3 +2065,133 @@ jobs:
             echo "::error::a comment posted on PR #${PR} during this review holds a credential-shaped value (${hit#*: }): $(cat "${file%.md}.url"). It was posted without redaction. Delete the comment (an edit keeps the old text in its history) and rotate the credential."
           done <<<"$hits"
           exit 1
+
+      # THE REVIEW GATE (review-gate.yml) reads what this run reviewed from a
+      # lane result this job uploads: the steps below, the job's last, which
+      # run after everything above has decided the check and change nothing
+      # about the review. They read the gate's mode from the BASE branch's
+      # .github/risk-paths.yml (`review_gate: shadow|enforce`; absent there,
+      # the default branch's), as the gate reads it, never the PR's copy:
+      # with no mode they do nothing more. With one, "Write the review gate's
+      # lane result" writes this run's result (review-gate-lane.mjs result:
+      # reviewed with the count the summary claims, skipped for a bot PR or a
+      # "Skipped:" summary, or error for anything else and any failed or
+      # cancelled job) and the artifact `review-gate-lane-claude` carries it,
+      # a re-run attempt's replacing the first's. None of them can fail the
+      # check: a result that is missing or doesn't read is the gate's to
+      # judge, and it holds the pull request until a run publishes one.
+      # Pinned by selftest/test_review_gate_workflow.py (with the job's
+      # permissions, which these steps leave as they were) and
+      # selftest/test_fetched_gate_scripts.py.
+      - name: Read the review gate's mode
+        id: gate_mode
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          off() {
+            echo "::warning::review gate: $1, so this run publishes no lane result; a review gate that is on holds the pull request until a run publishes one (re-run this job)."
+            echo "mode=" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          # This repository's scripts, fetched into a directory made for this
+          # run, never the PR's checkout: the lane script, and the gate's core
+          # (whose reader of the rules file it shares with the gate) and the
+          # classifier-deps.mjs bundle, which it imports beside it.
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-scripts.XXXXXX")"
+          for s in review-gate-lane.mjs review-gate-core.mjs classifier-deps.mjs; do
+            ok=""
+            for attempt in 1 2 3; do
+              if gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" \
+                --jq '.content' < /dev/null | base64 -d > "$dir/$s"; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            { [ -n "$ok" ] && [ -s "$dir/$s" ]; } || off "could not fetch ${s} from topcoder1/ci-workflows"
+          done
+          echo "REVIEW_GATE_SCRIPTS=$dir" >> "$GITHUB_ENV"
+          mode="$(node "$dir/review-gate-lane.mjs" config --repo "$REPO" --base "$BASE_REF" --default "$DEFAULT_BRANCH" < /dev/null)" \
+            || off "could not read the base branch's .github/risk-paths.yml"
+          case "$mode" in
+            mode=|mode=shadow|mode=enforce) echo "$mode" >> "$GITHUB_OUTPUT" ;;
+            *) off "review-gate-lane.mjs printed no mode" ;;
+          esac
+
+      - name: Setup Node for the review gate
+        if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
+        continue-on-error: true
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Write the review gate's lane result
+        id: gate_result
+        if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
+        continue-on-error: true
+        env:
+          JOB_STATUS: ${{ job.status }}
+          BOT_SKIPPED: ${{ steps.bot_check.outputs.skipped }}
+          REVIEW_OUTCOME: ${{ steps.claude.outcome }}
+          REVIEWED: ${{ steps.ran.outputs.reviewed }}
+          SUMMARY_FILE: ${{ steps.summary.outputs.file }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          lane="${REVIEW_GATE_SCRIPTS:?}/review-gate-lane.mjs"
+          # The model the review ran on, from the transcript's init entry;
+          # empty when there is none (a bot PR) or it does not read.
+          model=""
+          if [ -n "${EXECUTION_FILE:-}" ] && [ -s "$EXECUTION_FILE" ]; then
+            model="$(jq -r 'if type == "array" then [.[] | objects | select(.type == "system" and .subtype == "init") | .model | strings] | first // "" else "" end' \
+              "$EXECUTION_FILE" 2>/dev/null)" || model=""
+          fi
+          # A failed or cancelled job is an error whatever came before it:
+          # the guard, the review-ran check and the credentials check fail
+          # the job when the review's output cannot be trusted. A bot PR is
+          # the bot check's skip. Otherwise the summary says what the review
+          # did, as review-gate-lane.mjs reads it (the redacted summary the
+          # guard read).
+          if [ "${JOB_STATUS:-}" != success ]; then
+            outcome=(--outcome error)
+          elif [ "${BOT_SKIPPED:-}" = true ]; then
+            outcome=(--outcome skipped --skip-reason bot_pr)
+          elif [ "${REVIEW_OUTCOME:-}" != success ] || [ "${REVIEWED:-}" != true ]; then
+            outcome=(--outcome error)
+          else
+            claim="$(node "$lane" claim --summary-file "${SUMMARY_FILE:-}" < /dev/null)" || claim=error
+            case "$claim" in
+              "reviewed "*) outcome=(--outcome reviewed --claimed-count "${claim#reviewed }") ;;
+              "skipped docs_only") outcome=(--outcome skipped --skip-reason docs_only) ;;
+              *) outcome=(--outcome error) ;;
+            esac
+          fi
+          if ! node "$lane" result --out "${RUNNER_TEMP:?}/review-gate/lane-result.json" --lane claude \
+            --repo "$REPO" --pr "$PR" --head-sha "$HEAD_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --model "$model" "${outcome[@]}" < /dev/null; then
+            echo "::error::review gate: could not write this run's lane result; the review gate holds the pull request until a run publishes one (re-run this job)."
+            exit 1
+          fi
+
+      - name: Upload the review gate's lane result
+        if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-gate-lane-claude
+          path: ${{ runner.temp }}/review-gate/lane-result.json
+          if-no-files-found: error
+          retention-days: 30
+          # A re-run attempt replaces the first attempt's result.
+          overwrite: true

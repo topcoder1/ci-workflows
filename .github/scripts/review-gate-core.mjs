@@ -16,6 +16,11 @@
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
+//
+// rulesKind is what a .github/risk-paths.yml means to the gate, for every reader of it:
+// review-gate.mjs, the lanes' review-gate-lane.mjs and codex-gate.mjs. It alone touches a
+// global: it holds back the process warning yaml gives while it converts the file, and puts
+// process.emitWarning back before it returns.
 
 export const LEDGER_MARKER = '<!-- review-gate-ledger v1 -->';
 // classify.mjs's classes.
@@ -807,4 +812,50 @@ function stateText(f) {
 // the summary, or lose a backslash. `|` comes last, so its escape's backslash isn't doubled.
 function cell(text, limit) {
   return escapeSummary(clip(text.replace(/\s+/g, ' ').trim(), limit)).replace(/\|/g, '\\|');
+}
+
+// --- the rules file ---------------------------------------------------------------------
+
+// What a .github/risk-paths.yml means to the gate, judged as classify.mjs judges the file.
+// The caller passes yaml's parseDocument, so this file imports nothing.
+//   {kind: 'broken', problem}: a file the gate refuses. problem is 'carriage return' (one
+//     outside a CRLF line ending, which yaml reads as text and other readers as a line
+//     break, so the file means different rules to each); 'error' with yaml's error `code`
+//     and `at`, its {line, col} or null, never yaml's message, which quotes the lines around
+//     the error; 'converting' with the `name` of the error yaml threw while converting the
+//     file (an alias with no anchor before it, for one); or 'warning' with yaml's warning
+//     codes: yaml carried on with its best guess (an unquoted entry starting with '!' is a
+//     tag, kept as ''; a key written as a list or mapping is turned into a string, which
+//     yaml says only through process warnings, here 'while converting').
+//   {kind: 'off', data}: no `review_gate` key; data is null for a file that is no mapping.
+//   {kind: 'bad mode', value, data}: a review_gate that is neither shadow nor enforce.
+//   {kind: 'on', mode, data}: shadow or enforce.
+// data is the parsed file, where codex-gate.mjs reads always_review.
+export function rulesKind(text, parseDocument) {
+  if (/\r(?!\n)/.test(text)) return { kind: 'broken', problem: 'carriage return' };
+  const doc = parseDocument(text);
+  if (doc.errors.length > 0) {
+    const e = doc.errors[0];
+    const at = e.linePos?.[0];
+    return { kind: 'broken', problem: 'error', code: e.code, at: at ? { line: at.line, col: at.col } : null };
+  }
+  // yaml's process warning would print the key it converted, and so part of the file, in
+  // the log: it is caught while yaml converts, and only then.
+  const warnings = doc.warnings.map((w) => w.code);
+  const emitWarning = process.emitWarning;
+  process.emitWarning = () => warnings.push('while converting');
+  let data;
+  try {
+    data = doc.toJS();
+  } catch (e) {
+    return { kind: 'broken', problem: 'converting', name: e.name };
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+  if (warnings.length > 0) return { kind: 'broken', problem: 'warning', warnings };
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { kind: 'off', data: null };
+  if (!Object.hasOwn(data, 'review_gate')) return { kind: 'off', data };
+  if (data.review_gate !== 'shadow' && data.review_gate !== 'enforce')
+    return { kind: 'bad mode', value: data.review_gate, data };
+  return { kind: 'on', mode: data.review_gate, data };
 }

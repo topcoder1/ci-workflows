@@ -18,14 +18,32 @@
 //   GITHUB_OUTPUT      (optional) — write KEY=VALUE here for downstream steps
 //   GITHUB_STEP_SUMMARY (optional) — append markdown summary
 //
-// Reads: .github/risk-paths.yml (caller's checkout) for `always_review:`
+// With a review gate mode (review-gate.yml), codex-review.yml also passes:
+//   RISK_PATHS_FILE    the base branch's .github/risk-paths.yml (review-gate-lane.mjs
+//                      config wrote it), read with the review gate's own reader
+//                      (review-gate-core.mjs, rulesKind): always_review comes
+//                      from it, never from the checkout, and a file the gate
+//                      calls broken, or none, runs Codex.
+//   CODEX_COMMENTS_FILE the PR's comments as `gh api --paginate --slurp` lists
+//                      them. A Codex review comment there with a blocking
+//                      finding, counted as the gate counts one, runs Codex, so
+//                      the gate has a review of this head to re-check it
+//                      against; a listing that doesn't read runs Codex.
+//   With either set, it also writes skip_kind: cost_gate_small or
+//   cost_gate_docs_tests for a skip, empty when Codex runs. It then needs
+//   review-gate-core.mjs beside it; without it, it runs Codex.
+//
+// Reads: .github/risk-paths.yml (caller's checkout) for `always_review:`,
+// unless RISK_PATHS_FILE is set
 //
 // Decision priority (highest wins):
 //   0. ANY changed path starts or ends with whitespace → exit 1, no decision
 //   1. ANY changed file matches always_review → RUN (bypass all escapes)
-//   2. lines < SIZE_THRESHOLD                 → SKIP "small diff"
-//   3. ALL changed files are docs/tests       → SKIP "docs/tests only"
-//   4. otherwise                              → RUN
+//   2. a review gate input can't be read      → RUN
+//   3. an earlier Codex review on this PR holds a blocking finding → RUN
+//   4. lines < SIZE_THRESHOLD                 → SKIP "small diff"
+//   5. ALL changed files are docs/tests       → SKIP "docs/tests only"
+//   6. otherwise                              → RUN
 
 import { readFileSync, existsSync, appendFileSync } from 'node:fs';
 
@@ -33,16 +51,16 @@ import { readFileSync, existsSync, appendFileSync } from 'node:fs';
 // .github/scripts/classify.mjs and scripts/build-classifier-deps.sh for why the
 // run-time `npm install` was removed. The node_modules fallback is the same
 // rollout shim classify.mjs carries; a corrupt bundle still throws.
-let parse, minimatch;
+let parse, parseDocument, minimatch;
 try {
-  ({ parse, minimatch } = await import('./classifier-deps.mjs'));
+  ({ parse, parseDocument, minimatch } = await import('./classifier-deps.mjs'));
 } catch (e) {
   if (e?.code !== 'ERR_MODULE_NOT_FOUND') throw e;
   process.stderr.write(
     'codex-gate.mjs: classifier-deps.mjs not found beside this script — falling back to ' +
       'node_modules. The workflow running this should fetch it alongside the gate scripts.\n'
   );
-  ({ parse } = await import('yaml'));
+  ({ parse, parseDocument } = await import('yaml'));
   ({ minimatch } = await import('minimatch'));
 }
 
@@ -80,13 +98,61 @@ for (const f of files) {
 const lines = parseInt(process.env.DIFF_LINES || '0', 10);
 const threshold = parseInt(process.env.SIZE_THRESHOLD || '30', 10);
 
+// The review gate's inputs. Each one that can't be read runs Codex: a skip the
+// gate can't account for would hold the pull request.
+const rulesFile = process.env.RISK_PATHS_FILE || '';
+const commentsFile = process.env.CODEX_COMMENTS_FILE || '';
+const gateOn = rulesFile !== '' || commentsFile !== '';
+let gate = null;
+let problem = null;
+if (gateOn) {
+  try {
+    gate = await import('./review-gate-core.mjs');
+  } catch (e) {
+    process.stderr.write(`codex-gate.mjs: the review gate's scripts did not load: ${e.message}\n`);
+    problem = "the review gate's scripts are missing beside codex-gate.mjs — running Codex";
+  }
+}
+
 let alwaysReview = [];
-if (existsSync('.github/risk-paths.yml')) {
+if (rulesFile) {
+  // As review-gate.mjs reads it: a file it calls broken holds no always_review
+  // this gate could trust.
+  let text = null;
+  try {
+    text = readFileSync(rulesFile, 'utf8');
+  } catch {
+    problem ??= "the base branch's .github/risk-paths.yml could not be read — running Codex";
+  }
+  const rules = text !== null && gate ? gate.rulesKind(text, parseDocument) : null;
+  if (rules?.kind === 'broken') problem ??= "the base branch's .github/risk-paths.yml does not parse — running Codex";
+  else if (Array.isArray(rules?.data?.always_review)) alwaysReview = rules.data.always_review;
+} else if (existsSync('.github/risk-paths.yml')) {
   try {
     const rules = parse(readFileSync('.github/risk-paths.yml', 'utf8')) || {};
     if (Array.isArray(rules.always_review)) alwaysReview = rules.always_review;
   } catch {
     // Tolerate parse errors — gate stays permissive (no always_review match).
+  }
+}
+
+// Blocking findings in the PR's Codex review comments, read as review-gate.mjs
+// reads them: comments by github-actions[bot] whose first line is the header,
+// every page of the listing, and a listing that isn't one fails.
+let earlier = 0;
+if (commentsFile && gate) {
+  try {
+    const listing = JSON.parse(readFileSync(commentsFile, 'utf8'));
+    if (!Array.isArray(listing) || !listing.every(Array.isArray)) throw new Error('not a list of pages');
+    for (const c of listing.flat()) {
+      const body = String(c?.body ?? '').replace(/\r\n?/g, '\n');
+      const first = body.trimStart().split('\n', 1)[0].trimEnd();
+      if (c?.user?.login !== 'github-actions[bot]' || first !== '### Codex review') continue;
+      earlier += gate.codexBlocking(gate.parseCodexItems(body));
+    }
+  } catch (e) {
+    process.stderr.write(`codex-gate.mjs: the PR's comments did not read: ${e.message}\n`);
+    problem ??= "the PR's earlier Codex reviews could not be read — running Codex";
   }
 }
 
@@ -120,19 +186,27 @@ const allDocsOrTests = files.length > 0 && files.every(matched(docTestGlobs));
 
 let shouldRun = true;
 let reason;
+// The lane result's skip_reason for a skip (review-gate-lane.mjs result).
+let skipKind = '';
 if (alwaysHits.length > 0) {
   reason = `always_review match (${alwaysHits.slice(0, 3).join(', ')}${alwaysHits.length > 3 ? ', …' : ''}) — running Codex`;
+} else if (problem) {
+  reason = problem;
+} else if (earlier > 0) {
+  reason = 'earlier finding on this PR — running Codex';
 } else if (lines < threshold) {
   shouldRun = false;
+  skipKind = 'cost_gate_small';
   reason = `small diff (${lines} lines < ${threshold}) — skipping Codex`;
 } else if (allDocsOrTests) {
   shouldRun = false;
+  skipKind = 'cost_gate_docs_tests';
   reason = `all ${files.length} changed file(s) are docs/tests — skipping Codex`;
 } else {
   reason = `${lines} lines across ${files.length} file(s), mixed content — running Codex`;
 }
 
-const out = `should_run=${shouldRun}\nskip_reason=${reason}\n`;
+const out = `should_run=${shouldRun}\nskip_reason=${reason}\n${gateOn ? `skip_kind=${skipKind}\n` : ''}`;
 if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, out);
 if (process.env.GITHUB_STEP_SUMMARY) {
   appendFileSync(

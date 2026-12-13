@@ -1059,6 +1059,10 @@ VALUES = {
     "github.event.pull_request.head.sha": "c" * 40,
     "github.server_url": "https://github.example",
     "github.run_id": "1",
+    "github.run_attempt": "1",
+    # The review gate off: the Codex comment carries no run marker, as before
+    # the gate (selftest/test_review_gate_workflow.py runs it with a mode).
+    "needs.codex-review.outputs.review_gate_mode": "",
     "steps.clock.outputs.started_at": "2026-10-22T20:00:00Z",
     "steps.caller.outputs.changed != 'false' && 'github-actions[bot]' || 'claude[bot]'": "claude[bot]",
     "inputs.max_budget_usd": "3",
@@ -1451,7 +1455,24 @@ def run_check(tmp_path, inline=(), issue=(), extra_env=None, script=None, starte
 
 def test_the_check_is_the_last_step_and_runs_after_any_posting_step():
     names = [s.get("name") for s in steps(REVIEW)]
-    assert names[-1] == CHECK
+    # Only the review gate's steps follow it, and they post nothing: they read
+    # the base branch's rules, write the lane result and upload it.
+    after = steps(REVIEW)[names.index(CHECK) + 1 :]
+    assert [s.get("name") for s in after] == [
+        "Read the review gate's mode",
+        "Setup Node for the review gate",
+        "Write the review gate's lane result",
+        "Upload the review gate's lane result",
+    ]
+    for s in after:
+        text = str(s.get("run", "")) + str(s.get("uses", ""))
+        assert not re.search(
+            r"\bgh\s+(?:pr|issue)\s+(?:comment|review|edit)\b|-X\s*(?:POST|PATCH|PUT|DELETE)\b|--method\b|-[fF]\s+body=",
+            text,
+        ), s.get("name")
+        assert not str(s.get("uses", "")) or str(s["uses"]).startswith(
+            ("actions/setup-node@", "actions/upload-artifact@")
+        ), s.get("name")
     condition = find(REVIEW, name=CHECK)["if"]
     for want in ("!cancelled()", "steps.bot_check.outputs.skipped != 'true'", "steps.claude.outcome != 'skipped'"):
         assert want in condition
