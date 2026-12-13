@@ -57,12 +57,16 @@ name: Review Gate
 # - The gate reads a `### Codex review` comment as the Codex lane's when github-actions[bot]
 #   posted it, and every workflow's job token posts as github-actions[bot]: a workflow that
 #   can write pull request comments (no `checks: write` needed) and runs code an attacker
-#   controls can post one with a Codex run's marker before the run's own. Where the gate reads
-#   that run's result, on the head the run reviewed, the result's findings replace the
-#   comment's at their places. On a head the pull request left before any gate run read the
-#   result, the comment's findings stand in for the run's, and a finding of the run's they
-#   hide is not re-checked on later heads. Posting the Codex comment from a dedicated GitHub
-#   App, and reading only that app's comments, would close this.
+#   controls can post one with a Codex run's marker before the run's own. Where the gate
+#   reads that run's result, on the head the run reviewed, the result's findings replace the
+#   comment's at their places, text and explanation included. The comment's findings stand
+#   in for the run's on later heads, and a finding of the run's they hide is not re-checked,
+#   when the pull request left that head before any gate run read the result, or when a gate
+#   run that read the comments before the run finished wrote the head after one that read
+#   the result and a push followed before the gate's next run there. A comment posted or
+#   edited later can also lengthen an explanation the ledger cut to fit, or give one to an
+#   item that had none, and the re-check reads it. Posting the Codex comment from a
+#   dedicated GitHub App, and reading only that app's comments, would close this.
 # - Claude's `docs_only` skip passes only when classify.mjs, on the base branch's rules,
 #   puts the change in class `trivial`. A repo whose rules have no `trivial:` globs gets
 #   "needs Jonathan" on every such skip.
@@ -71,17 +75,18 @@ name: Review Gate
 #   same way on a re-run.
 # - On a change the gate doesn't expect Codex to review (by `codex_classes` and the Codex
 #   caller's path filter), the gate doesn't wait for Codex. A Codex run still in progress,
-#   or one that ended without a result, passes as skipped by design: the Codex caller's skip
-#   by class looks the same. A finished run whose result doesn't end in the `VERDICT:`
-#   trailer codex-verdict.mjs reads fails the pull request as a lane error, even where
-#   codex-verdict.mjs reads the result as clean without one, and findings Codex posted as
-#   comments count as on any change. Keep `codex_classes` to the classes the Codex caller
-#   reviews.
-# - A GitHub read that fails once the gate has listed the head's checks, and before it
-#   writes, holds that head pending until the gate's next run on it (fail closed), and the
-#   pull request can't merge meanwhile. When only the sweep follows, that is the next sweep,
-#   within three hours, while the repository has at most 40 open pull requests and no sweep
-#   stops early on the request budget. Otherwise a held pull request can wait several sweeps
+#   or one that ended without a result the gate reads, passes as skipped by design: the
+#   Codex caller's skip by class looks the same, and the Codex lane publishes an answer that
+#   doesn't end in the `VERDICT:` trailer as an error, not a review. Only a result the lane
+#   never writes, such as a review without that trailer, fails the pull request as a lane
+#   error. Findings Codex posted as comments count as on any change. Keep `codex_classes` to
+#   the classes the Codex caller reviews.
+# - A GitHub read that fails (an error, or an answer not of the shape the gate reads) once
+#   the gate has listed the head's checks, and before it writes, holds that head pending
+#   until the gate's next run on it (fail closed), and the pull request can't merge
+#   meanwhile. When only the sweep follows, that is the next sweep, within three hours,
+#   while the repository has at most 40 open pull requests and no sweep stops early on the
+#   request budget. Otherwise a held pull request can wait several sweeps
 #   (each gates at most 40 of the 100 newest open pull requests, from a place that moves
 #   every three hours), and one older than those 100 waits for an event of its own, such as
 #   a push or a review lane finishing. Three reads differ: a failed read of the run that

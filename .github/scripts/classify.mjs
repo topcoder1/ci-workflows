@@ -290,9 +290,17 @@ if (unknownKeys.length > 0) {
 // ('on', 'Enforce', a list) must not pass as a mode the gate then guesses at.
 // The key being present with no value is rejected too: YAML reads it as null.
 if (Object.hasOwn(rules, 'review_gate') && !['shadow', 'enforce'].includes(rules.review_gate)) {
+	let got;
+	try {
+		got = JSON.stringify(rules.review_gate);
+	} catch {
+		// It throws only on a cycle (an alias inside its own anchor, 'review_gate: &m [*m]'):
+		// yaml's toJS() makes no BigInt here.
+		got = 'a value that refers to itself';
+	}
 	fail(
 		`${RULES_PATH}: review_gate must be shadow or enforce, got ` +
-			`${JSON.stringify(rules.review_gate)}. The value is case-sensitive and a single word.`
+			`${got}. The value is case-sensitive and a single word.`
 	);
 }
 

@@ -22,22 +22,25 @@
 // --rechecks <dir>: recheck-<lane>.json (RecheckResult[]) or a recheck-<lane>.failed marker.
 //
 // Off by default: with no `review_gate:` key in the base branch's .github/risk-paths.yml,
-// the gate makes no check-runs call. Fail closed: a read that fails once the head's gate
-// checks are known, and before the gate writes, holds the check pending, keeping every
-// ledger it carries (three reads differ: see review-gate.yml's known limits), and nothing
-// unreadable passes but the ledger on a push's `before` that GitHub no longer resolves, when
-// the head holds its own (also in those known limits). GitHub's required check reads the
-// newest check run created on the head with the name, so a result that is not a success goes
-// on a new run, which no gate run that listed the runs before can write; a success goes on
-// the newest run, and is not written when another gate run wrote the head while this one read
-// it (see finish). A check run holding the ledger of a PR closed or moved off the head (read
-// again just before a success) shows this PR's result when it is the newest, and keeps that
-// ledger. Two open PRs on one head commit both fail, as their checks can't be told apart: a
-// PR that finds its head shared marks the other PRs' check runs there that show no failure
-// yet, each keeping its own ledger, and the run gates each of them; a check run of another
-// open PR is never written otherwise. A ledger another gate run posts meanwhile sends the PR
-// back to fresh reads. Exit 1 when a PR could not be computed and posted; the next gate run
-// retries.
+// the gate makes no check-runs call. Fail closed: a read that fails (an error, or an answer
+// not of the shape the gate reads) once the head's gate checks are known, and before the
+// gate writes, holds the check pending, keeping every ledger it carries (three reads
+// differ: see review-gate.yml's known limits), and nothing unreadable passes but the ledger
+// on a push's `before` that GitHub no longer resolves, when the head holds its own, and,
+// where the gate doesn't expect Codex, a Codex result it can't read, which passes as
+// skipped by design but for one the lane never writes (both in those known limits).
+// GitHub's required check reads the newest check run created on the head with the name, so
+// a result that is not a success goes on a new run, which no gate run that listed the runs
+// before can write; a success goes on the newest run, and is not written when another gate
+// run wrote the head while this one read it (see finish). A check run holding the ledger of
+// a PR closed or moved off the head (read again just before a success) shows this PR's
+// result when it is the newest, and keeps that ledger. Two open PRs on one head commit both
+// fail, as their checks can't be told apart: a PR that finds its head shared marks the
+// other PRs' check runs there that show no failure yet, each keeping its own ledger, and
+// the run gates each of them that no budget stop or sweep's cap cuts; a check run of
+// another open PR is never written otherwise. A ledger another gate run posts meanwhile
+// sends the PR back to fresh reads. Exit 1 when a PR could not be computed and posted; the
+// next gate run retries.
 // A request-budget stop leaves the rest to later runs and exits 0. A sweep, and a run a
 // budget stop cut, ends with one `request budget:` log line.
 
@@ -150,8 +153,10 @@ const FLAGS = ['repo', 'event', 'run-url', 'scripts-sha', 'config', 'due-out', '
 class Unreadable extends Error {}
 // A lane's output the gate can't read: a lane error, posted with no new ledger.
 class LaneError extends Error {}
-// An earlier commit of the PR that GitHub no longer resolves (a 404 or 422 for its check runs), as
-// one force-pushed away can become: its ledger can't be read, by this run or any later one.
+// An earlier commit of the PR that GitHub no longer resolves: one whose check runs answer 404 or
+// 422, as a commit force-pushed away can become, or a head a force-push dropped that the PR's
+// timeline names with no commit (`sha` null). Its ledger can't be read, by this run or any later
+// one.
 class Gone extends Error {
   constructor(sha, cause) {
     super(cause.message);
@@ -211,9 +216,12 @@ export function main(argv, deps = {}) {
 // leaves room for that. The floor is fixed at half the limit, so in an hour already below it each
 // sweep gates only its first pull request, which is never held back: a repo whose other workflows
 // keep the hour below half is swept one pull request at a time. A pull request that shares a head
-// with one already gated is a follow-up of one cheap write and is never cut. A budget stop is a
-// clean stop: nothing was held, the due files are written, the run exits 0, and later sweeps gate
-// the rest.
+// with one already gated is queued as a follow-up, a whole gating: the floor is read before it,
+// and the stop and a sweep's cap cut it like any other, which costs nothing on that head: the
+// gated pull request's shared-head failure is the newest run of the check there, and finish
+// marked failure every other run of the name there that showed none. A budget stop is a clean
+// stop: nothing was held, the due files are written, the run exits 0, and later sweeps gate the
+// rest.
 //
 // Where a sweep starts: the open list is one page of GitHub's 100 newest, so older open pull
 // requests past that page are never swept. Each sweep (a 3-hour slot) starts SWEEP_STEP(n) places
@@ -396,18 +404,16 @@ function runGate(ctx) {
   try {
     ctx.event = JSON.parse(readFileSync(ctx.eventPath, 'utf8'));
     queue = pullRequests(ctx);
-    const followUps = new Set();
     for (let i = 0; i < queue.length; i += 1) {
       const number = queue[i];
-      if (stopped && !followUps.has(number)) continue;
-      const low = stopped || i === 0 || followUps.has(number) ? null : budgetLow(ctx);
+      const low = i === 0 ? null : budgetLow(ctx);
       if (low) {
-        // A clean stop: nothing is held, so `ok` stays. The follow-ups queued for shared heads
-        // are one cheap write each and are still gated.
+        // A clean stop: nothing is held, so `ok` stays. Nothing more is gated, the follow-ups
+        // queued for shared heads included.
         stopped = true;
-        const left = [...new Set(queue.slice(i).filter((n) => !followUps.has(n)))];
+        const left = [...new Set(queue.slice(i))];
         ctx.log(`request budget low: ${low}; not gating ${left.map((n) => `#${n}`).join(', ')} in this run`);
-        continue;
+        break;
       }
       let out;
       try {
@@ -423,20 +429,21 @@ function runGate(ctx) {
       if (!out.ok) ok = false;
       last.set(number, out);
       // A shared head names the other open PRs on it. Each joins the end of the queue as a
-      // follow-up, unless one of three things holds:
-      // - it comes later in the queue anyway. It is then an ordinary entry that a budget stop
-      //   may cut, which costs nothing here: this gating wrote the shared-head failure on every
-      //   run of its check on the head, the sharing PRs' runs too;
+      // follow-up, a whole gating like any other entry: the floor is read before it, and a
+      // budget stop cuts it. It isn't queued when one of four things holds:
+      // - it comes later in the queue anyway;
       // - it is in the queue twice already, so no PR is gated more than twice and the loop ends;
-      // - its own last gating found the head shared, and wrote the same failure.
+      // - its own last gating found the head shared, and wrote the same failure;
+      // - this run is a sweep whose queue already holds SWEEP_MAX_PRS pull requests.
+      // A sharing PR left ungated so costs nothing here: this gating's shared-head failure is
+      // the newest run of its check on the head, and finish marked failure every other run of
+      // the name there that showed none.
       for (const other of out.shares ?? []) {
         const comesLater = queue.indexOf(other, i + 1) >= 0;
         const queuedTwice = queue.filter((n) => n === other).length >= 2;
         const sawShare = Boolean(last.get(other)?.shares);
-        if (!comesLater && !queuedTwice && !sawShare) {
-          queue.push(other);
-          followUps.add(other);
-        }
+        const full = Boolean(ctx.sweep) && queue.length >= SWEEP_MAX_PRS;
+        if (!comesLater && !queuedTwice && !sawShare && !full) queue.push(other);
       }
     }
   } catch (e) {
@@ -468,7 +475,7 @@ function pullRequests(ctx) {
     if (numbers.length > 0) return [...new Set(numbers)];
     const sha = event.workflow_run.head_sha;
     if (!SHA.test(sha ?? '')) throw new Error('the workflow_run event names no head commit');
-    return [...new Set(listed(ctx, `repos/${ctx.repo}/commits/${sha}/pulls?per_page=100`).map((p) => p.number))];
+    return [...new Set(pullsOf(ctx, sha).map((p) => p.number))];
   }
   if (event.pull_request) {
     if (!Number.isInteger(event.pull_request.number)) throw new Error('the pull_request event names no number');
@@ -512,7 +519,7 @@ function gatePullRequest(ctx, number) {
 // The PR, its base branch's rules and its head's gate checks, for one try; null when the
 // PR isn't gated. A try on the head the last try listed again starts from that listing.
 function pullRequestState(ctx, number, last) {
-  const pr = api(ctx, `repos/${ctx.repo}/pulls/${number}`);
+  const pr = readPull(ctx, number);
   if (pr.state !== 'open') {
     ctx.log(`PR #${number} is ${pr.state}: not gated`);
     return null;
@@ -591,7 +598,8 @@ function gateHead(s) {
     if (e instanceof Gone) {
       // Still a hold: findings recorded on that commit may be open. No retry brings it back,
       // and the walk meets it again on every later head of this PR.
-      const what = `earlier commit ${e.sha.slice(0, 7)} no longer resolves on GitHub, so its findings can't be read`;
+      const which = e.sha ? `earlier commit ${e.sha.slice(0, 7)}` : 'an earlier head a force-push dropped';
+      const what = `${which} no longer resolves on GitHub, so its findings can't be read`;
       const out =
         'Ways out: open a new pull request for this branch (the findings recorded on this one start over there), ' +
         'or merge as an admin.';
@@ -667,15 +675,33 @@ function gateHead(s) {
   return finish(s, computed.result, computed.keep, computed.due);
 }
 
+// A pull request as the gate reads one, alone or in a commit's listing: its number, its state
+// (open or closed) and its head commit. An answer of another shape is a failed read.
+function isPull(p) {
+  return Number.isInteger(p?.number) && ['open', 'closed'].includes(p.state) && SHA.test(p.head?.sha ?? '');
+}
+
+function readPull(ctx, number) {
+  const p = api(ctx, `repos/${ctx.repo}/pulls/${number}`);
+  if (!isPull(p)) throw new Error(`pull request #${number} came back unread`);
+  return p;
+}
+
+function pullsOf(ctx, sha) {
+  const listing = listed(ctx, `repos/${ctx.repo}/commits/${sha}/pulls?per_page=100`);
+  if (!listing.every(isPull)) throw new Error(`the pull requests of ${sha.slice(0, 7)} came back unread`);
+  return listing;
+}
+
 function pullRequestChanged(s) {
-  const p = api(s.ctx, `repos/${s.ctx.repo}/pulls/${s.number}`);
+  const p = readPull(s.ctx, s.number);
   return p.head?.sha !== s.head || (p.draft === true) !== (s.pr.draft === true) || p.base?.ref !== s.pr.base?.ref;
 }
 
 function backOnHead(s, number) {
   let p = null;
   try {
-    p = api(s.ctx, `repos/${s.ctx.repo}/pulls/${number}`);
+    p = readPull(s.ctx, number);
   } catch (e) {
     if (e.status !== 404) throw e;
   }
@@ -688,13 +714,13 @@ function backOnHead(s, number) {
 function openOnHead(s, others) {
   const { ctx, number, head } = s;
   const atHead = (p) => p?.state === 'open' && p.head?.sha === head && Number.isInteger(p.number);
-  const listing = listed(ctx, `repos/${ctx.repo}/commits/${head}/pulls?per_page=100`);
+  const listing = pullsOf(ctx, head);
   const open = new Set([number, ...listing.filter(atHead).map((p) => p.number)]);
   const seen = new Set(listing.map((p) => p?.number));
   for (const other of others.filter((n) => !seen.has(n))) {
     let p = null;
     try {
-      p = api(ctx, `repos/${ctx.repo}/pulls/${other}`);
+      p = readPull(ctx, other);
     } catch (e) {
       if (e.status !== 404) throw e;
     }
@@ -723,9 +749,11 @@ function compute(s, input, ledger) {
 // fits, so the longest are cut first and no finding is dropped to make room; a line above the
 // ledger says so. Too large even with every explanation empty, the ledger comes back whole,
 // and compute fails the run as too large. The due files take their findings from the core's
-// result, not from this text, and the core takes each explanation from the reviews again on
-// every run, also for a finding the ledger already holds (decide), so a re-check reads each
-// explanation up to DETAIL_LIMIT after a ledger was cut too, while its review is still there.
+// result, not from this text, and on every run the core restores an explanation the ledger cut
+// from the reviews (decide): from an item with the recorded text line whose explanation, cut at
+// the recorded one's length, is the recorded one, or from the Codex run's own result on its
+// head. So a re-check reads each explanation up to DETAIL_LIMIT after a ledger was cut too,
+// while its review is still there.
 function ledgerText(l) {
   const whole = writeLedger(l);
   if (bytes(whole) <= OUTPUT_LIMIT) return whole;
@@ -793,10 +821,17 @@ function rulesFor(ctx, baseRef) {
   if (typeof baseRef !== 'string' || baseRef === '') throw new Error('the PR names no base branch');
   let rules = rulesAt(ctx, baseRef);
   if (rules === null) {
-    ctx.defaultBranch ??= ctx.event.repository?.default_branch || api(ctx, `repos/${ctx.repo}`).default_branch || '';
+    ctx.defaultBranch ??= ctx.event.repository?.default_branch || defaultBranchOf(ctx);
     if (ctx.defaultBranch && ctx.defaultBranch !== baseRef) rules = rulesAt(ctx, ctx.defaultBranch);
   }
   return rules ?? { kind: 'off' };
+}
+
+// The repository's default branch, as GitHub gives it: an answer without one is a failed read.
+function defaultBranchOf(ctx) {
+  const branch = api(ctx, `repos/${ctx.repo}`)?.default_branch;
+  if (typeof branch !== 'string' || branch === '') throw new Error("the repository's default branch came back unread");
+  return branch;
 }
 
 function rulesAt(ctx, ref) {
@@ -879,9 +914,14 @@ function readRules(ctx, ref) {
 }
 
 // The PR's changed paths and rename sources; a control character or a listing GitHub
-// cuts at 3000 files fails closed.
+// cuts at 3000 files fails closed. A file without a name, or with a rename source that isn't
+// one, is a listing of another shape: a failed read.
 function changedFiles(ctx, number) {
   const files = listed(ctx, `repos/${ctx.repo}/pulls/${number}/files?per_page=100`);
+  const named = (name) => typeof name === 'string' && name !== '';
+  if (!files.every((f) => named(f?.filename) && (f.previous_filename == null || named(f.previous_filename)))) {
+    throw new Error(`the files of #${number} came back unread`);
+  }
   const shown = (p) => (CONTROL.test(p) ? CONTROL_MARKER : p);
   const paths = files.map((f) => shown(String(f?.filename ?? '')));
   if (paths.length >= FILES_CAP) {
@@ -1035,18 +1075,31 @@ function depBotOnly(s) {
   );
 }
 
+// The PR's commits, each with its full sha: a listing of another shape is a failed read, which
+// would otherwise leave a commit's ledger out of the walk.
 function commitsOf(s) {
-  s.commits ??= listed(s.ctx, `repos/${s.ctx.repo}/pulls/${s.number}/commits?per_page=100`);
+  if (s.commits === undefined) {
+    const commits = listed(s.ctx, `repos/${s.ctx.repo}/pulls/${s.number}/commits?per_page=100`);
+    if (!commits.every((c) => SHA.test(c?.sha ?? ''))) throw new Error(`the commits of #${s.number} came back unread`);
+    s.commits = commits;
+  }
   return s.commits;
 }
 
 // --- the lanes ---------------------------------------------------------------------------
 
-// Each lane's newest run of its configured workflow file on this head.
+// Each lane's newest run of its configured workflow file on this head. Each page is an object
+// with a list of runs, each with an id; an answer of another shape is a failed read.
 function laneStates(s) {
   const { ctx, head } = s;
   const runs = pages(ctx, `repos/${ctx.repo}/actions/runs?head_sha=${head}&event=pull_request&per_page=100`).flatMap(
-    (p) => p?.workflow_runs ?? []
+    (p) => {
+      const page = p?.workflow_runs;
+      if (!Array.isArray(page) || !page.every((r) => Number.isInteger(r?.id))) {
+        throw new Error(`the workflow runs on ${head.slice(0, 7)} came back unread`);
+      }
+      return page;
+    }
   );
   const lanes = {};
   for (const lane of LANES) {
@@ -1068,7 +1121,8 @@ function laneState(s, lane, run) {
   const { ctx } = s;
   const name = `review-gate-lane-${lane}`;
   const listing = api(ctx, `repos/${ctx.repo}/actions/runs/${run.id}/artifacts?name=${name}&per_page=100`);
-  if (!(listing.artifacts ?? []).some((a) => a?.name === name && a.expired !== true)) return { state: 'unreadable' };
+  if (!Array.isArray(listing?.artifacts)) throw new Error(`the artifacts of run ${run.id} came back unread`);
+  if (!listing.artifacts.some((a) => a?.name === name && a.expired !== true)) return { state: 'unreadable' };
   const dir = mkdtempSync(join(ctx.tmpRoot, 'review-gate-lane-'));
   try {
     ctx.gh(['run', 'download', String(run.id), '-R', ctx.repo, '-n', name, '-D', dir]);
@@ -1110,6 +1164,15 @@ function withFound(lane, posted, head) {
   return { ...lane, found };
 }
 
+// A PR's comments of one kind, each an object with its id (its user may be null: a deleted
+// account). A listing of another shape is a failed read: a finding's id is made from its
+// comment's.
+function commentsOf(ctx, number, kind, endpoint) {
+  const comments = listed(ctx, endpoint);
+  if (!comments.every((c) => Number.isInteger(c?.id))) throw new Error(`the ${kind} of #${number} came back unread`);
+  return comments;
+}
+
 // Every finding the lanes ever posted on the PR, oldest comment first.
 function postedFindings(s) {
   const { ctx, number } = s;
@@ -1117,7 +1180,7 @@ function postedFindings(s) {
   const add = (c, kind, findings, run = null) => {
     for (const finding of findings) entries.push({ at: Date.parse(c.created_at) || 0, kind, cid: c.id, run, finding });
   };
-  for (const c of listed(ctx, `repos/${ctx.repo}/pulls/${number}/comments?per_page=100`)) {
+  for (const c of commentsOf(ctx, number, 'review comments', `repos/${ctx.repo}/pulls/${number}/comments?per_page=100`)) {
     if (!CLAUDE_AUTHORS.includes(c?.user?.login) || c.in_reply_to_id != null) continue;
     const text = String(c.body ?? '');
     add(c, 'review', [
@@ -1131,7 +1194,7 @@ function postedFindings(s) {
       },
     ]);
   }
-  for (const c of listed(ctx, `repos/${ctx.repo}/issues/${number}/comments?per_page=100`)) {
+  for (const c of commentsOf(ctx, number, 'comments', `repos/${ctx.repo}/issues/${number}/comments?per_page=100`)) {
     const body = String(c?.body ?? '').replace(/\r\n?/g, '\n');
     const opening = body.trimStart();
     if (c?.user?.login === CODEX_AUTHOR && opening.split('\n', 1)[0].trimEnd() === CODEX_HEADER) {
@@ -1190,14 +1253,16 @@ function lostFindings(s, c, body, run) {
 }
 
 // The head the run that posted a lost-findings comment reviewed; null for a run that is gone
-// (404). Any other failure, after the three tries, is a lane error: a null head would stay
-// in the ledger for good.
+// (404). Any other failure, after the three tries, is a lane error, and so is an answer
+// without the run's full head commit: a null head would stay in the ledger for good.
 function runHead(ctx, id) {
   if (!ctx.runHeads.has(id)) {
     let head = null;
     try {
-      head = api(ctx, `repos/${ctx.repo}/actions/runs/${id}`).head_sha ?? null;
+      head = api(ctx, `repos/${ctx.repo}/actions/runs/${id}`)?.head_sha;
+      if (!SHA.test(head ?? '')) throw new Error(`run ${id} came back unread`);
     } catch (e) {
+      head = null;
       if (e.status !== 404) {
         const title = `lane error: Claude run ${id}, which posted lost findings, could not be read; the next gate run retries`;
         throw new LaneError(title, { cause: e });
@@ -1229,11 +1294,19 @@ function recheckFor(ctx, lane, number) {
 
 // --- the ledger ---------------------------------------------------------------------------
 
-// The gate's check runs on a commit, both names, written by GitHub Actions.
+// The gate's check runs on a commit, both names, written by GitHub Actions. Each page is an
+// object with a list of runs, each with an id and a name; an answer of another shape is a failed
+// read, never a commit with no gate history.
 function gateRuns(ctx, sha) {
   return pages(ctx, `repos/${ctx.repo}/commits/${sha}/check-runs?filter=all&app_id=${ACTIONS_APP}&per_page=100`)
-    .flatMap((p) => p?.check_runs ?? [])
-    .filter((r) => r?.app?.id === ACTIONS_APP && GATE_NAMES.includes(r.name));
+    .flatMap((p) => {
+      const runs = p?.check_runs;
+      if (!Array.isArray(runs) || !runs.every((r) => Number.isInteger(r?.id) && typeof r.name === 'string')) {
+        throw new Error(`the check runs on ${sha.slice(0, 7)} came back unread`);
+      }
+      return runs;
+    })
+    .filter((r) => r.app?.id === ACTIONS_APP && GATE_NAMES.includes(r.name));
 }
 
 // The ledgers the check runs hold, every PR's; one that doesn't read is "needs Jonathan".
@@ -1337,6 +1410,11 @@ function startingLedger(s) {
   return all.length > 0 ? pick(all) : blankLedger(number);
 }
 
+// The heads force-pushes dropped, as the PR's timeline names them. GitHub's schema gives each
+// event's beforeCommit as a commit or null. A node naming a commit by its full id gives that head;
+// a null beforeCommit is GitHub giving no commit for a head that may hold findings, so it throws
+// Gone; any other node is an answer of another shape, a failed read. Every node is checked before
+// one is taken as gone, so an answer of another shape is retried, never held for good.
 function forcePushedAway(ctx, number) {
   const [owner, name] = ctx.repo.split('/');
   const args = [
@@ -1353,25 +1431,35 @@ function forcePushedAway(ctx, number) {
   ];
   const pagesRead = JSON.parse(ctx.gh([...args, '-F', `number=${number}`]));
   if (!Array.isArray(pagesRead)) throw new Error('the force-push timeline came back unread');
-  return pagesRead.flatMap((page) => {
+  const nodes = pagesRead.flatMap((page) => {
     const nodes = page?.data?.repository?.pullRequest?.timelineItems?.nodes;
     if (!Array.isArray(nodes)) throw new Error('the force-push timeline came back unread');
-    return nodes.map((n) => n?.beforeCommit?.oid).filter((oid) => SHA.test(oid ?? ''));
+    return nodes;
   });
+  const noCommit = (n) => n?.beforeCommit === null;
+  if (!nodes.every((n) => noCommit(n) || SHA.test(n?.beforeCommit?.oid ?? ''))) {
+    throw new Error('the force-push timeline came back unread');
+  }
+  if (nodes.some(noCommit)) throw new Gone(null, new Error('the force-push timeline gives no commit for a dropped head'));
+  return nodes.map((n) => n.beforeCommit.oid);
 }
 
 // Whether the head descends from `sha`: the head itself does; else GitHub's compare says
-// `ahead` or `identical`. A commit GitHub can't find or compare (404, 422) counts as not
-// descending; any other failure throws, and nothing is kept of it for a later call.
+// `ahead` or `identical`, where `behind` and `diverged` say it doesn't and any other answer is a
+// failed read. A commit GitHub can't find or compare (404, 422) counts as not descending; any
+// other failure throws, and nothing is kept of it for a later call.
 function descends(s, checked, sha) {
   if (sha === s.head) return true;
   if (!SHA.test(sha ?? '')) return false;
   if (!checked.has(sha)) {
-    let status = '';
+    let status = null;
     try {
       status = s.ctx.gh(['api', `repos/${s.ctx.repo}/compare/${sha}...${s.head}`, '--jq', '.status']).trim();
     } catch (e) {
       if (e.status !== 404 && e.status !== 422) throw e;
+    }
+    if (status !== null && !['ahead', 'identical', 'behind', 'diverged'].includes(status)) {
+      throw new Error(`the comparison of ${sha.slice(0, 7)} with the head came back unread`);
     }
     checked.set(sha, status === 'ahead' || status === 'identical');
   }

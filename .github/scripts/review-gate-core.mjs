@@ -547,26 +547,29 @@ export function decide(input) {
   const pr = input.ledger.pr;
   const findings = input.ledger.findings.map((f) => ({ ...f }));
   const at = new Map(findings.map((f, i) => [f.id, i]));
-  // A finding already recorded keeps its identity and state; only its explanation comes from
-  // this run's reading of the review, whole: the ledger's copy may have been cut to fit its
-  // check run (review-gate.mjs, ledgerText). It comes only from an item with the recorded text
-  // line: a Codex item's id is its place in its review, so after an edit that reorders or
-  // replaces a comment's items, the id may name another item, whose explanation isn't this
-  // finding's. A posted finding never replaces a recorded one, so an edit neither drops nor
-  // rewords a recorded finding. A Codex run's own result (`own`) does replace an entry at one
-  // of its ids that isn't the same finding (sameFinding): the gate takes a comment for the
-  // Codex lane's by its author, github-actions[bot], as which every workflow's job token
-  // posts, so a comment carrying the run's marker may be another workflow's, posted before
-  // the run's own; the result is written only by the run. A comment may add findings, never
-  // hide the run's.
+  // A finding already recorded keeps its identity and state. A posted finding never replaces
+  // or rewords a recorded one, so an edit neither drops nor rewords a recorded finding. It
+  // only restores the recorded explanation where the ledger cut it to fit its check run
+  // (review-gate.mjs, ledgerText): the recorded one must be this reading's, cut at its own
+  // length (cutDetail; an empty one is a cut at length 0). It comes only from an item with
+  // the recorded text line: a Codex item's id is its place in its review, so after an edit
+  // that reorders or replaces a comment's items, the id may name another item, whose
+  // explanation isn't this finding's. A Codex run's own result (`own`) holds the run's
+  // findings whole, on the head the run reviewed: at one of its ids it replaces an entry that
+  // isn't the same finding (sameFinding), and sets the text and explanation of one that is,
+  // which keeps its state. The gate takes a comment for the Codex lane's by its author,
+  // github-actions[bot], as which every workflow's job token posts, so a comment carrying the
+  // run's marker may be another workflow's, posted before the run's own, or the run's own
+  // edited since; the result is written only by the run. A comment may add findings, never
+  // hide or reword the run's.
   const record = (f, own = false) => {
     const i = at.get(f.id);
     if (i === undefined) {
       at.set(f.id, findings.length);
       findings.push(f);
-    } else if (own && !sameFinding(findings[i], f)) {
-      findings[i] = f;
-    } else if (findings[i].text === f.text) {
+    } else if (own) {
+      findings[i] = sameFinding(findings[i], f) ? { ...findings[i], text: f.text, detail: f.detail } : f;
+    } else if (findings[i].text === f.text && cutDetail(f.detail, [...findings[i].detail].length) === findings[i].detail) {
       findings[i] = { ...findings[i], detail: f.detail };
     }
   };

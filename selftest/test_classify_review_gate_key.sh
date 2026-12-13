@@ -46,7 +46,7 @@ expect() { # expect <want> <got> <description>
   fi
 }
 
-expect_fail() { # expect_fail <review_gate line> <description>
+expect_fail() { # expect_fail <review_gate line> <description> [<text the message must also hold>]
   write "blocked: []
 $1
 "
@@ -54,10 +54,10 @@ $1
   out=$(cd "$tmp/repo" && echo "README.md" | node "$tmp/classify.mjs" 2>&1)
   rc=$?
   set -e
-  if [ "$rc" -eq 1 ] && grep -q "review_gate must be shadow or enforce" <<<"$out"; then
+  if [ "$rc" -eq 1 ] && grep -q "review_gate must be shadow or enforce" <<<"$out" && grep -qF -- "${3:-}" <<<"$out"; then
     echo "✓ $2"
   else
-    echo "✗ $2: expected exit 1 + 'review_gate must be shadow or enforce', got rc=$rc:"
+    echo "✗ $2: expected exit 1 + 'review_gate must be shadow or enforce'${3:+ + '$3'}, got rc=$rc:"
     echo "$out" | sed 's/^/    /'
     failed=1
   fi
@@ -98,5 +98,6 @@ expect_fail "review_gate: [shadow]" "a list is rejected"
 expect_fail "review_gate: {mode: shadow}" "a mapping is rejected"
 expect_fail "review_gate:" "an empty value is rejected"
 expect_fail "review_gate: ''" "an empty string is rejected"
+expect_fail "review_gate: &mode [*mode]" "a value that refers to itself is named, not a crash" "got a value that refers to itself."
 
 exit "$failed"

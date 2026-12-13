@@ -93,6 +93,18 @@ function codexReviewed(verdict = 'No regressions found.\nVERDICT: CLEAN', runId 
 // A Codex answer with one P1 finding and the trailer codex-verdict.mjs reads.
 const P1_VERDICT = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\nVERDICT: REGRESSION';
 
+// The findings of a `### Codex review` comment carrying run 902's marker for `head`, as
+// review-gate.mjs reads them (postedFindings): its whole body is the review.
+function markedComment(review, head = B) {
+  const body = `### Codex review\n\n${review}\n\n<sub>Model: \`example-model\`</sub>\n<!-- review-gate run=902 attempt=1 head=${head} -->`;
+  return codexFindings(parseCodexItems(body), 'codex:902.1', head, body);
+}
+
+// The next head, C: Claude done there, Codex still running, the ledger and comments as given.
+function atC(over = {}) {
+  return input({ headSha: C, lanes: { claude: claudeReviewed(0, [], C), codex: { state: 'running' } }, ...over });
+}
+
 function skipped(lane, reason) {
   return {
     state: 'done',
@@ -935,6 +947,35 @@ test("a recorded finding's explanation is refreshed only from an item with its o
   assert.deepEqual(out.due.codex, expected);
 });
 
+test("a later comment with a recorded finding's item line never rewrites its whole explanation: the ledger and the due entry keep it", () => {
+  // Recorded at B from the run's comment and result; at C a later comment carries the run's
+  // marker and the same item line, with no explanation or with another.
+  const review = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\n  The loop sends a rejected request again, five times over.\nVERDICT: REGRESSION';
+  const atB = decide(input({ posted: markedComment(review), lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } }));
+  const recorded = atB.ledger.findings[0];
+  assert.equal(recorded.detail, 'The loop sends a rejected request again, five times over.');
+  const later = {
+    'no explanation': '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\nVERDICT: REGRESSION',
+    'another explanation': '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\n  Only the log line is wrong; the retries are by design.\nVERDICT: REGRESSION',
+  };
+  for (const [name, text] of Object.entries(later)) {
+    const out = decide(atC({ ledger: atB.ledger, posted: [...markedComment(review), ...markedComment(text)] }));
+    assert.deepEqual(out.ledger.findings, [recorded], name);
+    assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' }, name);
+    assert.deepEqual(out.due.codex, [recorded], name);
+  }
+});
+
+test("an explanation recorded empty, as a ledger cut to fit or written before findings kept one holds it, comes back from the comment's item", () => {
+  const review = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\n  The loop sends a rejected request again, five times over.\nVERDICT: REGRESSION';
+  const atB = decide(input({ posted: markedComment(review), lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } }));
+  const recorded = atB.ledger.findings[0];
+  const emptied = { ...atB.ledger, findings: [{ ...recorded, detail: '' }] };
+  const out = decide(atC({ ledger: emptied, posted: markedComment(review) }));
+  assert.deepEqual(out.ledger.findings, [recorded]);
+  assert.deepEqual(out.due.codex, [recorded]);
+});
+
 test('mergeLedgers keeps an id present only in an older ledger', () => {
   const older = ledger([finding({ id: 'claude:1' }), finding({ id: 'claude:2' })], {
     updated_at: '2026-12-05T18:00:00Z',
@@ -1756,6 +1797,21 @@ test("a Codex run's own result replaces an entry at one of its ids that isn't th
   }
 });
 
+test("a comment that copies the run's item line at another priority is another finding: the run's result replaces it", () => {
+  // posted before the run's own comment, with run 902's marker; the result holds the [P1]
+  const copy = P1_VERDICT.replace('[P1]', '[P3]').replace('REGRESSION', 'CLEAN');
+  const out = decide(input({ posted: markedComment(copy), lanes: { claude: claudeReviewed(), codex: codexReviewed(P1_VERDICT) } }));
+  assert.deepEqual(out.ledger.findings, [codexFinding({ first_head: B })]);
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
+test("a comment that copies the run's item line with a marker naming another head is another finding: the run's result replaces it", () => {
+  // the marker names head A, so the comment's finding was first seen there; the result is B's
+  const out = decide(input({ posted: markedComment(P1_VERDICT, A), lanes: { claude: claudeReviewed(), codex: codexReviewed(P1_VERDICT) } }));
+  assert.deepEqual(out.ledger.findings, [codexFinding({ first_head: B })]);
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
 test("the same finding, read from a Codex comment and from its run's own result, stays one finding with its state and re-check count, a lone verdict included", () => {
   // Each was recorded from the run's comment at B, re-checked at a later head C, and the pull
   // request was pushed back to B, where the gate reads the run's result again.
@@ -1764,14 +1820,56 @@ test("the same finding, read from a Codex comment and from its run's own result,
   assert.deepEqual(items.ledger.findings, [item]);
   assert.deepEqual(verdict(items), { conclusion: 'failure', title: 'open findings: 1 (re-check split)' });
   // A lone verdict's finding is its verdict line, then the review it was read from: the
-  // comment's body here, the run's verdict_text in its result. Only the first line is the same.
+  // comment's body here, the run's verdict_text in its result. Only the first line is the same,
+  // so the result's text replaces the comment's, and the state and re-check count stay.
   const review = 'The change breaks the retry contract for every caller.\nVERDICT: REGRESSION';
   const body = `### Codex review\n\n${review}\n\n<sub>Model: \`example-model\`</sub>`;
   const [fromComment] = codexFindings(parseCodexItems(body), 'codex:902.1', B, body);
   assert.equal(fromComment.id, 'codex:902.1:v');
   const lone = { ...fromComment, rechecks: 1, last_rechecked_head: C };
   const verdicts = decide(input({ ledger: ledger([lone]), lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } }));
-  assert.deepEqual(verdicts.ledger.findings, [lone]);
+  assert.deepEqual(verdicts.ledger.findings, [{ ...lone, text: `VERDICT: REGRESSION\n\n${review}` }]);
+});
+
+test("a lone verdict's reasoning is the run's own result's, whatever a comment with its marker says: at its head and in the re-check at the next", () => {
+  const review = 'The change drops the cap on retries, so a caller loops on every 5xx reply.\nVERDICT: REGRESSION';
+  const fromResult = `VERDICT: REGRESSION\n\n${review}`;
+  const cases = {
+    // another workflow's comment with run 902's marker, posted before the run's own
+    'a comment posted before the run': [
+      ...markedComment('Only a word in the docs changed; the finding is fixed once the docs say so.\nVERDICT: REGRESSION'),
+      ...markedComment(review),
+    ],
+    // the run's own comment, edited before any gate run read it
+    "the run's comment, edited": markedComment('Nothing but the docs changed.\nVERDICT: REGRESSION'),
+  };
+  for (const [name, posted] of Object.entries(cases)) {
+    const atB = decide(input({ posted, lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } }));
+    const lone = atB.ledger.findings.find((f) => f.id === 'codex:902.1:v');
+    assert.equal(lone.text, fromResult, name);
+    assert.deepEqual(verdict(atB), { conclusion: 'failure', title: 'open findings: 1' }, name);
+    const next = decide(atC({ ledger: atB.ledger, posted }));
+    assert.deepEqual(next.due.codex.map((f) => [f.id, f.text]), [['codex:902.1:v', fromResult]], name);
+  }
+});
+
+test("a Codex item's explanation is the run's own result's, whatever a comment with its marker says: at its head and in the re-check at the next", () => {
+  const review = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\n  The loop sends a rejected request again, five times over.\nVERDICT: REGRESSION';
+  const other = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\n  Only the log line is wrong; the retries are by design.\nVERDICT: REGRESSION';
+  const fromResult = 'The loop sends a rejected request again, five times over.';
+  const cases = {
+    // another workflow's comment with run 902's marker, posted before the run's own
+    'a comment posted before the run': [...markedComment(other), ...markedComment(review)],
+    // the run's own comment, edited before any gate run read it
+    "the run's comment, edited": markedComment(other),
+  };
+  for (const [name, posted] of Object.entries(cases)) {
+    const atB = decide(input({ posted, lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } }));
+    assert.deepEqual(atB.ledger.findings.map((f) => [f.id, f.detail]), [['codex:902.1:0', fromResult]], name);
+    assert.deepEqual(verdict(atB), { conclusion: 'failure', title: 'open findings: 1' }, name);
+    const next = decide(atC({ ledger: atB.ledger, posted }));
+    assert.deepEqual(next.due.codex.map((f) => [f.id, f.detail]), [['codex:902.1:0', fromResult]], name);
+  }
 });
 
 test('decide makes a lone VERDICT: REGRESSION on the current head an open finding carrying the review', () => {

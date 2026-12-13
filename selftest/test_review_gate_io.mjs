@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 import { alwaysReviewHits, main, makeGh, sweepOrder } from '../.github/scripts/review-gate.mjs';
 import { LEDGER_MARKER, readLedger, writeLedger } from '../.github/scripts/review-gate-core.mjs';
@@ -173,6 +174,8 @@ function world(over = {}) {
     commitPulls: {},
     fail: [],
     gone: [],
+    // [matcher, body]: a call whose line the matcher matches gets `body` as GitHub's answer
+    raw: [],
     onList: null,
     // called once per check-run write, before it applies: another gate run can write meanwhile
     onWrite: null,
@@ -206,6 +209,7 @@ function fakeGh(w) {
     const line = args.join(' ');
     for (const re of w.fail) if (re.test(line)) throw Object.assign(new Error(`gh: Bad Gateway (HTTP 502): ${line}`), { status: 502 });
     for (const re of w.gone) if (re.test(line)) throw Object.assign(new Error(`gh: No commit found for SHA (HTTP 422): ${line}`), { status: 422 });
+    for (const [re, body] of w.raw) if (re.test(line)) return body;
     if (args[0] === 'run' && args[1] === 'download') {
       const name = args[args.indexOf('-n') + 1];
       const content = w.artifacts[`${args[2]}/${name}`];
@@ -224,7 +228,8 @@ function fakeGh(w) {
     let m;
     if (endpoint === 'graphql') {
       const number = Number(args.find((a) => a.startsWith('number=')).slice('number='.length));
-      const nodes = (w.forcePushed[number] ?? []).map((oid) => ({ beforeCommit: { oid } }));
+      // a string is a dropped head's oid; anything else is the timeline node as GitHub gives it
+      const nodes = (w.forcePushed[number] ?? []).map((x) => (typeof x === 'string' ? { beforeCommit: { oid: x } } : x));
       return pages({ data: { repository: { pullRequest: { timelineItems: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } });
     }
     const path = endpoint.slice(`repos/${REPO}`.length);
@@ -641,6 +646,17 @@ test('a summary the gate writes itself escapes each backslash as it escapes `<`,
   assert.doesNotMatch(b.summary, RAW_LT);
 });
 
+test("a finding's text in the core's summary is escaped once: one backslash before each `\\` and `<`", () => {
+  const BS = String.fromCharCode(92);
+  const w = cleanWorld();
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
+  w.reviewComments[7] = [reviewComment(41, { body: `The path C:${BS}tmp is read where a<b fails.` })];
+  const { output } = onlyWrite(gate(w)).body;
+  assert.equal(output.title, 'open findings: 1');
+  assert.ok(output.summary.includes(`The path C:${BS}${BS}tmp is read where a${BS}<b fails.`), output.summary);
+  assert.doesNotMatch(output.summary, /\\{3}/);
+});
+
 test('(e) with no review_gate key, no rules file or a closed PR, the gate makes no check-runs call', () => {
   const cases = {
     'no key': world({ rules: { main: fixture('risk-paths-no-key.yml') } }),
@@ -864,6 +880,186 @@ test("a compare that fails holds the head and writes no reopen: a finding closed
   assert.deepEqual(verdict(passed.body), done('success', 'clean: both reviews cleared bbbbbbb'));
   assert.equal(entry(passed.body, 'claude:31').state, 'closed');
   assert.deepEqual(required(w, B), done('success', 'clean: both reviews cleared bbbbbbb'));
+});
+
+test('an answer not of the shape the gate reads is a failed read where it is read: the run ends as a 502 there ends, and writes no success', () => {
+  // A world's `fail` or `raw` entry for the calls `re` matches, from the n-th on. `seen` counts
+  // them, so a case whose call never comes fails instead of passing unread.
+  const fromCall = (re, n) => {
+    const m = { seen: 0, test: (line) => re.test(line) && ++m.seen >= n };
+    return m;
+  };
+  const make = (setup = () => {}) => () => {
+    const w = cleanWorld();
+    setup(w);
+    return w;
+  };
+  const openOn = (sha, firstHead) => [checkRun(4801, 'review-gate', sha, ledgerText([finding('claude:48', { first_head: firstHead })]))];
+  const closedAtF = (rechecks) =>
+    make((w) => {
+      const closed = finding('claude:48', { state: 'closed', rechecks, last_rechecked_head: F, closed_head: F, evidence: 'fixed upstream' });
+      w.checkRuns[B] = [checkRun(4802, 'review-gate', B, ledgerText([closed]))];
+    });
+  // PR 8 has left head B (closed), and a check run there holds its ledger
+  const departed = make((w) => {
+    w.prs[8] = pr(8, B, { state: 'closed' });
+    w.checkRuns[B] = [checkRun(4803, 'review-gate', B, ledgerText([], '2026-12-10T17:00:00.000Z', 8))];
+  });
+  // a dependency bot's PR, its head holding its ledger, no lane run on it
+  const fromBot = make((w) => {
+    w.prs[7] = pr(7, B, { user: { login: 'dependabot[bot]' } });
+    w.runs[B] = [];
+    w.checkRuns[B] = [checkRun(4804, 'review-gate', B, ledgerText([]))];
+  });
+  const botCommit = { author: { login: 'dependabot[bot]' }, committer: { login: 'web-flow' }, commit: { verification: { verified: true } } };
+  const lostFindings = make((w) => {
+    w.runs[A] = [laneRun('claude', A, { id: 556 })];
+    w.issueComments[7] = [comment(76, 'github-actions[bot]', fixture('lost-findings.md', { RUN_ID: '556' }))];
+  });
+  const noId = ({ id, ...rest }) => rest;
+  const codexItem = (n) => codexComment(70 + n, `- [P1] Close the handle on path ${n} — src/io.py:${n}`);
+  const json = (value) => JSON.stringify(value);
+  const event = runEvent(laneRun('codex', B));
+  const cases = [
+    {
+      name: 'the check runs on the head',
+      world: make((w) => (w.checkRuns[B] = openOn(B, A))),
+      call: [new RegExp(`commits/${B}/check-runs`), 1],
+      bodies: ['[{}]', '[{"total_count":1}]', '[{"check_runs":[null]}]', '[{"check_runs":[{"id":4801}]}]', '[{"check_runs":[{"name":"review-gate"}]}]'],
+    },
+    {
+      name: 'the check runs on a commit the walk reads',
+      world: make((w) => {
+        w.commits[7] = [commit(E), commit(B)];
+        w.checkRuns[E] = openOn(E, E);
+      }),
+      call: [new RegExp(`commits/${E}/check-runs`), 1],
+      bodies: ['[{}]', '[{"check_runs":[null]}]'],
+    },
+    {
+      name: "the check runs on a push's before",
+      world: make((w) => {
+        w.checkRuns[B] = [checkRun(4805, 'review-gate', B, ledgerText([]))];
+        w.checkRuns[A] = openOn(A, A);
+      }),
+      call: [new RegExp(`commits/${A}/check-runs`), 1],
+      bodies: ['[{}]', '[{"check_runs":[null]}]'],
+      event: syncEvent(A, B),
+    },
+    ...[2, 5].map((rechecks) => ({
+      name: `a compare, the finding closed at re-check ${rechecks}`,
+      world: closedAtF(rechecks),
+      call: [/\/compare\//, 1],
+      bodies: ['\n', 'null\n', 'weird\n'],
+      closed: rechecks,
+    })),
+    {
+      name: "the pull request's commits, in the walk",
+      world: make((w) => (w.checkRuns[E] = openOn(E, E))),
+      call: [/pulls\/7\/commits/, 1],
+      bodies: [json([[{}, commit(B)]]), json([[null, commit(B)]]), json([[commit(E.slice(0, 7)), commit(B)]])],
+    },
+    {
+      name: "the pull request's commits, for the dependency-bot check",
+      world: fromBot,
+      call: [/pulls\/7\/commits/, 1],
+      bodies: [json([[botCommit]]), json([[{ ...botCommit, sha: 'abc1234' }]])],
+    },
+    {
+      name: "the pull request's files",
+      world: make(),
+      call: [/pulls\/7\/files/, 1],
+      bodies: [
+        json([[{ status: 'modified' }]]),
+        json([[{ filename: '', status: 'modified' }]]),
+        json([[{ filename: 7, status: 'modified' }]]),
+        json([[null]]),
+        json([[{ filename: 'src/app.py', status: 'renamed', previous_filename: 7 }]]),
+        json([[{ filename: 'src/app.py', status: 'renamed', previous_filename: '' }]]),
+      ],
+    },
+    {
+      name: 'the pull request, first read',
+      world: make((w) => (w.checkRuns[B] = [passedRun(4806)])),
+      call: [/pulls\/7$/, 1],
+      bodies: ['{}', json({ ...pr(7, B), state: undefined }), json({ ...pr(7, B), state: 'merged' }), json({ ...pr(7, B), number: '7' })],
+    },
+    { name: 'the pull request, read again before a pass', world: make(), call: [/pulls\/7$/, 2], bodies: ['{}', json({ ...pr(7, B), state: undefined })] },
+    { name: 'a pull request that left the head, read again before a pass', world: departed, call: [/pulls\/8$/, 2], bodies: ['{}'] },
+    { name: "a pull request a check run on the head names, read", world: departed, call: [/pulls\/8$/, 1], bodies: ['{}'] },
+    { name: "the head's pull requests", world: make(), call: [new RegExp(`commits/${B}/pulls`), 1], bodies: [json([[pr(7, B), { number: 8 }]]), json([[pr(7, B), null]])] },
+    {
+      name: "the head's pull requests, for a lane run that names none",
+      world: make(),
+      call: [new RegExp(`commits/${B}/pulls`), 1],
+      bodies: [json([[{ number: 7 }]])],
+      event: runEvent(laneRun('codex', B), []),
+    },
+    { name: 'the review comments', world: make(), call: [/pulls\/7\/comments/, 1], bodies: [json([[noId(reviewComment(41))]]), json([[null]])] },
+    { name: 'the issue comments', world: make(), call: [/issues\/7\/comments/, 1], bodies: [json([[noId(codexItem(1)), noId(codexItem(2))]]), json([[null]])] },
+    { name: 'the run that posted lost findings', world: lostFindings, call: [/actions\/runs\/556$/, 1], bodies: ['{}', json({ id: 556, head_sha: 'abc1234' })] },
+    {
+      name: 'the lane runs on the head',
+      world: make(),
+      call: [/actions\/runs\?head_sha/, 1],
+      bodies: ['[{}]', '[{"workflow_runs":[null]}]', json([{ workflow_runs: [{ ...laneRun('claude', B, { status: 'in_progress' }), id: 'x' }] }])],
+    },
+    { name: "a lane run's artifacts", world: make(), call: [/actions\/runs\/902\/artifacts/, 1], bodies: ['{}', '{"total_count":1}'] },
+    {
+      name: "the repository's default branch",
+      world: make((w) => (w.prs[7] = pr(7, B, { base: { ref: 'release-1' } }))),
+      call: [/^api repos\/example\/app$/, 1],
+      bodies: ['{}', '{"default_branch":""}'],
+      event: { ...event, repository: { full_name: REPO } },
+    },
+  ];
+  const outcome = (w, r) => ({
+    code: r.code,
+    writes: writes(r).map((x) => [x.method, x.body.status, x.body.conclusion ?? null, x.body.output?.title]),
+    required: required(w, B),
+  });
+  const misses = [];
+  for (const c of cases) {
+    const [re, n] = c.call;
+    const run = (w) => gate(w, { event: c.event ?? event });
+    const failed = c.world();
+    const fail = fromCall(re, n);
+    failed.fail = [fail];
+    const expected = outcome(failed, run(failed));
+    assert.ok(fail.seen >= n, `${c.name}: the call never came`);
+    for (const body of c.bodies) {
+      const w = c.world();
+      const answer = fromCall(re, n);
+      w.raw = [[answer, body]];
+      const r = run(w);
+      assert.ok(answer.seen >= n, `${c.name}: the call never came`);
+      const got = outcome(w, r);
+      const passed = writes(r).some((x) => x.body.conclusion === 'success');
+      if (!isDeepStrictEqual(got, expected) || passed) {
+        misses.push(`${c.name}, answered ${json(body)}: ${json(got)}; a 502 gives ${json(expected)}`);
+      }
+      // a closed finding stays closed, its re-check count as it was: never reopened, nor capped
+      if (c.closed !== undefined) {
+        const kept = readLedger(writes(r)[0].body.output.text).findings[0];
+        if (kept.state !== 'closed' || kept.rechecks !== c.closed) {
+          misses.push(`${c.name}, answered ${json(body)}: the finding reads ${kept.state} at re-check ${kept.rechecks}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(misses, []);
+  // control: a status GitHub gives is an answer; a head behind the commit doesn't descend from it
+  const behind = closedAtF(2)();
+  behind.compare[`${F}...${B}`] = 'behind';
+  const reopened = onlyWrite(gate(behind, { event }));
+  assert.deepEqual(verdict(reopened.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.equal(entry(reopened.body, 'claude:48').state, 'open');
+  // control: a comment by a deleted account (no user) is read, and passed over
+  const deleted = make((w) => {
+    w.issueComments[7] = [{ ...comment(77, 'someone', 'Thanks!'), user: null }];
+    w.reviewComments[7] = [{ ...reviewComment(78), user: null }];
+  })();
+  assert.deepEqual(verdict(onlyWrite(gate(deleted, { event })).body), CLEAN);
 });
 
 test('(n) a marked Codex comment and its run\'s artifact give the same ids', () => {
@@ -2946,6 +3142,52 @@ test("a ledger walk that meets a commit GitHub no longer resolves holds the chec
   assert.deepEqual(verdict(onlyWrite(gate(flaky)).body), pending('waiting: a GitHub read failed; the next gate run retries'));
 });
 
+test('a head a force-push dropped that the timeline names with no commit holds as a gone commit does; a node of another shape is a failed read', () => {
+  // B holds no ledger of its own, so its gate run gathers the ledgers on the PR's commits and on
+  // the heads force-pushes dropped; E, one of those heads, holds an open finding
+  const dropped = (...nodes) => {
+    const w = cleanWorld();
+    w.checkRuns[E] = [checkRun(4701, 'review-gate', E, ledgerText([finding('claude:47', { first_head: E })]))];
+    w.forcePushed[7] = nodes;
+    return w;
+  };
+  const event = runEvent(laneRun('codex', B));
+  // control: the timeline names E by its commit, and E's finding comes due
+  const named = gate(dropped(E), { event });
+  assert.equal(named.code, 0, named.stderr);
+  assert.deepEqual(verdict(onlyWrite(named).body), pending('waiting: re-check of 1 earlier finding(s)'));
+  // GitHub's schema types beforeCommit as a nullable Commit: null is GitHub giving no commit for
+  // that head, which the gate can't tell from one that holds a finding
+  const gone = pending(
+    "waiting: an earlier head a force-push dropped no longer resolves on GitHub, so its findings can't be read; every gate run holds here until a person steps in"
+  );
+  const w = dropped({ beforeCommit: null });
+  const r = gate(w, { event });
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), gone);
+  assert.deepEqual(write.body.output.summary.split('\n\n').slice(0, 2), [
+    gone.title,
+    'Ways out: open a new pull request for this branch (the findings recorded on this one start over there), or merge as an admin.',
+  ]);
+  assert.deepEqual(readLedger(write.body.output.text), freshLedger(7));
+  assert.deepEqual(required(w, B), gone);
+  assert.equal(r.code, 1);
+  // a node GitHub's schema doesn't give (none, or a commit without a full oid) is no answer at all
+  for (const node of [null, {}, { beforeCommit: {} }, { beforeCommit: { oid: E.slice(0, 7) } }]) {
+    const o = gate(dropped(node), { event });
+    assert.deepEqual(verdict(onlyWrite(o).body), pending(READ_FAILED), JSON.stringify(node));
+    assert.equal(o.code, 1, JSON.stringify(node));
+  }
+  // every node is read before one counts as gone: a null beforeCommit beside a node of another
+  // shape, in either order, is a failed read that the next gate run retries, not a hold until a
+  // person steps in
+  for (const nodes of [[{ beforeCommit: null }, {}], [{}, { beforeCommit: null }]]) {
+    const o = gate(dropped(...nodes), { event });
+    assert.deepEqual(verdict(onlyWrite(o).body), pending(READ_FAILED), JSON.stringify(nodes));
+    assert.equal(o.code, 1, JSON.stringify(nodes));
+  }
+});
+
 test('--due-out writes both files and both lines even when the event or the PR list cannot be read', () => {
   const none = 'recheck_claude=false\nrecheck_codex=false\n';
   const dueFiles = (dir) => ['due-claude.json', 'due-codex.json'].map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')));
@@ -3228,16 +3470,36 @@ test('an event naming one pull request makes no rate-limit call', () => {
   assert.equal(r.calls.some((c) => c.args[1] === 'rate_limit'), false);
 });
 
-test('pull requests queued because they share a head are exempt from a budget stop', () => {
+// The PRs whose ledgers a gate run's new check runs carry, in the order it posted them.
+const postedFor = (r) => writes(r).filter((x) => x.method === 'POST').map((x) => readLedger(x.body.output.text).pr);
+
+test('a budget stop cuts a follow-up too, and the shared head still reads the shared-head failure', () => {
   // PR 7 and PR 8 share B; the event names PR 7 and PR 9, so PR 8 is queued behind PR 9 as a follow-up.
   const w = cleanWorld({ prs: { 7: pr(7, B), 8: pr(8, B), 9: pr(9, C) }, open: [7, 8, 9], rateRemaining: 0 });
   w.commitPulls = { [B]: [7, 8] };
   const r = gate(w, { event: runEvent(laneRun('codex', B), [7, 9]) });
   assert.equal(r.code, 0, r.stderr);
-  const heads = gatedHeads(r);
-  assert.equal(heads.filter((h) => h === B).length, 2, 'PR 8 was gated although the budget is spent');
-  assert.equal(heads.includes(C), false, 'PR 9, an ordinary later PR, was not');
-  assert.match(r.stderr, /request budget low: .*not gating #9 in this run/);
+  // PR 7, the first, is gated and finds PR 8 on its head; the stop then cuts PR 9 and PR 8
+  assert.deepEqual(postedFor(r), [7]);
+  assert.match(r.stderr, /^request budget low: 0 of 1000 requests left this hour; not gating #9, #8 in this run$/m);
+  assert.deepEqual(required(w, B), done('failure', SHARED));
+});
+
+test("a sweep's follow-ups count against its cap: one past 40 is left, and the head it shares reads the shared-head failure", () => {
+  // 41 open PRs: the one outside this sweep's turn shares the head of the turn's first
+  const w = crowd(41, { rateRemaining: 1000 });
+  const order = sweepOrder(w.open, Math.floor(Date.parse(NOW) / (3 * 60 * 60 * 1000)));
+  const [first, out] = [order[0], order[40]];
+  const shared = w.prs[first].head.sha;
+  w.prs[out] = pr(out, shared);
+  w.commitPulls = { [shared]: [first, out] };
+  const r = gate(w, { event: sweepEvent() });
+  assert.equal(r.code, 0, r.stderr);
+  const posted = postedFor(r);
+  assert.equal(new Set(posted).size, 40);
+  assert.equal(posted.includes(out), false, `#${out} was gated`);
+  assert.deepEqual(required(w, shared), done('failure', SHARED));
+  assert.match(r.stderr, /^request budget: 1,000 of 1,000 left; this run \d+ requests; gated 40 of 41$/m);
 });
 
 // --- an empty class list ----------------------------------------------------------------
