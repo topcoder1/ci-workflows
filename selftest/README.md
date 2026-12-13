@@ -480,9 +480,11 @@ arbitrary helper scripts; that's a different kind of repo.
 - `test_audit_required_checks.sh` — the required-checks audit's exit codes:
   `validate-required-checks.sh` exits 1 for a finding and for nothing else
   (3 = GitHub API error, 4 = internal error, 2 = usage, 5 = required checks
-  missing, the next entry's), and `audit-required-checks-fleet.sh` files 1
-  as FINDING, 5 as REQUIRED CHECKS MISSING and every other non-zero code as
-  ERROR. On 2026-10-12 (run 38234284948) a dead token's 401
+  missing, the next entry's, 6 = review gate not required), and
+  `audit-required-checks-fleet.sh` files 1 as FINDING, 5 as REQUIRED CHECKS
+  MISSING, 6 as REVIEW GATE NOT REQUIRED and every other non-zero code as
+  ERROR, and files a repo under every class whose verdict line its output
+  carries. On 2026-10-12 (run 38234284948) a dead token's 401
   body reached the rules filter on stdout and jq died with exit 5 on every
   topcoder1 repo; the contents calls' `|| echo '[]'` / `|| true` would have
   read the same failure as "no workflows", a false phantom-check finding;
@@ -532,7 +534,58 @@ arbitrary helper scripts; that's a different kind of repo.
   every `required_status_checks` rule a list of objects with a non-empty
   string `context`, as dotclaude's copy has required since its #521; any
   other answer exits 3 naming the endpoint and none of the answer, and the
-  fleet files it as an ERROR.
+  fleet files it as an ERROR. The review gate (2026-12-05; reworked
+  2026-12-10): where the audited branch's `.github/risk-paths.yml`, or the
+  default branch's when it has none, has `review_gate` exactly `enforce`,
+  the rules must require `review-gate` pinned to GitHub Actions (15368),
+  else exit 6 with a fixed FAIL line after a line naming both ways out
+  (require it, or, rolling the gate back, set the mode to shadow or remove
+  it). A finding outranks 6 (exit 1), and so does MISSING: with no required
+  check the caller scan runs first, so a repo that runs the fleet's CI exits
+  5 with both verdicts, where exit 6 had hidden MISSING and its remedy
+  would have switched MISSING off. A risk file the audit cannot judge is
+  never "not enforce": a 403, content that is not base64, `encoding` other
+  than base64, or no content for a size that is not 0 exits 3; a YAML error, a
+  repeated key (`1` and `0x1` too), a carriage return that is not part of a
+  line break or a `review_gate` that is not exactly `shadow` or `enforce`
+  exits 4; node missing exits 2; none of the file is printed. The file is
+  read by `scripts/review-gate-mode.mjs`, with the gate's own parser, so the
+  audit, the gate and classify.mjs read it alike. A required `review-gate`
+  is credited only under enforce, to a file that equals the review-gate
+  caller template but for three holes (the `uses:` ref, one
+  `<minute> */3 * * *` schedule, a `codex_classes` of blocked, sensitive and
+  standard) and is `.github/workflows/review-gate.yml`: any other difference
+  (an extra or missing key at any level, a `false` trigger, a cron with no
+  date, an expression for the classes, another job, a `codex_paths_ignore`
+  input, YAML 1.1 spellings, anchors, aliases, a repeated key, a file that
+  fails to parse) is refused naming the file and the first path that differs
+  and what the template has there, never the file's values or any key it has
+  that the template does not ("an extra key"); a non-default branch needs
+  such a caller on the default branch too. A workflow PyYAML cannot load but
+  YAML 1.2 can is a producer; one no loader reads, beside a required check
+  with no producer, is an error (exit 4) naming it. Retries are bounded by a
+  budget per run and a deadline the fleet sets. A required `review-gate (shadow)` is its
+  own finding. Through the fleet, MISSING and the gate exit 4, a finding and
+  the gate exit 1, an exit 1 whose only FAIL line is the gate's is an
+  ERROR, and only a finding marks an allowlist entry stale. And the audited
+  repo's workflows are read at the audited branch (the shim keeps fixtures
+  per ref and refuses a ref it has none for), dotfile workflows count, a
+  workflow the safe loader rejects costs only itself, and a 5xx or no
+  response is tried 3 times, 5 s then 10 s apart, a 4xx once. Fix round 8
+  (Codex round 6): every child that can run long (each `gh` call, the node
+  helper, the python steps) runs under a fork-and-terminate wrapper, because
+  gh is a Go program that catches SIGALRM, so a plain alarm never stopped a
+  stalled call; the stand-ins here ignore SIGALRM the way Go does. The
+  workflow files are the entries of git's tree at the commit (mode 100644 or
+  100755: a symlinked workflow produces nothing, a directory past the 1000
+  entries of the contents listing is read, a truncated tree is exit 3);
+  required context names are compared exactly (a padded `review-gate` is a
+  requirement the gate cannot satisfy, exit 6); the gate caller is credited
+  only while `actions/workflows/review-gate.yml` answers `state: active`
+  (the fleet tokens need Actions: read); no unusual file name reaches public
+  output; every write of `--out` goes through a temp file and one `mv`; and a
+  refusal of the audited repo's configuration is filed as `CONFIGURATION`,
+  not as a crash.
 - `test_audit_required_checks_missing.sh` — the REQUIRED CHECKS MISSING
   class (2026-12-01). The validator exited 0 whenever no
   `required_status_checks` rule applied to the branch, so a fleet repo whose
@@ -566,7 +619,9 @@ arbitrary helper scripts; that's a different kind of repo.
   a repo whose checks are not missing, or that has a finding (so it has
   required checks), is a STALE ALLOWLIST ENTRY, failing the run and named
   in the summary, so it cannot hide a later loss; an allowlisted repo's
-  finding or error is still filed; a malformed or missing allowlist exits 2
+  finding or error is still filed, and so is its review gate (an
+  allowlisted MISSING beside the gate's line is filed under the gate, never
+  clean); a malformed or missing allowlist exits 2
   before any repo is audited. Exit 5
   counts only beside its `==> MISSING` line (5 is jq's runtime-error code
   too), and exit 3 outranks 4, which outranks 1.
@@ -726,6 +781,19 @@ arbitrary helper scripts; that's a different kind of repo.
   Background: the 2026-09-04 `@openai/codex@latest` bump silently flipped
   the bundled default to gpt-6-astra, which then reported zero regressions
   in 88 fleet reviews against a 16% baseline on gpt-5.6-sol.
+- `test_claude_review_model_pin.py` — pins `claude-review.yml`'s review
+  model (`--model claude-sonnet-5-5`, hardcoded, read from `claude_args` as
+  the action reads it, with comment lines dropped) together with the prompt
+  paragraph it was measured with ("Report every issue that is more likely
+  than not a real bug ..."), and refuses any mention of `ANTHROPIC_MODEL`,
+  which claude-code-action hands the SDK ahead of `--model`. Negative
+  controls: the old model, a typo, no flag, the flag commented out, a second
+  flag, the old 80%+ paragraph back, the paragraph dropped or reworded, and
+  `ANTHROPIC_MODEL` set on the review step each fail for what they broke.
+  Background: a 2026-12-10 replay of 40 merged PRs through six model/prompt
+  setups chose this pair (same catch rate within noise, no comments on 30
+  clean PRs, 40% cheaper on 30+ line PRs); a change to either needs a new
+  replay.
 - `test_codex_cli_install.py` — executes `codex-review.yml`'s shipped
   "Install Codex CLI" bash against stubbed `npm`/`codex`/`sleep`:
   `codex --version`, never npm's exit code, decides success; a platform
@@ -1138,6 +1206,22 @@ arbitrary helper scripts; that's a different kind of repo.
   `needs`) and seven script mutants (a failed read or a missing PR number
   read as draft, the exit status ignored, no shape check, no retry, no PR
   number check, no confirmation read) must each fail.
+- `test_selftests_no_pipe_into_grep_q.py` — no selftest pipes text into a
+  grep that stops reading at a match (`-q`, `-m`, `-l`, `-L`). Under
+  `set -o pipefail`, which every selftest turns on, the writer can still be
+  writing when grep exits; it dies of SIGPIPE and the check fails though the
+  text is there. That turned the required `Tests (Python)` red on #315
+  (`test_bot_skip_commit_authorship.sh`: a 9,330-byte job text, matched at
+  byte 489): on CI's Ubuntu image the line failed 11 times in 12,000 runs,
+  and it was not seen in 2,000 runs on macOS. Such a grep reads a
+  here-string instead: `grep -q PAT <<<"$x"`, or `<<<"$(cmd)"` for a
+  command's output. The scan reads shell, not lines: quoted text and comments
+  are blanked, so the CONTROL fixtures that hold the old piped form as data
+  pass, while a `"$(...)"` inside double quotes and here-document bodies (the
+  stubs) are read as code. Controls: snippets it must flag and must leave
+  alone, a pipe appended to each script that it must report on that script's
+  last line, a file it cannot parse failing rather than passing, and a floor
+  on the number of scripts read.
 - `test_workflow_guards.py` — pytest wrapper that runs the `.sh`
   selftests above, so `tests-runner.yml`'s self-test path enforces them
   in CI.

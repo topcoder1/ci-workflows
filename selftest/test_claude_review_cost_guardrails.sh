@@ -37,14 +37,17 @@ pass() { echo "  ok: $*"; }
 
 echo "== claude-review.yml spend ceilings: budget input, timeouts, CLI pin, guard wiring =="
 
-python3 - "$WF" <<'PY' || failed=1
+# The checks, as a function of the workflow file, so that the negative
+# controls at the end can run them on an edited copy.
+check() {
+python3 - "$1" <<'PY'
 import re, sys, yaml
+
+from selftest.claude_args import flag_values
 
 path = sys.argv[1]
 with open(path) as fh:
     doc = yaml.safe_load(fh)
-with open(path) as fh:
-    body = fh.read()
 
 problems = []
 
@@ -73,13 +76,31 @@ else:
             "baseline is median $0.61 / p90 $1.06 / max $2.68 per review; a "
             "default this far off is either a typo or a silent policy change"
         )
-if "--max-budget-usd ${{ inputs.max_budget_usd }}" not in body:
+# Both caps count as claude-code-action reads the review step's claude_args
+# (selftest/claude_args.py): no comment line, and a flag given twice keeps its
+# last value. Both caps are number inputs, so GitHub renders each ${{ }} to
+# one word before the action reads it, and the reader refuses any other
+# expression. Text the reader cannot vouch for (a flag
+# with no value clears the cap in the action) counts as no cap.
+claude = next((s for s in doc["jobs"]["review"]["steps"] if s.get("id") == "claude"), {})
+args = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", r"${{\1}}", str((claude.get("with") or {}).get("claude_args") or ""))
+def cap(flag):
+    try:
+        return flag_values(args, flag)
+    except ValueError as error:
+        return f"nothing the reader can vouch for ({error})"
+budget = cap("--max-budget-usd")
+if budget != ["${{inputs.max_budget_usd}}"]:
     problems.append(
-        "claude_args no longer interpolates inputs.max_budget_usd as "
-        "`--max-budget-usd ${{ inputs.max_budget_usd }}`; if the flag moved, move this guard with it"
+        f"the review step's claude_args gives --max-budget-usd {budget}, as the action reads it; it must give "
+        "`${{ inputs.max_budget_usd }}`, once. If the flag moved, move this guard with it"
     )
-if "--max-turns ${{ inputs.max_turns }}" not in body:
-    problems.append("claude_args lost `--max-turns ${{ inputs.max_turns }}` — the turn cap is the second bound")
+turns = cap("--max-turns")
+if turns != ["${{inputs.max_turns}}"]:
+    problems.append(
+        f"the review step's claude_args gives --max-turns {turns}; it must give "
+        "`${{ inputs.max_turns }}`, once — the turn cap is the second bound"
+    )
 
 # ---- 2. timeouts -----------------------------------------------------------------
 job = doc["jobs"]["review"]
@@ -170,6 +191,9 @@ for p in problems:
     print(f"  FAIL: {p}")
 sys.exit(1 if problems else 0)
 PY
+}
+
+check "$WF" || failed=1
 
 if [ "$failed" -eq 0 ]; then
   pass "max_budget_usd is type: number with a bare numeric default and interpolated into claude_args"
@@ -177,6 +201,51 @@ if [ "$failed" -eq 0 ]; then
   pass "Claude Code CLI pinned to an exact version >= 2.1.217; install targets it and refuses anything else"
   pass "guard receives MAX_BUDGET_USD and names error_max_budget_usd"
 fi
+
+# ---- negative controls ---------------------------------------------------------------
+# Each cap counts only as claude-code-action reads claude_args (see
+# selftest/claude_args.py): outside comment lines, and once, as the action
+# keeps the last value of a flag given twice; and a flag with no value clears
+# it. A search of the raw file passed each edit below.
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+control() { # control <what> <line> <what replaces it> <what the check must name>
+  python3 - "$WF" "$T/claude-review.yml" "$2" "$3" <<'PY'
+import sys
+
+source, target, old, new = sys.argv[1:]
+text = open(source).read()
+assert text.count("\n" + old + "\n") == 1, f"{old!r} is not one line of {source}; update the control"
+open(target, "w").write(text.replace("\n" + old + "\n", "\n" + new + "\n"))
+PY
+  local out
+  if out=$(check "$T/claude-review.yml" 2>&1); then
+    echo "  FAIL: the check passed $1"
+    failed=1
+  elif [[ "$out" != *"$4"* ]]; then
+    printf '  FAIL: the check failed %s without naming %s:\n%s\n' "$1" "$4" "$out"
+    failed=1
+  else
+    pass "the check fails $1"
+  fi
+}
+BUDGET='            --max-budget-usd ${{ inputs.max_budget_usd }}'
+TURNS='            --max-turns ${{ inputs.max_turns }}'
+control 'the budget cap in a comment line' "$BUDGET" \
+  '            # --max-budget-usd ${{ inputs.max_budget_usd }}' 'inputs.max_budget_usd'
+control 'a second budget cap after it' "$BUDGET" \
+  "$BUDGET"$'\n''            --max-budget-usd 100' 'inputs.max_budget_usd'
+control 'the turn cap in a comment line' "$TURNS" \
+  '            # --max-turns ${{ inputs.max_turns }}' 'inputs.max_turns'
+# A flag with no value clears what the action read before: no cap at all.
+control 'a bare budget flag after the cap' "$BUDGET" \
+  "$BUDGET"$'\n''            --max-budget-usd' 'no value'
+control 'a bare turn flag after the cap' "$TURNS" \
+  "$TURNS"$'\n''            --max-turns' 'no value'
+# GitHub renders every ${{ }} expression before the action reads claude_args;
+# this one renders to nothing, and leaves a second budget cap, which wins.
+control 'a second budget cap split by an expression' "$BUDGET" \
+  "$BUDGET"$'\n'$'            "--max${{ \'\' }}-budget-usd" 100' 'expression'
 
 echo
 if [ "$failed" -ne 0 ]; then

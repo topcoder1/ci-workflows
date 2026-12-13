@@ -140,7 +140,10 @@ if [ -n "$jqf" ]; then jq -r "$jqf" "$src"; else cat "$src"; fi
 STUB
 chmod +x "$T/bin/gh"
 
-AM_MARKER='<!-- claude-author-automerge:classifier-blocked -->'
+AM_MARKER='<!-- claude-author-automerge:classifier-blocked:v2 -->'
+# What older versions of this step wrote: no `:v2`, found by a loose
+# contains(marker) that could overwrite a review (Codex pre-review round 4).
+AM_OLD_MARKER='<!-- claude-author-automerge:classifier-blocked -->'
 PC_MARKER='<!-- pr-classify:blocked -->'
 
 # run_case NAME VERDICT LABELS_JSON COMMENTS_JSON [LATER_COMMENTS_JSON]
@@ -214,6 +217,9 @@ expect sensitive-stale 1 0 0 "a stale blocked notice does not cover a sensitive 
 
 run_case existing "risk:blocked" '[]' "[{\"id\":777,\"user\":{\"login\":\"github-actions[bot]\"},\"body\":\"$AM_MARKER\\nold sensitive text\"}]"
 expect existing 0 1 0 "an existing comment is edited in place (an edit notifies nobody)"
+
+run_case older-notice "risk:blocked" '[]' "[{\"id\":777,\"user\":{\"login\":\"github-actions[bot]\"},\"body\":\"$AM_OLD_MARKER\\nold sensitive text\"}]"
+expect older-notice 1 0 6 "an older version's notice (no :v2) is never taken over, since it may be a review that version overwrote: a fresh notice is posted"
 
 STUB_NOTICE_READS_FAIL=1 run_case reads-down "risk:blocked" '[]' '[]'
 expect reads-down 1 0 6 "an unreadable notice lookup counts as absent"

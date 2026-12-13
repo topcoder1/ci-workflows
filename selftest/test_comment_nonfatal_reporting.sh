@@ -377,7 +377,7 @@ fi
 if [ -s "$T/codex_comment.sh" ]; then
   # Fixture verdicts. The findings one is domain-rank#79's real verdict (the
   # incident that motivated the verdict gate); the sentinel is the literal
-  # string the review step writes when its awk extraction comes up empty.
+  # string the review step writes when Codex's stdout comes up empty.
   codex_clean='No regressions found in the requested coverage, state-mutation, or contract-drift axes.
 VERDICT: CLEAN'
   # Clean, but it carries a note ("could"), so it is not an all-clear and
@@ -553,6 +553,18 @@ VERDICT: CLEAN'
     pass "codex/clean verdict with a note + healthy API: comment posted (control)"
   else
     fail "codex/clean verdict with a note + healthy API: expected exit 0 + a posted comment (rc=$rc)"
+    sed 's/^/    /' "$T/stdout"
+  fi
+  # The review step hands over one copy of Codex's answer and this step
+  # says so (VERDICT_ONE_COPY=true), so the classifier caps an all-clear at
+  # 300 bytes and a longer one posts. Without the flag the cap is 600, the
+  # doubled-verdict cap that runs of older YAML keep.
+  codex_long_clear="No regressions found. $(awk 'BEGIN{for(i=0;i<6;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}')"
+  codex_case "long-allclear-healthy" "$codex_long_clear" 0
+  if [ "$rc" -eq 0 ] && grep -q '^gh pr comment' "$T/ghlog"; then
+    pass "codex/one-copy all-clear over 300 bytes + healthy API: posted (the step passes VERDICT_ONE_COPY=true)"
+  else
+    fail "codex/one-copy all-clear over 300 bytes + healthy API: rc=$rc - expected a posted comment; does the step still pass VERDICT_ONE_COPY=true to the classifier?"
     sed 's/^/    /' "$T/stdout"
   fi
   # A dead classifier cannot vouch for silence: the all-clear posts.
