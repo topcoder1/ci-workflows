@@ -36,7 +36,7 @@
 // run gates each of them; a check run of another open PR is never written otherwise. A ledger
 // another gate run posts meanwhile sends the PR back to fresh reads. Exit 1 when a PR could
 // not be computed and posted; the next gate run retries.
-// A request-budget stop leaves the rest to the next run and exits 0. A sweep, and a run a
+// A request-budget stop leaves the rest to later runs and exits 0. A sweep, and a run a
 // budget stop cut, ends with one `request budget:` log line.
 
 import { execFileSync } from 'node:child_process';
@@ -103,6 +103,10 @@ const LOST_CLOSING = [
 ];
 // A Claude run found the comments it made on its head from its start to 2 minutes past its end.
 const FOUND_GRACE_MS = 2 * 60 * 1000;
+// One try of a gh call, at most (makeGh). A page answers in well under a second, and a listing of
+// 3,000 changed files, the most GitHub lists, is 30 pages; three tries and the 15 s of waits
+// between them come to about 6 minutes, inside the job's 20 (review-gate.yml).
+const GH_TIMEOUT_MS = 2 * 60 * 1000;
 const FRESH = '1970-01-01T00:00:00.000Z';
 // Tries at gating a PR when another gate run posts a ledger meanwhile.
 const TRIES = 3;
@@ -195,15 +199,16 @@ export function main(argv, deps = {}) {
 // Before each further pull request the run reads the hour's remaining requests (one try; that read
 // costs none and isn't counted) and stops once fewer than half of the limit it reports are left, so
 // one run never drains what the lanes and the event-driven gate runs need; when it can't read them,
-// it stops past RUN_BUDGET requests of its own (a lower bound: a paginated read counts once). A
-// pull request's gating is never cut midway, and a head that gathers ledgers (startingLedger) reads
-// the check runs on each of the pull request's commits, up to 250, and on each head a force-push
-// dropped, one paginated read each: the floor at half the hour's limit leaves room for that. The
-// floor is fixed at half the limit, so in an hour already below it each sweep gates only its first
-// pull request, which is never held back: a repo whose other workflows keep the hour below half is
-// swept one pull request at a time. A pull request that shares a head with one already gated is a
-// follow-up of one cheap write and is never cut. A budget stop is a clean stop: nothing was held,
-// the due files are written, the run exits 0, and the next sweep gates the rest.
+// it stops past RUN_BUDGET requests of its own (a lower bound: a read counts once, whatever its
+// pages and tries). A pull request's gating is never cut midway, and a head that gathers ledgers
+// (startingLedger) reads the check runs on each of the pull request's commits, up to 250, and on
+// each head a force-push dropped, one paginated read each: the floor at half the hour's limit
+// leaves room for that. The floor is fixed at half the limit, so in an hour already below it each
+// sweep gates only its first pull request, which is never held back: a repo whose other workflows
+// keep the hour below half is swept one pull request at a time. A pull request that shares a head
+// with one already gated is a follow-up of one cheap write and is never cut. A budget stop is a
+// clean stop: nothing was held, the due files are written, the run exits 0, and later sweeps gate
+// the rest.
 //
 // Where a sweep starts: the open list is one page of GitHub's 100 newest, so older open pull
 // requests past that page are never swept. Each sweep (a 3-hour slot) starts SWEEP_STEP(n) places
@@ -326,8 +331,11 @@ function parseArgs(argv) {
 
 // The real `gh`: three tries, 5 s then 10 s apart, as the repo's workflows retry. A 404
 // or 422 is GitHub's answer, not a failure, so it isn't retried; the error carries its
-// HTTP status; `once` makes it one try, no waits. stdin is never read: a request body goes through a file (--input).
-export function makeGh({ run = execFileSync, sleep = sleepMs, tmpRoot = tmpdir() } = {}) {
+// HTTP status; `once` makes it one try, no waits. Each try is stopped after `timeoutMs`
+// (GH_TIMEOUT_MS, two minutes), a failure like any other, so a request or a download that
+// stalls can't run the job out of time, where the runner's stop would skip the hold. stdin
+// is never read: a request body goes through a file (--input).
+export function makeGh({ run = execFileSync, sleep = sleepMs, tmpRoot = tmpdir(), timeoutMs = GH_TIMEOUT_MS } = {}) {
   return (args, opts = {}) => {
     const argv = [...args];
     let dir = null;
@@ -339,7 +347,7 @@ export function makeGh({ run = execFileSync, sleep = sleepMs, tmpRoot = tmpdir()
     try {
       for (let attempt = 1; ; attempt += 1) {
         try {
-          return run('gh', argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 30 });
+          return run('gh', argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 30, timeout: timeoutMs });
         } catch (e) {
           const said = String(e.stderr ?? '').trim();
           const status = Number(said.match(/HTTP (\d{3})/)?.[1]) || null;
@@ -532,7 +540,13 @@ function gateHead(s) {
     );
   }
   if (rules.kind === 'bad mode') {
-    const got = JSON.stringify(rules.value);
+    let got;
+    try {
+      got = JSON.stringify(rules.value);
+    } catch {
+      // It throws only on a cycle (an alias inside its own anchor): the vendored yaml makes no BigInt.
+      got = 'a value that refers to itself';
+    }
     const title = `config error: ${RULES_PATH} on ${rules.ref}: review_gate must be shadow or enforce, got ${got}`;
     return finish(s, own(s, 'failure', title), true);
   }
@@ -1275,7 +1289,8 @@ function ledgerOwner(run) {
 // holds one, every ledger on the PR's commits and on heads a force-push dropped; else a
 // fresh one. One read from a check run is carried to the head when this run writes no
 // ledger itself; while `before` is read, the head's own. An earlier commit GitHub no
-// longer resolves throws Gone.
+// longer resolves throws Gone, but for a push's `before` when the head holds its own ledger:
+// that head goes on from its own, as every later gate run on it does, none reading `before`.
 function startingLedger(s) {
   const { ctx, number, head } = s;
   const pick = (ledgers) => {
@@ -1299,7 +1314,12 @@ function startingLedger(s) {
     SHA.test(ev.before ?? '')
   ) {
     if (here.length > 0) pick(here);
-    const before = ledgersOn(runsOn(ev.before), number);
+    let before = [];
+    try {
+      before = ledgersOn(runsOn(ev.before), number);
+    } catch (e) {
+      if (!(e instanceof Gone && here.length > 0)) throw e;
+    }
     if (here.length > 0 || before.length > 0) return pick([...here, ...before]);
   } else if (here.length > 0) {
     return pick(here);
@@ -1359,14 +1379,18 @@ function stamp(l) {
 // --- posting -------------------------------------------------------------------------------
 
 // A result the gate makes itself, in the mode's form: shadow mode posts success with the
-// would-be result in its title, as the core does.
+// would-be result in its title, as the core does. Its summary, the first line and the detail
+// alike, escapes `<` as `\<`, as the core's summaries do: what it quotes (a base branch's name,
+// its rules' value, classify.mjs's and GitHub's error text, a ledger's problem) must not open an
+// HTML comment that hides the rest of it. The title (output.title) is plain text, as written.
 function own(s, conclusion, title, detail = '') {
   const shadow = s.mode === 'shadow';
   const shown = shadow ? `shadow, would be ${conclusion ?? 'pending'}: ${title}` : title;
+  const summary = detail ? `${shown}\n\n${detail}` : shown;
   return {
     conclusion: shadow ? 'success' : conclusion,
     title: shown,
-    summary: detail ? `${shown}\n\n${detail}` : shown,
+    summary: summary.replace(/</g, '\\<'),
   };
 }
 

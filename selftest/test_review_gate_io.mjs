@@ -557,6 +557,70 @@ test('a review_gate value other than shadow or enforce fails `review-gate`, nami
   }
 });
 
+test('a review_gate value that refers to itself is a config error posted over an earlier pass, never a run that writes nothing', () => {
+  const title = (got) => `config error: .github/risk-paths.yml on main: review_gate must be shadow or enforce, got ${got}`;
+  // both lanes clean on B, where an earlier gate run (501) passed with a ledger of no findings
+  const passed = () => {
+    const w = cleanWorld();
+    const text = ledgerText([], '2026-12-10T16:00:00.000Z');
+    const output = { title: 'clean: both reviews cleared bbbbbbb', summary: 'clean', text };
+    w.checkRuns[B] = [checkRun(501, 'review-gate', B, text, { conclusion: 'success', output })];
+    return w;
+  };
+  // an alias inside its own anchor: a list, or a mapping, that holds itself
+  for (const rules of ['review_gate: &cycle [*cycle]\n', 'review_gate: &m {a: *m}\n']) {
+    const w = passed();
+    w.rules.main = rules;
+    const r = gate(w, { event: runEvent(laneRun('codex', B)) });
+    assert.equal(r.code, 0, `${rules}${r.stderr}`);
+    assert.deepEqual(required(w, B), done('failure', title('a value that refers to itself')), rules);
+    assert.equal(w.checkRuns[B].find((run) => run.id === 501).conclusion, 'failure', rules);
+  }
+  // control: a value with a JSON form is quoted
+  const w = passed();
+  w.rules.main = 'review_gate: sometimes\n';
+  const r = gate(w, { event: runEvent(laneRun('codex', B)) });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(required(w, B), done('failure', title('"sometimes"')));
+});
+
+test("a summary the gate writes itself escapes `<` in what it quotes, so quoted text can't hide the rest; its title stays as written", () => {
+  const cases = {
+    'the rules value': {
+      w: world({ rules: { main: 'review_gate: "<!-- x"\n' } }),
+      title: 'config error: .github/risk-paths.yml on main: review_gate must be shadow or enforce, got "<!-- x"',
+      quoted: 'got "\\<!-- x"',
+    },
+    // rules that don't parse, on a base branch whose name holds `<`
+    'the base branch': {
+      w: world({ prs: { 7: pr(7, B, { base: { ref: 'rel<!--x' } }) }, rules: { 'rel<!--x': 'review_gate: [\n' } }),
+      title: "config error: .github/risk-paths.yml on rel<!--x doesn't parse",
+      quoted: '.github/risk-paths.yml on rel\\<!--x: the YAML parser failed',
+    },
+    // in shadow mode, the problem of a ledger whose finding id holds `<`
+    "a ledger's problem": {
+      w: world({ rules: { main: fixture('risk-paths-shadow.yml') } }),
+      ledger: ledgerText([finding('<!-- x', { lane: 'other' })]),
+      title: 'shadow, would be failure: needs Jonathan: ledger unreadable',
+      quoted: 'finding "\\<!-- x" has a bad lane',
+    },
+    // a path classify.mjs refuses (it ends with a space) and quotes whole
+    "classify.mjs's error": {
+      w: world({ files: { 7: [{ filename: 'src/<!-- x ', status: 'added' }] } }),
+      title: 'config error: classify.mjs failed on .github/risk-paths.yml from main',
+      quoted: '"src/\\<!-- x "',
+    },
+  };
+  for (const [name, { w, ledger, title, quoted }] of Object.entries(cases)) {
+    if (ledger) w.checkRuns[B] = [checkRun(361, 'review-gate (shadow)', B, ledger)];
+    const { output } = onlyWrite(gate(w)).body;
+    assert.equal(output.title, title, name);
+    assert.equal(output.summary.split('\n')[0], title.replaceAll('<', '\\<'), name);
+    assert.ok(output.summary.includes(quoted), `${name}: ${output.summary}`);
+    assert.doesNotMatch(output.summary, /(?<!\\)</, name);
+  }
+});
+
 test('(e) with no review_gate key, no rules file or a closed PR, the gate makes no check-runs call', () => {
   const cases = {
     'no key': world({ rules: { main: fixture('risk-paths-no-key.yml') } }),
@@ -750,6 +814,14 @@ test('(m) a finding closed at a force-pushed-away commit reopens and is due', ()
   const lost = cleanWorld();
   lost.checkRuns[B] = [checkRun(704, 'review-gate', B, ledgerText([closed]))];
   assert.deepEqual(verdict(onlyWrite(gate(lost)).body), pending('waiting: re-check of 1 earlier finding(s)'));
+  // and so does one it can't compare (422): no read failed, so nothing is held
+  const unrelated = cleanWorld({ gone: [/\/compare\//] });
+  unrelated.checkRuns[B] = [checkRun(706, 'review-gate', B, ledgerText([closed]))];
+  const u = gate(unrelated);
+  assert.equal(u.code, 0, u.stderr);
+  const reopened = onlyWrite(u);
+  assert.deepEqual(verdict(reopened.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.equal(entry(reopened.body, 'claude:31').state, 'open');
 });
 
 test("a compare that fails holds the head and writes no reopen: a finding closed at its fifth re-check stays closed, and passes once the compare answers", () => {
@@ -2605,6 +2677,57 @@ test("a lost-findings item is read whole, every line of its body, so a heading i
   }
 });
 
+test('a lost-findings section ends at each line the guard step writes after it, and at no near miss', () => {
+  // The guard's lines, written out here and never taken from the gate's constants: a test built
+  // from those would follow the gate when it narrows.
+  const start = '#### Findings recovered';
+  const headings = ['#### Subagent / skill report (verbatim, truncated)', '#### Final message'];
+  const closings = [
+    'Re-run `review / Claude Review` to get these inline',
+    '**Nothing beyond the summary was recoverable',
+    '_Posted by the lost-findings guard',
+  ];
+  // The other side: the guard step in claude-review.yml writes them with `echo "…"`, where a
+  // backtick, a quote, a backslash or a dollar sign is escaped.
+  const lines = readFileSync(new URL('../.github/workflows/claude-review.yml', import.meta.url), 'utf8').split('\n');
+  const from = lines.indexOf('      - name: Lost-findings guard (summary claim vs inline comments posted)');
+  assert.ok(from >= 0, 'the guard step is in claude-review.yml');
+  const to = lines.findIndex((line, i) => i > from && /^\s*- name:/.test(line));
+  const step = lines.slice(from, to < 0 ? undefined : to).join('\n');
+  const echoed = [...step.matchAll(/\becho "((?:[^"\\]|\\.)*)"/g)].map((m) => m[1].replace(/\\([`"\\$])/g, '$1'));
+  for (const heading of headings) assert.ok(echoed.includes(heading), `the guard writes ${heading} as a whole line`);
+  for (const text of [start, ...closings]) assert.ok(echoed.some((e) => e.startsWith(text)), `the guard writes a line starting ${text}`);
+  // A section of one item, then the end line, then a line in an item's form.
+  const read = (end) => {
+    const body = [
+      '<!-- claude-review:lost-findings run=901 -->',
+      '### ⚠️ Claude Review flagged 1 issue(s) inline, but 0 inline comments were posted',
+      '',
+      `${start} from the transcript (inline-comment calls that never landed)`,
+      '- `src/app.py:12` - The retry loop never stops on a 4xx reply.',
+      end,
+      '- `x.py:1` - A line in the form of an item, after the section.',
+      '',
+    ].join('\n');
+    const w = cleanWorld();
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
+    w.issueComments[7] = [comment(78, 'github-actions[bot]', body)];
+    return readLedger(onlyWrite(gate(w)).body.output.text).findings.map((f) => [f.id, f.where, f.text]);
+  };
+  const one = [['claude:78:0', 'src/app.py:12', '`src/app.py:12` - The retry loop never stops on a 4xx reply.']];
+  for (const end of [...headings, ...closings.map((text) => `${text}, and the rest of its line.`)]) {
+    assert.deepEqual(read(end), one, end);
+  }
+  // control: a near miss ends nothing, so the line after it is a second item
+  assert.deepEqual(
+    read('#### Final message, continued').map(([id, where]) => [id, where]),
+    [
+      ['claude:78:0', 'src/app.py:12'],
+      ['claude:78:1', 'x.py:1'],
+    ]
+  );
+});
+
 test("a lost-findings comment's run that is gone has no head; one GitHub can't read is a lane error", () => {
   const gone = cleanWorld();
   gone.issueComments[7] = [comment(75, 'github-actions[bot]', fixture('lost-findings.md', { RUN_ID: '555' }))];
@@ -2652,21 +2775,23 @@ test("a synchronize event's head before the push is read only while the event's 
   assert.deepEqual(ids(onlyWrite(gate(current, { event: syncEvent(A, B) })).body), ['claude:11']);
 });
 
+// A push back: PR 7 is back at A, both lanes clean there; A holds its own ledger, E (the push's
+// `before`) the one the push left.
+const E = 'e'.repeat(40);
+const once = finding('claude:11', { first_head: C, rechecks: 1, last_rechecked_head: C });
+const capped = finding('claude:11', { first_head: C, rechecks: 5, state: 'capped', last_rechecked_head: E });
+const pushedBack = (atA, atE) => {
+  const w = world({ prs: { 7: pr(7, A) } });
+  w.runs[A] = [laneRun('claude', A), laneRun('codex', A)];
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', A);
+  w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', A);
+  w.checkRuns[A] = [checkRun(4511, 'review-gate', A, atA)];
+  w.checkRuns[E] = [checkRun(4512, 'review-gate', E, atE)];
+  return w;
+};
+const listedE = (r) => r.calls.filter((c) => c.args.some((a) => a.includes(`commits/${E}/check-runs`))).length;
+
 test("a push back to a commit the gate wrote merges that commit's ledger with the one on the push's `before`, the newer copy of each finding winning", () => {
-  const E = 'e'.repeat(40);
-  const once = finding('claude:11', { first_head: C, rechecks: 1, last_rechecked_head: C });
-  const capped = finding('claude:11', { first_head: C, rechecks: 5, state: 'capped', last_rechecked_head: E });
-  // PR 7 is back at A, both lanes clean there; A holds its own ledger, E the one the push left
-  const pushedBack = (atA, atE) => {
-    const w = world({ prs: { 7: pr(7, A) } });
-    w.runs[A] = [laneRun('claude', A), laneRun('codex', A)];
-    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', A);
-    w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', A);
-    w.checkRuns[A] = [checkRun(4511, 'review-gate', A, atA)];
-    w.checkRuns[E] = [checkRun(4512, 'review-gate', E, atE)];
-    return w;
-  };
-  const listedE = (r) => r.calls.filter((c) => c.args.some((a) => a.includes(`commits/${E}/check-runs`))).length;
   // E's copy is the newer: the finding stays capped
   const w = pushedBack(ledgerText([once], '2026-12-10T10:00:00.000Z'), ledgerText([capped], '2026-12-10T16:00:00.000Z'));
   const r = gate(w, { event: syncEvent(E, A) });
@@ -2686,6 +2811,35 @@ test("a push back to a commit the gate wrote merges that commit's ledger with th
   const o = gate(other, { event: runEvent(laneRun('codex', A)) });
   assert.deepEqual(verdict(onlyWrite(o).body), pending('waiting: re-check of 1 earlier finding(s)'));
   assert.equal(listedE(o), 0);
+});
+
+test("a push back whose `before` GitHub no longer resolves goes on from the head's own ledger, as every later run on the head does", () => {
+  const w = pushedBack(ledgerText([once], '2026-12-10T10:00:00.000Z'), ledgerText([capped], '2026-12-10T16:00:00.000Z'));
+  w.gone = [new RegExp(`commits/${E}/check-runs`)];
+  const r = gate(w, { event: syncEvent(E, A) });
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual([entry(write.body, 'claude:11').state, entry(write.body, 'claude:11').rechecks], ['open', 1]);
+  assert.equal(listedE(r), 1);
+  // control: a head with no ledger of its own still holds, as gathering meets that commit on every run
+  const bare = cleanWorld({ gone: [new RegExp(`commits/${F}/check-runs`)] });
+  const held = gate(bare, { event: syncEvent(F, B) });
+  assert.deepEqual(
+    verdict(onlyWrite(held).body),
+    pending("waiting: earlier commit fffffff no longer resolves on GitHub, so its findings can't be read; every gate run holds here until a person steps in")
+  );
+  assert.equal(held.code, 1);
+});
+
+test("a push back whose `before` read fails another way holds, carrying the head's own ledger", () => {
+  const w = pushedBack(ledgerText([once], '2026-12-10T10:00:00.000Z'), ledgerText([capped], '2026-12-10T16:00:00.000Z'));
+  w.fail = [new RegExp(`commits/${E}/check-runs`)];
+  const r = gate(w, { event: syncEvent(E, A) });
+  const held = onlyWrite(r);
+  assert.deepEqual(verdict(held.body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.equal(r.code, 1);
+  assert.deepEqual(readLedger(held.body.output.text).findings.map((f) => [f.id, f.state, f.rechecks]), [['claude:11', 'open', 1]]);
 });
 
 test('a dependency-bot PR with 250 commits, the most GitHub lists, is no proof', () => {
@@ -2810,6 +2964,29 @@ test('the real gh is retried three times, 5 s then 10 s apart, with stdin ignore
   assert.equal(calls[0].args[4], '--input');
   assert.deepEqual(JSON.parse(calls[0].input), { name: 'review-gate' });
   assert.equal(existsSync(calls[0].args[5]), false, 'the body file is removed');
+});
+
+test('a gh call that stalls is stopped at its time limit, a failure retried like any other; the real gh has two minutes a try', () => {
+  const sleeps = [];
+  // a real child that waits 20 s, given the options makeGh gives gh
+  const stall = (cmd, args, opts) => execFileSync(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], opts);
+  const gh = makeGh({ run: stall, sleep: (ms) => sleeps.push(ms), tmpRoot: scratch(), timeoutMs: 300 });
+  const started = Date.now();
+  assert.throws(() => gh(['api', 'repos/example/app/pulls/7']), (e) => /ETIMEDOUT/.test(e.message) && e.status === null);
+  assert.deepEqual(sleeps, [5000, 10000]);
+  assert.ok(Date.now() - started < 10000, `three tries took ${Date.now() - started} ms`);
+  // `once` is still one try, with no waits
+  sleeps.length = 0;
+  assert.throws(() => gh(['api', 'rate_limit'], { once: true }), /ETIMEDOUT/);
+  assert.deepEqual(sleeps, []);
+  // the limit when none is given
+  let seen = null;
+  const record = (cmd, args, opts) => {
+    seen = opts;
+    return 'ok';
+  };
+  assert.equal(makeGh({ run: record, tmpRoot: scratch() })(['api', 'repos/example/app']), 'ok');
+  assert.equal(seen.timeout, 120000);
 });
 
 // --- one run stays inside GITHUB_TOKEN's hourly request limit ---------------------------------
