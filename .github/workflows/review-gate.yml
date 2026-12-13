@@ -67,8 +67,9 @@ name: Review Gate
 #   head's runs again after it writes (a success in shadow mode, which never fails a pull
 #   request, doesn't), and at least one of the two sees the other's write. A success that
 #   then finds a newer run withdraws its pass (failure, "superseded"); a result that is not
-#   a success marks every other run still showing a pass the same way. Neither can tell a
-#   fresh pass from a stale one or a copy, so a pass written in that moment is withdrawn
+#   a success marks every other run of its name still showing a pass the same way, whichever
+#   pull request it was written for, one that has left the commit included. Neither can tell
+#   a fresh pass from a stale one or a copy, so a pass written in that moment is withdrawn
 #   too: the pull request waits for the gate's next run (fail closed). A stale pass can
 #   still become the newest run, until the gate's next run, through:
 #   - a lane re-run's copy made in the instant between a gate run's last listing and the marks
@@ -78,6 +79,9 @@ name: Review Gate
 #     every run created before it, which GitHub doesn't document.
 #   The reverse is accepted: a result that is not a success, read before a newer success was
 #   written, shows until the gate's next run.
+# - A gate run reads each base branch's rules and the Codex caller's path filter once, so a
+#   sweep can write a success under rules changed since it read them: the re-read before a
+#   success checks only the pull request's head, draft flag and base.
 # - While a review lane re-runs, the pull request can show `review-gate` as failure,
 #   "superseded" (the re-run copies the gate's older check runs, and a copy is the newest)
 #   until the gate runs again, when the re-run finishes.

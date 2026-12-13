@@ -511,11 +511,14 @@ export function decide(input) {
   const at = new Map(findings.map((f, i) => [f.id, i]));
   // A finding already recorded keeps its identity and state; only its explanation comes from
   // this run's reading of the review, whole: the ledger's copy may have been cut to fit its
-  // check run (review-gate.mjs, ledgerText).
+  // check run (review-gate.mjs, ledgerText). It comes only from an item with the recorded text
+  // line: a Codex item's id is its place in its review, so after an edit that reorders or
+  // replaces a comment's items, the id may name another item, whose explanation isn't this
+  // finding's.
   const record = (f) => {
     const i = at.get(f.id);
     if (i !== undefined) {
-      findings[i] = { ...findings[i], detail: f.detail };
+      if (findings[i].text === f.text) findings[i] = { ...findings[i], detail: f.detail };
       return;
     }
     at.set(f.id, findings.length);

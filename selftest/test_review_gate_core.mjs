@@ -10,6 +10,7 @@ import {
   applyRecheck,
   codexBlocking,
   codexFindings,
+  cutDetail,
   decide,
   isDue,
   mergeLedgers,
@@ -878,11 +879,11 @@ test("decide keeps a finding's detail in the ledger and in its due entry; one po
 test("a finding already recorded takes only its explanation from this run's reading; its identity and state stay as recorded", () => {
   // The ledger's copies, their explanations cut to fit a check run (review-gate.mjs), one
   // closed and one open; this run reads the review again, whole. The comment was edited since:
-  // the same item reads with another title line, place and priority.
+  // the same item, its text line unchanged, reads with another priority.
   const why = 'The loop retries every status, so a rejected request goes out five times.';
   const closed = codexFinding({ id: 'codex:c55:0', first_head: A, state: 'closed', closed_head: A, evidence: 'fixed', rechecks: 1, last_rechecked_head: A, detail: 'The loop retri…' });
   const open = codexFinding({ id: 'codex:c56:0', first_head: A, detail: 'The loop retri…' });
-  const reread = (id) => codexFinding({ id, first_head: null, prio: 2, text: 'Another title line — src/b.py:1', where: 'src/b.py:1', detail: why });
+  const reread = (id) => codexFinding({ id, first_head: null, prio: 2, detail: why });
   const out = decide(input({ posted: [reread('codex:c55:0'), reread('codex:c56:0')], ledger: ledger([closed, open]) }));
   assert.deepEqual(out.ledger.findings, [
     { ...closed, detail: why },
@@ -890,6 +891,29 @@ test("a finding already recorded takes only its explanation from this run's read
   ]);
   assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
   assert.deepEqual(out.due.codex, [{ ...open, detail: why }]);
+});
+
+test("a recorded finding's explanation is refreshed only from an item with its own text line: an edit that reorders a comment's items hands no finding another item's explanation", () => {
+  // A finding's id is its item's place in the comment (codexFindings), so after an edit that
+  // swaps the first two items, id :0 reads the other item. Each keeps the explanation recorded
+  // for it; the third item, in its place with its text line unchanged, takes its whole
+  // explanation again.
+  const items = [
+    ['[P1] Stop retrying on a 4xx reply — src/app.py:40-42', 'The loop retries every status, so a rejected request goes out five times.'],
+    ['[P2] Add a test for the empty input — src/a.py:5-6', 'Nothing exercises the new branch, so a break there goes unseen.'],
+    ['[P2] Close the file on the error path — src/io.py:9', 'The handle leaks when the parse fails, one for each bad upload.'],
+  ];
+  const review = (order) => [...order.map((i) => `- ${items[i][0]}\n  ${items[i][1]}`), 'VERDICT: REGRESSION'].join('\n');
+  const first = review([0, 1, 2]);
+  // the ledger's copies, their explanations cut to fit a check run
+  const recorded = codexFindings(parseCodexItems(first), 'codex:c55', null, first).map((f) => ({ ...f, detail: cutDetail(f.detail, 15) }));
+  assert.deepEqual(recorded.map((f) => f.detail), ['The loop retri…', 'Nothing exerci…', 'The handle lea…']);
+  const edited = review([1, 0, 2]);
+  const out = decide(input({ posted: codexFindings(parseCodexItems(edited), 'codex:c55', null, edited), ledger: ledger(recorded) }));
+  const expected = [recorded[0], recorded[1], { ...recorded[2], detail: items[2][1] }];
+  assert.deepEqual(out.ledger.findings, expected);
+  assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 3 earlier finding(s)' });
+  assert.deepEqual(out.due.codex, expected);
 });
 
 test('mergeLedgers keeps an id present only in an older ledger', () => {
