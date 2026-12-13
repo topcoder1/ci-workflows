@@ -69,7 +69,9 @@ name: Review Gate
 #   supplies the rest (all of it, for one cut to nothing), and the re-check reads it: a
 #   comment posted before the run's own, or any once the run's own was edited or deleted,
 #   can supply other text. Posting the Codex comment from a dedicated GitHub App, and
-#   reading only that app's comments, would close this.
+#   reading only that app's comments, would keep out comments other workflows post, but
+#   not edits: anyone with write access to the repository can edit a comment on a pull
+#   request, and the comment keeps its author.
 # - Claude's `docs_only` skip passes only when classify.mjs, on the base branch's rules,
 #   puts the change in class `trivial`. A repo whose rules have no `trivial:` globs gets
 #   "needs Jonathan" on every such skip.
@@ -105,6 +107,15 @@ name: Review Gate
 #   that fetch the scripts count too, so a GitHub that stalls or slows down can run a gate
 #   run, a sweep most likely, out of time; the pull request it was gating then keeps what its
 #   head shows, a pass included, until the gate's next run on it.
+# - A pull request from a fork whose head commit is on no branch of this repository is
+#   gated on its own events and by the sweep, not when its review lanes finish: GitHub
+#   names no pull request on a fork's workflow runs, and such a commit lists none in this
+#   repository, so the gate run a lane's finish starts gates nothing for it. Until its next
+#   event, or a sweep that reaches it (above), its check shows what its last gating wrote,
+#   as a rule pending while its lanes ran. That only delays its result, which is never a
+#   review's pass: GitHub runs a fork's workflows without this repository's secrets (unless
+#   a private repository's settings send them), and the Claude lane's action skips a fork's
+#   pull request, failing that lane.
 # - A head starts from its own ledger, merged on a push's run with the ledger on the push's
 #   `before`; a head with neither gathers the ledgers on the pull request's commits and on
 #   heads a force-push dropped. That misses what a gate run wrote on an earlier head after
@@ -123,8 +134,11 @@ name: Review Gate
 #   its own ledger nor its `before`'s holds, on every gate run until a person steps in (a
 #   new pull request for the branch, or an admin merge), when the gathering meets an
 #   earlier commit GitHub no longer resolves, or a force-push whose dropped head GitHub no
-#   longer names. GitHub stops naming those after some months, so at rollout an old pull
-#   request that was force-pushed can hold this way.
+#   longer names. GitHub stops naming those after some months, so an old pull request that
+#   was force-pushed can hold this way: at rollout, and later from any head whose push left
+#   it no ledger (a push no gate run saw, as one made with a workflow's token starts none;
+#   or a push's gate run the caller's queue replaced, or that wrote none: a read that failed
+#   before it carried one, or the job's time limit).
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
@@ -157,10 +171,12 @@ name: Review Gate
 #   different checks there, `review-gate` and `review-gate (shadow)`, and a gating writes
 #   only runs of its own check's name (a shadow result, written as a success, marks no run
 #   failure). So when the one gated later finds the head shared, and a budget stop or a
-#   sweep's cap cuts the gating it queues for the other, the other's check shows what its
-#   own last gating left, a pass included, until a later gate run gates it. That passes
-#   nothing unreviewed: the pass is that pull request's own judgment of the same commit,
-#   made before the share showed, and only its own check name shows it.
+#   sweep's cap cuts the gating it queues for the other, the other's check shows what an
+#   earlier gating under its name left there (its own, or one of a third pull request on
+#   the head whose base sets the same mode), a pass included, until a later gate run writes
+#   that name there. That passes nothing unreviewed: under `review-gate` such a pass is that
+#   pull request's own judgment of the same commit, made before the share showed, and only
+#   its own check name shows it; `review-gate (shadow)` passes everything anyway.
 # - A gate run reads each base branch's rules and the Codex caller's path filter once, so a
 #   sweep can write a success under rules changed since it read them: the re-read before a
 #   success checks only the pull request's head, draft flag and base.

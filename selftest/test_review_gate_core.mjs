@@ -1044,6 +1044,55 @@ test('a flagged explanation comes back only from a longer one: a comment giving 
   }
 });
 
+test('a flagged explanation never comes back from a longer one that does not begin with the part kept: it stays as recorded, flagged', () => {
+  // At C a comment carrying the run's marker has the finding's own item line, and a longer
+  // explanation that goes another way from the first character.
+  const why = 'The loop sends a rejected request again, five times over.';
+  const atB = recordedAtB(why);
+  const flagged = { ...atB.findings[0], detail: cutDetail(why, 15), cut: true };
+  assert.equal(flagged.detail, 'The loop sends…');
+  const posted = markedComment(p1Review('A rejected request is logged once and dropped, so nothing is sent twice.'));
+  assert.equal(posted[0].text, flagged.text);
+  assert.ok([...posted[0].detail].length > 15);
+  assert.notEqual(cutDetail(posted[0].detail, 15), flagged.detail);
+  const out = decide(atC({ ledger: { ...atB, findings: [flagged] }, posted }));
+  assert.deepEqual(out.ledger.findings, [flagged]);
+  assert.deepEqual(out.due.codex, [flagged]);
+});
+
+test('a flagged explanation never comes back from an item with another text line, even one whose longer explanation begins with the part kept', () => {
+  // An edit put another item first in the comment, so the finding's id names it now: another
+  // priority, title and place, its explanation going on from the part the ledger kept.
+  const why = 'The loop sends a rejected request again, five times over.';
+  const atB = recordedAtB(why);
+  const flagged = { ...atB.findings[0], detail: cutDetail(why, 15), cut: true };
+  const edited = '- [P2] Count the retries in the log — src/app.py:44\n  The loop sends each retry unlogged, so nobody sees how often.\nVERDICT: REGRESSION';
+  const posted = markedComment(edited);
+  assert.equal(posted[0].id, flagged.id);
+  assert.notEqual(posted[0].text, flagged.text);
+  assert.ok([...posted[0].detail].length > 15);
+  assert.equal(cutDetail(posted[0].detail, 15), flagged.detail);
+  const out = decide(atC({ ledger: { ...atB, findings: [flagged] }, posted }));
+  assert.deepEqual(out.ledger.findings, [flagged]);
+  assert.deepEqual(out.due.codex, [flagged]);
+});
+
+test('a flagged explanation is measured in characters, never UTF-16 units: one whose part kept holds emoji comes back whole', () => {
+  const face = String.fromCodePoint(0x1f600);
+  const why = `${face.repeat(10)} The loop sends a rejected request again, five times over.`;
+  const atB = recordedAtB(why);
+  const whole = atB.findings[0];
+  assert.equal(whole.detail, why);
+  // cut at 20 characters, code points as cutDetail counts them: 30 UTF-16 units, each emoji
+  // taking two
+  const flagged = { ...whole, detail: cutDetail(why, 20), cut: true };
+  assert.equal([...flagged.detail].length, 20);
+  assert.equal(flagged.detail.length, 30);
+  const out = decide(atC({ ledger: { ...atB, findings: [flagged] }, posted: markedComment(p1Review(why)) }));
+  assert.deepEqual(out.ledger.findings, [whole]);
+  assert.deepEqual(out.due.codex, [whole]);
+});
+
 test('once a comment restores a flagged explanation, a later comment with a longer one that begins with the part kept never rewrites it', () => {
   // Read in the comments' order: the run's own comment restores the explanation, then a later
   // one goes on otherwise from the part the ledger kept, or from the whole explanation when

@@ -39,11 +39,11 @@
 // marks the other PRs' check runs there of its own check's name that show no failure yet,
 // each keeping its own ledger (a shadow result is a success: it marks no run failure), and
 // the run gates each of them that no budget stop or sweep's cap cuts; a check run of another
-// open PR is never written otherwise. Where their bases set different modes, each PR's
-// check is written only by its own gating, so a cut leaves the other's as its last gating
-// left it, a pass included (review-gate.yml's known limits). A ledger another gate run posts
-// meanwhile sends the PR back to fresh reads. Exit 1 when a PR could not be computed and
-// posted; the next gate run retries.
+// open PR is never written otherwise. Each gating writes only runs of its own check's name,
+// so where their bases set different modes, a cut can leave a PR's check as an earlier
+// gating under that name left it, a pass included (review-gate.yml's known limits). A
+// ledger another gate run posts meanwhile sends the PR back to fresh reads. Exit 1 when a PR
+// could not be computed and posted; the next gate run retries.
 // A request-budget stop leaves the rest to later runs and exits 0. A sweep, and a run a
 // budget stop cut, ends with one `request budget:` log line.
 
@@ -224,10 +224,10 @@ export function main(argv, deps = {}) {
 // costs nothing on that head: in enforce mode the gated pull request's shared-head failure is
 // the newest run of the check there, and finish marked failure every other run of the name there
 // that showed none; in shadow mode the check passes everything anyway. Where their bases set
-// different modes, the two checks differ, and the cut one's shows what its last gating left, a
-// pass included, until a later gate run (review-gate.yml's known limits). A budget stop is a
-// clean stop: nothing was held, the due files are written, the run exits 0, and later sweeps
-// gate the rest.
+// different modes, the two checks differ, and the cut one's shows what an earlier gating under
+// its name left there, a pass included, until a later gate run (review-gate.yml's known
+// limits). A budget stop is a clean stop: nothing was held, the due files are written, the run
+// exits 0, and later sweeps gate the rest.
 //
 // Where a sweep starts: the open list is one page of GitHub's 100 newest, so older open pull
 // requests past that page are never swept. Each sweep (a 3-hour slot) starts SWEEP_STEP(n) places
@@ -446,7 +446,7 @@ function runGate(ctx) {
       // enforce mode this gating's shared-head failure is the newest run of its check on the
       // head, and finish marked failure every other run of the name there that showed none; in
       // shadow mode the check passes everything anyway. Under the other mode's name, its check
-      // shows what its last gating left (see the budget comment).
+      // shows what an earlier gating under that name left (see the budget comment).
       for (const other of out.shares ?? []) {
         const comesLater = queue.indexOf(other, i + 1) >= 0;
         const queuedTwice = queue.filter((n) => n === other).length >= 2;
@@ -765,17 +765,19 @@ function compute(s, input, ledger) {
 
 // A ledger as the gate stores it: in its check run's output.text, the ledger marker and a JSON
 // block (writeLedger), which a check run holds at most OUTPUT_LIMIT of. When the ledger doesn't
-// fit, the Codex explanations (each finding's `detail`) are cut to one length, as long as still
-// fits, so the longest are cut first and no finding is dropped to make room; a line above the
-// ledger says so. Each finding whose explanation is cut is flagged `cut: true` (one flagged
-// already keeps its flag), and the flags' bytes count in the fit. Too large even with every
-// explanation empty, the ledger comes back whole, and compute fails the run as too large. The
-// due files take their findings from the core's result, not from this text, and on every run
-// the core restores only a flagged explanation from the reviews (decide): from the first item
-// with the recorded text line whose explanation is longer and, cut at the recorded one's
-// length, is the recorded one, or from the Codex run's own result on its head. So a re-check
-// reads each explanation up to DETAIL_LIMIT after a ledger was cut too, while its review is
-// still there.
+// fit, the Codex explanations (each finding's `detail`) are cut to one length that lets it fit,
+// so the longest are cut first and no finding is dropped to make room; a line above the ledger
+// says so. A binary search finds that length, and it is not always the longest that fits: a
+// cut explanation, with its `…` and its flag, can take more bytes than the whole one, so the
+// ledger's size can drop as the length rises to one that many explanations share. Each finding
+// whose explanation is cut is flagged `cut: true` (one flagged already keeps its flag), and the
+// flags' bytes count in the fit. Too large even with every explanation empty, the ledger comes
+// back whole, and compute fails the run as too large. The due files take their findings from
+// the core's result, not from this text, and on every run the core restores only a flagged
+// explanation from the reviews (decide): from the first item with the recorded text line whose
+// explanation is longer and, cut at the recorded one's length, is the recorded one, or from the
+// Codex run's own result on its head. So a re-check reads each explanation up to DETAIL_LIMIT
+// after a ledger was cut too, while its review is still there.
 function ledgerText(l) {
   const whole = writeLedger(l);
   if (bytes(whole) <= OUTPUT_LIMIT) return whole;
@@ -1209,9 +1211,10 @@ function withFound(lane, posted, head) {
 }
 
 // A PR's comments of one kind, each of the shape `shaped` reads: an object with an integer id (a
-// finding's id is made from its comment's), its user null (a deleted account) or an object with
-// a string login, and its other fields as isReviewComment or isIssueComment says. Zero pages (see
-// pages) or a listing of another shape is a failed read.
+// finding's id is made from its comment's), its user null, as GitHub's reference allows, or an
+// object with a string login (a deleted account's comments name the `ghost` user), and its other
+// fields as isReviewComment or isIssueComment says. Zero pages (see pages) or a listing of
+// another shape is a failed read.
 function commentsOf(ctx, number, kind, endpoint, shaped) {
   const comments = listed(ctx, endpoint);
   const read = (c) => Number.isInteger(c?.id) && (c.user === null || typeof c.user?.login === 'string') && shaped(c);

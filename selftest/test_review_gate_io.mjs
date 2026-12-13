@@ -1249,13 +1249,13 @@ test('an answer not of the shape the gate reads is a failed read where it is rea
   const reopened = onlyWrite(gate(behind, { event }));
   assert.deepEqual(verdict(reopened.body), pending('waiting: re-check of 1 earlier finding(s)'));
   assert.equal(entry(reopened.body, 'claude:48').state, 'open');
-  // control: a comment by a deleted account (no user) is read, and passed over; so is an issue
-  // comment without a body, which GitHub's reference makes optional
-  const deleted = make((w) => {
+  // control: a comment with no user (null, as GitHub's reference allows) is read, and passed
+  // over; so is an issue comment without a body, which GitHub's reference makes optional
+  const userless = make((w) => {
     w.issueComments[7] = [{ ...comment(77, 'someone', 'Thanks!'), user: null }, less(comment(79, 'someone', ''), 'body')];
     w.reviewComments[7] = [{ ...reviewComment(78), user: null }];
   })();
-  assert.deepEqual(verdict(onlyWrite(gate(deleted, { event })).body), CLEAN);
+  assert.deepEqual(verdict(onlyWrite(gate(userless, { event })).body), CLEAN);
   // Controls: answers GitHub gives, each read as itself, never as a failed read.
   // - A check run of no app GitHub names (app null) is another app's, skipped: its ledger with
   //   an open finding is not this gate's.
@@ -1273,6 +1273,75 @@ test('an answer not of the shape the gate reads is a failed read where it is rea
   // - A pull request without a draft flag is not a draft.
   const flagless = make((w) => (w.raw = [[/pulls\/7$/, json(less(pr(7, B), 'draft'))]]))();
   assert.deepEqual(verdict(onlyWrite(gate(flagless, { event })).body), CLEAN);
+  // - Actions job runs beside the gate's own, as GitHub lists them among a commit's check runs:
+  //   output title, summary and text null, and one still in progress with no conclusion or
+  //   completed_at. Each of the four listings of check runs above reads them as another
+  //   check's, and the run ends as the same world without them ends.
+  const actionsJob = (id, sha, over = {}) => ({
+    id,
+    name: 'test / unit',
+    head_sha: sha,
+    app: { id: 15368 },
+    status: 'completed',
+    conclusion: 'success',
+    started_at: '2026-12-10T17:01:00Z',
+    completed_at: '2026-12-10T17:03:00Z',
+    output: { title: null, summary: null, text: null, annotations_count: 0 },
+    ...over,
+  });
+  const jobRuns = (sha) => [actionsJob(5101, sha), actionsJob(5102, sha, { name: 'lint', status: 'in_progress', conclusion: null, completed_at: null })];
+  const postedPending = (title) => ({ code: 0, writes: [['POST', 'in_progress', null, title]], required: pending(title) });
+  const listings = [
+    ["the head's first listing", (w, more) => (w.checkRuns[B] = [...openOn(B, A), ...more(B)]), event, postedPending('waiting: re-check of 1 earlier finding(s)')],
+    [
+      'a commit the walk reads',
+      (w, more) => {
+        w.commits[7] = [commit(E), commit(B)];
+        w.checkRuns[E] = [...openOn(E, E), ...more(E)];
+      },
+      event,
+      postedPending('waiting: re-check of 1 earlier finding(s)'),
+    ],
+    [
+      "a push's before",
+      (w, more) => {
+        w.checkRuns[B] = [checkRun(4805, 'review-gate', B, ledgerText([]))];
+        w.checkRuns[A] = [...openOn(A, A), ...more(A)];
+      },
+      syncEvent(A, B),
+      postedPending('waiting: re-check of 1 earlier finding(s)'),
+    ],
+    [
+      // listed from the first write on, so only the head's listing after the writes reads them
+      "the head's listing after a pending result's writes",
+      (w, more) => {
+        w.runs[B][1] = laneRun('codex', B, { status: 'in_progress', conclusion: null });
+        w.checkRuns[B] = [checkRun(4807, 'review-gate', B, ledgerText([]))];
+        w.onWrite = () => {
+          w.onWrite = null;
+          w.checkRuns[B].push(...more(B));
+        };
+      },
+      event,
+      postedPending('waiting: Codex review'),
+    ],
+  ];
+  for (const [name, setup, at, expected] of listings) {
+    for (const more of [() => [], jobRuns]) {
+      const w = make((x) => setup(x, more))();
+      assert.deepEqual(outcome(w, gate(w, { event: at })), expected, `${name}, ${more === jobRuns ? 'with' : 'without'} the job runs`);
+    }
+  }
+  // - Workflow runs as GitHub's reference types them: status a string or null, run_attempt and
+  //   run_started_at optional. Each reads as an answer: a Claude run whose status is null hasn't
+  //   finished; a Codex run without run_attempt matches no attempt's result, a lane error; and a
+  //   Claude run without run_started_at, here with no comment of its own to find, passes.
+  const statusless = make((w) => (w.runs[B][0] = laneRun('claude', B, { status: null, conclusion: null })))();
+  assert.deepEqual(verdict(onlyWrite(gate(statusless, { event })).body), pending('waiting: Claude review'));
+  const attemptless = make((w) => (w.runs[B][1] = less(laneRun('codex', B), 'run_attempt')))();
+  assert.deepEqual(verdict(onlyWrite(gate(attemptless, { event })).body), done('failure', 'lane error: Codex left no readable result; re-run it'));
+  const startless = make((w) => (w.runs[B][0] = less(laneRun('claude', B), 'run_started_at')))();
+  assert.deepEqual(verdict(onlyWrite(gate(startless, { event })).body), CLEAN);
 });
 
 test('(n) a marked Codex comment and its run\'s artifact give the same ids', () => {
@@ -3884,6 +3953,38 @@ test('a ledger too large for its check run cuts explanations, the longest first,
   assert.deepEqual(reposted.map(without), findings.map(without));
   // restored whole, the same 40 are cut and flagged again
   assert.deepEqual(flagged(reposted), flagged(findings));
+});
+
+// A Codex finding whose explanation an earlier ledger cut to 15 characters, flagged so; its
+// comment is gone, so no review restores it.
+const cutEarlier = finding('codex:c55:0', { prio: 1, detail: 'The loop retri…', cut: true });
+
+test('a ledger that fits whole keeps the cut flag on an explanation no review restores', () => {
+  const w = cleanWorld();
+  w.checkRuns[B] = [checkRun(4801, 'review-gate', B, ledgerText([cutEarlier]))];
+  const made = onlyWrite(gate(w));
+  assert.deepEqual(verdict(made.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.ok(made.body.output.text.startsWith('<!-- review-gate-ledger v1 -->\n'), made.body.output.text.slice(0, 80));
+  assert.deepEqual(readLedger(made.body.output.text).findings, [cutEarlier]);
+});
+
+test('a ledger cut to fit keeps the cut flag on an explanation already shorter than the cut, which it leaves as it is', () => {
+  const item = (i, why) => [`- [P1] Finding ${i} — ./src/f${i}.py:${i}`, `  ${why}`];
+  const long = (i) => `Finding ${i} explained. ${'The loop retries every status. '.repeat(70)}`;
+  const items = (from, to) => Array.from({ length: to - from }, (_, k) => item(from + k, long(from + k))).flat();
+  const w = cleanWorld();
+  w.checkRuns[B] = [checkRun(4801, 'review-gate', B, ledgerText([cutEarlier]))];
+  // two comments of 20 long items each: the ledger no longer fits whole
+  w.issueComments[7] = [codexComment(81, items(0, 20).join('\n')), codexComment(82, items(20, 40).join('\n'))];
+  const r = gate(w);
+  assert.equal(r.code, 0, r.stderr);
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), pending('waiting: re-check of 41 earlier finding(s)'));
+  const text = write.body.output.text;
+  const said = text.match(/^Cut to fit: .* so the explanations of 40 finding\(s\) were cut to (\d+) characters each/);
+  assert.ok(said, text.slice(0, 300));
+  assert.ok(Number(said[1]) > 15, `cut to ${said[1]}`);
+  assert.deepEqual(readLedger(text).findings.find((f) => f.id === cutEarlier.id), cutEarlier);
 });
 
 test('a ledger a run carries over, merged from two check runs, is cut to fit the same way, every finding kept', () => {
