@@ -458,8 +458,9 @@ export function reopenDropped(l, descends) {
 
 // A done lane's result the gate can read: this lane's, for this PR and head; a skip,
 // whose reason rule 8 judges, or a review carrying Claude's count of findings or Codex's
-// verdict, as codex-verdict.mjs reads one (hasVerdictTrailer). A Codex lane must name its
-// run and attempt, which its finding ids carry, and its result must be theirs.
+// verdict in the VERDICT trailer, read as codex-verdict.mjs reads the trailer
+// (hasVerdictTrailer). A Codex lane must name its run and attempt, which its finding ids
+// carry, and its result must be theirs.
 function readableResult(lane, laneState, head, pr) {
   const result = laneState.result;
   if (!result || typeof result !== 'object') return false;
@@ -476,15 +477,19 @@ function readableResult(lane, laneState, head, pr) {
     : typeof result.verdict_text === 'string' && hasVerdictTrailer(result.verdict_text);
 }
 
-// Whether Codex gave a verdict, read as codex-verdict.mjs reads one;
-// selftest/test_review_gate_codex_trailer.mjs holds the two together. With backticks,
-// asterisks and underscores blanked, the last non-empty line must be the trailer,
-// `VERDICT: CLEAN` or `VERDICT: REGRESSION`, in any case, with an optional final period.
-// Without it Codex gave none: an empty answer has none, and prose without one could hold a
-// finding in a form nothing here reads. A REGRESSION trailer is a verdict. A CLEAN one is
-// too, unless the text holds the lane's sentinel for an answer it could not extract, or a
-// line that is one of Codex's two texts in place of a review: the script reads those as no
-// verdict. A `regression:` finding the script's own scan finds outranks both.
+// Whether Codex ended its answer in the VERDICT trailer, read as codex-verdict.mjs reads
+// the trailer; selftest/test_review_gate_codex_trailer.mjs holds the two together. With
+// backticks, asterisks and underscores blanked, the last non-empty line must be the
+// trailer, `VERDICT: CLEAN` or `VERDICT: REGRESSION`, in any case, with an optional final
+// period. Without it the gate reads no verdict and fails closed: an empty answer has none,
+// and prose without one could hold a finding in a form nothing here reads.
+// codex-verdict.mjs, in its default mode, also reads an empty answer as no verdict, but
+// such prose as clean when it finds no finding in its own forms and the prose holds neither
+// the lane's sentinel nor a line of Codex's no-review text. A REGRESSION trailer is a
+// verdict. A CLEAN one is too, unless the text holds the lane's sentinel for an answer it
+// could not extract, or a line that is one of Codex's two texts in place of a review: the
+// script reads those as no verdict. A `regression:` finding the script's own scan finds
+// outranks both.
 function hasVerdictTrailer(text) {
   const blanked = text.replace(/[`*_]/g, ' ');
   const lines = blanked
@@ -526,6 +531,15 @@ function twoRuns(runs) {
   return Array.isArray(runs) && runs.length >= 2 && runs.slice(0, 2).every((r) => !!r && typeof r.status === 'string');
 }
 
+// Whether a recorded entry and a finding read at its id are the same finding: the same
+// priority, first head and first line of text. Only the first line: a lone verdict's finding
+// is its verdict line, then the review it was read from (codexFindings), which is a comment's
+// body for a comment and the lane's verdict_text for its result, so the rest always differs.
+function sameFinding(a, b) {
+  const firstLine = (text) => String(text).split('\n', 1)[0];
+  return a.prio === b.prio && a.first_head === b.first_head && firstLine(a.text) === firstLine(b.text);
+}
+
 // The gate's result for one PR at its current head.
 export function decide(input) {
   if (!Array.isArray(input.workflowFilesChanged)) throw new Error('decide: workflowFilesChanged is not a list');
@@ -538,22 +552,30 @@ export function decide(input) {
   // check run (review-gate.mjs, ledgerText). It comes only from an item with the recorded text
   // line: a Codex item's id is its place in its review, so after an edit that reorders or
   // replaces a comment's items, the id may name another item, whose explanation isn't this
-  // finding's.
-  const record = (f) => {
+  // finding's. A posted finding never replaces a recorded one, so an edit neither drops nor
+  // rewords a recorded finding. A Codex run's own result (`own`) does replace an entry at one
+  // of its ids that isn't the same finding (sameFinding): the gate takes a comment for the
+  // Codex lane's by its author, github-actions[bot], as which every workflow's job token
+  // posts, so a comment carrying the run's marker may be another workflow's, posted before
+  // the run's own; the result is written only by the run. A comment may add findings, never
+  // hide the run's.
+  const record = (f, own = false) => {
     const i = at.get(f.id);
-    if (i !== undefined) {
-      if (findings[i].text === f.text) findings[i] = { ...findings[i], detail: f.detail };
-      return;
+    if (i === undefined) {
+      at.set(f.id, findings.length);
+      findings.push(f);
+    } else if (own && !sameFinding(findings[i], f)) {
+      findings[i] = f;
+    } else if (findings[i].text === f.text) {
+      findings[i] = { ...findings[i], detail: f.detail };
     }
-    at.set(f.id, findings.length);
-    findings.push(f);
   };
   for (const f of input.posted) record(newFinding(f));
   const codex = input.lanes.codex;
   if (codex?.state === 'done' && readableResult('codex', codex, head, pr) && codex.result.outcome === 'reviewed') {
     const review = codex.result.verdict_text;
     const prefix = `codex:${codex.runId}.${codex.runAttempt}`;
-    for (const f of codexFindings(parseCodexItems(review), prefix, head, review)) record(f);
+    for (const f of codexFindings(parseCodexItems(review), prefix, head, review)) record(f, true);
   }
   const recheckFailed = new Set();
   for (const lane of LANES) {
@@ -716,13 +738,24 @@ function named(reason) {
   return typeof reason === 'string' && reason !== '' ? reason : 'no reason';
 }
 
+// Text a check run's summary quotes, with each `\` and `<` escaped by a backslash, in one
+// pass. Outside a code span, Markdown reads `\\` as a backslash and `\<` as a `<`, so no
+// backslash in the text is lost, and no `<` in it opens an HTML tag or comment that hides
+// the rest of the summary. Escaping `<` alone isn't enough: a backslash before it would
+// escape the added one instead, leaving the `<` raw. review-gate.mjs escapes the summaries
+// it makes itself with it too (own).
+export function escapeSummary(text) {
+  return text.replace(/[\\<]/g, '\\$&');
+}
+
 // The title, then a table of findings: blocking ones still open first, then advisory
 // [P3] items, then closed ones with their commit and evidence. At most SUMMARY_ROWS
 // rows, each cell cut, so the summary stays far under the check-run output limit. The
-// title's `<` is escaped as a cell's is: a path it quotes must not open an HTML comment
-// that hides the rest of the summary. The title itself (output.title) stays as written.
+// title is escaped as a cell is (escapeSummary): a path it quotes must not open an HTML
+// tag or comment that hides the rest of the summary, nor lose a backslash. The title
+// itself (output.title) stays as written.
 function summarize(title, findings) {
-  const heading = title.replace(/</g, '\\<');
+  const heading = escapeSummary(title);
   if (findings.length === 0) return `${heading}\n\nNo findings recorded on this PR.`;
   const rank = (f) => (!f.blocking ? 1 : f.state === 'closed' ? 2 : 0);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
@@ -755,8 +788,9 @@ function stateText(f) {
   return ['open', ...notes.filter(Boolean)].join(', ');
 }
 
-// One table cell on one line, cut, with `|` and `<` escaped: a finding's text must not
-// split the row or open an HTML comment that hides the rest of the summary.
+// One table cell on one line, cut, with `\` and `<` escaped (escapeSummary), then `|`: a
+// finding's text must not split the row, open an HTML tag or comment that hides the rest of
+// the summary, or lose a backslash. `|` comes last, so its escape's backslash isn't doubled.
 function cell(text, limit) {
-  return clip(text.replace(/\s+/g, ' ').trim(), limit).replace(/\|/g, '\\|').replace(/</g, '\\<');
+  return escapeSummary(clip(text.replace(/\s+/g, ' ').trim(), limit)).replace(/\|/g, '\\|');
 }

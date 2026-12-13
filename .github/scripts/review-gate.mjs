@@ -25,17 +25,19 @@
 // the gate makes no check-runs call. Fail closed: a read that fails once the head's gate
 // checks are known, and before the gate writes, holds the check pending, keeping every
 // ledger it carries (three reads differ: see review-gate.yml's known limits), and nothing
-// unreadable passes. GitHub's required check reads the newest check run created on the head
-// with the name, so a result that is not a success goes on a new run, which no gate run that
-// listed the runs before can write; a success goes on the newest run, and is not written when
-// another gate run wrote the head while this one read it (see finish). A check run holding the
-// ledger of a PR closed or moved off the head (read again just before a success) shows this
-// PR's result when it is the newest, and keeps that ledger. Two open PRs on one head commit
-// both fail, as their checks can't be told apart: a PR that finds its head shared marks the
-// other PRs' check runs there that show no failure yet, each keeping its own ledger, and the
-// run gates each of them; a check run of another open PR is never written otherwise. A ledger
-// another gate run posts meanwhile sends the PR back to fresh reads. Exit 1 when a PR could
-// not be computed and posted; the next gate run retries.
+// unreadable passes but the ledger on a push's `before` that GitHub no longer resolves, when
+// the head holds its own (also in those known limits). GitHub's required check reads the
+// newest check run created on the head with the name, so a result that is not a success goes
+// on a new run, which no gate run that listed the runs before can write; a success goes on
+// the newest run, and is not written when another gate run wrote the head while this one read
+// it (see finish). A check run holding the ledger of a PR closed or moved off the head (read
+// again just before a success) shows this PR's result when it is the newest, and keeps that
+// ledger. Two open PRs on one head commit both fail, as their checks can't be told apart: a
+// PR that finds its head shared marks the other PRs' check runs there that show no failure
+// yet, each keeping its own ledger, and the run gates each of them; a check run of another
+// open PR is never written otherwise. A ledger another gate run posts meanwhile sends the PR
+// back to fresh reads. Exit 1 when a PR could not be computed and posted; the next gate run
+// retries.
 // A request-budget stop leaves the rest to later runs and exits 0. A sweep, and a run a
 // budget stop cut, ends with one `request budget:` log line.
 
@@ -52,6 +54,7 @@ import {
   codexFindings,
   cutDetail,
   decide,
+  escapeSummary,
   mergeLedgers,
   parseCodexItems,
   readLedger,
@@ -72,7 +75,8 @@ const LANES = ['claude', 'codex'];
 // The Checks API documents at most 65,535 characters for output.summary and output.text,
 // counted here in UTF-8 bytes, never fewer than characters. It documents no maximum for
 // output.title; its one documented title limit, an annotation's, is 255. A cut title
-// stays whole as the summary's first line, where the core's summaries escape its `<`.
+// stays whole as the summary's first line, where each `\` and `<` in it is escaped
+// (escapeSummary, in the core's summaries and the gate's own).
 const OUTPUT_LIMIT = 65535;
 const TITLE_LIMIT = 255;
 const DUE_LIMIT = 20;
@@ -105,7 +109,8 @@ const LOST_CLOSING = [
 const FOUND_GRACE_MS = 2 * 60 * 1000;
 // One try of a gh call, at most (makeGh). A page answers in well under a second, and a listing of
 // 3,000 changed files, the most GitHub lists, is 30 pages; three tries and the 15 s of waits
-// between them come to about 6 minutes, inside the job's 20 (review-gate.yml).
+// between them come to about 6 minutes for one call. The job's 20 minutes (review-gate.yml)
+// bound the whole run, which this doesn't (see makeGh).
 const GH_TIMEOUT_MS = 2 * 60 * 1000;
 const FRESH = '1970-01-01T00:00:00.000Z';
 // Tries at gating a PR when another gate run posts a ledger meanwhile.
@@ -333,7 +338,9 @@ function parseArgs(argv) {
 // or 422 is GitHub's answer, not a failure, so it isn't retried; the error carries its
 // HTTP status; `once` makes it one try, no waits. Each try is stopped after `timeoutMs`
 // (GH_TIMEOUT_MS, two minutes), a failure like any other, so a request or a download that
-// stalls can't run the job out of time, where the runner's stop would skip the hold. stdin
+// stalls fails as one that errs does. That bounds one call, at about 6 minutes, not the run:
+// a call that stalls late in a run, or a few that stall, can still run the job out of its
+// 20 minutes, where the runner's stop skips the hold (review-gate.yml's known limits). stdin
 // is never read: a request body goes through a file (--input).
 export function makeGh({ run = execFileSync, sleep = sleepMs, tmpRoot = tmpdir(), timeoutMs = GH_TIMEOUT_MS } = {}) {
   return (args, opts = {}) => {
@@ -1380,9 +1387,10 @@ function stamp(l) {
 
 // A result the gate makes itself, in the mode's form: shadow mode posts success with the
 // would-be result in its title, as the core does. Its summary, the first line and the detail
-// alike, escapes `<` as `\<`, as the core's summaries do: what it quotes (a base branch's name,
-// its rules' value, classify.mjs's and GitHub's error text, a ledger's problem) must not open an
-// HTML comment that hides the rest of it. The title (output.title) is plain text, as written.
+// alike, escapes each `\` and `<` (escapeSummary), as the core's summaries do, so what it
+// quotes (a base branch's name, its rules' value, classify.mjs's and GitHub's error text, a
+// ledger's problem) loses no backslash and opens no HTML tag or comment that hides the rest of
+// it. The title (output.title) is plain text, as written.
 function own(s, conclusion, title, detail = '') {
   const shadow = s.mode === 'shadow';
   const shown = shadow ? `shadow, would be ${conclusion ?? 'pending'}: ${title}` : title;
@@ -1390,7 +1398,7 @@ function own(s, conclusion, title, detail = '') {
   return {
     conclusion: shadow ? 'success' : conclusion,
     title: shown,
-    summary: summary.replace(/</g, '\\<'),
+    summary: escapeSummary(summary),
   };
 }
 
@@ -1446,7 +1454,10 @@ function hold(s, title, error, next = '') {
 //   more: that check passes everything anyway, and a mark would show it failing. What stays
 //   open is in review-gate.yml's header.
 // The reverse stays, failing closed: a result that is not a success, read before a newer
-// success was written, comes on a new run and shows until the next gate run.
+// success was written, comes on a new run and shows until the next gate run; and the ledger
+// it writes on this PR's runs (write, below) can replace the one that success wrote, so a
+// finding that success recorded closed is re-checked again, its re-check count as the older
+// ledger had it.
 // `keep`: no new ledger, so each run keeps its own text, listed again just before (another
 // gate run may have posted a newer one), and a new run carries the one this run read. The
 // summary ends with the gate run's link: GitHub ignores the details_url of a run a

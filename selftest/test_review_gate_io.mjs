@@ -584,6 +584,9 @@ test('a review_gate value that refers to itself is a config error posted over an
   assert.deepEqual(required(w, B), done('failure', title('"sometimes"')));
 });
 
+// A `<` that Markdown reads raw: after an even run of backslashes, none included.
+const RAW_LT = /(?<!\\)(?:\\\\)*</;
+
 test("a summary the gate writes itself escapes `<` in what it quotes, so quoted text can't hide the rest; its title stays as written", () => {
   const cases = {
     'the rules value': {
@@ -617,8 +620,25 @@ test("a summary the gate writes itself escapes `<` in what it quotes, so quoted 
     assert.equal(output.title, title, name);
     assert.equal(output.summary.split('\n')[0], title.replaceAll('<', '\\<'), name);
     assert.ok(output.summary.includes(quoted), `${name}: ${output.summary}`);
-    assert.doesNotMatch(output.summary, /(?<!\\)</, name);
+    assert.doesNotMatch(output.summary, RAW_LT, name);
   }
+});
+
+test('a summary the gate writes itself escapes each backslash as it escapes `<`, so what it quotes keeps its backslashes and opens no tag', () => {
+  const BS = String.fromCharCode(92);
+  // a base-rules pattern, which classify.mjs's bracket message quotes as written
+  const rules = cleanWorld({ rules: { main: `review_gate: enforce\nblocked:\n  - 'x${BS}<details>[y]'\n` } });
+  const a = onlyWrite(gate(rules)).body.output;
+  assert.equal(a.title, 'config error: classify.mjs failed on .github/risk-paths.yml from main');
+  assert.ok(a.summary.includes(`pattern 'x${BS.repeat(3)}<details>[y]'`), a.summary);
+  assert.doesNotMatch(a.summary, RAW_LT);
+  // a ledger whose JSON doesn't parse, its snippet as the JSON parser quotes it
+  const w = cleanWorld();
+  w.checkRuns[B] = [checkRun(361, 'review-gate', B, `${LEDGER_MARKER}\n\`\`\`json\n[1, 2, ${BS}<details>x]\n\`\`\`\n`)];
+  const b = onlyWrite(gate(w)).body.output;
+  assert.equal(b.title, 'needs Jonathan: ledger unreadable');
+  assert.ok(b.summary.includes(`${BS.repeat(3)}<details>x]`), b.summary);
+  assert.doesNotMatch(b.summary, RAW_LT);
 });
 
 test('(e) with no review_gate key, no rules file or a closed PR, the gate makes no check-runs call', () => {
@@ -860,6 +880,48 @@ test('(n) a marked Codex comment and its run\'s artifact give the same ids', () 
   const write = onlyWrite(gate(w));
   assert.deepEqual(ids(write.body), ['codex:902.2:0', 'codex:902.2:1']);
   assert.deepEqual(verdict(write.body), done('failure', 'open findings: 1'));
+});
+
+test("a comment carrying a Codex run's marker, posted before the run's own, can't hide the run's findings: the run's result replaces it, read with it or after a gate run recorded it", () => {
+  // Every workflow's job token posts as github-actions[bot]: this comment puts a [P3] under run
+  // 902's marker before the run's own comment, whose [P1] the run's result holds too.
+  const marked = (id, review, at) =>
+    comment(
+      id,
+      'github-actions[bot]',
+      `### Codex review\n\n${review}\n\n<sub>Model: \`example-model\`</sub>\n<!-- review-gate run=902 attempt=1 head=${B} -->`,
+      { created_at: at }
+    );
+  const own = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\nVERDICT: REGRESSION';
+  const forged = marked(50, '- [P3] Tidy a name — src/x.py:1\nVERDICT: CLEAN', '2026-12-10T17:01:00Z');
+  const posted = (r) => writes(r).find((x) => x.method === 'POST').body;
+  const p1 = (body) => {
+    const f = entry(body, 'codex:902.1:0');
+    assert.deepEqual([f.prio, f.blocking, f.text, f.first_head], [1, true, 'Stop retrying on a 4xx reply — src/app.py:40-42', B]);
+  };
+  // both comments and the run's result, read in one gate run
+  const w = cleanWorld();
+  w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B, { verdict_text: own });
+  w.issueComments[7] = [forged, marked(51, own, '2026-12-10T17:09:00Z')];
+  const r = gate(w, { event: runEvent(laneRun('codex', B)) });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(required(w, B), done('failure', 'open findings: 1'));
+  p1(posted(r));
+  // a gate run reads the comment while the Codex run is still going, and records its [P3]; the
+  // next one reads the run's own comment and result
+  const v = cleanWorld();
+  v.runs[B][1] = laneRun('codex', B, { status: 'in_progress', conclusion: null });
+  v.issueComments[7] = [forged];
+  const first = gate(v, { event: runEvent(laneRun('claude', B)) });
+  assert.deepEqual(required(v, B), pending('waiting: Codex review'));
+  assert.equal(entry(posted(first), 'codex:902.1:0').prio, 3);
+  v.runs[B][1] = laneRun('codex', B);
+  v.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B, { verdict_text: own });
+  v.issueComments[7].push(marked(51, own, '2026-12-10T17:09:00Z'));
+  const next = gate(v, { event: runEvent(laneRun('codex', B)) });
+  assert.equal(next.code, 0, next.stderr);
+  assert.deepEqual(required(v, B), done('failure', 'open findings: 1'));
+  p1(posted(next));
 });
 
 test('(o) an artifact from an earlier attempt of the run, or otherwise not this run\'s, is a lane error', () => {

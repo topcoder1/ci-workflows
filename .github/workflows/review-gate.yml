@@ -8,11 +8,14 @@ name: Review Gate
 # (workflow_run), on a three-hourly sweep and by hand, and passes only `codex_classes` and
 # the two secrets.
 #
-# The caller owns concurrency (its group is the pull request's head branch, cancel-in-
-# progress off): a newer event replaces a pending run, and the surviving run recomputes
-# everything from GitHub, so nothing here depends on which event ran last but the ledger
-# a push's head starts from (see the known limits). This file declares no group, which
-# would collide with the caller's.
+# The caller owns concurrency (its group is the name of the pull request's head branch,
+# cancel-in-progress off): a newer event replaces a pending run, and the surviving run
+# recomputes everything from GitHub, so of one pull request's events nothing here depends on
+# which ran last but the ledger a push's head starts from (see the known limits). Two pull
+# requests whose head branches share a name (two forks' `patch-1`) share a group, and a run
+# that replaces one's pending run gates only its own: the other keeps what its head shows, a
+# pass included, until its next event or a sweep. This file declares no group, which would
+# collide with the caller's.
 #
 # Base-branch code only: nothing is checked out. The scripts are fetched at run time from
 # topcoder1/ci-workflows through the contents API, all at ONE commit that `scripts_ref`
@@ -29,9 +32,9 @@ name: Review Gate
 # Job permissions are exactly what the caller template grants its one job; a reusable job
 # asking for more fails the whole run at startup. The job fails when the script held a PR
 # (exit 1) so the run shows red and the next run retries, but its outputs and the due
-# artifact are written first, whatever the exit. A sweep that stops early to stay inside the
-# repository's hourly request limit is not a hold: the script exits 0 and later sweeps gate
-# the rest.
+# artifact are written first, whatever the exit; a run the job's time limit stops writes
+# neither (see the known limits). A sweep that stops early to stay inside the repository's
+# hourly request limit is not a hold: the script exits 0 and later sweeps gate the rest.
 #
 # Known limits, for a repo that turns the gate on:
 # - Any workflow with `checks: write` posts its check runs as GitHub Actions, the app the
@@ -51,6 +54,15 @@ name: Review Gate
 #   still changes `.github/`, but not a ledger left by a workflow a later push removed.
 #   Posting the gate's check from a dedicated GitHub App, and requiring that app's check,
 #   closes all three.
+# - The gate reads a `### Codex review` comment as the Codex lane's when github-actions[bot]
+#   posted it, and every workflow's job token posts as github-actions[bot]: a workflow that
+#   can write pull request comments (no `checks: write` needed) and runs code an attacker
+#   controls can post one with a Codex run's marker before the run's own. Where the gate reads
+#   that run's result, on the head the run reviewed, the result's findings replace the
+#   comment's at their places. On a head the pull request left before any gate run read the
+#   result, the comment's findings stand in for the run's, and a finding of the run's they
+#   hide is not re-checked on later heads. Posting the Codex comment from a dedicated GitHub
+#   App, and reading only that app's comments, would close this.
 # - Claude's `docs_only` skip passes only when classify.mjs, on the base branch's rules,
 #   puts the change in class `trivial`. A repo whose rules have no `trivial:` globs gets
 #   "needs Jonathan" on every such skip.
@@ -60,9 +72,11 @@ name: Review Gate
 # - On a change the gate doesn't expect Codex to review (by `codex_classes` and the Codex
 #   caller's path filter), the gate doesn't wait for Codex. A Codex run still in progress,
 #   or one that ended without a result, passes as skipped by design: the Codex caller's skip
-#   by class looks the same. A finished run whose result holds no verdict codex-verdict.mjs
-#   reads fails the pull request as a lane error, and findings Codex posted as comments
-#   count as on any change. Keep `codex_classes` to the classes the Codex caller reviews.
+#   by class looks the same. A finished run whose result doesn't end in the `VERDICT:`
+#   trailer codex-verdict.mjs reads fails the pull request as a lane error, even where
+#   codex-verdict.mjs reads the result as clean without one, and findings Codex posted as
+#   comments count as on any change. Keep `codex_classes` to the classes the Codex caller
+#   reviews.
 # - A GitHub read that fails once the gate has listed the head's checks, and before it
 #   writes, holds that head pending until the gate's next run on it (fail closed), and the
 #   pull request can't merge meanwhile. When only the sweep follows, that is the next sweep,
@@ -76,7 +90,12 @@ name: Review Gate
 #   dependency bot's pull request). A read that fails before the listing (the pull request,
 #   its base branch's rules, the head's checks) writes nothing, as the gate can't yet tell
 #   whether it is on or under which name: the gate run fails, and the head keeps what it
-#   shows, a pass included, until the gate's next run.
+#   shows, a pass included, until the gate's next run. A gate run the job's 20-minute limit
+#   stops writes nothing more: each try of the script's GitHub calls stops after two
+#   minutes, but a call's three tries take up to about six minutes, and the steps that fetch
+#   the scripts count too, so a GitHub that stalls or slows down can run a gate run, a sweep
+#   most likely, out of time; the pull request it was gating then keeps what its head shows,
+#   a pass included, until the gate's next run on it.
 # - A head starts from its own ledger, merged on a push's run with the ledger on the push's
 #   `before`; a head with neither gathers the ledgers on the pull request's commits and on
 #   heads a force-push dropped. That misses what a gate run wrote on an earlier head after
@@ -88,7 +107,10 @@ name: Review Gate
 #   the newest commits' ledgers (GitHub lists the first 250). Findings posted as comments
 #   are read on every run, so most of what is missed reopens findings and restarts re-check
 #   counts; a finding recorded only from a lane's result, or whose comment was edited or
-#   deleted since, can be lost.
+#   deleted since, can be lost. Gathering reads the check runs on each of those commits and
+#   dropped heads, one paginated read each, with no bound on its requests: a big pull
+#   request can spend a few hundred in one gating, as the request budget is read only
+#   between pull requests (see the budget comment in review-gate.mjs).
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
@@ -109,7 +131,9 @@ name: Review Gate
 #   - a listing that misses a check run GitHub just created: the gate assumes a listing shows
 #     every run created before it, which GitHub doesn't document.
 #   The reverse is accepted: a result that is not a success, read before a newer success was
-#   written, shows until the gate's next run.
+#   written, shows until the gate's next run, and the ledger it writes on its pull request's
+#   runs can replace the one that success wrote, so a finding that success recorded closed
+#   is re-checked again, its re-check count as the older ledger had it.
 # - A pull request that shared its head commit with another can fail as a lane error once
 #   the other leaves that commit (closed, or pushed on): the newest review-lane runs there
 #   may be the other's, and the gate reads only the newest. Re-running its own lane runs

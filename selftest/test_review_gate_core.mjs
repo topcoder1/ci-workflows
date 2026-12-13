@@ -1742,6 +1742,38 @@ test('decide adds posted findings, then the current Codex verdict, keeping recor
   assert.deepEqual(given, before);
 });
 
+test("a Codex run's own result replaces an entry at one of its ids that isn't the same finding, whether this run's comments or the ledger hold it", () => {
+  // Every workflow's job token posts as github-actions[bot], so a comment carrying run 902's
+  // marker can be another workflow's: posted before the run's own, it puts a [P3] at the place
+  // where the run's result holds its [P1]. The result is the run's own; its finding stands.
+  const tidy = codexFinding({ prio: 3, blocking: false, where: 'src/x.py:1', text: 'Tidy a name — src/x.py:1', first_head: B });
+  const lanes = { claude: claudeReviewed(), codex: codexReviewed(P1_VERDICT) };
+  const cases = { 'posted, read in this gate run': { posted: [tidy] }, 'recorded by an earlier gate run': { ledger: ledger([tidy]) } };
+  for (const [name, over] of Object.entries(cases)) {
+    const out = decide(input({ ...over, lanes }));
+    assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' }, name);
+    assert.deepEqual(out.ledger.findings, [codexFinding({ first_head: B })], name);
+  }
+});
+
+test("the same finding, read from a Codex comment and from its run's own result, stays one finding with its state and re-check count, a lone verdict included", () => {
+  // Each was recorded from the run's comment at B, re-checked at a later head C, and the pull
+  // request was pushed back to B, where the gate reads the run's result again.
+  const item = codexFinding({ first_head: B, rechecks: 2, last_rechecked_head: C, split: true });
+  const items = decide(input({ ledger: ledger([item]), lanes: { claude: claudeReviewed(), codex: codexReviewed(P1_VERDICT) } }));
+  assert.deepEqual(items.ledger.findings, [item]);
+  assert.deepEqual(verdict(items), { conclusion: 'failure', title: 'open findings: 1 (re-check split)' });
+  // A lone verdict's finding is its verdict line, then the review it was read from: the
+  // comment's body here, the run's verdict_text in its result. Only the first line is the same.
+  const review = 'The change breaks the retry contract for every caller.\nVERDICT: REGRESSION';
+  const body = `### Codex review\n\n${review}\n\n<sub>Model: \`example-model\`</sub>`;
+  const [fromComment] = codexFindings(parseCodexItems(body), 'codex:902.1', B, body);
+  assert.equal(fromComment.id, 'codex:902.1:v');
+  const lone = { ...fromComment, rechecks: 1, last_rechecked_head: C };
+  const verdicts = decide(input({ ledger: ledger([lone]), lanes: { claude: claudeReviewed(), codex: codexReviewed(review) } }));
+  assert.deepEqual(verdicts.ledger.findings, [lone]);
+});
+
 test('decide makes a lone VERDICT: REGRESSION on the current head an open finding carrying the review', () => {
   const out = decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed('Some prose.\nVERDICT: REGRESSION', 904) } }));
   assert.deepEqual(out.ledger.findings, [
@@ -1891,4 +1923,27 @@ test("the summary's first line escapes `<` in a path the title quotes, as a cell
   assert.equal(changed.title, 'needs Jonathan: changes workflow files (".github/workflows/<!--x.yml"); clean: both reviews cleared bbbbbbb');
   assert.equal(firstLine(changed), 'needs Jonathan: changes workflow files (".github/workflows/\\<!--x.yml"); clean: both reviews cleared bbbbbbb');
   assert.ok(changed.summary.includes('\n| closed at bbbbbbb | Claude |'), changed.summary);
+});
+
+test('a summary escapes each backslash as it escapes `<`, so text it quotes keeps its backslashes and opens no tag: in a cell and on the first line', () => {
+  const BS = String.fromCharCode(92);
+  // a `<` after an even run of backslashes, none included, which Markdown reads raw
+  const rawLt = /(?<!\\)(?:\\\\)*</;
+  // a finding's text, in its cell
+  const cellOut = decide(input({ ledger: ledger([finding({ text: `Close it ${BS}<details>hidden`, first_head: B })]) }));
+  assert.ok(cellOut.summary.includes(`| Close it ${BS.repeat(3)}<details>hidden |`), cellOut.summary);
+  assert.doesNotMatch(cellOut.summary, rawLt);
+  // a path the title quotes as JSON, which doubles its backslash; the first line escapes each
+  // backslash and the `<` again
+  const skip = decide(
+    input({
+      alwaysReviewHit: [`config/${BS}<a>.yml`],
+      codexExpected: { expected: false, reason: 'not run for class standard' },
+      lanes: { claude: claudeReviewed(), codex: { state: 'none' } },
+    })
+  );
+  const said = (quoted) => `needs Jonathan: Codex skips this pull request (not run for class standard) but "${quoted}" is always-review`;
+  assert.equal(skip.title, said(`config/${BS.repeat(2)}<a>.yml`));
+  assert.equal(skip.summary.split('\n')[0], said(`config/${BS.repeat(5)}<a>.yml`));
+  assert.doesNotMatch(skip.summary, rawLt);
 });
