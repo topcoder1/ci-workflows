@@ -23,7 +23,8 @@
 //
 // Off by default: with no `review_gate:` key in the base branch's .github/risk-paths.yml,
 // the gate makes no check-runs call. Fail closed: a read that fails once the head's gate
-// checks are known holds the check pending, keeping every ledger it carries, and nothing
+// checks are known, and before the gate writes, holds the check pending, keeping every
+// ledger it carries (three reads differ: see review-gate.yml's known limits), and nothing
 // unreadable passes. GitHub's required check reads the newest check run created on the head
 // with the name, so a result that is not a success goes on a new run, which no gate run that
 // listed the runs before can write; a success goes on the newest run, and is not written when
@@ -71,7 +72,7 @@ const LANES = ['claude', 'codex'];
 // The Checks API documents at most 65,535 characters for output.summary and output.text,
 // counted here in UTF-8 bytes, never fewer than characters. It documents no maximum for
 // output.title; its one documented title limit, an annotation's, is 255. A cut title
-// stays whole as the summary's first line.
+// stays whole as the summary's first line, where the core's summaries escape its `<`.
 const OUTPUT_LIMIT = 65535;
 const TITLE_LIMIT = 255;
 const DUE_LIMIT = 20;
@@ -92,6 +93,14 @@ const LOST_MARKER = '<!-- claude-review:lost-findings';
 const LOST_RUN = /^<!-- claude-review:lost-findings run=([1-9]\d*|\?) -->/;
 const LOST_SECTION = '#### Findings recovered';
 const LOST_ITEM = /^- (`[^`]+`[ \t]+-(?:[ \t].*)?)$/;
+// What the guard step writes after that section: the headings of its next parts, each a
+// whole line, and the starts of its closing lines.
+const LOST_NEXT = ['#### Subagent / skill report (verbatim, truncated)', '#### Final message'];
+const LOST_CLOSING = [
+  'Re-run `review / Claude Review` to get these inline',
+  '**Nothing beyond the summary was recoverable',
+  '_Posted by the lost-findings guard',
+];
 // A Claude run found the comments it made on its head from its start to 2 minutes past its end.
 const FOUND_GRACE_MS = 2 * 60 * 1000;
 const FRESH = '1970-01-01T00:00:00.000Z';
@@ -186,7 +195,10 @@ export function main(argv, deps = {}) {
 // Before each further pull request the run reads the hour's remaining requests (one try; that read
 // costs none and isn't counted) and stops once fewer than half of the limit it reports are left, so
 // one run never drains what the lanes and the event-driven gate runs need; when it can't read them,
-// it stops past RUN_BUDGET requests of its own (a lower bound: a paginated read counts once). The
+// it stops past RUN_BUDGET requests of its own (a lower bound: a paginated read counts once). A
+// pull request's gating is never cut midway, and a head that gathers ledgers (startingLedger) reads
+// the check runs on each of the pull request's commits, up to 250, and on each head a force-push
+// dropped, one paginated read each: the floor at half the hour's limit leaves room for that. The
 // floor is fixed at half the limit, so in an hour already below it each sweep gates only its first
 // pull request, which is never held back: a repo whose other workflows keep the hour below half is
 // swept one pull request at a time. A pull request that shares a head with one already gated is a
@@ -441,7 +453,7 @@ function pullRequests(ctx) {
     if (numbers.length > 0) return [...new Set(numbers)];
     const sha = event.workflow_run.head_sha;
     if (!SHA.test(sha ?? '')) throw new Error('the workflow_run event names no head commit');
-    return [...new Set(api(ctx, `repos/${ctx.repo}/commits/${sha}/pulls?per_page=100`).map((p) => p.number))];
+    return [...new Set(listed(ctx, `repos/${ctx.repo}/commits/${sha}/pulls?per_page=100`).map((p) => p.number))];
   }
   if (event.pull_request) {
     if (!Number.isInteger(event.pull_request.number)) throw new Error('the pull_request event names no number');
@@ -567,11 +579,19 @@ function gateHead(s) {
     return hold(s, READ_FAILED, e);
   }
   if (input.result) return finish(s, input.result, true);
+  // A finding closed at a commit the head doesn't descend from opens again. A compare that
+  // fails holds the head instead: read as not descending, it would reopen a closed finding,
+  // and reopening one closed at its fifth re-check caps it.
   const checked = new Map();
-  s.descends = (sha) => descends(s, checked, sha);
+  let ledger;
+  try {
+    ledger = reopenDropped(start, (sha) => descends(s, checked, sha));
+  } catch (e) {
+    return hold(s, READ_FAILED, e);
+  }
   let computed;
   try {
-    computed = compute(s, input, start);
+    computed = compute(s, input, ledger);
   } catch (e) {
     return hold(s, 'waiting: the gate could not compute a result; see its run', e);
   }
@@ -642,12 +662,12 @@ function backOnHead(s, number) {
 }
 
 // The open PRs whose head is this commit, this one included: those GitHub lists for the
-// commit, and another PR a gate check on it holds a ledger for, read again when GitHub
-// didn't list it.
+// commit, on every page, and another PR a gate check on it holds a ledger for, read again
+// when GitHub didn't list it.
 function openOnHead(s, others) {
   const { ctx, number, head } = s;
   const atHead = (p) => p?.state === 'open' && p.head?.sha === head && Number.isInteger(p.number);
-  const listing = api(ctx, `repos/${ctx.repo}/commits/${head}/pulls?per_page=100`);
+  const listing = listed(ctx, `repos/${ctx.repo}/commits/${head}/pulls?per_page=100`);
   const open = new Set([number, ...listing.filter(atHead).map((p) => p.number)]);
   const seen = new Set(listing.map((p) => p?.number));
   for (const other of others.filter((n) => !seen.has(n))) {
@@ -662,8 +682,8 @@ function openOnHead(s, others) {
   return [...open].sort((x, y) => x - y);
 }
 
-function compute(s, input, start) {
-  const out = decide({ ...input, ledger: reopenDropped(start, s.descends) });
+function compute(s, input, ledger) {
+  const out = decide({ ...input, ledger });
   const text = ledgerText({ ...out.ledger, updated_at: s.ctx.now() });
   if (bytes(text) > OUTPUT_LIMIT) {
     const why = `The ledger came to ${bytes(text)} bytes; a check run's text holds at most ${OUTPUT_LIMIT}.`;
@@ -763,6 +783,19 @@ function rulesAt(ctx, ref) {
   return ctx.rules.get(ref);
 }
 
+// A contents-API answer's file as its bytes, or null when the answer didn't bring the whole
+// file. The rule scripts/review-gate-mode.mjs applies: `encoding: base64` and a string
+// `content` that is whole base64, decoding to exactly as many bytes as the answer's own
+// integer `size` says; an empty or short `content` beside a larger size didn't bring it.
+function wholeFile(file) {
+  if (file === null || typeof file !== 'object') return null;
+  if (file.encoding !== 'base64' || typeof file.content !== 'string') return null;
+  const packed = file.content.replace(/\s/g, '');
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(packed)) return null;
+  const bytes = Buffer.from(packed, 'base64');
+  return Number.isSafeInteger(file.size) && file.size >= 0 && bytes.length === file.size ? bytes : null;
+}
+
 function readRules(ctx, ref) {
   let file;
   try {
@@ -771,9 +804,8 @@ function readRules(ctx, ref) {
     if (e.status === 404) return null;
     throw e;
   }
-  if (file?.encoding !== 'base64' || typeof file.content !== 'string')
-    throw new Error(`${RULES_PATH} on ${ref} came without its content`);
-  const raw = Buffer.from(file.content, 'base64');
+  const raw = wholeFile(file);
+  if (raw === null) throw new Error(`${RULES_PATH} on ${ref} came back without its whole content`);
   const text = raw.toString('utf8');
   // As classify.mjs refuses it: yaml 2 reads a carriage return outside a CRLF line ending
   // as text, where other readers break the line, so the file means different rules to
@@ -910,12 +942,13 @@ function codexFilter(ctx, ref) {
   return ctx.codexFilters.get(ref);
 }
 
-// A caller that is missing, unreadable or unparseable, or isn't plain on the way to its
-// filter (a carriage return outside a CRLF line ending, as in readRules; an anchor, an alias,
-// a tag or a merge key; a pull_request_target trigger beside pull_request; both filters,
-// which GitHub refuses; an empty list; a pattern that isn't a string, or that GitHub and
-// minimatch read differently, plainPattern), counts as no filter: Codex is then expected
-// as its classes say.
+// A caller that is missing, unreadable (an answer that didn't bring the whole file among
+// them, wholeFile) or unparseable, or isn't plain on the way to its filter (a carriage
+// return outside a CRLF line ending, as in readRules; an anchor, an alias, a tag or a merge
+// key; a pull_request_target trigger beside pull_request; both filters, which GitHub
+// refuses; an empty list; a pattern that isn't a string, or that GitHub and minimatch read
+// differently, plainPattern), counts as no filter: Codex is then expected as its classes
+// say.
 function readCodexFilter(ctx, ref) {
   const path = ctx.config.codex_workflow;
   const none = (why) => {
@@ -924,9 +957,10 @@ function readCodexFilter(ctx, ref) {
   };
   let doc;
   try {
-    const file = JSON.parse(ctx.gh(['api', '-X', 'GET', `repos/${ctx.repo}/contents/${path}`, '-f', `ref=${ref}`]));
-    if (file?.encoding !== 'base64' || typeof file.content !== 'string') return none('no content came back');
-    const text = Buffer.from(file.content, 'base64').toString('utf8');
+    const answer = ctx.gh(['api', '-X', 'GET', `repos/${ctx.repo}/contents/${path}`, '-f', `ref=${ref}`]);
+    const bytes = wholeFile(JSON.parse(answer));
+    if (bytes === null) return none('the answer did not bring the whole file');
+    const text = bytes.toString('utf8');
     if (/\r(?!\n)/.test(text)) return none('a carriage return outside a CRLF line ending');
     doc = parseDocument(text);
   } catch (e) {
@@ -1100,10 +1134,14 @@ function place(c) {
   return Number.isInteger(start) && start !== end ? `${c.path}:${start}-${end}` : `${c.path}:${end}`;
 }
 
-// The items of a lost-findings comment, read only from its "Findings recovered" section (to
-// the next `####` heading), each once (an item's first line, in the guard step's
-// "- `path:lines` - body" form, the body possibly empty), from the head its run reviewed;
-// with no item, the comment itself is one finding.
+// The items of a lost-findings comment, read only from its "Findings recovered" section,
+// each once, from the head its run reviewed; with no item, the comment itself is one
+// finding. The section ends where the guard step (claude-review.yml) writes its next part: a
+// line that is its subagent-report or final-message heading, or one of its closing lines;
+// with none, as in a comment cut at the step's size cap, at the comment's end. An item
+// starts at a line in the step's "- `path:lines` - body" form (the body possibly empty) and
+// runs to the next such line, as a body can span lines, headings among them; its
+// whitespace is collapsed.
 function lostFindings(s, c, body, run) {
   const firstHead = run && run !== '?' ? runHead(s.ctx, run) : null;
   const make = (i, where, text) => ({
@@ -1116,9 +1154,15 @@ function lostFindings(s, c, body, run) {
   });
   const lines = body.split('\n');
   const from = lines.findIndex((line) => line.startsWith(LOST_SECTION));
-  const to = lines.findIndex((line, i) => i > from && line.startsWith('####'));
+  const ends = (line) => LOST_NEXT.includes(line) || LOST_CLOSING.some((start) => line.startsWith(start));
+  const to = lines.findIndex((line, i) => i > from && ends(line));
   const section = from < 0 ? [] : lines.slice(from + 1, to < 0 ? undefined : to);
-  const found = section.map((line) => line.match(LOST_ITEM)?.[1]).filter((text) => text !== undefined);
+  const found = [];
+  for (const line of section) {
+    const item = line.match(LOST_ITEM)?.[1];
+    if (item !== undefined) found.push(item);
+    else if (found.length > 0) found[found.length - 1] += `\n${line}`;
+  }
   const items = [...new Set(found.map((text) => text.split(/\s+/).filter(Boolean).join(' ')))];
   if (items.length === 0) return [make(0, '', body.split('\n').slice(1).join('\n').trim() || 'lost findings')];
   return items.map((text, i) => make(i, text.match(/^`([^`]+)`/)[1], text));
@@ -1225,10 +1269,13 @@ function ledgerOwner(run) {
   }
 }
 
-// The ledger to start from: the head's own; else the head's before a push; else every
-// ledger on the PR's commits and on heads a force-push dropped; else a fresh one. One
-// read from a check run is carried to the head when this run writes no ledger itself.
-// An earlier commit GitHub no longer resolves throws Gone.
+// The ledger to start from: the head's own, merged on a push (a synchronize event) with the
+// one on the push's `before`, the newer copy of each finding winning, as a push back to a
+// commit the gate wrote finds there a ledger older than the one the push left; when neither
+// holds one, every ledger on the PR's commits and on heads a force-push dropped; else a
+// fresh one. One read from a check run is carried to the head when this run writes no
+// ledger itself; while `before` is read, the head's own. An earlier commit GitHub no
+// longer resolves throws Gone.
 function startingLedger(s) {
   const { ctx, number, head } = s;
   const pick = (ledgers) => {
@@ -1244,7 +1291,6 @@ function startingLedger(s) {
     }
   };
   const here = ledgersOn(s.headRuns, number);
-  if (here.length > 0) return pick(here);
   const ev = ctx.event;
   if (
     ev.pull_request?.number === number &&
@@ -1252,8 +1298,11 @@ function startingLedger(s) {
     ev.after === head &&
     SHA.test(ev.before ?? '')
   ) {
+    if (here.length > 0) pick(here);
     const before = ledgersOn(runsOn(ev.before), number);
-    if (before.length > 0) return pick(before);
+    if (here.length > 0 || before.length > 0) return pick([...here, ...before]);
+  } else if (here.length > 0) {
+    return pick(here);
   }
   const shas = new Set([...commitsOf(s).map((c) => c?.sha), ...forcePushedAway(ctx, number)]);
   shas.delete(head);
@@ -1285,7 +1334,8 @@ function forcePushedAway(ctx, number) {
 }
 
 // Whether the head descends from `sha`: the head itself does; else GitHub's compare says
-// `ahead` or `identical`. A compare that fails counts as not descending.
+// `ahead` or `identical`. A commit GitHub can't find or compare (404, 422) counts as not
+// descending; any other failure throws, and nothing is kept of it for a later call.
 function descends(s, checked, sha) {
   if (sha === s.head) return true;
   if (!SHA.test(sha ?? '')) return false;
@@ -1293,8 +1343,8 @@ function descends(s, checked, sha) {
     let status = '';
     try {
       status = s.ctx.gh(['api', `repos/${s.ctx.repo}/compare/${sha}...${s.head}`, '--jq', '.status']).trim();
-    } catch {
-      status = '';
+    } catch (e) {
+      if (e.status !== 404 && e.status !== 422) throw e;
     }
     checked.set(sha, status === 'ahead' || status === 'identical');
   }

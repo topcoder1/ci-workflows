@@ -64,6 +64,15 @@ const HEADING = /^[ \t]*#{1,6}(?:[ \t]|$)/;
 const FENCE = /^(`{3,}|~{3,})/;
 // The trailer as codex-verdict.mjs reads one: the line with its `*`, `_` and `` ` `` blanked, trimmed.
 const TRAILER = /^verdict:\s*(?:clean|regression)\s*\.?$/i;
+// More of codex-verdict.mjs's words, matched as it matches them (hasVerdictTrailer): its
+// sentinel for an answer the lane could not extract, Codex's two texts in place of a review,
+// and the start of a `regression:` description that says there is none.
+const NO_VERDICT_SENTINEL = /codex produced no parseable verdict/;
+const NO_REVIEW_NOTICES = new Set([
+  'review was interrupted. please re-run /review and wait for it to complete.',
+  'reviewer failed to output a response.',
+]);
+const SCRIPT_SAYS_NONE = /^(none|nothing|n\/a|na|no)\b/;
 // An explanation's length in characters (code points), its cut mark included. The re-check
 // (review-gate-recheck.mjs) refuses a due file holding a longer one.
 export const DETAIL_LIMIT = 2000;
@@ -107,9 +116,10 @@ const VERDICT_REGRESSION = /verdict:\s*regression/i;
 const PLACE = /^[^\s`]+:\d+(?:-\d+)?$/;
 
 // Codex's output read into items ([P0]-[P3]), regression findings and the verdict.
-// `verdict_regression` is true when `VERDICT: REGRESSION` appears and no [P0]-[P2] item
-// or regression finding does; `verdict_line` is the line holding the verdict ('' when
-// there is none). The lane prints its review twice over, so a repeated item or
+// `verdict_regression` is true when `VERDICT: REGRESSION` appears, its backticks, asterisks
+// and underscores read as blanks as the trailer check reads them, and no [P0]-[P2] item or
+// regression finding does; `verdict_line` is the line holding the verdict, as written (''
+// when there is none). The lane prints its review twice over, so a repeated item or
 // regression finding counts once. An item is named by its text line (`raw`); its
 // explanation (`detail`) rides along and never changes which item it is.
 export function parseCodexItems(text) {
@@ -135,7 +145,8 @@ export function parseCodexItems(text) {
       regression.push(part);
     }
   }
-  const verdict = body.match(VERDICT_REGRESSION);
+  // one blank for each mark, so the match's place is the same in the body
+  const verdict = body.replace(/[`*_]/g, ' ').match(VERDICT_REGRESSION);
   const blocks = items.some((item) => item.prio <= 2) || regression.length > 0;
   return {
     items,
@@ -447,7 +458,7 @@ export function reopenDropped(l, descends) {
 
 // A done lane's result the gate can read: this lane's, for this PR and head; a skip,
 // whose reason rule 8 judges, or a review carrying Claude's count of findings or Codex's
-// verdict, which ends in the trailer codex-verdict.mjs reads. A Codex lane must name its
+// verdict, as codex-verdict.mjs reads one (hasVerdictTrailer). A Codex lane must name its
 // run and attempt, which its finding ids carry, and its result must be theirs.
 function readableResult(lane, laneState, head, pr) {
   const result = laneState.result;
@@ -465,19 +476,32 @@ function readableResult(lane, laneState, head, pr) {
     : typeof result.verdict_text === 'string' && hasVerdictTrailer(result.verdict_text);
 }
 
-// codex-verdict.mjs's trailer, read as it reads one: with backticks, asterisks and
-// underscores blanked, the last non-empty line is `VERDICT: CLEAN` or `VERDICT: REGRESSION`,
-// in any case, with an optional final period. Without one Codex gave no verdict: the lane's
-// sentinel for an answer it could not extract has none, nor has an empty answer, and prose
-// without one could hold a finding in a form nothing here reads.
-// selftest/test_review_gate_codex_trailer.mjs holds this to codex-verdict.mjs's own reading.
+// Whether Codex gave a verdict, read as codex-verdict.mjs reads one;
+// selftest/test_review_gate_codex_trailer.mjs holds the two together. With backticks,
+// asterisks and underscores blanked, the last non-empty line must be the trailer,
+// `VERDICT: CLEAN` or `VERDICT: REGRESSION`, in any case, with an optional final period.
+// Without it Codex gave none: an empty answer has none, and prose without one could hold a
+// finding in a form nothing here reads. A REGRESSION trailer is a verdict. A CLEAN one is
+// too, unless the text holds the lane's sentinel for an answer it could not extract, or a
+// line that is one of Codex's two texts in place of a review: the script reads those as no
+// verdict. A `regression:` finding the script's own scan finds outranks both.
 function hasVerdictTrailer(text) {
-  const lines = text
-    .replace(/[`*_]/g, ' ')
+  const blanked = text.replace(/[`*_]/g, ' ');
+  const lines = blanked
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l !== '');
-  return lines.length > 0 && /^verdict:\s*(clean|regression)\s*\.?$/i.test(lines[lines.length - 1]);
+  const last = lines.at(-1) ?? '';
+  if (!TRAILER.test(last)) return false;
+  if (/regression/i.test(last)) return true;
+  const flat = blanked.replace(/\s+/g, ' ').trim().toLowerCase();
+  const finding = [...flat.matchAll(/\bregression\s*:\s*([^;]*)/g)].some((m) => {
+    const description = m[1].trim();
+    return description !== '' && !SCRIPT_SAYS_NONE.test(description);
+  });
+  if (finding) return true;
+  const notice = lines.some((l) => NO_REVIEW_NOTICES.has(l.replace(/\s+/g, ' ').toLowerCase()));
+  return !NO_VERDICT_SENTINEL.test(flat) && !notice;
 }
 
 function isRunNumber(n) {
@@ -694,13 +718,16 @@ function named(reason) {
 
 // The title, then a table of findings: blocking ones still open first, then advisory
 // [P3] items, then closed ones with their commit and evidence. At most SUMMARY_ROWS
-// rows, each cell cut, so the summary stays far under the check-run output limit.
+// rows, each cell cut, so the summary stays far under the check-run output limit. The
+// title's `<` is escaped as a cell's is: a path it quotes must not open an HTML comment
+// that hides the rest of the summary. The title itself (output.title) stays as written.
 function summarize(title, findings) {
-  if (findings.length === 0) return `${title}\n\nNo findings recorded on this PR.`;
+  const heading = title.replace(/</g, '\\<');
+  if (findings.length === 0) return `${heading}\n\nNo findings recorded on this PR.`;
   const rank = (f) => (!f.blocking ? 1 : f.state === 'closed' ? 2 : 0);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
   const lines = [
-    title,
+    heading,
     '',
     '| State | Lane | Priority | Where | Finding | Evidence |',
     '| --- | --- | --- | --- | --- | --- |',

@@ -263,8 +263,12 @@ def test_every_step_is_hardened():
 # --- the gate step, run for real against a stand-in script ---------------------------
 
 
-def run_gate_step(tmp_path, exit_code, classes):
-    """Run the `gate` step's shell with a stand-in review-gate.mjs; return its outputs."""
+def run_gate_step(tmp_path, exit_code, classes, log="", merged=False):
+    """Run the `gate` step's shell with a stand-in review-gate.mjs; return its outputs.
+
+    The stand-in writes `log` to stderr, as the script logs. `merged` sends the step's stderr
+    into its stdout, one stream in the order written, as the runner's log shows them.
+    """
 
     if shutil.which("node") is None or shutil.which("jq") is None:
         pytest.fail("node and jq are needed to run the gate step")
@@ -275,6 +279,7 @@ def run_gate_step(tmp_path, exit_code, classes):
         "const a = process.argv.slice(2);\n"
         "const at = (f) => a[a.indexOf(f) + 1];\n"
         "writeFileSync(at('--due-out') + '/argv.json', JSON.stringify(a));\n"
+        f"process.stderr.write({json.dumps(log)});\n"
         "process.stdout.write('recheck_claude=true\\nrecheck_codex=false\\n');\n"
         f"process.exitCode = {exit_code};\n"
     )
@@ -302,7 +307,8 @@ def run_gate_step(tmp_path, exit_code, classes):
         ["bash", "-e", "-c", step(load(), "gate")["run"]],
         env=env,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merged else subprocess.PIPE,
         text=True,
     )
     outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
@@ -336,6 +342,35 @@ def test_gate_step_passes_a_shell_looking_class_list_as_data(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert json.loads(argv[argv.index("--config") + 1])["codex_classes"] == ['standard"; touch pwned; echo "']
     assert not list(tmp_path.rglob("pwned"))
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_gate_step_stops_workflow_commands_while_the_script_runs(tmp_path, code):
+    """The script logs what pull requests name, and the runner reads a workflow command in a log
+    line; commands are off from before the script starts until it ends, behind a token made
+    fresh for each run that nothing else prints."""
+
+    forged = "::warning::forged\n##[warning]forged\n"
+    stop_line = re.compile(r"::stop-commands::([0-9a-f]{32,})\n")
+    tokens = []
+    for name, merged in (("apart", False), ("merged", True)):
+        work = tmp_path / name
+        work.mkdir()
+        proc, outputs, argv = run_gate_step(work, code, "standard", log=forged, merged=merged)
+        assert proc.returncode == 0, proc.stdout
+        assert outputs["gate_rc"] == str(code)
+        found = stop_line.match(proc.stdout)
+        assert found, proc.stdout
+        token = found.group(1)
+        # the stop line, then (in the one stream) the script's log, then the line that resumes
+        between = forged if merged else ""
+        assert proc.stdout == f"::stop-commands::{token}\n{between}::{token}::\n"
+        if not merged:
+            assert proc.stderr == forged
+        assert token not in (work / "output.txt").read_text()
+        assert not any(token in a for a in argv)
+        tokens.append(token)
+    assert tokens[0] != tokens[1]
 
 
 def run_resolve_step(tmp_path, ref, gh_says):

@@ -117,6 +117,20 @@ function ledgerText(findings, updatedAt = '2026-12-10T17:00:00.000Z', number = 7
   return writeLedger({ v: 1, pr: number, updated_at: updatedAt, findings });
 }
 
+// A contents answer as GitHub gives one for a file: its bytes in base64, a line break after every
+// 60 characters, and its size in bytes. A cut one (cutAnswer) brings only the first `n` bytes,
+// beside the whole file's size.
+const base64Lines = (bytes) => bytes.toString('base64').replace(/.{60}/g, '$&\n');
+
+function fileAnswer(text) {
+  const bytes = Buffer.from(text);
+  return { type: 'file', encoding: 'base64', content: base64Lines(bytes), size: bytes.length };
+}
+
+function cutAnswer(text, n) {
+  return { ...fileAnswer(text), content: base64Lines(Buffer.from(text).subarray(0, n)) };
+}
+
 function comment(id, login, body, over = {}) {
   return { id, user: { login }, body, created_at: '2026-12-10T17:05:00Z', ...over };
 }
@@ -238,12 +252,19 @@ function fakeGh(w) {
     if ((m = path.match(/^\/contents\/(.+)$/))) {
       const byRef = { '.github/risk-paths.yml': w.rules, [CONFIG.codex_workflow]: w.codex }[m[1]];
       const ref = args[args.indexOf('-f') + 1].slice('ref='.length);
-      if (byRef?.[ref] === undefined) throw notFound(path);
-      return JSON.stringify({ type: 'file', encoding: 'base64', content: Buffer.from(byRef[ref]).toString('base64') });
+      const file = byRef?.[ref];
+      if (file === undefined) throw notFound(path);
+      // an answer given as such (cutAnswer) goes out as it is; a file's text as GitHub answers it
+      return JSON.stringify(typeof file === 'string' ? fileAnswer(file) : file);
     }
     if (path === '/pulls?state=open&per_page=100') return JSON.stringify(w.open.map((n) => w.prs[n]));
     if ((m = path.match(/^\/commits\/([0-9a-f]{40})\/pulls\?per_page=100$/))) {
-      return JSON.stringify((w.commitPulls[m[1]] ?? []).map((number) => w.prs[number] ?? { number }));
+      // GitHub's pages of 100: every page under --paginate (--slurp), else the first one alone
+      const listing = (w.commitPulls[m[1]] ?? []).map((number) => w.prs[number] ?? { number });
+      if (!args.includes('--paginate')) return JSON.stringify(listing.slice(0, 100));
+      const all = [];
+      for (let at = 0; at === 0 || at < listing.length; at += 100) all.push(listing.slice(at, at + 100));
+      return JSON.stringify(all);
     }
     if ((m = path.match(/^\/pulls\/(\d+)$/))) {
       if (!w.prs[m[1]]) throw notFound(path);
@@ -725,10 +746,32 @@ test('(m) a finding closed at a force-pushed-away commit reopens and is due', ()
   here.checkRuns[B] = [checkRun(703, 'review-gate', B, ledgerText([{ ...closed, closed_head: B, last_rechecked_head: B }]))];
   const same = gate(here);
   assert.deepEqual(verdict(onlyWrite(same).body), done('success', 'clean: both reviews cleared bbbbbbb'));
-  // a compare that fails counts as not descending
+  // a commit GitHub can't find (404) counts as not descending
   const lost = cleanWorld();
   lost.checkRuns[B] = [checkRun(704, 'review-gate', B, ledgerText([closed]))];
   assert.deepEqual(verdict(onlyWrite(gate(lost)).body), pending('waiting: re-check of 1 earlier finding(s)'));
+});
+
+test("a compare that fails holds the head and writes no reopen: a finding closed at its fifth re-check stays closed, and passes once the compare answers", () => {
+  const closed = finding('claude:31', { state: 'closed', rechecks: 5, last_rechecked_head: F, closed_head: F, evidence: 'fixed upstream' });
+  const w = cleanWorld({ fail: [/\/compare\//] });
+  w.checkRuns[B] = [checkRun(705, 'review-gate', B, ledgerText([closed]))];
+  const held = gate(w);
+  const write = onlyWrite(held);
+  assert.equal(write.method, 'POST');
+  assert.deepEqual(verdict(write.body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.equal(held.code, 1);
+  const kept = entry(write.body, 'claude:31');
+  assert.deepEqual([kept.state, kept.closed_head, kept.evidence, kept.rechecks], ['closed', F, 'fixed upstream', 5]);
+  // the compare answers: the head descends from F, so the finding stays closed and the head passes
+  w.fail = [];
+  w.compare[`${F}...${B}`] = 'ahead';
+  const again = gate(w);
+  assert.equal(again.code, 0, again.stderr);
+  const passed = onlyWrite(again);
+  assert.deepEqual(verdict(passed.body), done('success', 'clean: both reviews cleared bbbbbbb'));
+  assert.equal(entry(passed.body, 'claude:31').state, 'closed');
+  assert.deepEqual(required(w, B), done('success', 'clean: both reviews cleared bbbbbbb'));
 });
 
 test('(n) a marked Codex comment and its run\'s artifact give the same ids', () => {
@@ -1885,6 +1928,26 @@ test("a PR GitHub lists for the head shares it with no gate check there yet; the
   assert.equal(r.calls.filter((c) => c.args.some((a) => a.endsWith('/pulls/8'))).length, 1);
 });
 
+test("the pull requests GitHub lists for a commit are read on every page, not GitHub's first 100 alone", () => {
+  // 100 closed PRs that once had head B, listed before the open ones
+  const closed = Array.from({ length: 100 }, (_, i) => 1001 + i);
+  const listedFirst = (over) => {
+    const w = cleanWorld(over);
+    for (const n of closed) w.prs[n] = pr(n, B, { state: 'closed' });
+    return w;
+  };
+  // PR 8, open on head B, is the 101st PR GitHub lists for it: the head is shared
+  const shared = listedFirst({ prs: { 7: pr(7, B), 8: pr(8, B) }, commitPulls: { [B]: [...closed, 8] } });
+  const r = gate(shared);
+  assert.deepEqual(required(shared, B), done('failure', SHARED));
+  assert.deepEqual(verdict(writes(r)[0].body), done('failure', SHARED));
+  // a workflow_run event that names no PR: PR 7 is the 101st PR GitHub lists for its head commit
+  const named = listedFirst({ commitPulls: { [B]: [...closed, 7] } });
+  const e = gate(named, { event: runEvent(laneRun('codex', B), []) });
+  assert.deepEqual(required(named, B), done('success', 'clean: both reviews cleared bbbbbbb'));
+  assert.match(e.stderr, /PR #1100 is closed: not gated/);
+});
+
 test("a check run holding the ledger of a PR closed, moved off the head or unknown to GitHub keeps that ledger, and shows this PR's result when it is the newest", () => {
   // PR 8 moved on to C, or closed; GitHub still lists it for B as a commit it holds
   for (const eight of [pr(8, C), pr(8, B, { state: 'closed' })]) {
@@ -2371,6 +2434,58 @@ test("a Codex path filter GitHub may read otherwise, or may run Codex past, coun
   );
 });
 
+test('a contents answer counts only when whole, base64 that decodes to exactly its size: a cut rules answer is a failed read, a cut Codex caller no filter', () => {
+  const rulesText = fixture('risk-paths-enforce.yml');
+  const config = { ...CONFIG, codex_classes: ['blocked', 'sensitive'] };
+  // PR 7 changes an always-review path in a class Codex doesn't review; Claude is clean
+  const configChange = (rules) => {
+    const w = world({ rules: { main: rules } });
+    w.files[7] = [{ filename: 'config/app.yml', status: 'modified' }];
+    w.runs[B] = [laneRun('claude', B)];
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B);
+    return w;
+  };
+  // rules cut before their always_review: lines would pass the change; the cut answer writes nothing
+  const cut = gate(configChange(cutAnswer(rulesText, rulesText.indexOf('always_review:'))), { config });
+  assert.deepEqual(writes(cut), []);
+  assert.equal(cut.code, 1);
+  assert.match(cut.stderr, /^PR #7: \.github\/risk-paths\.yml on main came back without its whole content$/m);
+  // control: the whole answer's always_review: holds the change
+  assert.deepEqual(
+    verdict(onlyWrite(gate(configChange(rulesText), { config })).body),
+    done('failure', 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/app.yml" is always-review')
+  );
+  // an answer with no content beside a nonzero size reads as no file at all: the gate off
+  const empty = gate(cleanWorld({ rules: { main: { type: 'file', encoding: 'base64', content: '', size: 180 } } }));
+  assert.equal(empty.code, 1);
+  assert.deepEqual(writes(empty), []);
+  assert.ok(!empty.stderr.includes('the gate is off'), empty.stderr);
+  // content that isn't whole base64, though it decodes to as many bytes as its size says
+  const enforce = fileAnswer('review_gate: enforce\n');
+  const garbled = gate(cleanWorld({ rules: { main: { ...enforce, content: `${enforce.content}!` } } }));
+  assert.deepEqual([garbled.code, writes(garbled)], [1, []]);
+  // an empty file is whole: no key, the gate off
+  const none = gate(cleanWorld({ rules: { main: '' } }));
+  assert.deepEqual([none.code, writes(none)], [0, []]);
+  assert.match(none.stderr, /no review_gate key in \.github\/risk-paths\.yml: the gate is off/);
+  // a Codex caller cut inside its paths: list would leave src/app.py out of the filter and skip
+  // Codex; the cut answer is no filter, so Codex is expected as its classes say
+  const caller = codexCaller('    paths:\n      - "docs/**"\n      - "src/**"\n');
+  const cutCaller = world();
+  cutCaller.codex.main = cutAnswer(caller, caller.indexOf('      - "src/**"'));
+  cutCaller.runs[B] = [laneRun('claude', B)];
+  cutCaller.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B);
+  const c = gate(cutCaller);
+  assert.deepEqual(verdict(onlyWrite(c).body), pending('waiting: Codex review'));
+  assert.match(c.stderr, /pr-codex-review\.yml on main: the answer did not bring the whole file; Codex is expected as its classes say/);
+  // control: that cut text, answered whole, does skip Codex
+  const shortCaller = world();
+  shortCaller.codex.main = caller.slice(0, caller.indexOf('      - "src/**"'));
+  shortCaller.runs[B] = [laneRun('claude', B)];
+  shortCaller.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B);
+  assert.deepEqual(verdict(onlyWrite(gate(shortCaller)).body), done('success', 'skipped by design: Codex: paths matches no changed path'));
+});
+
 test('always_review hits match codex-gate.mjs, dotfiles included, on three paths', () => {
   const rulesText = fixture('risk-paths-enforce.yml');
   const rules = { always_review: ['src/auth/**', 'config/**'] };
@@ -2461,6 +2576,35 @@ test('lost-findings items are read only from their own section, an item with no 
   }
 });
 
+test("a lost-findings item is read whole, every line of its body, so a heading in a body ends neither the item nor the section", () => {
+  const recovered = [
+    '- `src/app.py:12` - The retry loop never stops on a 4xx reply.',
+    '#### Why it matters',
+    'A client that sees a 400 keeps calling until it is rate-limited.',
+    '- `src/app.py:30-34` - The timeout is read but never applied.',
+    '- `src/app.py:40` - The cache key ignores the tenant.',
+  ].join('\n');
+  const body = fixture('lost-findings.md', { RUN_ID: '901' })
+    .replace(/- `src\/app\.py:12`.*\n- `src\/app\.py:30-34`.*\n/, `${recovered}\n`)
+    .replace('\nRe-run `review', '\n#### Final message\n\n- `src/app.py:99` - Model text quoted in the report.\n\nRe-run `review');
+  const three = [
+    ['claude:77:0', 'src/app.py:12', '`src/app.py:12` - The retry loop never stops on a 4xx reply. #### Why it matters A client that sees a 400 keeps calling until it is rate-limited.'],
+    ['claude:77:1', 'src/app.py:30-34', '`src/app.py:30-34` - The timeout is read but never applied.'],
+    ['claude:77:2', 'src/app.py:40', '`src/app.py:40` - The cache key ignores the tenant.'],
+  ];
+  // CRLF line endings read the same; a comment the guard cut inside the section, with none of its
+  // closing lines, is read to its end
+  const cut = body.slice(0, body.indexOf('tenant.') + 'tenant.'.length);
+  for (const text of [body, body.replaceAll('\n', '\r\n'), cut]) {
+    const w = cleanWorld();
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 3 });
+    w.issueComments[7] = [comment(77, 'github-actions[bot]', text)];
+    const write = onlyWrite(gate(w));
+    assert.deepEqual(readLedger(write.body.output.text).findings.map((f) => [f.id, f.where, f.text]), three);
+    assert.deepEqual(verdict(write.body), done('failure', 'open findings: 3'));
+  }
+});
+
 test("a lost-findings comment's run that is gone has no head; one GitHub can't read is a lane error", () => {
   const gone = cleanWorld();
   gone.issueComments[7] = [comment(75, 'github-actions[bot]', fixture('lost-findings.md', { RUN_ID: '555' }))];
@@ -2506,6 +2650,42 @@ test("a synchronize event's head before the push is read only while the event's 
   const current = world();
   current.checkRuns[A] = [checkRun(4302, 'review-gate', A, before)];
   assert.deepEqual(ids(onlyWrite(gate(current, { event: syncEvent(A, B) })).body), ['claude:11']);
+});
+
+test("a push back to a commit the gate wrote merges that commit's ledger with the one on the push's `before`, the newer copy of each finding winning", () => {
+  const E = 'e'.repeat(40);
+  const once = finding('claude:11', { first_head: C, rechecks: 1, last_rechecked_head: C });
+  const capped = finding('claude:11', { first_head: C, rechecks: 5, state: 'capped', last_rechecked_head: E });
+  // PR 7 is back at A, both lanes clean there; A holds its own ledger, E the one the push left
+  const pushedBack = (atA, atE) => {
+    const w = world({ prs: { 7: pr(7, A) } });
+    w.runs[A] = [laneRun('claude', A), laneRun('codex', A)];
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', A);
+    w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', A);
+    w.checkRuns[A] = [checkRun(4511, 'review-gate', A, atA)];
+    w.checkRuns[E] = [checkRun(4512, 'review-gate', E, atE)];
+    return w;
+  };
+  const listedE = (r) => r.calls.filter((c) => c.args.some((a) => a.includes(`commits/${E}/check-runs`))).length;
+  // E's copy is the newer: the finding stays capped
+  const w = pushedBack(ledgerText([once], '2026-12-10T10:00:00.000Z'), ledgerText([capped], '2026-12-10T16:00:00.000Z'));
+  const r = gate(w, { event: syncEvent(E, A) });
+  const write = onlyWrite(r);
+  assert.deepEqual(verdict(write.body), done('failure', 'needs Jonathan: 1 finding(s) disputed or re-checked 5 times'));
+  assert.deepEqual([entry(write.body, 'claude:11').state, entry(write.body, 'claude:11').rechecks], ['capped', 5]);
+  assert.equal(listedE(r), 1);
+  // control: A's copy is the newer, and it wins
+  const newer = pushedBack(ledgerText([once], '2026-12-10T16:00:00.000Z'), ledgerText([capped], '2026-12-10T10:00:00.000Z'));
+  const n = gate(newer, { event: syncEvent(E, A) });
+  const kept = onlyWrite(n);
+  assert.deepEqual(verdict(kept.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.deepEqual([entry(kept.body, 'claude:11').state, entry(kept.body, 'claude:11').rechecks], ['open', 1]);
+  assert.equal(listedE(n), 1);
+  // another event on A reads A's own ledger alone
+  const other = pushedBack(ledgerText([once], '2026-12-10T10:00:00.000Z'), ledgerText([capped], '2026-12-10T16:00:00.000Z'));
+  const o = gate(other, { event: runEvent(laneRun('codex', A)) });
+  assert.deepEqual(verdict(onlyWrite(o).body), pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.equal(listedE(o), 0);
 });
 
 test('a dependency-bot PR with 250 commits, the most GitHub lists, is no proof', () => {

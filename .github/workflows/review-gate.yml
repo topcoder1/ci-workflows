@@ -44,20 +44,43 @@ name: Review Gate
 #     run.
 #   - A workflow already on the base branch that has `checks: write` and runs the pull
 #     request's code can post one too.
-#   A code owner's review required for `.github/` closes the first. Posting the gate's check
-#   from a dedicated GitHub App, and requiring that app's check, closes both.
+#   - Either can also post a ledger. The gate reads it as its own and carries it to later
+#     heads, so findings it shows closed can stay closed after the workflow is gone.
+#   A code owner's review required for `.github/` closes the first while the pull request
+#   still changes `.github/`, but not a ledger left by a workflow a later push removed.
+#   Posting the gate's check from a dedicated GitHub App, and requiring that app's check,
+#   closes all three.
 # - Claude's `docs_only` skip passes only when classify.mjs, on the base branch's rules,
 #   puts the change in class `trivial`. A repo whose rules have no `trivial:` globs gets
 #   "needs Jonathan" on every such skip.
 # - Keep the Codex caller's `fail_on_regression: false`: the gate does the blocking. A Codex
 #   run that fails reads as a lane error, and one that fails on findings it posted fails the
 #   same way on a re-run.
-# - A Codex run on a change the gate doesn't expect Codex to review (by `codex_classes` and
-#   the Codex caller's path filter) that posts a review without the VERDICT trailer fails
-#   the pull request as a lane error.
-# - A GitHub read that fails while the gate judges a head it had passed holds that head
-#   pending until the gate's next run (fail closed): up to three hours when only the sweep
-#   follows, and the pull request can't merge meanwhile.
+# - On a change the gate doesn't expect Codex to review (by `codex_classes` and the Codex
+#   caller's path filter), the gate doesn't wait for Codex. A Codex run still in progress,
+#   or one that ended without a result, passes as skipped by design: the Codex caller's skip
+#   by class looks the same. A finished run whose result holds no verdict codex-verdict.mjs
+#   reads fails the pull request as a lane error, and findings Codex posted as comments
+#   count as on any change. Keep `codex_classes` to the classes the Codex caller reviews.
+# - A GitHub read that fails once the gate has listed the head's checks, and before it
+#   writes, holds that head pending until the gate's next run (fail closed): up to three
+#   hours when only the sweep follows, and the pull request can't merge meanwhile. Three
+#   reads differ: a failed read of the run that posted a lost-findings comment fails the
+#   head as a lane error, and an unread Codex caller or dependency-bot commit list takes
+#   the stricter answer (no path filter; no dependency bot's pull request). A read that
+#   fails before the listing (the pull request, its base branch's rules, the head's
+#   checks) writes nothing, as the gate can't yet tell whether it is on or under which
+#   name: the gate run fails, and the head keeps what it shows, a pass included, until the
+#   gate's next run.
+# - A head starts from its own ledger, merged on a push's run with the ledger on the push's
+#   `before`; a head with neither gathers the ledgers on the pull request's commits and on
+#   heads a force-push dropped. That misses what a gate run wrote on an earlier head after
+#   a later one had its ledger (a sweep racing a push); a push back whose synchronize run
+#   the caller's queue replaced, or one through a commit no gate run wrote; and, on a pull
+#   request of more than 250 commits, the newest commits' ledgers (GitHub lists the first
+#   250). Findings posted as comments are read on every run, so most of what is missed
+#   reopens findings and restarts re-check counts; a finding recorded only from a lane's
+#   result, or whose comment was edited or deleted since, can be lost.
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
@@ -237,12 +260,18 @@ jobs:
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
           # The script prints only its two recheck_ lines on stdout, safe for GITHUB_OUTPUT,
           # and prints them whatever its exit; keep them, and the exit, before failing.
+          # Its log quotes what pull requests name (paths, reasons), and the runner reads
+          # workflow commands in a step's log: they are off while it runs, behind a token
+          # made fresh for this run that nothing else prints, so the log can't turn them on.
+          token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "::stop-commands::${token}"
           set +e
           node "$SCRIPTS/review-gate.mjs" gate \
             --repo "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_PATH" \
             --run-url "$run_url" --scripts-sha "$SCRIPTS_SHA" \
             --config "$config" --due-out "$due_dir" >> "$GITHUB_OUTPUT" < /dev/null
           rc=$?
+          echo "::${token}::"
           set -e
           echo "gate_rc=${rc}" >> "$GITHUB_OUTPUT"
 

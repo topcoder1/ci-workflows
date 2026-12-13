@@ -484,8 +484,8 @@ test("an item's explanation leaves its finding as it was: id, text, place and th
 });
 
 // The regression rule's corpus, shared with the dotclaude merge guard: every line the
-// rule lists (Global Constraints of the review-gate plan), with its count, then the lines
-// the guard's own corpus adds, which must read the same here.
+// regression rule lists, with its count, then the lines the guard's own corpus adds, which
+// must read the same here.
 const COUNTED = [
   ['regression: src/app.py:12 - drops the retry', 1],
   ['- regression: src/app.py:12 - drops the retry', 1],
@@ -697,6 +697,25 @@ test('VERDICT: REGRESSION counts alone only when nothing else blocks', () => {
   const withLine = parseCodexItems('regression: src/f.py:3 - drops the flag\nVERDICT: REGRESSION');
   assert.equal(withLine.verdict_regression, false);
   assert.equal(codexBlocking(withLine), 1);
+});
+
+// The REGRESSION trailer marked up in each way the trailer check (rule 6) and codex-verdict.mjs
+// read through: backticks, asterisks and underscores.
+const MARKED_REGRESSION = ['VERDICT: **REGRESSION**', 'VERDICT: `REGRESSION`', 'VERDICT: _REGRESSION_', '**VERDICT:** REGRESSION'];
+
+test('a marked-up VERDICT: REGRESSION is the verdict, its line kept as written; a marked-up CLEAN is none', () => {
+  for (const line of MARKED_REGRESSION) {
+    const parsed = parseCodexItems(`The cache key ignores the tenant.\n${line}`);
+    assert.deepEqual(parsed, { items: [], regression: [], verdict_regression: true, verdict_line: line }, line);
+    assert.equal(codexBlocking(parsed), 1, line);
+    // counted once beside another blocking item, as the plain form is
+    const withP2 = parseCodexItems(`- [P2] Test the new branch — src/f.py:2-2\n${line}`);
+    assert.equal(withP2.verdict_regression, false, line);
+    assert.equal(codexBlocking(withP2), 1, line);
+  }
+  const clean = parseCodexItems('The cache key is per tenant now.\n**VERDICT:** CLEAN');
+  assert.deepEqual(clean, { items: [], regression: [], verdict_regression: false, verdict_line: '' });
+  assert.equal(codexBlocking(clean), 0);
 });
 
 // ---------------------------------------------------------------- codexFindings
@@ -1373,6 +1392,44 @@ test("rule 6: a Codex review that doesn't end in the VERDICT trailer codex-verdi
   assert.deepEqual(verdict(judged('Looks fine.\nVerdict: Regression')), { conclusion: 'failure', title: 'open findings: 1' });
 });
 
+test("rule 6: a CLEAN trailer is no readable result beside the lane's sentinel or a line of Codex's no-review text, unless a regression finding outranks them", () => {
+  const laneError = { conclusion: 'failure', title: 'lane error: Codex left no readable result; re-run it' };
+  const judged = (text) => decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(text) } }));
+  // Codex's two fixed texts in place of a review, as codex-verdict.mjs names them
+  const interrupted = 'Review was interrupted. Please re-run /review and wait for it to complete.';
+  const failed = 'Reviewer failed to output a response.';
+  const refused = {
+    'a notice on its own line': `The tool printed a line first.\n${failed}\nVERDICT: CLEAN`,
+    'the sentinel': '(Codex produced no parseable verdict — see workflow logs)\nVERDICT: CLEAN',
+    'a notice and a [P1] item': `${interrupted}\n- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\nVERDICT: CLEAN`,
+    // matched as codex-verdict.mjs matches a line: marks blanked, trimmed, spaces made one, any case
+    'a notice in capitals, spaced and bolded': `Some text.\n  **REVIEW  WAS INTERRUPTED.  Please re-run /review and wait for it to complete.**\nVERDICT: CLEAN`,
+  };
+  for (const [name, text] of Object.entries(refused)) {
+    const out = judged(text);
+    assert.deepEqual(verdict(out), laneError, name);
+    assert.deepEqual(out.ledger.findings, [], name);
+  }
+  // read as before: a REGRESSION trailer, a regression finding before a CLEAN one, and a notice
+  // quoted inside a sentence, which is no line of its own
+  assert.deepEqual(verdict(judged(`${failed}\nVERDICT: REGRESSION`)), { conclusion: 'failure', title: 'open findings: 1' });
+  const outranked = judged(`${failed}\nregression: src/app.py:3 - drops the retry\nVERDICT: CLEAN`);
+  assert.deepEqual(verdict(outranked), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.deepEqual(outranked.ledger.findings.map((f) => f.text), ['regression: src/app.py:3 - drops the retry']);
+  assert.deepEqual(verdict(judged(`The log said "${failed}" once, then the review ran.\nVERDICT: CLEAN`)), {
+    conclusion: 'success',
+    title: 'clean: both reviews cleared bbbbbbb',
+  });
+});
+
+test('decide reads a marked-up VERDICT: REGRESSION trailer as one open finding, never a pass', () => {
+  for (const line of MARKED_REGRESSION) {
+    const out = decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(`The cache key ignores the tenant.\n${line}`, 904) } }));
+    assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' }, line);
+    assert.deepEqual(out.ledger.findings.map((f) => [f.id, f.text.split('\n')[0]]), [['codex:904.1:v', line]], line);
+  }
+});
+
 test('rule 6: a lane result for another head, pull request or lane is a lane error', () => {
   const laneError = (lane) => ({ conclusion: 'failure', title: `lane error: ${lane} left no readable result; re-run it` });
   const claudeWith = (over) => ({ ...claudeReviewed(), result: laneResult('claude', { claimed_count: 0, ...over }) });
@@ -1812,4 +1869,26 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
     ].join('\n')
   );
   assert.equal(decide(input()).summary, 'clean: both reviews cleared bbbbbbb\n\nNo findings recorded on this PR.');
+});
+
+test("the summary's first line escapes `<` in a path the title quotes, as a cell does, so it opens no HTML comment; the title keeps it", () => {
+  const firstLine = (out) => out.summary.split('\n')[0];
+  // an always-review hit, no finding recorded
+  const path = 'config/<!-- a -->.yml';
+  const skip = decide(
+    input({
+      alwaysReviewHit: [path],
+      codexExpected: { expected: false, reason: 'not run for class standard' },
+      lanes: { claude: claudeReviewed(), codex: { state: 'none' } },
+    })
+  );
+  assert.equal(skip.title, 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/<!-- a -->.yml" is always-review');
+  assert.equal(firstLine(skip), 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/\\<!-- a -->.yml" is always-review');
+  assert.equal(skip.summary, `${firstLine(skip)}\n\nNo findings recorded on this PR.`);
+  // a workflow file, over a table of findings
+  const closed = finding({ state: 'closed', closed_head: B, evidence: 'returns on a 4xx reply', rechecks: 1, last_rechecked_head: B });
+  const changed = decide(input({ workflowFilesChanged: ['.github/workflows/<!--x.yml'], ledger: ledger([closed]) }));
+  assert.equal(changed.title, 'needs Jonathan: changes workflow files (".github/workflows/<!--x.yml"); clean: both reviews cleared bbbbbbb');
+  assert.equal(firstLine(changed), 'needs Jonathan: changes workflow files (".github/workflows/\\<!--x.yml"); clean: both reviews cleared bbbbbbb');
+  assert.ok(changed.summary.includes('\n| closed at bbbbbbb | Claude |'), changed.summary);
 });

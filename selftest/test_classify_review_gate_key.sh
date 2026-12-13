@@ -54,7 +54,7 @@ $1
   out=$(cd "$tmp/repo" && echo "README.md" | node "$tmp/classify.mjs" 2>&1)
   rc=$?
   set -e
-  if [ "$rc" -eq 1 ] && echo "$out" | grep -q "review_gate must be shadow or enforce"; then
+  if [ "$rc" -eq 1 ] && grep -q "review_gate must be shadow or enforce" <<<"$out"; then
     echo "✓ $2"
   else
     echo "✗ $2: expected exit 1 + 'review_gate must be shadow or enforce', got rc=$rc:"
