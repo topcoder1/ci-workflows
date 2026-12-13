@@ -1083,8 +1083,10 @@ function readCodexFilter(ctx, ref) {
 
 // The Claude lane's bot_check test: opened by a dependency bot, and every commit authored
 // by one, committed by one or by web-flow, and signed; an unreadable, empty or capped
-// commit list is no proof, nor is one without the head being judged (a list GitHub gave
-// while the head was another commit).
+// commit list is no proof. The gate adds a check the lane lacks: a list that doesn't name
+// the head being judged (one GitHub gave while the head was another commit) is no proof
+// either. So after the lane skips as bot_pr, such a list reads as a lane error, until a
+// gate run gets the head's own list.
 function depBotOnly(s) {
   if (!BOTS.includes(s.pr.user?.login)) return false;
   let commits;
