@@ -665,8 +665,10 @@ function gateHead(s) {
   // result passes nothing, so it is written without them.
   // - The PR itself, read again and compared with this try's read of it: a gate run that read
   //   it after a push, a draft flag or a new base, and did all its work before this try's
-  //   first listing, is one the listings can't tell from an older one. When its head, draft
-  //   flag or base changed, the success is not written; that change's own gate run decides.
+  //   first listing, is one the listings can't tell from an older one. When the second read
+  //   shows another head, draft flag or base, the success is not written; that change's own
+  //   gate run decides. A change undone between the two reads goes unseen (review-gate.yml's
+  //   known limits).
   // - A PR found closed or moved off the head may be back on it by now (reopened, or pushed
   //   back), which makes the head shared, and its newest check run here may be about to show
   //   this PR's result. One back on the head sends the PR to fresh reads, which find the head
@@ -1081,7 +1083,8 @@ function readCodexFilter(ctx, ref) {
 
 // The Claude lane's bot_check test: opened by a dependency bot, and every commit authored
 // by one, committed by one or by web-flow, and signed; an unreadable, empty or capped
-// commit list is no proof.
+// commit list is no proof, nor is one without the head being judged (a list GitHub gave
+// while the head was another commit).
 function depBotOnly(s) {
   if (!BOTS.includes(s.pr.user?.login)) return false;
   let commits;
@@ -1091,6 +1094,7 @@ function depBotOnly(s) {
     return false;
   }
   if (commits.length === 0 || commits.length >= COMMITS_CAP) return false;
+  if (!commits.some((c) => c.sha === s.head)) return false;
   return commits.every(
     (c) =>
       BOTS.includes(c?.author?.login) &&
@@ -1610,12 +1614,13 @@ function hold(s, title, error, next = '') {
 //   check never reads them. So a success over a head of 50 gate runs is one write (two when
 //   the newest is another PR's), not 50, and the next result that is not one marks only what
 //   that success wrote. gateHead writes no success when the head's newest run was created or
-//   changed since its try's first listing, or the PR's head, draft flag or base since the PR
-//   was read. With no run of this PR to write, a success creates one in progress, lists the
-//   runs again, and passes it only if no other run was created between its last listing and
-//   its own run; else that run stays in progress, saying so, and the next gate run decides.
-//   The run it creates is the newest, so a listed run is written only when not completed; a
-//   run created after it is the newer, and GitHub reads that one.
+//   changed since its try's first listing, or when the PR, read again, shows another head,
+//   draft flag or base than its try's read (a change undone in between goes unseen). With no
+//   run of this PR to write, a success creates one in progress, lists the runs again, and
+//   passes it only if no other run was created between its last listing and its own run; else
+//   that run stays in progress, saying so, and the next gate run decides. The run it creates
+//   is the newest, so a listed run is written only when not completed; a run created after it
+//   is the newer, and GitHub reads that one.
 // - Then each lists the head's runs once more, so that of two gate runs writing the head at
 //   once, at least one sees the other's write. A result that is not a success marks every
 //   other run of its name that shows a pass now failure, "superseded", whoever's ledger it

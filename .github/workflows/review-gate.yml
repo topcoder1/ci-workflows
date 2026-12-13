@@ -153,24 +153,26 @@ name: Review Gate
 #   longer names. GitHub stops naming those after some months, so an old pull request that
 #   was force-pushed can hold this way: at rollout, and later from any head whose push left
 #   it no ledger (a push no gate run saw, as one made with a workflow's token starts none;
-#   or a push whose gate run the caller's queue replaced, or that stopped before it carried
-#   a ledger: the gate found off, the pull request found closed, a config error (rules that
-#   don't parse, a review_gate other than shadow or enforce, an empty codex_classes), a read
-#   that failed, or the job's time limit).
+#   or a push whose gate run the caller's queue replaced, or that ended without carrying a
+#   ledger there, whatever the cause: among them the gate found off or the pull request
+#   closed, a config error (rules that don't parse, a review_gate other than shadow or
+#   enforce, an empty codex_classes), a command line the script refuses (exit 2), a read
+#   or a write that failed, a failed step, a cancelled run, and the job's time limit).
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
-#   wrote the head, or the pull request's head, draft flag or base changed, while this one
-#   read it. A review lane's re-run copies the gate's check runs on the head, and a copy is
-#   the newest, so no older run may keep a stale pass for it to copy: each gate run lists the
-#   head's runs again after it writes (a success in shadow mode, which never fails a pull
-#   request, doesn't), and at least one of the two sees the other's write. A success that
-#   then finds a newer run withdraws its pass (failure, "superseded"); a result that is not
-#   a success marks every other run of its name still showing a pass the same way, whichever
-#   pull request it was written for, one that has left the commit included. Neither can tell
-#   a fresh pass from a stale one or a copy, so a pass written in that moment is withdrawn
-#   too: the pull request waits for the gate's next run (fail closed). A stale pass can
-#   still become the newest run, until the gate's next run, through:
+#   wrote the head while this one read it, or when the pull request, read again just before
+#   the write, shows a head, draft flag or base other than those the result was judged on. A
+#   review lane's re-run copies the gate's check runs on the head, and a copy is the newest,
+#   so no older run may keep a stale pass for it to copy: each gate run lists the head's runs
+#   again after it writes (a success in shadow mode, which never fails a pull request,
+#   doesn't), and at least one of the two sees the other's write. A success that then finds a
+#   newer run withdraws its pass (failure, "superseded"); a result that is not a success
+#   marks every other run of its name still showing a pass the same way, whichever pull
+#   request it was written for, one that has left the commit included. Neither can tell a
+#   fresh pass from a stale one or a copy, so a pass written in that moment is withdrawn too:
+#   the pull request waits for the gate's next run (fail closed). A stale pass can still
+#   become the newest run, until the gate's next run, through:
 #   - a lane re-run's copy made in the instant between a gate run's last listing and the marks
 #     that follow it;
 #   - a write or a listing that keeps failing (the gate run then fails, exit 1);
@@ -180,6 +182,22 @@ name: Review Gate
 #   written, shows until the gate's next run, and the ledger it writes on its pull request's
 #   runs can replace the one that success wrote, so a finding that success recorded closed
 #   is re-checked again, its re-check count as the older ledger had it.
+# - A head or base that moves and comes back while a gate run reads goes unseen. The gate
+#   reads the pull request's changed files and commits by its number, not at a commit, and
+#   before a success it reads the pull request again and compares only its head, draft flag
+#   and base. So two pushes (or two base changes) seconds apart, inside one gate run's reads,
+#   can have it pair the head's own reviews with the files or commits of another diff. What
+#   only the pull request's own diff shows then goes unseen, such as a workflow, action or
+#   review caller file, a class whose Codex review the gate waits for, or an always-review
+#   path beside a lane's skip or the dependency-bot pass, and the head can pass until the
+#   gate's next run on it, as a rule the one the last push or edit started (fail open: a
+#   merge in that moment, a click or an auto-merge armed then, merges it). On a head that
+#   gathers ledgers (above), an earlier head's open finding can be missed this way, and lost
+#   as the gathering's other misses can be. Anyone who can push to the pull request's branch
+#   or change its base can try it; a fork's pull request never passes on reviews here. The
+#   dependency-bot pass takes a commit list only when it names the head being judged, so a
+#   moving head can't pass a person's commit that way; a base moved for a moment to a branch
+#   that holds that commit still can.
 # - A pull request that shared its head commit with another can fail as a lane error once
 #   the other leaves that commit (closed, or pushed on): the newest review-lane runs there
 #   may be the other's, and the gate reads only the newest. Re-running its own lane runs
@@ -198,13 +216,30 @@ name: Review Gate
 #   can merge on a review of a different diff (fail open), for a writer with pull requests
 #   from one head into two enforce bases and a shadow base. `review-gate (shadow)` passes
 #   everything anyway.
-# - A pull request opened on, or pushed to, a head commit where another pull request's
-#   gating left a pass under its check name shows that pass until the gate first gates it
-#   there: as a rule in the run that event starts, else in the gate's next run on it (above:
-#   a replaced run, a read that fails before the listing, the time limit). That pass judged
-#   the other's diff against the other's base, so a merge in that moment (a writer's click,
-#   or an auto-merge armed then) merges on it, failing open where the two diffs differ, as
-#   when the two go into different bases.
+# - A pull request opened or reopened on a head commit, or pushed to one, where another pull
+#   request's gating left a pass under its check name shows that pass until the gate first
+#   gates it there: as a rule in the run that event starts, else in the first later gate run
+#   that writes for it, as one can be replaced in the caller's queue, or end before it
+#   writes, whatever the cause (among them a command line the script refuses, which ends
+#   every run until the caller is fixed, a read that fails before the listing, a write that
+#   fails, a failed step, a cancelled run, the time limit). That pass judged the other's diff
+#   against the other's base, so a merge in that moment (a writer's click, or an auto-merge
+#   armed then) merges on it, failing open where the two diffs differ, as when the two go
+#   into different bases.
+# - Changing a pull request's base changes its diff but not its head, and neither review lane
+#   runs on that edit (the lanes' caller templates run them when a pull request is opened,
+#   pushed to, reopened or marked ready). A lane's result names its pull request, head, run
+#   and attempt, not the base, so the gate run the edit starts, and every later one, takes
+#   the lanes' answers on the old diff for the new one. It reads the files and rules again,
+#   so the new diff still can't pass with a workflow, action or review caller file in it, or
+#   without a lane it calls for that never ran on the head, once that run writes (until then
+#   the head shows what it showed before the edit, a pass included); otherwise it can pass on
+#   what the lanes answered for the old diff, an always-review path included when neither
+#   lane skipped (fail open). So unreviewed code can merge: on purpose, when a writer opens a
+#   pull request into a branch they made, has it reviewed and retargets it to a protected
+#   branch; by mistake, when a pull request is moved off a branch that holds commits nobody
+#   reviewed. A fork's pull request never passes on reviews here. A push to the pull request,
+#   or closing and reopening it, runs both lanes on the new diff.
 # - A gate run reads each base branch's rules and the Codex caller's path filter once, so a
 #   sweep can write a success under rules changed since it read them: the re-read before a
 #   success checks only the pull request's head, draft flag and base.

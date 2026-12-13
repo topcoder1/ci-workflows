@@ -3390,7 +3390,8 @@ test('a dependency-bot PR with 250 commits, the most GitHub lists, is no proof',
   });
   const verdictFor = (count) => {
     const w = world({ prs: { 7: pr(7, B, { user: { login: 'dependabot[bot]' } }) } });
-    w.commits[7] = Array.from({ length: count }, (_, i) => bot(i + 1));
+    // a whole list names the head, as GitHub's does, so only the count decides here
+    w.commits[7] = Array.from({ length: count }, (_, i) => (i === count - 1 ? { ...bot(i + 1), sha: B } : bot(i + 1)));
     return verdict(onlyWrite(gate(w)).body);
   };
   assert.deepEqual(verdictFor(249), done('success', 'skipped by design: dependency bot'));
@@ -4038,4 +4039,24 @@ test('a ledger a run carries over, merged from two check runs, is cut to fit the
   const [seven] = writes(gate(shared));
   assert.deepEqual(verdict(seven.body), done('failure', SHARED));
   fitted(seven.body.output.text);
+});
+
+const depBot = (sha) =>
+  commit(sha, { author: { login: 'dependabot[bot]' }, committer: { login: 'web-flow' }, commit: { verification: { verified: true } } });
+const depBotVerdict = (commits) => {
+  const w = world({ prs: { 7: pr(7, B, { user: { login: 'dependabot[bot]' } }) } });
+  w.commits[7] = commits;
+  return verdict(onlyWrite(gate(w)).body);
+};
+
+test("a dependency bot's commit list without the head being judged is no proof", () => {
+  // a list GitHub gave while the head was another commit, every commit on it the bot's
+  assert.deepEqual(depBotVerdict([depBot(C)]), pending('waiting: Claude review'), 'a later head');
+  assert.deepEqual(depBotVerdict([depBot(A)]), pending('waiting: Claude review'), 'an earlier head');
+});
+
+test("a dependency bot's whole commit list passes wherever the head stands in it", () => {
+  // GitHub documents no order for the list
+  assert.deepEqual(depBotVerdict([depBot(A), depBot(B)]), done('success', 'skipped by design: dependency bot'), 'head last');
+  assert.deepEqual(depBotVerdict([depBot(B), depBot(A)]), done('success', 'skipped by design: dependency bot'), 'head first');
 });
