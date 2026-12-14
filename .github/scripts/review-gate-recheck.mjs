@@ -426,6 +426,8 @@ function readPull(ctx, entry) {
 // The file a finding names, from its `where` (`path:line`, `path:line:col`, `path:a-b` or a
 // bare path), less a Codex place's start (CHECKOUT), once; null when it names none, or a path
 // the contents API would read as another (an empty, `.` or `..` segment, a control character).
+// A path that itself ends in `:<digits>` reads as a shorter one (`x:12:34` as `x`, line 12,
+// column 34): such a finding's file is fetched wrong, a known limit.
 function flaggedPath(where) {
   const place = where.match(/^(.+?):\d+(?:-\d+)?(?::\d+)?$/)?.[1] ?? where;
   if (CONTROL.test(place)) return null;
@@ -566,7 +568,11 @@ function sleepMs(ms) {
 
 function listed(gh, endpoint) {
   const pages = JSON.parse(gh(['api', '--paginate', '--slurp', endpoint]));
-  if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error(`${endpoint} came back without a list`);
+  // Zero pages is no answer: GitHub lists an empty listing as one empty page, and the gate
+  // refuses zero pages too.
+  if (!Array.isArray(pages) || pages.length === 0 || !pages.every(Array.isArray)) {
+    throw new Error(`${endpoint} came back without a list`);
+  }
   return pages.flat();
 }
 
@@ -583,6 +589,14 @@ function inputFor(finding, head, file, diff, replies) {
   if (finding.text.length >= TEXT_LIMIT - 1 && finding.text.endsWith('…')) {
     lines.push(
       `[TEXT CUT: the gate's record keeps a finding's text to 1,500 characters, and this text ends at that limit in "…", as one it cut does; take its end as not shown.]`
+    );
+  }
+  // The gate keeps a Codex explanation to DETAIL_LIMIT code points, cutting a longer one to
+  // that many with a last "…" and no flag; one of exactly that length ending in "…" reads as
+  // cut. An uncut one of that length ending in "…" reads the same.
+  if (finding.cut !== true && finding.detail && [...finding.detail].length === DETAIL_LIMIT && finding.detail.endsWith('…')) {
+    lines.push(
+      `[DETAIL CUT: the gate keeps an explanation to 2,000 characters, and this one ends at that limit in "…", as one it cut does; take its end as not shown.]`
     );
   }
   // `cut`: the gate's record (its ledger) cut this explanation to fit its check run, perhaps
@@ -853,7 +867,14 @@ function errorOf(raw) {
 // a number of seconds.
 function retryAfter(headers) {
   const value = headers.get('retry-after')?.trim();
-  return value && /^\d+(?:\.\d+)?$/.test(value) ? Math.ceil(Number(value) * 1000) : null;
+  if (!value) return null;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.ceil(Number(value) * 1000);
+  // Or an HTTP date (RFC 9110's IMF-fixdate): the wait until then, none once it has passed.
+  if (/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+    const at = Date.parse(value);
+    if (!Number.isNaN(at)) return Math.max(0, at - Date.now());
+  }
+  return null;
 }
 
 function word(value) {

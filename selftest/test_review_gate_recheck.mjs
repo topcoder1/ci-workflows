@@ -145,6 +145,8 @@ function fakeGh(w, clock) {
           status: 502,
         });
     }
+    // `w.raw`: [pattern, output] pairs; a read whose command line matches prints that output.
+    for (const [re, out] of w.raw ?? []) if (re.test(line)) return out;
     assert.equal(args[0], 'api', `fake gh: unexpected call ${line}`);
     const endpoint = args.find((a) => a.startsWith('repos/'));
     assert.ok(endpoint?.startsWith(`repos/${REPO}/`), `fake gh: unexpected endpoint ${line}`);
@@ -731,6 +733,13 @@ test('every way a call ends without an answer leaves its finding out, the status
       /more than a minute/,
       1,
     ],
+    [
+      'claude',
+      'a wait over a minute, as an HTTP date',
+      [httpStatus(429, { 'retry-after': new Date(Date.now() + 3600 * 1000).toUTCString() }, rateLimited)],
+      /more than a minute/,
+      1,
+    ],
     // A call that runs out of time is never tried again: it may have been billed already.
     ['claude', 'a call past its 240 s', [{ ...fixed('claude'), took: 5 * MINUTE }], /timed out after 240 s/, 1],
   ];
@@ -1225,6 +1234,49 @@ test('gh runs without the model keys in its environment', () => {
   assert.match(seen, new RegExp(`^GH_TOKEN=${token}$`, 'm'));
   assert.doesNotMatch(seen, /^(ANTHROPIC_API_KEY|OPENAI_API_KEY)=/m);
   assert.ok(!seen.includes(anthropic) && !seen.includes(openai));
+});
+
+// GitHub lists an empty listing as one empty page; zero pages is no answer, as the gate reads it.
+test('a listing of zero pages fails the job before any model call', async () => {
+  const r = await recheck({
+    w: world({ raw: [[/pulls\/7\/files/, '[]']] }),
+    dueFile: due('claude'),
+    answers: [fixed('claude'), fixed('claude')],
+  });
+  assert.equal(r.code, 1);
+  assert.equal(r.requests.length, 0, 'no model is called');
+  assert.equal(r.written, undefined);
+  assert.match(r.stdout, /^::error::/m);
+});
+
+test('a retry-after HTTP date already past waits nothing', async () => {
+  const past = new Date(Date.now() - 1000).toUTCString();
+  const r = await recheck({
+    answers: [httpStatus(429, { 'retry-after': past }, rateLimited), fixed('claude'), fixed('claude')],
+  });
+  assert.deepEqual(statuses(r), ['fixed', 'fixed']);
+  assert.ok(r.waits.every((ms) => ms === 0), `waits ${r.waits}`);
+});
+
+// The gate keeps a Codex explanation to 2,000 code points, cutting a longer one to 1,999 and
+// "…" with no flag: one of exactly that length ending in "…" is told as cut; one shorter, or
+// of that length ending otherwise, is not.
+test('an explanation at the 2,000 code points the gate keeps, ending in "…", has a note after its block', async () => {
+  const note =
+    '[DETAIL CUT: the gate keeps an explanation to 2,000 characters, and this one ends at that limit in "…", as one it cut does; take its end as not shown.]';
+  for (const [detail, noted] of [
+    ['é'.repeat(1999) + '…', true],
+    ['é'.repeat(1998) + '…', false],
+    ['é'.repeat(2000), false],
+  ]) {
+    const r = await recheck({ lane: 'codex', dueFile: due('codex', { detail }), answers: [fixed('codex'), fixed('codex')] });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const lines = userText(r.requests[0]).split('\n');
+    const at = lines.indexOf(detail);
+    assert.ok(at > 0, 'the detail is in the input');
+    assert.equal(lines[at + 1], '```');
+    assert.equal(lines[at + 2] === note, noted, `${[...detail].length} code points`);
+  }
 });
 
 test('a GitHub read that fails fails the job before any model call', async () => {
