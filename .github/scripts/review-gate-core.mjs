@@ -496,8 +496,9 @@ function readableResult(lane, laneState, head, pr) {
 // verdict. A CLEAN one is too, unless the text holds the lane's sentinel for an answer it
 // could not extract, or a line that is one of Codex's two texts in place of a review: the
 // script reads those as no verdict. A `regression:` finding the script's own scan finds
-// outranks both.
-function hasVerdictTrailer(text) {
+// outranks both. review-gate-lane.mjs's result refuses a Codex review whose verdict this
+// reads as none.
+export function hasVerdictTrailer(text) {
   const blanked = text.replace(/[`*_]/g, ' ');
   const lines = blanked
     .split('\n')

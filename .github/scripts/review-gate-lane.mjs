@@ -26,7 +26,8 @@
 //     whole verdict as verdict_text on a Codex review; pr, run_id, run_attempt and
 //     claimed_count are JSON integers. It refuses anything the gate would not read as this
 //     lane's: a missing or malformed id, an unknown outcome, a skip the lane may not report,
-//     a field of the other lane or of another outcome.
+//     a field of the other lane or of another outcome, a Codex verdict the gate reads as none
+//     (review-gate-core.mjs's hasVerdictTrailer, the gate's own reader).
 //
 // Exit 2 on a bad command line or a refused result, before any call and with nothing written.
 
@@ -36,7 +37,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseDocument } from './classifier-deps.mjs';
-import { rulesKind } from './review-gate-core.mjs';
+import { hasVerdictTrailer, rulesKind } from './review-gate-core.mjs';
 
 const RULES_PATH = '.github/risk-paths.yml';
 const OUTCOMES = ['reviewed', 'skipped', 'error'];
@@ -269,6 +270,12 @@ function laneResult(f) {
       throw new Usage(`--verdict-file could not be read: ${e.message}`);
     }
     if (text.trim() === '') throw new Usage('--verdict-file is blank: a review leaves a verdict');
+    if (!hasVerdictTrailer(text)) {
+      throw new Usage(
+        '--verdict-file holds no verdict the review gate reads: its last line that is not blank must be the ' +
+          'VERDICT trailer, with no notice of a review that never ran in place of one'
+      );
+    }
     result.verdict_text = text;
   }
   let model = f.model ?? '';

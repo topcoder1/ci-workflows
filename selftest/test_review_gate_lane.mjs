@@ -410,6 +410,41 @@ test('result: a Codex review carries the whole verdict, from a file', async () =
   assert.ok(!('claimed_count' in r.json));
 });
 
+// The gate reads a Codex review only when its verdict ends in the VERDICT trailer and holds
+// neither the lane's no-verdict sentinel nor a line that is one of Codex's two texts in place of
+// a review, unless a `regression:` finding outranks them (review-gate-core.mjs, readableResult).
+// result refuses what the gate would not read: such a review would only fail the gate as a lane
+// error.
+test('result: refuses a Codex verdict the gate would not read, and writes each one it reads', async () => {
+  const dir = scratch();
+  const item = '- [P1] Stop retrying on a 4xx reply — src/app.py:40-42\n';
+  for (const [name, text] of [
+    ['no trailer', 'Looks fine to me.\n'],
+    ['an item and no trailer', item],
+    ['the trailer before the last line', 'VERDICT: CLEAN\n\nA closing word.\n'],
+    ["Codex's interrupted notice", 'Review was interrupted. Please re-run /review and wait for it to complete.\nVERDICT: CLEAN\n'],
+    ["Codex's failed notice", 'Reviewer failed to output a response.\n\nVERDICT: CLEAN\n'],
+    ["the lane's sentinel", 'Codex produced no parseable verdict.\nVERDICT: CLEAN\n'],
+  ]) {
+    writeFileSync(join(dir, 'verdict'), text);
+    const r = await result(['--lane', 'codex', '--outcome', 'reviewed', '--verdict-file', join(dir, 'verdict')]);
+    assert.equal(r.code, 2, name);
+    assert.equal(r.json, null, name);
+    assert.match(r.stderr, /--verdict-file .*VERDICT/, name);
+  }
+  for (const [name, text] of [
+    ['a clean verdict', 'No regressions found.\nVERDICT: CLEAN\n'],
+    ['a regression with its item', `${item}\nVERDICT: REGRESSION\n`],
+    ['a marked-up trailer', 'Nothing to report.\n\n**VERDICT: clean.**\n'],
+    ['a regression line beside a notice', 'Reviewer failed to output a response.\nregression: src/a.py:1 - drops the retry\nVERDICT: CLEAN\n'],
+  ]) {
+    writeFileSync(join(dir, 'verdict'), text);
+    const r = await result(['--lane', 'codex', '--outcome', 'reviewed', '--verdict-file', join(dir, 'verdict')]);
+    assert.equal(r.code, 0, `${name}: ${r.stderr}`);
+    assert.equal(r.json.verdict_text, text, name);
+  }
+});
+
 test("result: each lane's skips, and no other", async () => {
   const allowed = { claude: ['docs_only', 'bot_pr'], codex: ['cost_gate_small', 'cost_gate_docs_tests'] };
   for (const [name, reasons] of Object.entries(allowed)) {
