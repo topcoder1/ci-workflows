@@ -28,7 +28,9 @@
 //                      them. A Codex review comment there with a blocking
 //                      finding, counted as the gate counts one, runs Codex, so
 //                      the gate has a review of this head to re-check it
-//                      against; a listing that doesn't read runs Codex.
+//                      against; a listing the gate would refuse (no pages, a
+//                      page that is no list, a comment of a shape it doesn't
+//                      read) runs Codex, and so does one that doesn't read.
 //   With either set, it also writes skip_kind: cost_gate_small or
 //   cost_gate_docs_tests for a skip, empty when Codex runs. It then needs
 //   review-gate-core.mjs beside it; without it, it runs Codex.
@@ -138,13 +140,22 @@ if (rulesFile) {
 
 // Blocking findings in the PR's Codex review comments, read as review-gate.mjs
 // reads them: comments by github-actions[bot] whose first line is the header,
-// every page of the listing, and a listing that isn't one fails.
+// every page of the listing. A listing the gate would refuse fails (pages,
+// listed and commentsOf in review-gate.mjs): zero pages, since gh opens a page
+// before each answer it writes, an empty list's too; a page that is no list;
+// or a comment of a shape the gate doesn't read (review-gate-core.mjs,
+// isComment and isIssueComment).
 let earlier = 0;
 if (commentsFile && gate) {
   try {
     const listing = JSON.parse(readFileSync(commentsFile, 'utf8'));
-    if (!Array.isArray(listing) || !listing.every(Array.isArray)) throw new Error('not a list of pages');
-    for (const c of listing.flat()) {
+    if (!Array.isArray(listing) || listing.length === 0) throw new Error('no pages');
+    if (!listing.every(Array.isArray)) throw new Error('not a list of pages');
+    const comments = listing.flat();
+    if (!comments.every((c) => gate.isComment(c) && gate.isIssueComment(c))) {
+      throw new Error('a comment of a shape the review gate does not read');
+    }
+    for (const c of comments) {
       const body = String(c?.body ?? '').replace(/\r\n?/g, '\n');
       const first = body.trimStart().split('\n', 1)[0].trimEnd();
       if (c?.user?.login !== 'github-actions[bot]' || first !== '### Codex review') continue;

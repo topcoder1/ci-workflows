@@ -763,6 +763,21 @@ function named(reason) {
 // the rest of the summary. Escaping `<` alone isn't enough: a backslash before it would
 // escape the added one instead, leaving the `<` raw. review-gate.mjs escapes the summaries
 // it makes itself with it too (own).
+// A comment in a PR's listing as the gate reads one (review-gate.mjs, commentsOf): an object with
+// an integer id (a finding's id is made from its comment's), its user null, as GitHub's reference
+// allows, or an object with a string login (a deleted account's comments name the `ghost` user).
+// codex-gate.mjs reads the PR's comments with this and isIssueComment, so a listing the gate
+// can't read runs Codex.
+export function isComment(c) {
+  return Number.isInteger(c?.id) && (c.user === null || typeof c.user?.login === 'string');
+}
+
+// An issue comment's other fields as GitHub's reference types them: its body absent or a string,
+// and a string created_at.
+export function isIssueComment(c) {
+  return (c.body === undefined || typeof c.body === 'string') && typeof c.created_at === 'string';
+}
+
 export function escapeSummary(text) {
   return text.replace(/[\\<]/g, '\\$&');
 }

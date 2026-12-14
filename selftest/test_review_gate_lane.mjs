@@ -572,9 +572,10 @@ const write = (dir, name, content) => {
   return join(dir, name);
 };
 // The PR's comments as `gh api --paginate --slurp` lists them, and the gate reads them: one
-// array per page. `pages` splits the comments into pages of that size.
+// array per page, each comment with the fields the gate reads. `pages` splits the comments into
+// pages of that size.
 const listing = (list, pages = 100) => {
-  const comments = list.map(({ login, body }, i) => ({ id: 500 + i, user: { login }, body }));
+  const comments = list.map(({ login, body }, i) => ({ id: 500 + i, user: { login }, body, created_at: '2026-12-01T10:00:00Z' }));
   const out = [];
   for (let i = 0; i < comments.length; i += pages) out.push(comments.slice(i, i + pages));
   return out.length > 0 ? out : [[]];
@@ -697,12 +698,45 @@ test('codex-gate reads only Codex review comments: its author and its first line
   }
 });
 
-test('codex-gate reads a listing as the gate does: no pages, and an entry that is no comment, are no Codex review', () => {
-  for (const raw of ['[]', '[[]]', JSON.stringify([['a comment', null, 7]])]) {
+// review-gate.mjs reads a listing (pages, listed, commentsOf): zero pages is no answer, since gh
+// opens a page before each answer it writes, an empty list's too; one empty page is no comments.
+// A comment must be an object with an integer id, its user null or an object with a string
+// login, its body absent or a string, and a string created_at.
+test('codex-gate reads a listing as the gate does: what the gate refuses runs Codex, one empty page is no comments', () => {
+  const unread = /^should_run=true\nskip_reason=the PR's earlier Codex reviews could not be read — running Codex\n/;
+  const comment = { id: 500, user: { login: BOT }, body: P3_ONLY, created_at: '2026-12-01T10:00:00Z' };
+  const { id: _id, ...noId } = comment;
+  const { user: _user, ...noUser } = comment;
+  const { created_at: _at, ...noTime } = comment;
+  for (const [name, listing] of [
+    ['no pages', []],
+    ['entries that are no comments', [['a comment', null, 7]]],
+    ['a comment without an id', [[noId]]],
+    ['an id that is no integer', [[{ ...comment, id: '500' }]]],
+    ['a comment without a user', [[noUser]]],
+    ['a login that is no string', [[{ ...comment, user: { login: 7 } }]]],
+    ['a body that is no string', [[{ ...comment, body: 7 }]]],
+    ['a comment without created_at', [[noTime]]],
+    ['a bad comment on a later page', [[comment], [{ ...comment, id: 501, body: null }]]],
+  ]) {
+    assert.match(
+      codexGate({ setup: (dir) => ({ CODEX_COMMENTS_FILE: write(dir, 'comments.json', JSON.stringify(listing)) }) }),
+      unread,
+      name
+    );
+  }
+  // What the gate reads keeps the cost gate: one empty page, a null user, no body.
+  const { body: _body, ...noBody } = comment;
+  for (const [name, listing] of [
+    ['one empty page', [[]]],
+    ['a null user', [[{ ...comment, user: null }]]],
+    ['a comment without a body', [[noBody]]],
+    ['the comment as GitHub gives it', [[comment]]],
+  ]) {
     assert.equal(
-      codexGate({ setup: (dir) => ({ CODEX_COMMENTS_FILE: write(dir, 'comments.json', raw) }) }),
+      codexGate({ setup: (dir) => ({ CODEX_COMMENTS_FILE: write(dir, 'comments.json', JSON.stringify(listing)) }) }),
       'should_run=false\nskip_reason=small diff (10 lines < 30) — skipping Codex\nskip_kind=cost_gate_small\n',
-      raw
+      name
     );
   }
 });

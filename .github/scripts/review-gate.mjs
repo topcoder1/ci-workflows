@@ -61,6 +61,8 @@ import {
   cutDetail,
   decide,
   escapeSummary,
+  isComment,
+  isIssueComment,
   mergeLedgers,
   parseCodexItems,
   readLedger,
@@ -1205,12 +1207,13 @@ function withFound(lane, posted, head) {
 
 // A PR's comments of one kind, each of the shape `shaped` reads: an object with an integer id (a
 // finding's id is made from its comment's), its user null, as GitHub's reference allows, or an
-// object with a string login (a deleted account's comments name the `ghost` user), and its other
-// fields as isReviewComment or isIssueComment says. Zero pages (see pages) or a listing of
-// another shape is a failed read.
+// object with a string login (a deleted account's comments name the `ghost` user), as
+// review-gate-core.mjs's isComment reads it, and its other fields as isReviewComment or
+// isIssueComment (review-gate-core.mjs, which codex-gate.mjs reads the comments with too) says.
+// Zero pages (see pages) or a listing of another shape is a failed read.
 function commentsOf(ctx, number, kind, endpoint, shaped) {
   const comments = listed(ctx, endpoint);
-  const read = (c) => Number.isInteger(c?.id) && (c.user === null || typeof c.user?.login === 'string') && shaped(c);
+  const read = (c) => isComment(c) && shaped(c);
   if (!comments.every(read)) throw new Error(`the ${kind} of #${number} came back unread`);
   return comments;
 }
@@ -1224,11 +1227,6 @@ function isReviewComment(c) {
     typeof c.original_commit_id === 'string' &&
     (c.in_reply_to_id == null || Number.isInteger(c.in_reply_to_id))
   );
-}
-
-// An issue comment's: its body absent or a string, and a string created_at.
-function isIssueComment(c) {
-  return (c.body === undefined || typeof c.body === 'string') && typeof c.created_at === 'string';
 }
 
 // Every finding the lanes ever posted on the PR, oldest comment first.
