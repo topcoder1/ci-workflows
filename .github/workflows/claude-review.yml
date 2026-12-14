@@ -2077,9 +2077,17 @@ jobs:
       # reviewed with the count the summary claims, skipped for a bot PR or a
       # "Skipped:" summary, or error for anything else and any failed or
       # cancelled job) and the artifact `review-gate-lane-claude` carries it,
-      # a re-run attempt's replacing the first's. None of them can fail the
-      # check: a result that is missing or doesn't read is the gate's to
-      # judge, and it holds the pull request until a run publishes one.
+      # a re-run attempt's replacing the first's. None of them fails the
+      # job: each continues on error, and a step that runs out of its time
+      # limit fails like any other (GitHub's runner marks it failed, then
+      # applies continue-on-error). A result that is missing or doesn't read
+      # is the gate's to judge, and it holds the pull request until a run
+      # publishes one. Each has a limit well above the seconds it takes, so a
+      # slow GitHub read can't take the job's 35 minutes: 2 for the mode,
+      # whose reads try three times (at most 75 s of waits between tries),
+      # and 1 for each of the others. That is 5 in all, the job's limit less
+      # the review step's 30; the job's own limit can end these steps only
+      # when the steps before them took more than 30 minutes.
       # Pinned by selftest/test_review_gate_workflow.py (with the job's
       # permissions, which these steps leave as they were) and
       # selftest/test_fetched_gate_scripts.py.
@@ -2087,6 +2095,7 @@ jobs:
         id: gate_mode
         if: ${{ always() }}
         continue-on-error: true
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -2127,6 +2136,7 @@ jobs:
       - name: Setup Node for the review gate
         if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -2135,6 +2145,7 @@ jobs:
         id: gate_result
         if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
         continue-on-error: true
+        timeout-minutes: 1
         env:
           JOB_STATUS: ${{ job.status }}
           BOT_SKIPPED: ${{ steps.bot_check.outputs.skipped }}
@@ -2187,6 +2198,7 @@ jobs:
       - name: Upload the review gate's lane result
         if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/upload-artifact@v7
         with:
           name: review-gate-lane-claude

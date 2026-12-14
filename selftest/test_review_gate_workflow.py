@@ -1469,6 +1469,51 @@ def test_each_new_step_is_hardened(name, job, step_name):
     assert calls >= (0 if step_name == COMMENTS_STEP else 1), step_name
 
 
+# Each review-gate step of the lanes has its own time limit, well above the few seconds it takes,
+# so a slow GitHub read can't take the job's: 2 minutes for a step that reads GitHub with three
+# tries (at most 75 s of waits between them), 1 for setting up Node, writing the result from
+# files at hand and uploading it. The Claude job's four take at most its 35 minutes less its
+# review step's 30; the Codex jobs have GitHub's 360-minute default. A step that runs out of time
+# fails, and continue-on-error lets the job go on: GitHub's runner marks a timed-out step failed
+# before it applies continue-on-error (actions/runner, StepsRunner.cs).
+STEP_TIMEOUTS = {
+    (CLAUDE_LANE, "review", MODE_STEP): 2,
+    (CLAUDE_LANE, "review", NODE_STEP): 1,
+    (CLAUDE_LANE, "review", RESULT_STEP): 1,
+    (CLAUDE_LANE, "review", UPLOAD_STEP): 1,
+    (CODEX_LANE, "codex-review", MODE_STEP): 2,
+    (CODEX_LANE, "codex-review", COMMENTS_STEP): 2,
+    (CODEX_LANE, "comment", NODE_STEP): 1,
+    (CODEX_LANE, "comment", RESULT_STEP): 2,
+    (CODEX_LANE, "comment", UPLOAD_STEP): 1,
+}
+
+
+@pytest.mark.parametrize("name, job, step_name", sorted(STEP_TIMEOUTS))
+def test_each_review_gate_step_has_its_own_time_limit(name, job, step_name):
+    s = lane_step(lane(name)["jobs"][job], step_name)
+    assert s.get("timeout-minutes") == STEP_TIMEOUTS[(name, job, step_name)], step_name
+    assert s["continue-on-error"] is True, step_name
+
+
+def test_every_review_gate_step_of_the_lanes_is_listed_with_its_time_limit():
+    found = set()
+    for name in (CLAUDE_LANE, CODEX_LANE):
+        for job_id, job in lane(name)["jobs"].items():
+            for s in job.get("steps", []):
+                if "review gate" in s.get("name", "") or s.get("name") == COMMENTS_STEP:
+                    found.add((name, job_id, s["name"]))
+    assert found == set(STEP_TIMEOUTS)
+
+
+def test_the_claude_jobs_review_gate_steps_fit_in_what_its_review_step_leaves():
+    job = lane(CLAUDE_LANE)["jobs"]["review"]
+    review = next(s for s in job["steps"] if s.get("id") == "claude")
+    assert (job["timeout-minutes"], review["timeout-minutes"]) == (35, 30)
+    limits = [lane_step(job, n)["timeout-minutes"] for n in (MODE_STEP, NODE_STEP, RESULT_STEP, UPLOAD_STEP)]
+    assert sum(limits) <= job["timeout-minutes"] - review["timeout-minutes"]
+
+
 # --- the new steps, run as shipped against a stand-in `gh` ----------------------------
 
 STUB_GH = r"""#!/usr/bin/env bash

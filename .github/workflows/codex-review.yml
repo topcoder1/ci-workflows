@@ -218,12 +218,18 @@ jobs:
       # imports with a mode land beside it. A step that cannot read leaves
       # no mode (or no comments, which runs Codex) and fails nothing: a lane
       # result that is missing is the gate's to judge, and it holds the pull
-      # request until a run publishes one. Pinned by
+      # request until a run publishes one. Each has a 2-minute limit, well
+      # above the seconds it takes and its reads' three tries (at most 60 s
+      # of waits between them), so a slow GitHub read can't hold the review
+      # for the job's 360-minute default; a step that runs out of it fails
+      # like any other (GitHub's runner marks it failed, then applies
+      # continue-on-error), and so reads as one that cannot read. Pinned by
       # selftest/test_review_gate_workflow.py and
       # selftest/test_fetched_gate_scripts.py.
       - name: Read the review gate's mode
         id: gate_mode
         continue-on-error: true
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -262,6 +268,7 @@ jobs:
       - name: Read the PR's earlier Codex reviews
         if: steps.gate_mode.outputs.mode != ''
         continue-on-error: true
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -1742,12 +1749,20 @@ jobs:
       # trailer) and any failed or cancelled job (fail_on_regression's
       # failure too: the gate reads it as a lane error, to re-run). The lane
       # script and the core it imports are fetched afresh, as the verdict
-      # script is. None of these steps can fail the check: a result that is
-      # missing is the gate's to judge, and it holds the pull request until
-      # a run publishes one. Pinned by selftest/test_review_gate_workflow.py.
+      # script is. None of these steps fails the job: each continues on
+      # error, and a step that runs out of its time limit fails like any
+      # other (GitHub's runner marks it failed, then applies
+      # continue-on-error). A result that is missing is the gate's to judge,
+      # and it holds the pull request until a run publishes one. Each has a
+      # limit well above the seconds it takes, so a slow GitHub read can't
+      # hold the job for its 360-minute default: 2 minutes for the result,
+      # whose script fetches try three times (at most 45 s of waits between
+      # tries), and 1 for the setup and the upload. Pinned by
+      # selftest/test_review_gate_workflow.py.
       - name: Setup Node for the review gate
         if: ${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -1756,6 +1771,7 @@ jobs:
         id: gate_result
         if: ${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}
         continue-on-error: true
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           JOB_STATUS: ${{ job.status }}
@@ -1825,6 +1841,7 @@ jobs:
       - name: Upload the review gate's lane result
         if: ${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/upload-artifact@v7
         with:
           name: review-gate-lane-codex
