@@ -1354,6 +1354,75 @@ test("a detail the gate's record cut has a note after its block; one cut to noth
   }
 });
 
+// The gate's record keeps a finding's text to 1,500 characters as JavaScript counts them, a
+// longer one cut to end in `…` (review-gate-core.mjs, newFinding), and flags nothing: a Claude
+// comment's whole body, a Codex item's text line, a lone verdict with the review under it. The
+// model is told after the finding's block, before a cut explanation's note. Each text here is
+// cut by the gate's own decide(), as a due file carries it.
+const TEXT_NOTE =
+  '[TEXT CUT: the gate\'s record keeps a finding\'s text to 1,500 characters, and this text ends at that limit in "…", as one it cut does; take its end as not shown.]';
+// What the "This call" section after the prompt says every cut note means.
+const CUT_NOTES_LINE =
+  'A note that a text was cut (FILE CUT, DIFF TRUNCATED, REPLY CUT, REPLIES CUT, DETAIL CUT, TEXT CUT) means part of that text is not shown. A remedy you cannot see present in the text shown is not shown fixed.';
+const recorded = (f) => {
+  const out = decide({ ...gateInput([]), posted: [{ prio: null, where: 'src/app.py:4', first_head: A, ...f }] });
+  return out.ledger.findings.find((x) => x.id === f.id);
+};
+
+test("a text the gate's record cut has a note after its block, and the system text says what a cut note means", async () => {
+  const opening = 'The retry loop never stops on a 4xx reply. ';
+  const remedy = ' Return before the retry on any 4xx.';
+  const long = `${opening}${'x'.repeat(1994 - opening.length - remedy.length)}${remedy}`;
+  // A cut that would split a surrogate pair stops one unit short: 1,499 units.
+  const astral = `${'x'.repeat(1498)}\u{1F600}${remedy}`;
+  const plain = (id) => plainInput(id).split('\n');
+  for (const [name, lane, f, notes] of [
+    ['a Claude comment of 1,994 characters', 'claude', { id: 'claude:61', lane: 'claude', text: long }, [TEXT_NOTE]],
+    ['a cut short of a surrogate pair', 'claude', { id: 'claude:61', lane: 'claude', text: astral }, [TEXT_NOTE]],
+  ]) {
+    const kept = recorded(f);
+    assert.equal(kept.text.length, f.text === astral ? 1499 : 1500, `${name}: the gate cut it`);
+    assert.ok(kept.text.endsWith('…') && !kept.text.includes(remedy.trim()), `${name}: its remedy is gone`);
+    const r = await recheck({ lane, dueFile: [{ pr: 7, head_sha: B, findings: [kept] }], answers: [fixed(lane), fixed(lane)] });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const lines = plain(f.id);
+    const want = [...lines.slice(0, 3), kept.text, '```', ...notes, ...lines.slice(5)].join('\n');
+    assert.equal(userText(r.requests[0]), want, name);
+    assert.equal(userText(r.requests[1]), want, `${name}, the second run`);
+    const system = r.requests[0].body.system ?? r.requests[0].body.instructions;
+    assert.ok(system.includes(`\n${CUT_NOTES_LINE}\n`), `${name}: the system text says what a cut note means`);
+  }
+  // A Codex item whose text and explanation were both cut: the text's note, then the explanation's.
+  const kept = { ...recorded({ id: FINDING_ID.codex, lane: 'codex', prio: 1, text: long }), detail: 'Stop on a 4xx rep…', cut: true };
+  const r = await recheck({ lane: 'codex', dueFile: [{ pr: 7, head_sha: B, findings: [kept] }], answers: [fixed('codex'), fixed('codex')] });
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const lines = plain(FINDING_ID.codex);
+  const detailNote = "[DETAIL CUT: the explanation was cut when the gate's record was full; only its start is shown.]";
+  const want = [...lines.slice(0, 3), kept.text, '', 'Stop on a 4xx rep…', '```', TEXT_NOTE, detailNote, ...lines.slice(5)].join('\n');
+  assert.equal(userText(r.requests[0]), want, 'both cut');
+  assert.ok((r.requests[0].body.instructions ?? '').includes(`\n${CUT_NOTES_LINE}\n`), 'codex: the system text says it');
+});
+
+test('a text the gate did not cut has no TEXT CUT note: under 1,499 characters, or not ending in "…"', async () => {
+  for (const [name, text] of [
+    ['1,500 characters, not ending in "…"', 'x'.repeat(1500)],
+    ['1,498 characters ending in "…"', `${'x'.repeat(1497)}…`],
+    ['a short text ending in "…"', 'The retry loop never stops…'],
+  ]) {
+    const kept = recorded({ id: 'claude:61', lane: 'claude', text });
+    assert.equal(kept.text, text, `${name}: the gate kept it whole`);
+    const r = await recheck({ dueFile: [{ pr: 7, head_sha: B, findings: [kept] }], answers: [fixed('claude'), fixed('claude')] });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    assert.ok(!userText(r.requests[0]).includes('[TEXT CUT:'), name);
+  }
+  // The record flags no cut text: a text of 1,500 characters that ends in "…" whole reads as one
+  // cut, and its note says only what holds either way.
+  const whole = `${'x'.repeat(1499)}…`;
+  assert.equal(recorded({ id: 'claude:61', lane: 'claude', text: whole }).text, whole);
+  const r = await recheck({ dueFile: due('claude', { text: whole }), answers: [fixed('claude'), fixed('claude')] });
+  assert.ok(userText(r.requests[0]).includes(`\n${whole}\n\`\`\`\n${TEXT_NOTE}\n`));
+});
+
 // The gate cuts a detail at 2,000 characters on a character boundary. A character outside
 // the Basic Multilingual Plane is two UTF-16 code units in JavaScript and counts as one.
 test('a detail of 2,000 characters is read whole; one of 2,001 fails the job', async () => {
