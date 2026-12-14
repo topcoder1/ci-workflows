@@ -37,8 +37,10 @@ after(() => {
 // --- config: the gate's mode, read as the gate reads it -------------------------------------
 
 // A fake `gh`: .github/risk-paths.yml per ref from `files` (a Buffer; a ref that isn't there
-// is a 404), the repository's default branch, and `failures` 502s before any answer.
-function fakeGh(files, { defaultBranch = 'main', failures = 0, encoding = 'base64' } = {}) {
+// is a 404) as GitHub's contents API answers, its base64 wrapped at 60 characters beside the
+// file's size, unless `answer` reshapes that answer; the repository's default branch; and
+// `failures` 502s before any answer.
+function fakeGh(files, { defaultBranch = 'main', failures = 0, encoding = 'base64', answer = (a) => a } = {}) {
   const calls = [];
   let failing = failures;
   const gh = (args) => {
@@ -54,7 +56,8 @@ function fakeGh(files, { defaultBranch = 'main', failures = 0, encoding = 'base6
       const ref = args[args.indexOf('-f') + 1].replace(/^ref=/, '');
       const file = files[ref];
       if (file === undefined) throw Object.assign(new Error('gh: Not Found (HTTP 404)'), { status: 404 });
-      return JSON.stringify({ encoding, content: file.toString('base64') });
+      const content = file.toString('base64').replace(/.{1,60}/g, '$&\n');
+      return JSON.stringify(answer({ encoding, size: file.length, content }));
     }
     if (args[1] === `repos/${REPO}`) return JSON.stringify({ default_branch: defaultBranch });
     throw new Error(`fake gh: unexpected call ${args.join(' ')}`);
@@ -178,6 +181,34 @@ test('config: an answer without base64 content is exit 1', async () => {
   const r = await config({ main: fixture('risk-paths-enforce.yml') }, { ghOptions: { encoding: 'none' } });
   assert.equal(r.code, 1);
   assert.equal(r.stdout, '');
+});
+
+// The contents API can answer with part of a file, or none, beside its full size. The lane takes
+// only a whole answer, as the gate does (review-gate-core.mjs, wholeFile): a mode read from part
+// of the rules could differ from the one the gate reads.
+test('config: an answer that does not bring the whole file is exit 1, as the gate reads it', async () => {
+  const raw = fixture('risk-paths-enforce.yml');
+  const packed = raw.toString('base64');
+  for (const [name, answer] of [
+    ['a short content', (a) => ({ ...a, content: raw.subarray(0, 20).toString('base64') })],
+    ['an empty content', (a) => ({ ...a, content: '' })],
+    ['no size', ({ size, ...a }) => a],
+    ['a size in a string', (a) => ({ ...a, size: String(a.size) })],
+    ['a size one byte short', (a) => ({ ...a, size: a.size - 1 })],
+    ['content that is not base64', (a) => ({ ...a, content: `${packed.slice(0, -4)}!!!!` })],
+    ['base64 cut inside a group', (a) => ({ ...a, content: packed.slice(0, -1) })],
+  ]) {
+    const r = await config({ main: raw }, { ghOptions: { answer } });
+    assert.equal(r.code, 1, name);
+    assert.equal(r.stdout, '', name);
+    assert.equal(r.file, null, name);
+    assert.match(r.stderr, /risk-paths\.yml on main came back without its whole content/, name);
+  }
+  // unwrapped, as well as wrapped as GitHub sends it, the whole file reads
+  const unwrapped = await config({ main: raw }, { ghOptions: { answer: (a) => ({ ...a, content: packed }) } });
+  assert.equal(unwrapped.code, 0, unwrapped.stderr);
+  assert.equal(unwrapped.stdout, 'mode=enforce\n');
+  assert.deepEqual(unwrapped.file, raw);
 });
 
 test('config: a bad command line is exit 2 before any call', async () => {

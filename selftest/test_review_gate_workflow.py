@@ -1532,7 +1532,8 @@ case "$*" in
     case "${GH_RULES:-missing}" in
       missing) echo '{"message":"Not Found"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
       no-content) echo '{"encoding":"none","content":""}' ;;
-      *) printf '{"encoding":"base64","content":"%s"}' "$(printf '%s' "$GH_RULES" | base64 | tr -d '\n')" ;;
+      *) printf '{"encoding":"base64","size":%s,"content":"%s"}' "$(printf '%s' "$GH_RULES" | wc -c | tr -d ' ')" \
+           "$(printf '%s' "$GH_RULES" | base64 | tr -d '\n')" ;;
     esac ;;
   *"/issues/"*"/comments"*)
     if [ -n "${GH_COMMENTS_FAIL:-}" ]; then echo '{"message":"Server Error"}'; echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi

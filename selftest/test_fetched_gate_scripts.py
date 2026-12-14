@@ -40,8 +40,9 @@ case "$args" in
     name="${args##*/contents/.github/scripts/}"
     base64 < "$SCRIPTS_SOURCE/${name%% *}" | tr -d '\\n' ;;
   *"/contents/.github/risk-paths.yml"*)
-    # The base branch's rules, as the contents API returns a file.
-    printf '{"encoding":"base64","content":"%s"}' "$(base64 < "$STUB_BASE_RULES" | tr -d '\\n')" ;;
+    # The base branch's rules, as the contents API returns a file: its size beside its bytes.
+    printf '{"encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$STUB_BASE_RULES" | tr -d ' ')" \\
+      "$(base64 < "$STUB_BASE_RULES" | tr -d '\\n')" ;;
   *"/issues/"*"/comments"*) echo '[[]]' ;;  # --paginate --slurp: one empty page
   *previous_filename*) ;;
   *"/pulls/"*"/files"*) printf '%s\\n' "$STUB_CHANGED" ;;

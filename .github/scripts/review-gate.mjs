@@ -68,6 +68,7 @@ import {
   readLedger,
   reopenDropped,
   rulesKind,
+  wholeFile,
   writeLedger,
 } from './review-gate-core.mjs';
 
@@ -868,19 +869,6 @@ function defaultBranchOf(ctx) {
 function rulesAt(ctx, ref) {
   if (!ctx.rules.has(ref)) ctx.rules.set(ref, readRules(ctx, ref));
   return ctx.rules.get(ref);
-}
-
-// A contents-API answer's file as its bytes, or null when the answer didn't bring the whole
-// file. The rule scripts/review-gate-mode.mjs applies: `encoding: base64` and a string
-// `content` that is whole base64, decoding to exactly as many bytes as the answer's own
-// integer `size` says; an empty or short `content` beside a larger size didn't bring it.
-function wholeFile(file) {
-  if (file === null || typeof file !== 'object') return null;
-  if (file.encoding !== 'base64' || typeof file.content !== 'string') return null;
-  const packed = file.content.replace(/\s/g, '');
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(packed)) return null;
-  const bytes = Buffer.from(packed, 'base64');
-  return Number.isSafeInteger(file.size) && file.size >= 0 && bytes.length === file.size ? bytes : null;
 }
 
 function readRules(ctx, ref) {

@@ -37,7 +37,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseDocument } from './classifier-deps.mjs';
-import { hasVerdictTrailer, rulesKind } from './review-gate-core.mjs';
+import { hasVerdictTrailer, rulesKind, wholeFile } from './review-gate-core.mjs';
 
 const RULES_PATH = '.github/risk-paths.yml';
 const OUTCOMES = ['reviewed', 'skipped', 'error'];
@@ -195,10 +195,10 @@ function readRules(gh, repo, ref) {
     if (e.status === 404) return null;
     throw e;
   }
-  if (file?.encoding !== 'base64' || typeof file.content !== 'string') {
-    throw new Error(`${RULES_PATH} on ${ref} came without its content`);
-  }
-  const raw = Buffer.from(file.content, 'base64');
+  // Only a whole answer, as the gate takes one (review-gate-core.mjs, wholeFile): a mode read
+  // from part of the file could differ from the gate's.
+  const raw = wholeFile(file);
+  if (raw === null) throw new Error(`${RULES_PATH} on ${ref} came back without its whole content`);
   // What the file means to the gate: review-gate.mjs's readRules reads it with the same function.
   return { ...rulesKind(raw.toString('utf8'), parseDocument), ref, raw };
 }
