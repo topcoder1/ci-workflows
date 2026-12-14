@@ -61,10 +61,14 @@ import {
   cutDetail,
   decide,
   escapeSummary,
+  isComment,
+  isIssueComment,
   mergeLedgers,
   parseCodexItems,
   readLedger,
   reopenDropped,
+  rulesKind,
+  wholeFile,
   writeLedger,
 } from './review-gate-core.mjs';
 
@@ -87,18 +91,20 @@ const OUTPUT_LIMIT = 65535;
 const TITLE_LIMIT = 255;
 const DUE_LIMIT = 20;
 // File listings as claude-author-automerge.yml step classifier_verdict reads them.
-const FILES_CAP = 3000;
-const CONTROL = /[\u0000-\u001f\u007f]/;
-const CONTROL_MARKER = '/CONTROL-CHARACTER-IN-PATH';
+// Exported, with the Codex comment's marks below: review-gate-recheck.mjs repeats them, and
+// a test pins its copies equal to these.
+export const FILES_CAP = 3000;
+export const CONTROL = /[\u0000-\u001f\u007f]/;
+export const CONTROL_MARKER = '/CONTROL-CHARACTER-IN-PATH';
 // A dependency-bot PR as claude-review.yml step bot_check tells one.
 const BOTS = ['dependabot[bot]', 'renovate[bot]'];
 const COMMITS_CAP = 250;
 // What the lanes post: Claude's inline review comments and lost-findings comment, and
 // Codex's review comment, marked on its last line by the run that posted it.
 const CLAUDE_AUTHORS = ['claude[bot]', 'github-actions[bot]'];
-const CODEX_AUTHOR = 'github-actions[bot]';
-const CODEX_HEADER = '### Codex review';
-const CODEX_MARKER = /<!-- review-gate run=([1-9]\d*) attempt=([1-9]\d*) head=([0-9a-f]{40}) -->$/;
+export const CODEX_AUTHOR = 'github-actions[bot]';
+export const CODEX_HEADER = '### Codex review';
+export const CODEX_MARKER = /<!-- review-gate run=([1-9]\d*) attempt=([1-9]\d*) head=([0-9a-f]{40}) -->$/;
 const LOST_MARKER = '<!-- claude-review:lost-findings';
 const LOST_RUN = /^<!-- claude-review:lost-findings run=([1-9]\d*|\?) -->/;
 const LOST_SECTION = '#### Findings recovered';
@@ -865,19 +871,6 @@ function rulesAt(ctx, ref) {
   return ctx.rules.get(ref);
 }
 
-// A contents-API answer's file as its bytes, or null when the answer didn't bring the whole
-// file. The rule scripts/review-gate-mode.mjs applies: `encoding: base64` and a string
-// `content` that is whole base64, decoding to exactly as many bytes as the answer's own
-// integer `size` says; an empty or short `content` beside a larger size didn't bring it.
-function wholeFile(file) {
-  if (file === null || typeof file !== 'object') return null;
-  if (file.encoding !== 'base64' || typeof file.content !== 'string') return null;
-  const packed = file.content.replace(/\s/g, '');
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(packed)) return null;
-  const bytes = Buffer.from(packed, 'base64');
-  return Number.isSafeInteger(file.size) && file.size >= 0 && bytes.length === file.size ? bytes : null;
-}
-
 function readRules(ctx, ref) {
   let file;
   try {
@@ -888,55 +881,39 @@ function readRules(ctx, ref) {
   }
   const raw = wholeFile(file);
   if (raw === null) throw new Error(`${RULES_PATH} on ${ref} came back without its whole content`);
-  const text = raw.toString('utf8');
-  // As classify.mjs refuses it: yaml 2 reads a carriage return outside a CRLF line ending
-  // as text, where other readers break the line, so the file means different rules to
-  // each. The message quotes none of the file.
-  if (/\r(?!\n)/.test(text)) {
-    const message =
+  // The file means to the gate what review-gate-core.mjs's rulesKind says, as it means to the
+  // lanes (review-gate-lane.mjs config) and codex-gate.mjs; the messages are the gate's.
+  const rules = rulesKind(raw.toString('utf8'), parseDocument);
+  if (rules.kind === 'broken') return { kind: 'broken', ref, message: brokenRules(rules, ref) };
+  if (rules.kind === 'off') return { kind: 'off' };
+  if (rules.kind === 'bad mode') return { kind: 'bad mode', ref, value: rules.value };
+  return { kind: 'on', ref, raw, data: rules.data, mode: rules.mode };
+}
+
+// Why the gate refuses a rules file, as classify.mjs refuses it. No message quotes the file.
+function brokenRules(rules, ref) {
+  // yaml 2 reads a carriage return outside a CRLF line ending as text, where other readers
+  // break the line, so the file means different rules to each.
+  if (rules.problem === 'carriage return')
+    return (
       `${RULES_PATH} on ${ref} holds a carriage return outside a CRLF line ending, which this ` +
-      'parser reads as text and other readers as a line break. Save it with LF or CRLF line endings.';
-    return { kind: 'broken', ref, message };
-  }
+      'parser reads as text and other readers as a line break. Save it with LF or CRLF line endings.'
+    );
   // yaml's own messages quote the lines around the error: these name the error and where.
-  const doc = parseDocument(text);
-  if (doc.errors.length > 0) {
-    const e = doc.errors[0];
-    const at = e.linePos?.[0];
-    const where = at ? ` at line ${at.line}, column ${at.col}` : '';
-    return { kind: 'broken', ref, message: `${RULES_PATH} on ${ref}: the YAML parser failed (${e.code}${where}).` };
+  if (rules.problem === 'error') {
+    const where = rules.at ? ` at line ${rules.at.line}, column ${rules.at.col}` : '';
+    return `${RULES_PATH} on ${ref}: the YAML parser failed (${rules.code}${where}).`;
   }
-  // A warning is yaml carrying on with its best guess, and classify.mjs refuses the file for
-  // one: an unquoted entry starting with '!' is a tag, kept as '', and a key written as a list
-  // or mapping is turned into a string. yaml gives that last warning only through process
-  // warnings, which would print it, key and all, in the log: it is caught here, as classify.mjs
-  // catches it. The message quotes none of the file.
-  const warned = doc.warnings.map((w) => w.code);
-  const emitWarning = process.emitWarning;
-  process.emitWarning = () => warned.push('while converting');
-  let data;
-  try {
-    data = doc.toJS();
-  } catch (e) {
-    // an alias with no anchor before it, for one
-    const message = `${RULES_PATH} on ${ref}: the YAML parser failed while converting it (${e.name}).`;
-    return { kind: 'broken', ref, message };
-  } finally {
-    process.emitWarning = emitWarning;
-  }
-  if (warned.length > 0) {
-    const message =
-      `${RULES_PATH} on ${ref}: the YAML parser warned (${warned.join('; ')}) and carried on with its best ` +
-      "guess, so classify.mjs refuses the file: an unquoted entry starting with '!' is read as a tag and kept " +
-      'empty, and a key written as a list or mapping is turned into a string. Quote every pattern and write ' +
-      'each key as a plain name.';
-    return { kind: 'broken', ref, message };
-  }
-  if (!data || typeof data !== 'object' || Array.isArray(data) || !Object.hasOwn(data, 'review_gate'))
-    return { kind: 'off' };
-  if (data.review_gate !== 'shadow' && data.review_gate !== 'enforce')
-    return { kind: 'bad mode', ref, value: data.review_gate };
-  return { kind: 'on', ref, raw, data, mode: data.review_gate };
+  // an alias with no anchor before it, for one
+  if (rules.problem === 'converting')
+    return `${RULES_PATH} on ${ref}: the YAML parser failed while converting it (${rules.name}).`;
+  // A warning is yaml carrying on with its best guess.
+  return (
+    `${RULES_PATH} on ${ref}: the YAML parser warned (${rules.warnings.join('; ')}) and carried on with its best ` +
+    "guess, so classify.mjs refuses the file: an unquoted entry starting with '!' is read as a tag and kept " +
+    'empty, and a key written as a list or mapping is turned into a string. Quote every pattern and write ' +
+    'each key as a plain name.'
+  );
 }
 
 // The PR's changed paths and rename sources; a control character or a listing GitHub
@@ -1218,12 +1195,13 @@ function withFound(lane, posted, head) {
 
 // A PR's comments of one kind, each of the shape `shaped` reads: an object with an integer id (a
 // finding's id is made from its comment's), its user null, as GitHub's reference allows, or an
-// object with a string login (a deleted account's comments name the `ghost` user), and its other
-// fields as isReviewComment or isIssueComment says. Zero pages (see pages) or a listing of
-// another shape is a failed read.
+// object with a string login (a deleted account's comments name the `ghost` user), as
+// review-gate-core.mjs's isComment reads it, and its other fields as isReviewComment or
+// isIssueComment (review-gate-core.mjs, which codex-gate.mjs reads the comments with too) says.
+// Zero pages (see pages) or a listing of another shape is a failed read.
 function commentsOf(ctx, number, kind, endpoint, shaped) {
   const comments = listed(ctx, endpoint);
-  const read = (c) => Number.isInteger(c?.id) && (c.user === null || typeof c.user?.login === 'string') && shaped(c);
+  const read = (c) => isComment(c) && shaped(c);
   if (!comments.every(read)) throw new Error(`the ${kind} of #${number} came back unread`);
   return comments;
 }
@@ -1237,11 +1215,6 @@ function isReviewComment(c) {
     typeof c.original_commit_id === 'string' &&
     (c.in_reply_to_id == null || Number.isInteger(c.in_reply_to_id))
   );
-}
-
-// An issue comment's: its body absent or a string, and a string created_at.
-function isIssueComment(c) {
-  return (c.body === undefined || typeof c.body === 'string') && typeof c.created_at === 'string';
 }
 
 // Every finding the lanes ever posted on the PR, oldest comment first.
@@ -1291,14 +1264,8 @@ function place(c) {
   return Number.isInteger(start) && start !== end ? `${c.path}:${start}-${end}` : `${c.path}:${end}`;
 }
 
-// The items of a lost-findings comment, read only from its "Findings recovered" section,
-// each once, from the head its run reviewed; with no item, the comment itself is one
-// finding. The section ends where the guard step (claude-review.yml) writes its next part: a
-// line that is its subagent-report or final-message heading, or one of its closing lines;
-// with none, as in a comment cut at the step's size cap, at the comment's end. An item
-// starts at a line in the step's "- `path:lines` - body" form (the body possibly empty) and
-// runs to the next such line, as a body can span lines, headings among them; its
-// whitespace is collapsed.
+// The findings of a lost-findings comment: its items (lostItems), from the head its run
+// reviewed; with no item, the comment itself is one finding.
 function lostFindings(s, c, body, run) {
   const firstHead = run && run !== '?' ? runHead(s.ctx, run) : null;
   const make = (i, where, text) => ({
@@ -1309,6 +1276,20 @@ function lostFindings(s, c, body, run) {
     text,
     first_head: firstHead,
   });
+  const items = lostItems(body);
+  if (items.length === 0) return [make(0, '', body.split('\n').slice(1).join('\n').trim() || 'lost findings')];
+  return items.map((text, i) => make(i, text.match(/^`([^`]+)`/)[1], text));
+}
+
+// The items of a lost-findings comment, read only from its "Findings recovered" section,
+// each once. The section ends where the guard step (claude-review.yml) writes its next part: a
+// line that is its subagent-report or final-message heading, or one of its closing lines;
+// with none, as in a comment cut at the step's size cap, at the comment's end. An item
+// starts at a line in the step's "- `path:lines` - body" form (the body possibly empty) and
+// runs to the next such line, as a body can span lines, headings among them; it is read
+// without the "- ", its whitespace collapsed. The lost-findings guard's selftest (S24) reads
+// the comments it posts with this function.
+export function lostItems(body) {
   const lines = body.split('\n');
   const from = lines.findIndex((line) => line.startsWith(LOST_SECTION));
   const ends = (line) => LOST_NEXT.includes(line) || LOST_CLOSING.some((start) => line.startsWith(start));
@@ -1320,9 +1301,7 @@ function lostFindings(s, c, body, run) {
     if (item !== undefined) found.push(item);
     else if (found.length > 0) found[found.length - 1] += `\n${line}`;
   }
-  const items = [...new Set(found.map((text) => text.split(/\s+/).filter(Boolean).join(' ')))];
-  if (items.length === 0) return [make(0, '', body.split('\n').slice(1).join('\n').trim() || 'lost findings')];
-  return items.map((text, i) => make(i, text.match(/^`([^`]+)`/)[1], text));
+  return [...new Set(found.map((text) => text.split(/\s+/).filter(Boolean).join(' ')))];
 }
 
 // The head the run that posted a lost-findings comment reviewed; null for a run that is gone

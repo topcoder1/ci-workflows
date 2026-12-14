@@ -26,18 +26,37 @@ name: Review Gate
 # script writes, and a job's check run of the same name by the same app would be read and
 # patched as a gate check.
 #
-# The two model keys are declared (so a caller written now stays the same when the re-check
-# jobs arrive) and used nowhere in this job: the job that writes checks sees neither.
+# Earlier findings due a re-check (compute's recheck_<lane> outputs, its review-gate-due
+# artifact) are re-checked by each lane's own model: recheck-claude and recheck-codex call
+# it, and `review-gate apply` runs the gate again with their results. Each re-check job
+# holds only its own lane's key, with a read-only token; compute and apply, which write
+# checks, see neither key. The jobs after compute decide from its outputs alone, as compute
+# can end red and still set them (see below), and run on `!cancelled()`, so a cancelled run
+# starts no paid model call. They fetch their scripts at compute's one commit
+# (scripts_sha), never resolving scripts_ref again. A re-check job that fails or is skipped,
+# for a missing due artifact too, is that lane's `.failed` marker in apply, never a pass.
+# apply finds its pull requests from the event again, as compute did, not from the
+# re-checks' results. So a sweep whose apply starts in the next 3-hour slot (its turn of
+# pull requests rotates), a list of open pull requests that changed in between, or
+# apply's own request-budget stop can leave out a pull request that was re-checked: its
+# paid answers go unused, its findings stay due, and a later run pays to re-check them
+# again. It never closes a finding.
 #
-# Job permissions are exactly what the caller template grants its one job; a reusable job
-# asking for more fails the whole run at startup. The job fails when the script held a PR
-# (exit 1) so the run shows red and the next run retries, but its outputs and the due
-# artifact are written first, whatever the exit; a run the job's time limit stops writes
-# neither (see the known limits), nor does a script that never started gating, which fails
-# the job too: a bad command line exits 2, and the gate step fails an exit 0 without the due
-# files (a copy of review-gate.mjs cut between two statements can parse and never call
-# main). A sweep that stops early to stay inside the repository's hourly request limit is
-# not a hold: the script exits 0 and later sweeps gate the rest.
+# compute and apply ask for exactly what the caller template grants its one job, and the
+# re-check jobs for less; a reusable job asking for more fails the whole run at startup.
+# compute and apply end on the script's exit. It exits 1 when it held a pull request (left
+# its check pending: for one, a GitHub read failed, the ledger changed under it on each of
+# its three tries, an earlier commit or dropped head is one GitHub no longer names, or the
+# result could not be computed), or when a GitHub call failed as it gated a pull request,
+# posted its check or read the checks back: the job fails, so the run shows red, and the
+# next run retries. A decision it posts and reads back, pending, failure or success, exits
+# 0 and the job ends green: the check, not the job, holds the pull request then. compute
+# writes its outputs and the due artifact first, whatever the exit; a compute job its time
+# limit stops writes neither (see the known limits), nor does a script that never started
+# gating, which fails compute too: a bad command line exits 2, and its gate step fails an
+# exit 0 without the due files (a copy of review-gate.mjs cut between two statements can
+# parse and never call main). A sweep that stops early to stay inside the repository's
+# hourly request limit is not a hold: the script exits 0 and later sweeps gate the rest.
 #
 # Known limits, for a repo that turns the gate on:
 # - Any workflow with `checks: write` posts its check runs as GitHub Actions, the app the
@@ -270,12 +289,20 @@ on:
         description: "Branch, tag or commit of topcoder1/ci-workflows to fetch the gate scripts from; resolved once to a commit. Only sandbox trials set it."
         type: string
         default: main
+      claude_recheck_model:
+        description: "The model that re-checks the Claude lane's earlier findings: the lane's own, claude-review.yml's --model (a test pins the two equal)."
+        type: string
+        default: claude-sonnet-5-5
+      codex_recheck_model:
+        description: "The model that re-checks the Codex lane's earlier findings: the lane's own, codex-review.yml's CODEX_MODEL (a test pins the two equal)."
+        type: string
+        default: gpt-5.6-sol
     secrets:
       ANTHROPIC_API_KEY:
-        description: "Declared for the re-check jobs; the compute job never reads it."
+        description: "The Claude lane's key. Only the recheck-claude job reads it."
         required: false
       OPENAI_API_KEY:
-        description: "Declared for the re-check jobs; the compute job never reads it."
+        description: "The Codex lane's key. Only the recheck-codex job reads it."
         required: false
     outputs:
       scripts_sha:
@@ -447,3 +474,327 @@ jobs:
           set -euo pipefail
           echo "::error::the gate script exited ${GATE_RC}: a pull request was held or could not be computed; the next gate run retries (see the log above)."
           exit 1
+
+  # The Claude lane's findings, re-checked by its own model. The only job with
+  # ANTHROPIC_API_KEY; its token reads the pull request and writes nothing.
+  recheck-claude:
+    name: review-gate re-check (Claude)
+    needs: compute
+    if: ${{ !cancelled() && needs.compute.outputs.recheck_claude == 'true' }}
+    runs-on: ubuntu-latest
+    # Up to 20 findings, two calls each, one at a time.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Fetch the re-check scripts
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS_SHA: ${{ needs.compute.outputs.scripts_sha }}
+        run: |
+          set -euo pipefail
+          # The commit compute fetched its scripts at, checked before it reaches a URL;
+          # the ref it came from is never resolved again, as it may have moved since.
+          if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the compute job gave no 40-character scripts commit; refusing to re-check."
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-recheck.XXXXXX")"
+          for s in review-gate-recheck.mjs review-gate-recheck-prompt.md; do
+            ok=""
+            for attempt in 1 2 3; do
+              # Whole or not at all, as compute takes its scripts: `encoding` base64, and a
+              # string `content` that decodes to exactly `size` bytes, a whole number. A cut
+              # prompt would have the model work from part of its instructions.
+              if answer="$(gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}?ref=${SCRIPTS_SHA}" < /dev/null)" &&
+                size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                  | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$answer")" &&
+                jq -r '.content' <<< "$answer" | base64 -d > "$dir/$s" &&
+                [ "$(wc -c < "$dir/$s")" -eq "$size" ]; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            if [ -z "$ok" ] || [ ! -s "$dir/$s" ]; then
+              echo "::error::could not fetch a whole, non-empty ${s} from topcoder1/ci-workflows at ${SCRIPTS_SHA}; refusing to re-check."
+              exit 1
+            fi
+          done
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      # This run's due findings. A missing artifact fails the job, and apply then reports
+      # the lane's re-check failed: the upload can fail after compute set its outputs.
+      - name: Download the findings due a re-check
+        uses: actions/download-artifact@v8
+        with:
+          name: review-gate-due
+          path: ${{ runner.temp }}/review-gate-due
+
+      - name: Re-check the Claude findings
+        id: recheck
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS: ${{ steps.fetch.outputs.dir }}
+          DUE_DIR: ${{ runner.temp }}/review-gate-due
+          MODEL: ${{ inputs.claude_recheck_model }}
+        run: |
+          set -euo pipefail
+          # A missing key fails here with its cause named (a run Dependabot started gets
+          # only Dependabot secrets, for one); nothing is written then.
+          out_dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-recheck-out.XXXXXX")"
+          node "$SCRIPTS/review-gate-recheck.mjs" --repo "$GITHUB_REPOSITORY" --lane claude \
+            --due "$DUE_DIR/due-claude.json" --model "$MODEL" \
+            --out "$out_dir/recheck-claude.json" < /dev/null
+          echo "out_dir=$out_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the re-check results
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-gate-recheck-claude
+          path: ${{ steps.recheck.outputs.out_dir }}
+          if-no-files-found: error
+          # "Re-run failed jobs" uploads again; v4 and later refuse a second artifact of one
+          # name in a run unless it replaces the first.
+          overwrite: true
+
+  # The Codex lane's findings, re-checked by its own model. The only job with
+  # OPENAI_API_KEY; its token reads the pull request and writes nothing.
+  recheck-codex:
+    name: review-gate re-check (Codex)
+    needs: compute
+    if: ${{ !cancelled() && needs.compute.outputs.recheck_codex == 'true' }}
+    runs-on: ubuntu-latest
+    # Up to 20 findings, two calls each, one at a time.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Fetch the re-check scripts
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS_SHA: ${{ needs.compute.outputs.scripts_sha }}
+        run: |
+          set -euo pipefail
+          # The commit compute fetched its scripts at, checked before it reaches a URL;
+          # the ref it came from is never resolved again, as it may have moved since.
+          if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the compute job gave no 40-character scripts commit; refusing to re-check."
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-recheck.XXXXXX")"
+          for s in review-gate-recheck.mjs review-gate-recheck-prompt.md; do
+            ok=""
+            for attempt in 1 2 3; do
+              # Whole or not at all, as compute takes its scripts: `encoding` base64, and a
+              # string `content` that decodes to exactly `size` bytes, a whole number. A cut
+              # prompt would have the model work from part of its instructions.
+              if answer="$(gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}?ref=${SCRIPTS_SHA}" < /dev/null)" &&
+                size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                  | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$answer")" &&
+                jq -r '.content' <<< "$answer" | base64 -d > "$dir/$s" &&
+                [ "$(wc -c < "$dir/$s")" -eq "$size" ]; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            if [ -z "$ok" ] || [ ! -s "$dir/$s" ]; then
+              echo "::error::could not fetch a whole, non-empty ${s} from topcoder1/ci-workflows at ${SCRIPTS_SHA}; refusing to re-check."
+              exit 1
+            fi
+          done
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      # This run's due findings. A missing artifact fails the job, and apply then reports
+      # the lane's re-check failed: the upload can fail after compute set its outputs.
+      - name: Download the findings due a re-check
+        uses: actions/download-artifact@v8
+        with:
+          name: review-gate-due
+          path: ${{ runner.temp }}/review-gate-due
+
+      - name: Re-check the Codex findings
+        id: recheck
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS: ${{ steps.fetch.outputs.dir }}
+          DUE_DIR: ${{ runner.temp }}/review-gate-due
+          MODEL: ${{ inputs.codex_recheck_model }}
+        run: |
+          set -euo pipefail
+          # A missing key fails here with its cause named (a run Dependabot started gets
+          # only Dependabot secrets, for one); nothing is written then.
+          out_dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-recheck-out.XXXXXX")"
+          node "$SCRIPTS/review-gate-recheck.mjs" --repo "$GITHUB_REPOSITORY" --lane codex \
+            --due "$DUE_DIR/due-codex.json" --model "$MODEL" \
+            --out "$out_dir/recheck-codex.json" < /dev/null
+          echo "out_dir=$out_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the re-check results
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-gate-recheck-codex
+          path: ${{ steps.recheck.outputs.out_dir }}
+          if-no-files-found: error
+          # "Re-run failed jobs" uploads again; v4 and later refuse a second artifact of one
+          # name in a run unless it replaces the first.
+          overwrite: true
+
+  # The gate again, with the re-checks: it closes the findings both runs found fixed or
+  # obsolete and posts each pull request's check. No key; compute's permissions.
+  apply:
+    name: review-gate apply
+    needs: [compute, recheck-claude, recheck-codex]
+    if: ${{ !cancelled() && (needs.compute.outputs.recheck_claude == 'true' || needs.compute.outputs.recheck_codex == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    steps:
+      - name: Fetch gate scripts
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS_SHA: ${{ needs.compute.outputs.scripts_sha }}
+        run: |
+          set -euo pipefail
+          # The four files compute ran, at its one commit, checked before it reaches a URL.
+          if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the compute job gave no 40-character scripts commit; refusing to run the gate."
+            exit 1
+          fi
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate.XXXXXX")"
+          for s in review-gate.mjs review-gate-core.mjs classify.mjs classifier-deps.mjs; do
+            ok=""
+            for attempt in 1 2 3; do
+              # Whole or not at all, as compute takes them: `encoding` base64, and a string
+              # `content` that decodes to exactly `size` bytes, a whole number. A copy of
+              # review-gate.mjs cut between two statements can still run and exit 0, having
+              # applied nothing.
+              if answer="$(gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}?ref=${SCRIPTS_SHA}" < /dev/null)" &&
+                size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                  | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$answer")" &&
+                jq -r '.content' <<< "$answer" | base64 -d > "$dir/$s" &&
+                [ "$(wc -c < "$dir/$s")" -eq "$size" ]; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            if [ -z "$ok" ] || [ ! -s "$dir/$s" ]; then
+              echo "::error::could not fetch a whole, non-empty ${s} from topcoder1/ci-workflows at ${SCRIPTS_SHA}; refusing to run the gate."
+              exit 1
+            fi
+          done
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      # Each lane's results only from its re-check job that succeeded in this run; a lane
+      # whose job didn't, or whose download fails, is marked failed in the next step.
+      - name: Download the Claude re-check
+        if: ${{ needs.recheck-claude.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: review-gate-recheck-claude
+          path: ${{ runner.temp }}/review-gate-rechecks
+
+      - name: Download the Codex re-check
+        if: ${{ needs.recheck-codex.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: review-gate-recheck-codex
+          path: ${{ runner.temp }}/review-gate-rechecks
+
+      - name: Mark the re-checks that failed
+        id: mark
+        env:
+          RECHECKS: ${{ runner.temp }}/review-gate-rechecks
+          WANT_CLAUDE: ${{ needs.compute.outputs.recheck_claude }}
+          WANT_CODEX: ${{ needs.compute.outputs.recheck_codex }}
+          CLAUDE_RESULT: ${{ needs.recheck-claude.result }}
+          CODEX_RESULT: ${{ needs.recheck-codex.result }}
+        run: |
+          set -euo pipefail
+          # A lane compute wanted re-checked counts only with its job's success and its
+          # results here. Failure, skipped, cancelled or no file is the lane's .failed
+          # marker: the gate fails every pull request with findings due on it ("lane error:
+          # ... re-check failed; the next gate run retries"), never passes them.
+          mkdir -p "$RECHECKS"
+          mark() {
+            local lane="$1" wanted="$2" result="$3"
+            [ "$wanted" = "true" ] || return 0
+            if [ "$result" = "success" ] && [ -s "$RECHECKS/recheck-${lane}.json" ]; then
+              echo "${lane} re-check: results downloaded"
+              return 0
+            fi
+            : > "$RECHECKS/recheck-${lane}.failed"
+            echo "::warning::the ${lane} re-check job ended '${result}' with no results; the gate reports a lane error on every pull request with ${lane} findings due, and the next gate run retries."
+          }
+          mark claude "$WANT_CLAUDE" "$CLAUDE_RESULT"
+          mark codex "$WANT_CODEX" "$CODEX_RESULT"
+
+      - name: Apply the re-checks
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS: ${{ steps.fetch.outputs.dir }}
+          SCRIPTS_SHA: ${{ needs.compute.outputs.scripts_sha }}
+          RECHECKS: ${{ runner.temp }}/review-gate-rechecks
+          GATE_WORKFLOW: ${{ inputs.gate_workflow }}
+          CLAUDE_WORKFLOW: ${{ inputs.claude_workflow }}
+          CODEX_WORKFLOW: ${{ inputs.codex_workflow }}
+          CODEX_CLASSES: ${{ inputs.codex_classes }}
+        run: |
+          set -euo pipefail
+          # compute's command line, with the re-checks and no --due-out: findings due again
+          # wait for the next gate run. Exit 1 (a pull request held, or a GitHub call failed
+          # as it gated one) fails the job; a decision it posts, pending or failure too, exits 0.
+          config="$(jq -cn \
+            --arg gate "$GATE_WORKFLOW" --arg claude "$CLAUDE_WORKFLOW" \
+            --arg codex "$CODEX_WORKFLOW" --arg classes "$CODEX_CLASSES" \
+            '{gate_workflow: $gate, claude_workflow: $claude, codex_workflow: $codex,
+              codex_classes: ($classes | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")))}' \
+            < /dev/null)"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+          # As in compute: the script's log quotes what pull requests name, and the runner reads
+          # workflow commands in a step's log, so they are off while it runs, behind a token
+          # made fresh for this run that nothing else prints. They are back before the step
+          # ends with the script's exit.
+          token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "::stop-commands::${token}"
+          set +e
+          node "$SCRIPTS/review-gate.mjs" gate \
+            --repo "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_PATH" \
+            --run-url "$run_url" --scripts-sha "$SCRIPTS_SHA" \
+            --config "$config" --rechecks "$RECHECKS" < /dev/null
+          rc=$?
+          echo "::${token}::"
+          set -e
+          exit "$rc"

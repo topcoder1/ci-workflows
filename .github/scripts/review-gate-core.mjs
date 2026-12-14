@@ -16,6 +16,12 @@
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
+//
+// rulesKind is what a .github/risk-paths.yml means to the gate, for every reader of it:
+// review-gate.mjs, the lanes' review-gate-lane.mjs and codex-gate.mjs. It and wholeFile
+// alone touch globals: rulesKind holds back the process warning yaml gives while it converts
+// the file, and puts process.emitWarning back before it returns; wholeFile decodes with
+// Node's Buffer.
 
 export const LEDGER_MARKER = '<!-- review-gate-ledger v1 -->';
 // classify.mjs's classes.
@@ -491,8 +497,9 @@ function readableResult(lane, laneState, head, pr) {
 // verdict. A CLEAN one is too, unless the text holds the lane's sentinel for an answer it
 // could not extract, or a line that is one of Codex's two texts in place of a review: the
 // script reads those as no verdict. A `regression:` finding the script's own scan finds
-// outranks both.
-function hasVerdictTrailer(text) {
+// outranks both. review-gate-lane.mjs's result refuses a Codex review whose verdict this
+// reads as none.
+export function hasVerdictTrailer(text) {
   const blanked = text.replace(/[`*_]/g, ' ');
   const lines = blanked
     .split('\n')
@@ -752,6 +759,35 @@ function named(reason) {
   return typeof reason === 'string' && reason !== '' ? reason : 'no reason';
 }
 
+// A contents-API answer's file as its bytes, or null when the answer didn't bring the whole
+// file. The rule scripts/review-gate-mode.mjs applies: `encoding: base64` and a string
+// `content` that is whole base64, decoding to exactly as many bytes as the answer's own
+// integer `size` says; an empty or short `content` beside a larger size didn't bring it.
+// review-gate.mjs and review-gate-lane.mjs read the rules, and the gate its other files, with it.
+export function wholeFile(file) {
+  if (file === null || typeof file !== 'object') return null;
+  if (file.encoding !== 'base64' || typeof file.content !== 'string') return null;
+  const packed = file.content.replace(/\s/g, '');
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(packed)) return null;
+  const bytes = Buffer.from(packed, 'base64');
+  return Number.isSafeInteger(file.size) && file.size >= 0 && bytes.length === file.size ? bytes : null;
+}
+
+// A comment in a PR's listing as the gate reads one (review-gate.mjs, commentsOf): an object with
+// an integer id (a finding's id is made from its comment's), its user null, as GitHub's reference
+// allows, or an object with a string login (a deleted account's comments name the `ghost` user).
+// codex-gate.mjs reads the PR's comments with this and isIssueComment, so a listing the gate
+// can't read runs Codex.
+export function isComment(c) {
+  return Number.isInteger(c?.id) && (c.user === null || typeof c.user?.login === 'string');
+}
+
+// An issue comment's other fields as GitHub's reference types them: its body absent or a string,
+// and a string created_at.
+export function isIssueComment(c) {
+  return (c.body === undefined || typeof c.body === 'string') && typeof c.created_at === 'string';
+}
+
 // Text a check run's summary quotes, with each `\` and `<` escaped by a backslash, in one
 // pass. Outside a code span, Markdown reads `\\` as a backslash and `\<` as a `<`, so no
 // backslash in the text is lost, and no `<` in it opens an HTML tag or comment that hides
@@ -807,4 +843,50 @@ function stateText(f) {
 // the summary, or lose a backslash. `|` comes last, so its escape's backslash isn't doubled.
 function cell(text, limit) {
   return escapeSummary(clip(text.replace(/\s+/g, ' ').trim(), limit)).replace(/\|/g, '\\|');
+}
+
+// --- the rules file ---------------------------------------------------------------------
+
+// What a .github/risk-paths.yml means to the gate, judged as classify.mjs judges the file.
+// The caller passes yaml's parseDocument, so this file imports nothing.
+//   {kind: 'broken', problem}: a file the gate refuses. problem is 'carriage return' (one
+//     outside a CRLF line ending, which yaml reads as text and other readers as a line
+//     break, so the file means different rules to each); 'error' with yaml's error `code`
+//     and `at`, its {line, col} or null, never yaml's message, which quotes the lines around
+//     the error; 'converting' with the `name` of the error yaml threw while converting the
+//     file (an alias with no anchor before it, for one); or 'warning' with yaml's warning
+//     codes: yaml carried on with its best guess (an unquoted entry starting with '!' is a
+//     tag, kept as ''; a key written as a list or mapping is turned into a string, which
+//     yaml says only through process warnings, here 'while converting').
+//   {kind: 'off', data}: no `review_gate` key; data is null for a file that is no mapping.
+//   {kind: 'bad mode', value, data}: a review_gate that is neither shadow nor enforce.
+//   {kind: 'on', mode, data}: shadow or enforce.
+// data is the parsed file, where codex-gate.mjs reads always_review.
+export function rulesKind(text, parseDocument) {
+  if (/\r(?!\n)/.test(text)) return { kind: 'broken', problem: 'carriage return' };
+  const doc = parseDocument(text);
+  if (doc.errors.length > 0) {
+    const e = doc.errors[0];
+    const at = e.linePos?.[0];
+    return { kind: 'broken', problem: 'error', code: e.code, at: at ? { line: at.line, col: at.col } : null };
+  }
+  // yaml's process warning would print the key it converted, and so part of the file, in
+  // the log: it is caught while yaml converts, and only then.
+  const warnings = doc.warnings.map((w) => w.code);
+  const emitWarning = process.emitWarning;
+  process.emitWarning = () => warnings.push('while converting');
+  let data;
+  try {
+    data = doc.toJS();
+  } catch (e) {
+    return { kind: 'broken', problem: 'converting', name: e.name };
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+  if (warnings.length > 0) return { kind: 'broken', problem: 'warning', warnings };
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { kind: 'off', data: null };
+  if (!Object.hasOwn(data, 'review_gate')) return { kind: 'off', data };
+  if (data.review_gate !== 'shadow' && data.review_gate !== 'enforce')
+    return { kind: 'bad mode', value: data.review_gate, data };
+  return { kind: 'on', mode: data.review_gate, data };
 }

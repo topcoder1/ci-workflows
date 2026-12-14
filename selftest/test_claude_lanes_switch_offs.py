@@ -103,7 +103,11 @@ LANES = {
         "inputs": INPUTS | {"allowed_bots"},
         # The CLI version the install step pins (test_claude_lanes_cli_pin.py).
         "env": {"CLAUDE_CODE_VERSION"},
-        "github_env": set(),
+        # The review gate's scripts: a directory made for this run under
+        # RUNNER_TEMP, for the step that writes the lane result. No variable
+        # the CLI reads, written after the Claude step has run: the gate's
+        # steps are the job's last (test_review_gate_workflow.py).
+        "github_env": {'echo "REVIEW_GATE_SCRIPTS=$dir" >> "$GITHUB_ENV"'},
         "local_actions": set(),
     },
     ADVERSARIAL: {

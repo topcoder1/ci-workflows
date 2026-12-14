@@ -41,6 +41,11 @@ on:
           on `codex_check_name` as a substitute for the risk-tier manual-merge
           gate, and requires an explicit success — so a failed job no longer
           lets a regression read as "second-model reviewed".
+
+          With the review gate on (review-gate.yml), keep this false: a
+          regression would fail this job, and the gate reports a failed run
+          as a lane error that a re-run won't clear (README.md, "With the
+          review gate").
         required: false
         type: boolean
         default: false
@@ -139,6 +144,11 @@ jobs:
       verdict_3: ${{ steps.handoff.outputs.verdict_3 }}
       model: ${{ steps.handoff.outputs.model }}
       cli_version: ${{ steps.handoff.outputs.cli_version }}
+      # The review gate's (review-gate.yml): its mode, read below before
+      # Codex runs, and the cost gate's kind of skip, for the lane result
+      # the comment job writes.
+      review_gate_mode: ${{ steps.gate_mode.outputs.mode }}
+      skip_kind: ${{ steps.gate.outputs.skip_kind }}
     steps:
       - name: Checkout (full history for diff against base)
         uses: actions/checkout@v7
@@ -194,6 +204,92 @@ jobs:
             fi
           done
           echo "CODEX_SCRIPTS=$dir" >> "$GITHUB_ENV"
+
+      # THE REVIEW GATE (review-gate.yml) reads what this run reviewed from a
+      # lane result the comment job uploads. Its mode comes from the BASE
+      # branch's .github/risk-paths.yml (`review_gate: shadow|enforce`;
+      # absent there, the default branch's), as the gate reads it, never the
+      # PR's copy. With no mode the steps it gates do nothing and the cost
+      # gate reads the checkout as it always has. With one, the base file
+      # goes to the cost gate (its always_review, never the checkout's), and
+      # so do the PR's comments, so a Codex review there with a blocking
+      # finding runs Codex again: the gate re-checks that finding against a
+      # review of the new head. The lane script and the core the cost gate
+      # imports with a mode land beside it. A step that cannot read leaves
+      # no mode (or no comments, which runs Codex) and fails nothing: a lane
+      # result that is missing is the gate's to judge, and it holds the pull
+      # request until a run publishes one. Each has a 2-minute limit, well
+      # above the seconds it takes and its reads' three tries (at most 60 s
+      # of waits between tries for the mode, 15 s for each of its two script
+      # fetches, for the base branch's rules file and, with none there, for
+      # the default branch's; 15 s for the comments), so a slow
+      # GitHub read can't hold the review for the job's 360-minute default;
+      # a step that runs out of it fails
+      # like any other (GitHub's runner marks it failed, then applies
+      # continue-on-error), and so reads as one that cannot read. Pinned by
+      # selftest/test_review_gate_workflow.py and
+      # selftest/test_fetched_gate_scripts.py.
+      - name: Read the review gate's mode
+        id: gate_mode
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          off() {
+            echo "::warning::review gate: $1, so this run publishes no lane result; a review gate that is on holds the pull request until a run publishes one (re-run all jobs)."
+            echo "mode=" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          dir="${CODEX_SCRIPTS:?}"
+          for s in review-gate-lane.mjs review-gate-core.mjs; do
+            ok=""
+            for attempt in 1 2 3; do
+              if gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" \
+                --jq '.content' < /dev/null | base64 -d > "$dir/$s"; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            { [ -n "$ok" ] && [ -s "$dir/$s" ]; } || off "could not fetch ${s} from topcoder1/ci-workflows"
+          done
+          mode="$(node "$dir/review-gate-lane.mjs" config --repo "$REPO" --base "$BASE_REF" --default "$DEFAULT_BRANCH" < /dev/null)" \
+            || off "could not read the base branch's .github/risk-paths.yml"
+          case "$mode" in
+            mode=|mode=shadow|mode=enforce) echo "$mode" >> "$GITHUB_OUTPUT" ;;
+            *) off "review-gate-lane.mjs printed no mode" ;;
+          esac
+
+      # The listing as `gh api --paginate --slurp` gives it, one array per
+      # page, as the gate reads it. A read that fails leaves no file, which
+      # the cost gate reads as a failed read: it runs Codex.
+      - name: Read the PR's earlier Codex reviews
+        if: steps.gate_mode.outputs.mode != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          CODEX_COMMENTS_FILE: ${{ runner.temp }}/review-gate/codex-comments.json
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$CODEX_COMMENTS_FILE")"
+          part="${CODEX_COMMENTS_FILE}.part"
+          for attempt in 1 2 3; do
+            if gh api --paginate --slurp "repos/${REPO}/issues/${PR}/comments?per_page=100" < /dev/null > "$part"; then
+              mv "$part" "$CODEX_COMMENTS_FILE"
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+          done
+          rm -f "$part"
+          echo "::warning::review gate: could not read the comments on PR #${PR}, so the Codex cost gate runs Codex."
 
       - name: Compute PR diff stats
         id: diff
@@ -266,6 +362,10 @@ jobs:
           CHANGED_FILES_FILE: ${{ runner.temp }}/codex-gate-paths.txt
           DIFF_LINES: ${{ steps.diff.outputs.lines }}
           SIZE_THRESHOLD: "30"
+          # Only with a review gate mode: with none, codex-gate.mjs reads the
+          # checkout's always_review as it always has.
+          RISK_PATHS_FILE: ${{ steps.gate_mode.outputs.mode != '' && format('{0}/review-gate/risk-paths.yml', runner.temp) || '' }}
+          CODEX_COMMENTS_FILE: ${{ steps.gate_mode.outputs.mode != '' && format('{0}/review-gate/codex-comments.json', runner.temp) || '' }}
         run: node "${CODEX_SCRIPTS:?}/codex-gate.mjs"
 
       # Codex takes project-level config and instructions from the directory
@@ -1409,6 +1509,12 @@ jobs:
           # This job has no checkout for gh to read the repository from.
           GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          # With a review gate mode the comment's last line names this run
+          # and the head it reviewed (see the comment's provenance below).
+          REVIEW_GATE_MODE: ${{ needs.codex-review.outputs.review_gate_mode }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           # An ALL-CLEAR verdict is not posted (WS2 step 3, 2026-10-02):
@@ -1506,6 +1612,14 @@ jobs:
             fi
             echo
             echo "<sub>Model: \`$(cat /tmp/codex.model 2>/dev/null || echo unknown)\` · CLI: \`$(cat /tmp/codex.cliversion 2>/dev/null || echo unknown)\` · reasoning: \`low\`</sub>"
+            # The review gate's marker, the comment's last line: review-gate.mjs
+            # names this review's findings after the run and attempt, and reads
+            # the head they were found on, from it. Only with a mode, and only
+            # when each value has the shape the gate reads.
+            if [ -n "${REVIEW_GATE_MODE:-}" ] && [[ ${RUN_ID:-} =~ ^[1-9][0-9]*$ ]] \
+               && [[ ${RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]] && [[ ${HEAD_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
+              echo "<!-- review-gate run=${RUN_ID} attempt=${RUN_ATTEMPT} head=${HEAD_SHA} -->"
+            fi
           } > /tmp/comment.md
           # This comment is findings DELIVERY, not post-decision reporting:
           # claude-author-automerge.yml's findings gate reads PR comments, so
@@ -1620,9 +1734,122 @@ jobs:
       # Ordered after the comment step so the finding is always visible on
       # the PR even when this step then fails the job.
       - name: Evaluate Codex verdict
+        id: evaluate
         if: needs.codex-review.outputs.should_run == 'true'
         env:
           # The UNtruncated verdict — see the two-file note in the review step.
           VERDICT_FILE: /tmp/codex.verdict.full
           FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression }}
         run: node "${CODEX_SCRIPTS:?}/codex-verdict.mjs"
+
+      # THE REVIEW GATE's lane result (see "Read the review gate's mode" in
+      # the model job): with a mode, whether or not Codex ran, this run's
+      # result goes to the artifact `review-gate-lane-codex`, a re-run
+      # attempt's replacing the first's: reviewed with the whole verdict,
+      # only where "Evaluate Codex verdict" read a clean or a regression
+      # verdict ending in its `VERDICT:` trailer; skipped with the cost
+      # gate's kind of skip; or error for anything else (no verdict, no
+      # trailer) and any failed or cancelled job (fail_on_regression's
+      # failure too: the gate reads it as a lane error, to re-run). The lane
+      # script and the core it imports are fetched afresh, as the verdict
+      # script is. None of these steps fails the job: each continues on
+      # error, and a step that runs out of its time limit fails like any
+      # other (GitHub's runner marks it failed, then applies
+      # continue-on-error). A result that is missing is the gate's to judge,
+      # and it holds the pull request until a run publishes one. Each has a
+      # limit well above the seconds it takes, so a slow GitHub read can't
+      # hold the job for its 360-minute default: 2 minutes for the result,
+      # whose script fetches try three times (at most 45 s of waits between
+      # tries), and 1 for the setup and the upload. Pinned by
+      # selftest/test_review_gate_workflow.py.
+      - name: Setup Node for the review gate
+        if: ${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Write the review gate's lane result
+        id: gate_result
+        if: ${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+          MODEL_JOB: ${{ needs.codex-review.result }}
+          SHOULD_RUN: ${{ needs.codex-review.outputs.should_run }}
+          SKIP_KIND: ${{ needs.codex-review.outputs.skip_kind }}
+          VERDICT_STATE: ${{ steps.evaluate.outputs.verdict_state }}
+          VERDICT_TRAILER: ${{ steps.evaluate.outputs.trailer }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-scripts.XXXXXX")"
+          for s in review-gate-lane.mjs review-gate-core.mjs classifier-deps.mjs; do
+            ok=""
+            for attempt in 1 2 3; do
+              if gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" \
+                --jq '.content' < /dev/null | base64 -d > "$dir/$s"; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            if [ -z "$ok" ] || [ ! -s "$dir/$s" ]; then
+              echo "::error::review gate: could not fetch ${s} from topcoder1/ci-workflows, so this run publishes no lane result; the review gate holds the pull request until a run publishes one (re-run all jobs)."
+              exit 1
+            fi
+          done
+          # Codex ran, its verdict arrived whole ("Take the verdict from the
+          # model job" wrote it, or failed the job) and "Evaluate Codex
+          # verdict" read a verdict in it; the cost gate skipped it with a
+          # kind of skip the gate knows; or an error.
+          if [ "${JOB_STATUS:-}" != success ] || [ "${MODEL_JOB:-}" != success ]; then
+            outcome=(--outcome error)
+          elif [ "${SHOULD_RUN:-}" = true ] && [ -s /tmp/codex.verdict.full ]; then
+            # A review only for a clean or a regression verdict that ends in
+            # the trailer the prompt asks for. The review step's no-verdict
+            # sentinel, no state (Evaluate did not run) and no trailer are no
+            # review: the gate reads only a verdict's items, so it would pass
+            # an answer off the format as clean.
+            case "${VERDICT_STATE:-}/${VERDICT_TRAILER:-}" in
+              clean/clean|regression/clean|regression/regression)
+                outcome=(--outcome reviewed --verdict-file /tmp/codex.verdict.full --model-file /tmp/codex.model) ;;
+              clean/|regression/)
+                echo "::warning::review gate: Codex's verdict does not end in the VERDICT: trailer the prompt asks for, so this run publishes a lane error, not a review (the gate reads only a verdict's items); re-run all jobs for a new review."
+                outcome=(--outcome error) ;;
+              *) outcome=(--outcome error) ;;
+            esac
+          elif [ "${SHOULD_RUN:-}" = false ]; then
+            case "${SKIP_KIND:-}" in
+              cost_gate_small|cost_gate_docs_tests) outcome=(--outcome skipped --skip-reason "$SKIP_KIND") ;;
+              *) outcome=(--outcome error) ;;
+            esac
+          else
+            outcome=(--outcome error)
+          fi
+          if ! node "$dir/review-gate-lane.mjs" result --out "${RUNNER_TEMP}/review-gate/lane-result.json" --lane codex \
+            --repo "$REPO" --pr "$PR" --head-sha "$HEAD_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            "${outcome[@]}" < /dev/null; then
+            echo "::error::review gate: could not write this run's lane result; the review gate holds the pull request until a run publishes one (re-run all jobs)."
+            exit 1
+          fi
+
+      - name: Upload the review gate's lane result
+        if: ${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-gate-lane-codex
+          path: ${{ runner.temp }}/review-gate/lane-result.json
+          if-no-files-found: error
+          retention-days: 30
+          # A re-run attempt replaces the first attempt's result.
+          overwrite: true

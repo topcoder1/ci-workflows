@@ -60,6 +60,12 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 CODEX_WORKFLOW = "codex-review.yml"
 MODEL_JOB = "codex-review"
 COMMENT_JOB = "comment"
+# The comment job's last three steps: the review gate's lane result.
+REVIEW_GATE_STEPS = [
+    "Setup Node for the review gate",
+    "Write the review gate's lane result",
+    "Upload the review gate's lane result",
+]
 EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}", re.DOTALL)
 
 # Flags that turn a coding agent's sandbox or permission checks off: Codex's
@@ -468,11 +474,13 @@ def test_the_comment_job_carries_the_check_the_merge_gate_trusts():
     assert comment["permissions"] == {"contents": "read", "pull-requests": "write"}
     steps = names(comment)
     assert steps.index("Post review comment") < steps.index("Evaluate Codex verdict")
-    assert not [
-        s
+    # No action but setup-node, and the upload of the lane result the review
+    # gate reads (review-gate.yml), which the steps before it wrote.
+    assert [
+        (s.get("name"), s["uses"])
         for s in comment["steps"]
         if "uses" in s and not str(s["uses"]).startswith("actions/setup-node@")
-    ]
+    ] == [(REVIEW_GATE_STEPS[-1], "actions/upload-artifact@v7")]
     assert not model_jobs({"jobs": {COMMENT_JOB: comment}})
     for job_id, job in jobs().items():
         if job_id != COMMENT_JOB:
@@ -1053,6 +1061,10 @@ def test_the_model_job_reads_only_and_hands_over_only_data():
     assert model["outputs"] == {
         "should_run": "${{ steps.gate.outputs.should_run }}",
         **{name: f"${{{{ steps.handoff.outputs.{name} }}}}" for name in handed},
+        # The review gate's: its mode, read before Codex runs, and the cost
+        # gate's kind of skip, for the lane result the comment job writes.
+        "review_gate_mode": "${{ steps.gate_mode.outputs.mode }}",
+        "skip_kind": "${{ steps.gate.outputs.skip_kind }}",
     }
     take = step_named(jobs()[COMMENT_JOB], TAKE)
     assert take["env"] == {
@@ -1063,10 +1075,18 @@ def test_the_model_job_reads_only_and_hands_over_only_data():
             for name in handed
         },
     }
-    for step in jobs()[COMMENT_JOB]["steps"][1:]:
+    steps = jobs()[COMMENT_JOB]["steps"]
+    assert [step.get("name") for step in steps[-3:]] == REVIEW_GATE_STEPS
+    for step in steps[1:-3]:
         assert step["if"] == "needs.codex-review.outputs.should_run == 'true'", (
             step.get("name")
         )
+    # The review gate's last three run whether or not the review ran, and only
+    # with a mode: a skip and a failed model job are results too.
+    for step in steps[-3:]:
+        assert step["if"] == (
+            "${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}"
+        ), step.get("name")
 
 
 def test_codex_itself_fetches_nothing():

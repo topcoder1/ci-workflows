@@ -15,6 +15,8 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { alwaysReviewHits, main, makeGh, sweepOrder } from '../.github/scripts/review-gate.mjs';
 import { LEDGER_MARKER, readLedger, writeLedger } from '../.github/scripts/review-gate-core.mjs';
+import { main as laneMain } from '../.github/scripts/review-gate-lane.mjs';
+import { main as recheckMain } from '../.github/scripts/review-gate-recheck.mjs';
 
 const REPO = 'example/app';
 const A = 'a'.repeat(40);
@@ -682,6 +684,85 @@ test('(e) with no review_gate key, no rules file or a closed PR, the gate makes 
   }
 });
 
+// One corpus of .github/risk-paths.yml texts, each with what it means: off, broken (a config
+// error: the file doesn't parse), bad mode (a config error naming the value), or the mode.
+// The gate reads it here through review-gate.mjs, the lanes through review-gate-lane.mjs
+// config, which publish a lane result only where the gate wants one. Written out by hand,
+// never taken from either reader: a reader that changes on its own fails here.
+const RULES_CORPUS = [
+  ['enforce', 'review_gate: enforce\n', 'enforce'],
+  ['shadow, with always_review', "review_gate: shadow\nalways_review:\n  - 'src/auth/**'\n", 'shadow'],
+  ['a quoted mode', "review_gate: 'enforce'\n", 'enforce'],
+  ['a comment after the mode', 'review_gate: shadow # a trial\n', 'shadow'],
+  ['CRLF line endings', 'review_gate: shadow\r\nalways_review: []\r\n', 'shadow'],
+  ['no review_gate key', "always_review:\n  - 'src/auth/**'\n", 'off'],
+  ['an empty file', '', 'off'],
+  ['a list, not a mapping', '- review_gate: enforce\n', 'off'],
+  ['the key one level down', 'gate:\n  review_gate: enforce\n', 'off'],
+  // A misspelled key is no key: the gate is off, and so are the lanes.
+  ['a misspelled key', 'review_gat: enforce\n', 'off'],
+  ['the key with a hyphen', 'review-gate: enforce\n', 'off'],
+  ['the key capitalized', 'Review_Gate: enforce\n', 'off'],
+  // A misspelled mode is a config error, which the lanes publish for under the enforce name.
+  ['a misspelled mode', 'review_gate: enforc\n', 'bad mode'],
+  ['the mode capitalized', 'review_gate: Shadow\n', 'bad mode'],
+  ['the mode with a space', 'review_gate: "shadow "\n', 'bad mode'],
+  ['no mode', 'review_gate:\n', 'bad mode'],
+  ['a boolean', 'review_gate: true\n', 'bad mode'],
+  ['a list of modes', 'review_gate: [enforce]\n', 'bad mode'],
+  ['a duplicate key', 'review_gate: shadow\nreview_gate: enforce\n', 'broken'],
+  ['an unclosed list', 'review_gate: [shadow\nalways_review: []\n', 'broken'],
+  ['two documents', '---\nreview_gate: shadow\n---\nreview_gate: enforce\n', 'broken'],
+  ['a carriage return outside a CRLF line ending', 'review_gate: shadow\ralways_review: []\n', 'broken'],
+  ["an unquoted entry starting with '!'", 'review_gate: enforce\nalways_review:\n  - !src/**\n', 'broken'],
+  ['a key written as a list', 'review_gate: enforce\n[a, b]: x\n', 'broken'],
+];
+
+// What the gate makes of the file: no check-runs call (off), its config errors, or the check
+// its mode writes.
+function gateMeaning(text) {
+  const r = gate(cleanWorld({ rules: { main: text } }));
+  if (!touched(r, 'check-runs')) return 'off';
+  const { body } = onlyWrite(r);
+  if (body.output.title === "config error: .github/risk-paths.yml on main doesn't parse") return 'broken';
+  if (body.output.title.startsWith('config error: .github/risk-paths.yml on main: review_gate must be shadow or enforce'))
+    return 'bad mode';
+  return { 'review-gate': 'enforce', 'review-gate (shadow)': 'shadow' }[body.name] ?? `a check named ${body.name}`;
+}
+
+// What the lanes' config says of the same file, from the same GitHub, and the mode it prints.
+function laneMeaning(text) {
+  const { gh } = fakeGh(world({ rules: { main: text } }));
+  const out = [];
+  const err = [];
+  const code = laneMain(['config', '--repo', REPO, '--base', 'main'], {
+    gh,
+    env: { RUNNER_TEMP: scratch() },
+    stdout: (s) => out.push(s),
+    stderr: (s) => err.push(s),
+  });
+  assert.equal(code, 0, err.join(''));
+  const kind = err.join('').match(/^review-gate-lane\.mjs: \.github\/risk-paths\.yml: (.+) \(on main\)\n$/)?.[1];
+  const printed = out.join('');
+  return { meaning: kind === 'on' ? printed.slice('mode='.length, -1) : kind, printed };
+}
+
+// The mode a lane prints for each meaning: a config error publishes under the enforce name.
+const PRINTED = {
+  off: 'mode=\n',
+  broken: 'mode=enforce\n',
+  'bad mode': 'mode=enforce\n',
+  shadow: 'mode=shadow\n',
+  enforce: 'mode=enforce\n',
+};
+
+test('one corpus of risk-paths.yml texts means the same to the gate and to the lanes, typos included', () => {
+  for (const [name, text, meaning] of RULES_CORPUS) {
+    assert.equal(gateMeaning(text), meaning, `the gate on ${name}`);
+    assert.deepEqual(laneMeaning(text), { meaning, printed: PRINTED[meaning] }, `the lanes on ${name}`);
+  }
+});
+
 test('(f) a lane run with the right name but another path is ignored', () => {
   const w = cleanWorld();
   w.runs[B][0] = laneRun('claude', B, { path: '.github/workflows/other-review.yml' });
@@ -891,6 +972,31 @@ test("a compare that fails holds the head and writes no reopen: a finding closed
   assert.deepEqual(verdict(passed.body), done('success', 'clean: both reviews cleared bbbbbbb'));
   assert.equal(entry(passed.body, 'claude:31').state, 'closed');
   assert.deepEqual(required(w, B), done('success', 'clean: both reviews cleared bbbbbbb'));
+});
+
+// review-gate.yml's compute and apply jobs end on this script's exit: 1 when it held a pull
+// request (left its check pending: a read that failed, as here, the ledger changing under it, an
+// earlier commit GitHub no longer resolves, a result it could not compute) or could not gate one;
+// 0 for every decision it posts, a pending or a failing one too. Those hold the pull request
+// through the check, and the job stays green.
+test('the exit compute and apply end on: 0 for every decision posted, pending and failure too; 1 for a hold', () => {
+  const open = cleanWorld();
+  open.checkRuns[B] = [checkRun(4521, 'review-gate', B, ledgerText([finding('claude:11', { first_head: B })]))];
+  for (const [name, w, want] of [
+    ['pending', world(), pending('waiting: Claude review')],
+    ['failure', open, done('failure', 'open findings: 1')],
+    ['success', cleanWorld(), done('success', 'clean: both reviews cleared bbbbbbb')],
+  ]) {
+    const r = gate(w);
+    assert.deepEqual(verdict(onlyWrite(r).body), want, name);
+    assert.equal(r.code, 0, `${name}: ${r.stderr}`);
+  }
+  const closed = finding('claude:31', { state: 'closed', rechecks: 1, last_rechecked_head: F, closed_head: F, evidence: 'fixed' });
+  const held = cleanWorld({ fail: [/\/compare\//] });
+  held.checkRuns[B] = [checkRun(705, 'review-gate', B, ledgerText([closed]))];
+  const r = gate(held);
+  assert.deepEqual(verdict(onlyWrite(r).body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.equal(r.code, 1);
 });
 
 test('an answer not of the shape the gate reads is a failed read where it is read: the run ends as a 502 there ends, and writes no success', () => {
@@ -4039,6 +4145,165 @@ test('a ledger a run carries over, merged from two check runs, is cut to fit the
   const [seven] = writes(gate(shared));
   assert.deepEqual(verdict(seven.body), done('failure', SHARED));
   fitted(seven.body.output.text);
+});
+
+// --- the due file, as the re-check reads it ----------------------------------------------
+
+// The re-check job (review-gate.yml recheck-codex) hands review-gate-recheck.mjs the due file
+// compute wrote, as it is. Here that file comes from a gate run: an explanation an earlier
+// ledger cut and flagged (cutEarlier), one a review gives whole, and an item with none.
+test('the re-check reads the due file the gate writes: each finding with its detail, a cut one as the ledger kept it', async () => {
+  const w = cleanWorld();
+  w.checkRuns[B] = [checkRun(4801, 'review-gate', B, ledgerText([cutEarlier]))];
+  w.issueComments[7] = [
+    codexComment(
+      81,
+      [
+        '- [P1] Stop retrying on a 4xx reply — ./src/app.py:40-42',
+        '  The loop retries every status,',
+        '  so a rejected request goes out five times.',
+        '- [P2] Count the skipped rows — ./src/rows.py:3',
+      ].join('\n')
+    ),
+  ];
+  const dueOut = scratch();
+  const r = gate(w, { dueOut });
+  assert.equal(r.code, 0, r.stderr);
+  // The earlier finding as the ledger held it, its explanation cut and flagged; the review's
+  // two as new findings of an unmarked comment, which names no head.
+  const fromReview = {
+    lane: 'codex',
+    blocking: true,
+    first_head: null,
+    state: 'open',
+    rechecks: 0,
+    last_rechecked_head: null,
+    split: false,
+    disputed: false,
+    closed_head: null,
+    evidence: null,
+  };
+  const explained = 'The loop retries every status,\nso a rejected request goes out five times.';
+  const dueFile = join(dueOut, 'due-codex.json');
+  assert.deepEqual(JSON.parse(readFileSync(dueFile, 'utf8')), [
+    {
+      pr: 7,
+      head_sha: B,
+      findings: [
+        {
+          id: 'codex:c55:0',
+          lane: 'codex',
+          prio: 1,
+          blocking: true,
+          where: 'src/app.py:12',
+          text: 'The retry loop never stops on a 4xx reply.',
+          detail: 'The loop retri…',
+          cut: true,
+          first_head: A,
+          state: 'open',
+          rechecks: 0,
+          last_rechecked_head: null,
+          split: false,
+          disputed: false,
+          closed_head: null,
+          evidence: null,
+        },
+        {
+          ...fromReview,
+          id: 'codex:c81:0',
+          prio: 1,
+          where: './src/app.py:40-42',
+          text: 'Stop retrying on a 4xx reply — ./src/app.py:40-42',
+          detail: explained,
+        },
+        {
+          ...fromReview,
+          id: 'codex:c81:1',
+          prio: 2,
+          where: './src/rows.py:3',
+          text: 'Count the skipped rows — ./src/rows.py:3',
+          detail: '',
+        },
+      ],
+    },
+  ]);
+
+  // The re-check's run on that file, against the same GitHub: the flagged files at the due
+  // head, served raw as the contents API serves them to it; a model that answers each call
+  // for the finding the call names.
+  const app = 'def fetch(url):\n    for attempt in range(5):\n        reply = get(url)\n        if reply.status < 500:\n            return reply\n';
+  const rows = 'def count(rows):\n    return len(rows)\n';
+  w.raw.push([new RegExp(`/contents/src/app\\.py -f ref=${B} `), app], [new RegExp(`/contents/src/rows\\.py -f ref=${B} `), rows]);
+  const requests = [];
+  const run = { status: 'not_fixed', remedy_asked: 'stop on a 4xx reply', evidence: 'src/app.py:2 for attempt in range(5):' };
+  const fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push({ url, body });
+    const text = JSON.stringify({ id: body.text.format.schema.properties.id.enum[0], ...run });
+    const answer = { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text }] }] };
+    return new Response(JSON.stringify(answer), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const out = join(scratch(), 'recheck-codex.json');
+  const said = [];
+  const code = await recheckMain(['--repo', REPO, '--lane', 'codex', '--due', dueFile, '--model', 'gpt-5.6-sol', '--out', out], {
+    gh: fakeGh(w).gh,
+    fetch,
+    env: { OPENAI_API_KEY: 'stand-in-key' },
+    sleep: async () => assert.fail('the re-check waited'),
+    abortAfter: () => new AbortController().signal,
+    stdout: (s) => said.push(s),
+    stderr: (s) => said.push(s),
+  });
+  assert.equal(code, 0, said.join(''));
+  // Two runs a finding, in the due file's order, each reading the finding's text and then its
+  // detail in one block: the cut explanation as the ledger kept it, its cut mark last, and
+  // after the block a note that it was cut; the item with none, its text alone. Only the cut
+  // one has the note.
+  const earlier = (request) => request.body.input.split('\n\nCODE\n')[0];
+  const cut = [
+    'EARLIER FINDINGS',
+    'Finding codex:c55:0, at "src/app.py:12":',
+    '```',
+    'The retry loop never stops on a 4xx reply.',
+    '',
+    'The loop retri…',
+    '```',
+    "[DETAIL CUT: the explanation was cut when the gate's record was full; only its start is shown.]",
+  ].join('\n');
+  const whole = [
+    'EARLIER FINDINGS',
+    'Finding codex:c81:0, at "./src/app.py:40-42":',
+    '```',
+    'Stop retrying on a 4xx reply — ./src/app.py:40-42',
+    '',
+    'The loop retries every status,',
+    'so a rejected request goes out five times.',
+    '```',
+  ].join('\n');
+  const none = ['EARLIER FINDINGS', 'Finding codex:c81:1, at "./src/rows.py:3":', '```', 'Count the skipped rows — ./src/rows.py:3', '```'].join('\n');
+  assert.deepEqual(requests.map(earlier), [cut, cut, whole, whole, none, none]);
+  // each beside its file at the due head
+  for (const [i, path, text] of [
+    [0, 'src/app.py', app],
+    [2, 'src/app.py', app],
+    [4, 'src/rows.py', rows],
+  ]) {
+    assert.ok(requests[i].body.input.includes(`\nThe flagged file, "${path}", at that commit:\n\`\`\`\n${text}\`\`\`\n`), `call ${i + 1}`);
+  }
+  // and every one re-checked, the cut one too
+  assert.deepEqual(JSON.parse(readFileSync(out, 'utf8')), [
+    {
+      schema: 1,
+      pr: 7,
+      lane: 'codex',
+      head_sha: B,
+      results: [
+        { id: 'codex:c55:0', runs: [run, run] },
+        { id: 'codex:c81:0', runs: [run, run] },
+        { id: 'codex:c81:1', runs: [run, run] },
+      ],
+    },
+  ]);
 });
 
 const depBot = (sha) =>

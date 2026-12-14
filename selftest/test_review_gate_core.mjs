@@ -17,8 +17,10 @@ import {
   parseCodexItems,
   readLedger,
   reopenDropped,
+  rulesKind,
   writeLedger,
 } from '../.github/scripts/review-gate-core.mjs';
+import { parseDocument } from '../.github/scripts/classifier-deps.mjs';
 
 const A = 'a'.repeat(40); // an earlier head
 const B = 'b'.repeat(40); // the head being judged
@@ -2180,6 +2182,98 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
     ].join('\n')
   );
   assert.equal(decide(input()).summary, 'clean: both reviews cleared bbbbbbb\n\nNo findings recorded on this PR.');
+});
+
+// --- rulesKind: what a .github/risk-paths.yml means to the gate --------------------------------
+// The one reader of the file for review-gate.mjs (readRules) and the lanes (review-gate-lane.mjs
+// config, codex-gate.mjs); test_review_gate_io.mjs runs one corpus through the gate's reader and
+// the lanes'. Here: what each kind carries for its readers, and the parser coming from the caller.
+
+test('rulesKind: a mode, no key, or a mode that is neither shadow nor enforce, each with the parsed file', () => {
+  assert.deepEqual(rulesKind("review_gate: shadow\nalways_review:\n  - 'src/**'\n", parseDocument), {
+    kind: 'on',
+    mode: 'shadow',
+    data: { review_gate: 'shadow', always_review: ['src/**'] },
+  });
+  assert.deepEqual(rulesKind("always_review:\n  - 'src/**'\n", parseDocument), {
+    kind: 'off',
+    data: { always_review: ['src/**'] },
+  });
+  for (const text of ['', '- review_gate\n', 'review_gate\n']) {
+    assert.deepEqual(rulesKind(text, parseDocument), { kind: 'off', data: null }, JSON.stringify(text));
+  }
+  assert.deepEqual(rulesKind('review_gate: [enforce]\n', parseDocument), {
+    kind: 'bad mode',
+    value: ['enforce'],
+    data: { review_gate: ['enforce'] },
+  });
+});
+
+test('rulesKind: a file it refuses says why, for the message its reader writes', () => {
+  assert.deepEqual(rulesKind('review_gate: shadow\ralways_review: []\n', parseDocument), {
+    kind: 'broken',
+    problem: 'carriage return',
+  });
+  assert.deepEqual(rulesKind("review_gate: shadow\nalways_review:\n  - !src/**\n", parseDocument), {
+    kind: 'broken',
+    problem: 'warning',
+    warnings: ['TAG_RESOLVE_FAILED'],
+  });
+  // yaml says it turned a key written as a list into a string only through a process warning.
+  assert.deepEqual(rulesKind('review_gate: shadow\n? [a, b]\n: x\n', parseDocument), {
+    kind: 'broken',
+    problem: 'warning',
+    warnings: ['while converting'],
+  });
+  // yaml's message quotes the lines around the error, so only its code and place come back.
+  assert.deepEqual(rulesKind('review_gate: shadow\nreview_gate: enforce\n', parseDocument), {
+    kind: 'broken',
+    problem: 'error',
+    code: 'DUPLICATE_KEY',
+    at: { line: 2, col: 1 },
+  });
+  // An alias with no anchor before it parses, and yaml throws while converting it.
+  assert.deepEqual(rulesKind('review_gate: *x\n', parseDocument), {
+    kind: 'broken',
+    problem: 'converting',
+    name: 'ReferenceError',
+  });
+});
+
+test("rulesKind: the parser is the caller's, and process warnings are as they were once it returns", () => {
+  const refuses = (place) => () => ({
+    errors: [{ code: 'STAND_IN', message: 'the stand-in refuses: quoted text', ...place }],
+    warnings: [],
+    toJS: () => ({}),
+  });
+  assert.deepEqual(rulesKind('review_gate: enforce\n', refuses({ linePos: [{ line: 3, col: 7 }, { line: 3, col: 9 }] })), {
+    kind: 'broken',
+    problem: 'error',
+    code: 'STAND_IN',
+    at: { line: 3, col: 7 },
+  });
+  assert.deepEqual(rulesKind('review_gate: enforce\n', refuses({})), {
+    kind: 'broken',
+    problem: 'error',
+    code: 'STAND_IN',
+    at: null,
+  });
+  const emitWarning = process.emitWarning;
+  const throws = () => ({
+    errors: [],
+    warnings: [],
+    toJS: () => {
+      throw new RangeError('the stand-in cannot convert: quoted text');
+    },
+  });
+  assert.deepEqual(rulesKind('review_gate: enforce\n', throws), {
+    kind: 'broken',
+    problem: 'converting',
+    name: 'RangeError',
+  });
+  assert.equal(process.emitWarning, emitWarning);
+  rulesKind('review_gate: shadow\n? [a, b]\n: x\n', parseDocument);
+  assert.equal(process.emitWarning, emitWarning);
 });
 
 test("the summary's first line escapes `<` in a path the title quotes, as a cell does, so it opens no HTML comment; the title keeps it", () => {

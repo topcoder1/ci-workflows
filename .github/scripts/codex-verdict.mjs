@@ -29,8 +29,11 @@
 //                       codex-review.yml has handed it over since December
 //                       2026; it sets QUIET's size cap. Default off: older
 //                       YAML handed the answer over twice
-//   GITHUB_OUTPUT       (optional) — verdict_state=clean|regression|no_verdict
-//                       and quiet=true|false (see QUIET below)
+//   GITHUB_OUTPUT       (optional) — verdict_state=clean|regression|no_verdict,
+//                       quiet=true|false (see QUIET below) and
+//                       trailer=clean|regression, empty when the last line is
+//                       no `VERDICT:` trailer. codex-review.yml publishes a
+//                       review to the review gate only with a trailer.
 //   GITHUB_STEP_SUMMARY (optional) — append markdown summary
 //
 // Exit code: 1 only when FAIL_ON_REGRESSION=true AND the verdict is not
@@ -386,6 +389,7 @@ const summary = {
 if (process.env.GITHUB_OUTPUT) {
   appendFileSync(process.env.GITHUB_OUTPUT, `verdict_state=${state}\n`);
   appendFileSync(process.env.GITHUB_OUTPUT, `quiet=${quiet}\n`);
+  appendFileSync(process.env.GITHUB_OUTPUT, `trailer=${trailer ?? ''}\n`);
 }
 if (process.env.GITHUB_STEP_SUMMARY) {
   appendFileSync(
