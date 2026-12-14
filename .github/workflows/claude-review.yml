@@ -1823,7 +1823,12 @@ jobs:
           # of it after its first is indented: the review gate
           # (review-gate.mjs) reads the items from the "Findings recovered"
           # section below, one per line of that form, and ends the section at
-          # the next line starting with `####`. It reads a CRLF or a lone
+          # the next part this step writes after it: a line that is exactly
+          # its "#### Subagent / skill report (verbatim, truncated)" or
+          # "#### Final message" heading, or one starting as a closing line
+          # below does (review-gate.mjs, LOST_NEXT and LOST_CLOSING; a new or
+          # renamed heading or closing line must join them there, or the
+          # section runs on into it). It reads a CRLF or a lone
           # carriage return as a line break too. The model wrote each place
           # and body, so a line break in either, unindented, could forge an
           # item or end the section early and drop the items after it. Pinned
