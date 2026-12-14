@@ -162,9 +162,10 @@ jobs:
     if: ${{ !cancelled() && (github.event.pull_request.draft == false || needs.live_draft.outputs.draft != 'true') }}
     # Wall-clock backstop for the whole job (install + review + guard). The
     # review step carries its own, tighter `timeout-minutes` below; this one
-    # only has to outlast it plus the guard, so a hung install or a wedged
-    # post-step can't hold a REQUIRED check open for GitHub's 6h default.
-    timeout-minutes: 35
+    # only has to outlast it, the steps before it, the guard and the review
+    # gate's steps, so a hung install or a wedged post-step can't hold a
+    # REQUIRED check open for GitHub's 6h default.
+    timeout-minutes: 40
     env:
       # THE CLAUDE CODE CLI IS PINNED. The pre-install step below used to
       # take `install.sh`'s default (= latest), so every CLI release reached
@@ -2083,12 +2084,13 @@ jobs:
       # applies continue-on-error). A result that is missing or doesn't read
       # is the gate's to judge, and it holds the pull request until a run
       # publishes one. Each has a limit well above the seconds it takes, so a
-      # slow GitHub read can't take the job's 35 minutes: 2 for the mode,
+      # slow GitHub read can't take the job's 40 minutes: 2 for the mode,
       # whose reads try three times (at most 60 s of waits between tries:
       # 15 s for each of its three script fetches and for the rules file),
-      # and 1 for each of the others. That is 5 in all, the job's limit less
-      # the review step's 30; the job's own limit can end these steps only
-      # when the steps before them took more than 30 minutes.
+      # and 1 for each of the others. That is 5 in all; with the review
+      # step's 30 and 5 for the steps before the review, the job's 40. The
+      # job's own limit can end these steps only when the steps before them
+      # took more than 35 minutes.
       # Pinned by selftest/test_review_gate_workflow.py (with the job's
       # permissions, which these steps leave as they were) and
       # selftest/test_fetched_gate_scripts.py.

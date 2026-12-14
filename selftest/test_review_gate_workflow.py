@@ -1473,8 +1473,8 @@ def test_each_new_step_is_hardened(name, job, step_name):
 # Each review-gate step of the lanes has its own time limit, well above the few seconds it takes,
 # so a slow GitHub read can't take the job's: 2 minutes for a step that reads GitHub with three
 # tries (at most 60 s of waits between them, 15 s for each read that fails twice), 1 for setting
-# up Node, writing the result from files at hand and uploading it. The Claude job's four take at most its 35 minutes less its
-# review step's 30; the Codex jobs have GitHub's 360-minute default. A step that runs out of time
+# up Node, writing the result from files at hand and uploading it. The Claude job's four take at most its 40 minutes less its
+# review step's 30 and 5 for the steps before the review; the Codex jobs have GitHub's 360-minute default. A step that runs out of time
 # fails, and continue-on-error lets the job go on: GitHub's runner marks a timed-out step failed
 # before it applies continue-on-error (actions/runner, StepsRunner.cs).
 STEP_TIMEOUTS = {
@@ -1510,9 +1510,10 @@ def test_every_review_gate_step_of_the_lanes_is_listed_with_its_time_limit():
 def test_the_claude_jobs_review_gate_steps_fit_in_what_its_review_step_leaves():
     job = lane(CLAUDE_LANE)["jobs"]["review"]
     review = next(s for s in job["steps"] if s.get("id") == "claude")
-    assert (job["timeout-minutes"], review["timeout-minutes"]) == (35, 30)
+    assert (job["timeout-minutes"], review["timeout-minutes"]) == (40, 30)
     limits = [lane_step(job, n)["timeout-minutes"] for n in (MODE_STEP, NODE_STEP, RESULT_STEP, UPLOAD_STEP)]
-    assert sum(limits) <= job["timeout-minutes"] - review["timeout-minutes"]
+    before_review = 5  # checkout, diff, install, caller check, redactor, start mark
+    assert sum(limits) + before_review <= job["timeout-minutes"] - review["timeout-minutes"]
 
 
 # --- the new steps, run as shipped against a stand-in `gh` ----------------------------
