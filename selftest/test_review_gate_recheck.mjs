@@ -210,6 +210,11 @@ function fakeFetch(answers, clock) {
     }
     clock.t += took;
     if (next.error) throw next.error;
+    // `bodyFails`: the status and headers arrive, then reading the body fails.
+    if (next.bodyFails) {
+      const broken = new ReadableStream({ start: (c) => c.error(new TypeError('terminated')) });
+      return new Response(broken, { status: next.status, headers: next.headers });
+    }
     const body = typeof next.body === 'string' ? next.body : JSON.stringify(next.body);
     return new Response(body, {
       status: next.status ?? 200,
@@ -1058,6 +1063,18 @@ test('401, 402, 403 and 404 fail the job: nothing written, the cause named, the 
   }
 });
 
+test('401, 402, 403 and 404 fail the job even when their body cannot be read', async () => {
+  for (const lane of ['claude', 'codex']) {
+    for (const status of [401, 402, 403, 404]) {
+      const r = await recheck({ lane, answers: [{ status, headers: {}, bodyFails: true }] });
+      assert.equal(r.code, 1, `${lane} ${status}`);
+      assert.equal(r.written, undefined);
+      assert.equal(r.requests.length, 1, 'never retried');
+      assert.match(r.stdout, new RegExp(`^::error::.*HTTP ${status}`, 'm'));
+    }
+  }
+});
+
 test('no key for the lane fails the job before any GitHub read or model call, naming the key', async () => {
   const cases = [
     ['claude', {}],
@@ -1247,6 +1264,25 @@ test('a listing of zero pages fails the job before any model call', async () => 
   assert.equal(r.requests.length, 0, 'no model is called');
   assert.equal(r.written, undefined);
   assert.match(r.stdout, /^::error::/m);
+});
+
+// Each entry of a listing counts only in the shape GitHub documents: a file with its name and
+// status, a comment with its id and author (and an issue comment's body and time).
+test('a listing with an entry GitHub would not send fails the job before any model call', async () => {
+  for (const [lane, list, out] of [
+    ['claude', /pulls\/7\/files/, '[[null]]'],
+    ['claude', /pulls\/7\/files/, '[[{"status":"modified"}]]'],
+    ['claude', /pulls\/7\/comments/, '[[null]]'],
+    ['codex', /issues\/7\/comments/, '[[null]]'],
+    ['codex', /issues\/7\/comments/, '[[{"id":5,"user":{"login":"x"}}]]'],
+  ]) {
+    const r = await recheck({ lane, w: world({ raw: [[list, out]] }), dueFile: due(lane), answers: [fixed(lane), fixed(lane)] });
+    const name = `${lane} ${list} ${out}`;
+    assert.equal(r.code, 1, name);
+    assert.equal(r.requests.length, 0, `${name}: no model is called`);
+    assert.equal(r.written, undefined, name);
+    assert.match(r.stdout, /^::error::/m, name);
+  }
 });
 
 test('a retry-after HTTP date already past waits nothing', async () => {

@@ -35,6 +35,12 @@ name: Review Gate
 # starts no paid model call. They fetch their scripts at compute's one commit
 # (scripts_sha), never resolving scripts_ref again. A re-check job that fails or is skipped,
 # for a missing due artifact too, is that lane's `.failed` marker in apply, never a pass.
+# apply finds its pull requests from the event again, as compute did, not from the
+# re-checks' results. So a sweep whose apply starts in the next 3-hour slot (its turn of
+# pull requests rotates), a list of open pull requests that changed in between, or
+# apply's own request-budget stop can leave out a pull request that was re-checked: its
+# paid answers go unused, its findings stay due, and a later run pays to re-check them
+# again. It never closes a finding.
 #
 # compute and apply ask for exactly what the caller template grants its one job, and the
 # re-check jobs for less; a reusable job asking for more fails the whole run at startup.

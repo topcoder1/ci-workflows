@@ -40,7 +40,7 @@ after(() => {
 // is a 404) as GitHub's contents API answers, its base64 wrapped at 60 characters beside the
 // file's size, unless `answer` reshapes that answer; the repository's default branch; and
 // `failures` 502s before any answer.
-function fakeGh(files, { defaultBranch = 'main', failures = 0, encoding = 'base64', answer = (a) => a } = {}) {
+function fakeGh(files, { defaultBranch = 'main', failures = 0, encoding = 'base64', answer = (a) => a, repoAnswer } = {}) {
   const calls = [];
   let failing = failures;
   const gh = (args) => {
@@ -59,7 +59,7 @@ function fakeGh(files, { defaultBranch = 'main', failures = 0, encoding = 'base6
       const content = file.toString('base64').replace(/.{1,60}/g, '$&\n');
       return JSON.stringify(answer({ encoding, size: file.length, content }));
     }
-    if (args[1] === `repos/${REPO}`) return JSON.stringify({ default_branch: defaultBranch });
+    if (args[1] === `repos/${REPO}`) return JSON.stringify(repoAnswer ?? { default_branch: defaultBranch });
     throw new Error(`fake gh: unexpected call ${args.join(' ')}`);
   };
   return { gh, calls };
@@ -152,6 +152,16 @@ test('config: with no --default the default branch comes from the repository', a
   assert.equal(r.stdout, 'mode=enforce\n');
   assert.ok(r.calls.includes(`api repos/${REPO}`));
   assert.ok(r.calls.some((c) => c.includes('ref=trunk')));
+});
+
+// The gate refuses a repository answer without its default branch; so does the lane.
+test('config: a repository answer without a default branch fails the read', async () => {
+  for (const repoAnswer of [{}, { default_branch: '' }, { default_branch: 7 }, []]) {
+    const r = await config({}, { base: 'feature', ghOptions: { repoAnswer } });
+    assert.equal(r.code, 1, JSON.stringify(repoAnswer));
+    assert.equal(r.stdout, '');
+    assert.equal(r.file, null);
+  }
 });
 
 test('config: a base branch that is the default branch is read once', async () => {

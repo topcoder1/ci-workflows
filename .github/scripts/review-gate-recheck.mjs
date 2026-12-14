@@ -398,14 +398,14 @@ function readPull(ctx, entry) {
     log(`#${n}: its head moved past ${entry.head_sha}; the gate re-checks at the new head`);
     return null;
   }
-  const diff = diffOf(listed(gh, `repos/${repo}/pulls/${n}/files?per_page=100`));
+  const diff = diffOf(listed(gh, `repos/${repo}/pulls/${n}/files?per_page=100`, isFile));
   const once = (read) => {
     let value;
     return () => (value ??= read());
   };
   const comments = {
-    review: once(() => listed(gh, `repos/${repo}/pulls/${n}/comments?per_page=100`)),
-    issue: once(() => listed(gh, `repos/${repo}/issues/${n}/comments?per_page=100`)),
+    review: once(() => listed(gh, `repos/${repo}/pulls/${n}/comments?per_page=100`, isComment)),
+    issue: once(() => listed(gh, `repos/${repo}/issues/${n}/comments?per_page=100`, isIssueComment)),
   };
   const files = new Map();
   const fileAt = (path) => {
@@ -566,14 +566,33 @@ function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function listed(gh, endpoint) {
+function listed(gh, endpoint, isEntry) {
   const pages = JSON.parse(gh(['api', '--paginate', '--slurp', endpoint]));
   // Zero pages is no answer: GitHub lists an empty listing as one empty page, and the gate
   // refuses zero pages too.
   if (!Array.isArray(pages) || pages.length === 0 || !pages.every(Array.isArray)) {
     throw new Error(`${endpoint} came back without a list`);
   }
-  return pages.flat();
+  const entries = pages.flat();
+  if (!entries.every(isEntry)) throw new Error(`${endpoint} came back with an entry GitHub does not send`);
+  return entries;
+}
+
+// An entry counts only in the shape GitHub's reference gives it. A changed file: an object
+// with a string filename and status.
+function isFile(f) {
+  return typeof f === 'object' && f !== null && typeof f.filename === 'string' && typeof f.status === 'string';
+}
+
+// A comment: an integer id and an author with a login, or null for a deleted account; an issue
+// comment also has its body absent or a string, and a string created_at. As review-gate-core.mjs's
+// isComment and isIssueComment, which this script doesn't import: its jobs fetch it alone.
+function isComment(c) {
+  return Number.isInteger(c?.id) && (c.user === null || typeof c.user?.login === 'string');
+}
+
+function isIssueComment(c) {
+  return isComment(c) && (c.body === undefined || typeof c.body === 'string') && typeof c.created_at === 'string';
 }
 
 // --- the model's input -------------------------------------------------------------------
@@ -730,7 +749,8 @@ async function callModel(ctx, id, input) {
     try {
       const response = await ctx.fetch(api.url, { ...init, signal });
       ({ status, headers } = response);
-      raw = await response.text();
+      // A refused key or model fails the job whether or not its body can be read.
+      raw = REFUSED.includes(status) ? await response.text().catch(() => '') : await response.text();
     } catch (e) {
       // A call that ran out of time is never tried again: it may have been billed already.
       // Told by the call's own signal, aborted with the TimeoutError AbortSignal.timeout()

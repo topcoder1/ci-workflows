@@ -181,8 +181,10 @@ function sleepMs(ms) {
 function rulesFor(gh, repo, base, defaultBranch) {
   let rules = readRules(gh, repo, base);
   if (rules === null) {
-    const branch = defaultBranch || JSON.parse(gh(['api', `repos/${repo}`])).default_branch || '';
-    if (branch && branch !== base) rules = readRules(gh, repo, branch);
+    // A repository answer without its default branch is a failed read, as the gate reads it.
+    const branch = defaultBranch || JSON.parse(gh(['api', `repos/${repo}`]))?.default_branch;
+    if (typeof branch !== 'string' || branch === '') throw new Error(`repos/${repo} came back without a default branch`);
+    if (branch !== base) rules = readRules(gh, repo, branch);
   }
   return rules ?? { kind: 'off' };
 }
