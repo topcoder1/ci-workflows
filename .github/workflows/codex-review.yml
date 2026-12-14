@@ -162,7 +162,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
 
@@ -1466,7 +1466,7 @@ jobs:
 
       - name: Setup Node
         if: needs.codex-review.outputs.should_run == 'true'
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
 
@@ -1766,7 +1766,7 @@ jobs:
         if: ${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}
         continue-on-error: true
         timeout-minutes: 1
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
 

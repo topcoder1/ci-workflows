@@ -2146,7 +2146,7 @@ jobs:
         if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
         continue-on-error: true
         timeout-minutes: 1
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
 
