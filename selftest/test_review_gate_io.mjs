@@ -974,6 +974,31 @@ test("a compare that fails holds the head and writes no reopen: a finding closed
   assert.deepEqual(required(w, B), done('success', 'clean: both reviews cleared bbbbbbb'));
 });
 
+// review-gate.yml's compute and apply jobs end on this script's exit: 1 when it held a pull
+// request (left its check pending: a read that failed, as here, the ledger changing under it, an
+// earlier commit GitHub no longer resolves, a result it could not compute) or could not gate one;
+// 0 for every decision it posts, a pending or a failing one too. Those hold the pull request
+// through the check, and the job stays green.
+test('the exit compute and apply end on: 0 for every decision posted, pending and failure too; 1 for a hold', () => {
+  const open = cleanWorld();
+  open.checkRuns[B] = [checkRun(4521, 'review-gate', B, ledgerText([finding('claude:11', { first_head: B })]))];
+  for (const [name, w, want] of [
+    ['pending', world(), pending('waiting: Claude review')],
+    ['failure', open, done('failure', 'open findings: 1')],
+    ['success', cleanWorld(), done('success', 'clean: both reviews cleared bbbbbbb')],
+  ]) {
+    const r = gate(w);
+    assert.deepEqual(verdict(onlyWrite(r).body), want, name);
+    assert.equal(r.code, 0, `${name}: ${r.stderr}`);
+  }
+  const closed = finding('claude:31', { state: 'closed', rechecks: 1, last_rechecked_head: F, closed_head: F, evidence: 'fixed' });
+  const held = cleanWorld({ fail: [/\/compare\//] });
+  held.checkRuns[B] = [checkRun(705, 'review-gate', B, ledgerText([closed]))];
+  const r = gate(held);
+  assert.deepEqual(verdict(onlyWrite(r).body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.equal(r.code, 1);
+});
+
 test('an answer not of the shape the gate reads is a failed read where it is read: the run ends as a 502 there ends, and writes no success', () => {
   // A world's `fail` or `raw` entry for the calls `re` matches, from the n-th on. `seen` counts
   // them, so a case whose call never comes fails instead of passing unread.

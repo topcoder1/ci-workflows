@@ -58,9 +58,9 @@ RECHECK_PERMISSIONS = {"contents": "read", "pull-requests": "read"}
 # The model each lane runs today (claude-review.yml's --model, codex-review.yml's
 # CODEX_MODEL): each lane's findings are re-checked by the lane's own model.
 LANE_MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-5.6-sol"}
-# Decided from compute's outputs, never from its result: a compute job that held a pull
-# request ends red and still sets them. `!cancelled()`, not always(): a cancelled run
-# starts no paid model calls.
+# Decided from compute's outputs, never from its result: a compute job whose script exits 1
+# (it held a pull request, or a GitHub call failed as it gated one) ends red and still sets
+# them. `!cancelled()`, not always(): a cancelled run starts no paid model calls.
 JOB_IF = {
     "recheck-claude": "${{ !cancelled() && needs.compute.outputs.recheck_claude == 'true' }}",
     "recheck-codex": "${{ !cancelled() && needs.compute.outputs.recheck_codex == 'true' }}",
@@ -1186,7 +1186,8 @@ def run_apply_gate_step(tmp_path, exit_code, log="", merged=False):
 @pytest.mark.parametrize("code", [0, 1])
 def test_apply_runs_the_gate_with_the_rechecks_and_fails_when_it_holds(tmp_path, code):
     proc, argv = run_apply_gate_step(tmp_path, code)
-    # Exit 1 (a pull request held) fails the job, so the run shows red and the next run retries.
+    # Exit 1 (a pull request held, or a GitHub call failed as it gated one) fails the job, so the
+    # run shows red and the next run retries; a decision it posts, pending or failure too, exits 0.
     assert (proc.returncode == 0) == (code == 0), proc.stderr
     assert argv[0] == "gate"
     assert argv[argv.index("--rechecks") + 1] == str(tmp_path / "rechecks")

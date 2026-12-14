@@ -31,21 +31,26 @@ name: Review Gate
 # it, and `review-gate apply` runs the gate again with their results. Each re-check job
 # holds only its own lane's key, with a read-only token; compute and apply, which write
 # checks, see neither key. The jobs after compute decide from its outputs alone, as compute
-# ends red after a hold and still sets them, and run on `!cancelled()`, so a cancelled run
+# can end red and still set them (see below), and run on `!cancelled()`, so a cancelled run
 # starts no paid model call. They fetch their scripts at compute's one commit
 # (scripts_sha), never resolving scripts_ref again. A re-check job that fails or is skipped,
 # for a missing due artifact too, is that lane's `.failed` marker in apply, never a pass.
 #
 # compute and apply ask for exactly what the caller template grants its one job, and the
-# re-check jobs for less; a reusable job asking for more fails the whole run at startup. A
-# job fails when the script held a PR (exit 1) so the run shows red and the next run
-# retries, but compute writes its outputs and the due artifact first, whatever the exit; a
-# compute job its time limit stops writes neither (see the known limits), nor does a script
-# that never started gating, which fails compute too: a bad command line exits 2, and its
-# gate step fails an exit 0 without the due files (a copy of review-gate.mjs cut between
-# two statements can parse and never call main). A sweep that stops early to stay inside
-# the repository's hourly request limit is not a hold: the script exits 0 and later sweeps
-# gate the rest.
+# re-check jobs for less; a reusable job asking for more fails the whole run at startup.
+# compute and apply end on the script's exit. It exits 1 when it held a pull request (left
+# its check pending: for one, a GitHub read failed, the ledger changed under it on each of
+# its three tries, an earlier commit or dropped head is one GitHub no longer names, or the
+# result could not be computed), or when a GitHub call failed as it gated a pull request,
+# posted its check or read the checks back: the job fails, so the run shows red, and the
+# next run retries. A decision it posts and reads back, pending, failure or success, exits
+# 0 and the job ends green: the check, not the job, holds the pull request then. compute
+# writes its outputs and the due artifact first, whatever the exit; a compute job its time
+# limit stops writes neither (see the known limits), nor does a script that never started
+# gating, which fails compute too: a bad command line exits 2, and its gate step fails an
+# exit 0 without the due files (a copy of review-gate.mjs cut between two statements can
+# parse and never call main). A sweep that stops early to stay inside the repository's
+# hourly request limit is not a hold: the script exits 0 and later sweeps gate the rest.
 #
 # Known limits, for a repo that turns the gate on:
 # - Any workflow with `checks: write` posts its check runs as GitHub Actions, the app the
@@ -763,7 +768,8 @@ jobs:
         run: |
           set -euo pipefail
           # compute's command line, with the re-checks and no --due-out: findings due again
-          # wait for the next gate run. Exit 1 (a pull request held) fails the job.
+          # wait for the next gate run. Exit 1 (a pull request held, or a GitHub call failed
+          # as it gated one) fails the job; a decision it posts, pending or failure too, exits 0.
           config="$(jq -cn \
             --arg gate "$GATE_WORKFLOW" --arg claude "$CLAUDE_WORKFLOW" \
             --arg codex "$CODEX_WORKFLOW" --arg classes "$CODEX_CLASSES" \
