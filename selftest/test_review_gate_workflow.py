@@ -1472,8 +1472,8 @@ def test_each_new_step_is_hardened(name, job, step_name):
 
 # Each review-gate step of the lanes has its own time limit, well above the few seconds it takes,
 # so a slow GitHub read can't take the job's: 2 minutes for a step that reads GitHub with three
-# tries (at most 75 s of waits between them), 1 for setting up Node, writing the result from
-# files at hand and uploading it. The Claude job's four take at most its 35 minutes less its
+# tries (at most 60 s of waits between them, 15 s for each read that fails twice), 1 for setting
+# up Node, writing the result from files at hand and uploading it. The Claude job's four take at most its 35 minutes less its
 # review step's 30; the Codex jobs have GitHub's 360-minute default. A step that runs out of time
 # fails, and continue-on-error lets the job go on: GitHub's runner marks a timed-out step failed
 # before it applies continue-on-error (actions/runner, StepsRunner.cs).

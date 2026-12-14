@@ -219,9 +219,11 @@ jobs:
       # no mode (or no comments, which runs Codex) and fails nothing: a lane
       # result that is missing is the gate's to judge, and it holds the pull
       # request until a run publishes one. Each has a 2-minute limit, well
-      # above the seconds it takes and its reads' three tries (at most 60 s
-      # of waits between them), so a slow GitHub read can't hold the review
-      # for the job's 360-minute default; a step that runs out of it fails
+      # above the seconds it takes and its reads' three tries (at most 45 s
+      # of waits between tries for the mode, 15 s for each of its two script
+      # fetches and for the rules file; 15 s for the comments), so a slow
+      # GitHub read can't hold the review for the job's 360-minute default;
+      # a step that runs out of it fails
       # like any other (GitHub's runner marks it failed, then applies
       # continue-on-error), and so reads as one that cannot read. Pinned by
       # selftest/test_review_gate_workflow.py and

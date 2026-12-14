@@ -2084,7 +2084,8 @@ jobs:
       # is the gate's to judge, and it holds the pull request until a run
       # publishes one. Each has a limit well above the seconds it takes, so a
       # slow GitHub read can't take the job's 35 minutes: 2 for the mode,
-      # whose reads try three times (at most 75 s of waits between tries),
+      # whose reads try three times (at most 60 s of waits between tries:
+      # 15 s for each of its three script fetches and for the rules file),
       # and 1 for each of the others. That is 5 in all, the job's limit less
       # the review step's 30; the job's own limit can end these steps only
       # when the steps before them took more than 30 minutes.
