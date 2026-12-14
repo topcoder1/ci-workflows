@@ -38,9 +38,9 @@
 // what finished is written.
 //
 // A 401, 402, 403 or 404, or a spend or credit limit (OpenAI's insufficient_quota and
-// billing codes, Anthropic's spend caps), means no call of this run would get through: the
-// job fails with nothing written, the gate reports the lane's re-check failed, and its next
-// run retries.
+// billing codes, Anthropic's spend caps and its HTTP 400 that says the credit balance is too
+// low), means no call of this run would get through: the job fails with nothing written, the
+// gate reports the lane's re-check failed, and its next run retries.
 //
 // Every GitHub read comes before the first model call, so a failed read spends nothing.
 // Exit 0: the results are written. Exit 1: nothing is written (no key, a due file it can't
@@ -112,6 +112,10 @@ const OUT_OF_FUNDS = {
     'organization_usage_limit_exceeded',
   ],
 };
+// Anthropic's answer to a request from an account out of credit: an HTTP 400, an
+// invalid_request_error like any other but for its message, which opens so. Matched at the
+// message's start, so an error that quotes the request's text can't pass for it.
+const LOW_CREDIT = /^Your credit balance is too low to access the Anthropic API\b/;
 // Each lane's model as the lane runs it. Claude's thinks before it answers (on by default
 // for claude-sonnet-5-5), and the thinking counts toward max_tokens: room for both. The
 // Codex lane passes `-c model_reasoning_effort=low` to the Codex CLI.
@@ -745,7 +749,10 @@ async function callModel(ctx, id, input) {
           `${ctx.lane} re-check failed, and its next run retries.`
       );
     }
-    if ([error.detail, error.code, error.type].some((code) => OUT_OF_FUNDS[ctx.lane].includes(code))) {
+    const outOfFunds =
+      [error.detail, error.code, error.type].some((code) => OUT_OF_FUNDS[ctx.lane].includes(code)) ||
+      (ctx.lane === 'claude' && error.lowCredit);
+    if (outOfFunds) {
       throw new Fatal(
         `${api.name} answered ${said}: a spend or credit limit is reached, so no ${ctx.lane} re-check of ` +
           `this run would get through: check the credit and spend limits of the account behind ${KEY[ctx.lane]}. ` +
@@ -824,7 +831,8 @@ function invalid(why) {
 }
 
 // An error answer's type, code and detail code (Anthropic's error.details.error_code), each
-// '' unless it is one plain word; never its message, which can echo part of a key.
+// '' unless it is one plain word, and whether its message is Anthropic's low-credit answer
+// (lowCredit); never the message itself, which can echo part of a key.
 function errorOf(raw) {
   let error;
   try {
@@ -833,7 +841,12 @@ function errorOf(raw) {
     error = null;
   }
   const plain = (value) => (typeof value === 'string' && /^[\w.-]{1,64}$/.test(value) ? value : '');
-  return { type: plain(error?.type), code: plain(error?.code), detail: plain(error?.details?.error_code) };
+  return {
+    type: plain(error?.type),
+    code: plain(error?.code),
+    detail: plain(error?.details?.error_code),
+    lowCredit: typeof error?.message === 'string' && LOW_CREDIT.test(error.message),
+  };
 }
 
 // A retry-after header in seconds, as milliseconds; null when there is none or it isn't

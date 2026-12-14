@@ -820,6 +820,46 @@ test("a spend or credit limit fails the job like a refused key: OpenAI's quota a
   }
 });
 
+// Anthropic answers a request from an account out of credit with an HTTP 400 that carries only an
+// invalid_request_error and its message: no status, type or code of its own tells it apart. It is
+// the credit failure the script's header promises, told by the message's opening, which is never
+// printed; any other invalid request, one that only quotes those words among them, stays a run's
+// `invalid`.
+const LOW_CREDIT = {
+  type: 'error',
+  error: {
+    type: 'invalid_request_error',
+    message: 'Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.',
+  },
+};
+
+test("Anthropic's low-credit answer fails the job like a spend limit: nothing written, tried once, never a run's `invalid`", async () => {
+  for (const headers of [{}, { 'x-should-retry': 'false' }]) {
+    const r = await recheck({ answers: [httpStatus(400, headers, LOW_CREDIT)] });
+    const name = JSON.stringify(headers);
+    assert.equal(r.code, 1, name);
+    assert.equal(r.written, undefined, `${name}: nothing written`);
+    assert.equal(r.requests.length, 1, `${name}: tried once`);
+    assert.match(r.stdout, /^::error::the Anthropic API answered HTTP 400 invalid_request_error: .*credit/m, name);
+    assert.ok(!r.stdout.includes('too low') && !r.stderr.includes('too low'), `${name}: the API's message was printed`);
+  }
+  // Controls: another invalid request, one quoting those words, and the same body on the OpenAI
+  // lane, which Anthropic's answer can't come from, each stay a run's `invalid`.
+  const quoting = {
+    type: 'error',
+    error: { type: 'invalid_request_error', message: `messages.0: unexpected text "${LOW_CREDIT.error.message}"` },
+  };
+  for (const [name, lane, body] of [
+    ['a missing field', 'claude', { type: 'error', error: { type: 'invalid_request_error', message: 'messages: field required' } }],
+    ['the words quoted', 'claude', quoting],
+    ['the OpenAI lane', 'codex', LOW_CREDIT],
+  ]) {
+    const r = await recheck({ lane, answers: [httpStatus(400, {}, body), fixed(lane)] });
+    assert.equal(r.code, 0, `${name}: ${r.stderr}${r.stdout}`);
+    assert.deepEqual(statuses(r), ['invalid', 'fixed'], name);
+  }
+});
+
 test('a retry waits what retry-after asks, and none is made when the API says not to retry', async () => {
   const r = await recheck({
     answers: [
