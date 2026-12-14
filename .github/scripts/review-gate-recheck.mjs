@@ -390,7 +390,12 @@ function readPull(ctx, entry) {
     log(`#${n}: not found; nothing re-checked`);
     return null;
   }
-  if (pull?.state !== 'open') {
+  // Only in the shape GitHub documents: a state of open or closed and a head with its sha. Any
+  // other answer is a failed read, never a closed or moved pull request.
+  if (!['open', 'closed'].includes(pull?.state) || typeof pull.head?.sha !== 'string') {
+    throw new Error(`repos/${repo}/pulls/${n} came back without its state and head`);
+  }
+  if (pull.state !== 'open') {
     log(`#${n}: not open; nothing re-checked`);
     return null;
   }

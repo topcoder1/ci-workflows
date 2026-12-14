@@ -1968,6 +1968,18 @@ test('replies to a top-level review: what people posted after it, the latest 20'
 
 // --- what it leaves alone ----------------------------------------------------------------------
 
+// A pull request answer counts only in the shape GitHub documents: a state of open or closed and
+// a head with its sha. Any other fails the job, never reads as closed or moved.
+test('a pull request answer GitHub would not send fails the job before any model call', async () => {
+  for (const out of ['{}', 'null', '{"state":"open","head":{}}', '{"state":"merged","head":{"sha":"x"}}', '{"state":"closed"}']) {
+    const r = await recheck({ w: world({ raw: [[/pulls\/7$/, out]] }), answers: [fixed('claude'), fixed('claude')] });
+    assert.equal(r.code, 1, out);
+    assert.equal(r.requests.length, 0, `${out}: no model is called`);
+    assert.equal(r.written, undefined, out);
+    assert.match(r.stdout, /^::error::/m, out);
+  }
+});
+
 test('a pull request closed, gone or moved past the due head gets no result and no model call', async () => {
   const w = world({
     prs: { 7: pull(7, B, { state: 'closed' }), 8: pull(8, C), 9: pull(9, B) },
