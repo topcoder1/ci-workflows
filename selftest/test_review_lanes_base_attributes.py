@@ -322,7 +322,7 @@ def test_the_fixture_hides_the_marked_files_from_plain_git(checkout):
         assert "+plain_marker = 3" in shown
 
 
-@pytest.mark.parametrize("workflow", sorted(lane[0] for lane in LANES))
+@pytest.mark.parametrize("workflow", sorted({lane[0] for lane in LANES}))
 def test_each_lanes_model_git_reads_attributes_from_the_base(checkout, workflow):
     assert_model_sees_the_change(workflow, None, checkout)
 
@@ -339,7 +339,7 @@ MUTATIONS = {
 
 
 @pytest.mark.parametrize("mutation", sorted(MUTATIONS))
-@pytest.mark.parametrize("workflow", sorted(lane[0] for lane in LANES))
+@pytest.mark.parametrize("workflow", sorted({lane[0] for lane in LANES}))
 def test_a_lane_that_reads_the_prs_attributes_fails(checkout, workflow, mutation):
     text = (WORKFLOWS / workflow).read_text()
     mutated = MUTATIONS[mutation](text)
