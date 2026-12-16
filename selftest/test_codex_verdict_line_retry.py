@@ -253,14 +253,51 @@ def test_the_step_runs_after_the_review_only_with_a_gate_mode():
     assert "env" not in s  # no secret, no token: the login is already in CODEX_HOME
 
 
-def test_a_review_without_its_verdict_line_gets_the_line_codex_gives_when_asked(
+def test_a_review_the_gate_reads_blocking_findings_in_gets_regression_unasked(
     tmp_path,
 ):
-    r = Run(tmp_path, FINDINGS, "VERDICT: REGRESSION")
+    # [P1] and [P2] items: the gate holds on them whatever the last line says,
+    # so the line is REGRESSION, and Codex's answer (CLEAN here) is never asked.
+    r = Run(tmp_path, FINDINGS, "VERDICT: CLEAN")
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
     assert r.before == FINDINGS_VERDICT
+    assert r.asked() is None
     assert r.verdict() == FINDINGS_VERDICT + "\nVERDICT: REGRESSION\n"
+    assert reading(r.out / "codex.verdict.full") == ("regression", "regression", "true")
+    assert "gate reads 2 blocking finding(s) in it" in done.stdout
+    assert r.summary.read_text() == (
+        "- Verdict line: added without asking, as the gate reads 2 blocking "
+        "finding(s) in the review: `VERDICT: REGRESSION`\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "review",
+    [
+        # Codex's verdict in its explanation, beside a [P3] item only: the gate
+        # reads that VERDICT: REGRESSION as a blocking finding, so a CLEAN line
+        # would only contradict the review.
+        "Only a naming nit. VERDICT: REGRESSION\n\nFull review comments:\n\n"
+        "- [P3] Rename the helper — ./calc.py:3-3\n  A clearer name would help.",
+        "regression: ./app.py:3 - the retry never stops",
+    ],
+)
+def test_a_review_with_a_regression_marker_gets_no_clean_line(tmp_path, review):
+    r = Run(tmp_path, review, "VERDICT: CLEAN")
+    done = r.steps()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert r.asked() is None
+    assert r.verdict() == review + "\n\nVERDICT: REGRESSION\n"
+    assert reading(r.out / "codex.verdict.full") == ("regression", "regression", "true")
+
+
+def test_a_review_the_gate_reads_nothing_blocking_in_is_asked_about(tmp_path):
+    r = Run(tmp_path, CLEAN, "VERDICT: REGRESSION")
+    done = r.steps()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert r.before == CLEAN + "\n"
+    assert r.verdict() == CLEAN + "\n\nVERDICT: REGRESSION\n"
     assert r.asked() == [
         "exec",
         "resume",
@@ -335,11 +372,11 @@ def test_the_line_is_read_as_the_gate_reads_a_trailer_and_added_in_one_spelling(
     ],
 )
 def test_any_other_answer_leaves_the_verdict_as_it_was(tmp_path, answer):
-    r = Run(tmp_path, FINDINGS, answer)
+    r = Run(tmp_path, CLEAN, answer)
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
     assert r.asked() is not None
-    assert r.verdict() == r.before == FINDINGS_VERDICT
+    assert r.verdict() == r.before == CLEAN + "\n"
     assert "Codex answered something other than one VERDICT: line" in done.stdout
     assert r.summary.read_text() == ""
 
@@ -362,39 +399,47 @@ def test_a_review_that_did_not_read_the_change_stays_a_lane_error(tmp_path, answ
 
 
 def test_a_question_that_fails_leaves_the_verdict_as_it_was(tmp_path):
-    r = Run(tmp_path, FINDINGS, "VERDICT: REGRESSION", RETRY_EXIT="1")
+    r = Run(tmp_path, CLEAN, "VERDICT: REGRESSION", RETRY_EXIT="1")
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
     assert r.asked() is not None
-    assert r.verdict() == FINDINGS_VERDICT
+    assert r.verdict() == CLEAN + "\n"
     assert "asking Codex again for its VERDICT: line failed" in done.stdout
 
 
 def test_an_answer_from_another_model_is_not_used(tmp_path):
-    r = Run(tmp_path, FINDINGS, "VERDICT: REGRESSION", RETRY_MODEL="gpt-6-astra")
+    r = Run(tmp_path, CLEAN, "VERDICT: REGRESSION", RETRY_MODEL="gpt-6-astra")
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
-    assert r.verdict() == FINDINGS_VERDICT
+    assert r.verdict() == CLEAN + "\n"
     assert "Codex ran gpt-6-astra, not the pinned gpt-5.6-sol" in done.stdout
 
 
 @pytest.mark.parametrize("model", ["GPT-5.6-Sol", "none"])
 def test_the_pin_is_read_as_the_review_step_reads_it(tmp_path, model):
     # Case folded; a banner with no model only warns, as in the review step.
-    r = Run(tmp_path, FINDINGS, "VERDICT: REGRESSION", RETRY_MODEL=model)
+    r = Run(tmp_path, CLEAN, "VERDICT: REGRESSION", RETRY_MODEL=model)
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
-    assert r.verdict() == FINDINGS_VERDICT + "\nVERDICT: REGRESSION\n"
+    assert r.verdict() == CLEAN + "\n\nVERDICT: REGRESSION\n"
     assert ("did not report its model" in done.stdout) == (model == "none")
 
 
 def test_with_no_session_id_nothing_is_asked(tmp_path):
-    r = Run(tmp_path, FINDINGS, "VERDICT: REGRESSION", NO_SESSION="yes")
+    r = Run(tmp_path, CLEAN, "VERDICT: REGRESSION", NO_SESSION="yes")
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
     assert r.asked() is None
-    assert r.verdict() == FINDINGS_VERDICT
+    assert r.verdict() == CLEAN + "\n"
     assert "names no session to ask again" in done.stdout
+
+
+def test_a_blocking_review_needs_no_session_for_its_line(tmp_path):
+    r = Run(tmp_path, FINDINGS, "VERDICT: CLEAN", NO_SESSION="yes")
+    done = r.steps()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert r.asked() is None
+    assert r.verdict() == FINDINGS_VERDICT + "\nVERDICT: REGRESSION\n"
 
 
 @pytest.mark.parametrize(
@@ -421,25 +466,11 @@ def test_nothing_is_asked_where_the_gate_reads_a_verdict_or_no_review_happened(
     assert "Nothing to ask" in done.stdout
 
 
-def test_a_regression_line_without_the_trailer_is_asked_about(tmp_path):
-    r = Run(
-        tmp_path,
-        "regression: ./app.py:3 - the retry never stops",
-        "VERDICT: REGRESSION",
-    )
-    done = r.steps()
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert (
-        r.verdict()
-        == "regression: ./app.py:3 - the retry never stops\n\nVERDICT: REGRESSION\n"
-    )
-
-
 def test_the_second_transcript_goes_through_the_redactor(tmp_path):
     # AWS's own example key id, in what Codex prints while it answers.
     r = Run(
         tmp_path,
-        FINDINGS,
+        CLEAN,
         "VERDICT: REGRESSION",
         RETRY_TRANSCRIPT="exec: AKIAIOSFODNN7EXAMPLE",
     )
@@ -448,3 +479,34 @@ def test_the_second_transcript_goes_through_the_redactor(tmp_path):
     assert "AKIAIOSFODNN7EXAMPLE" not in done.stdout + done.stderr
     assert "AKIAIOSFODNN7EXAMPLE" not in (r.out / "codex.retry.out").read_text()
     assert "[REDACTED aws-access-key-id]" in done.stdout
+
+
+def big(n):
+    """A review of n bytes, with nothing the gate reads as blocking."""
+    line = "No regressions on the three axes. " * 3 + "\n"
+    text = line * (n // len(line))
+    return text + "x" * (n - len(text))
+
+
+@pytest.mark.parametrize("size, added", [(359_980, True), (359_990, False)])
+def test_the_line_is_added_only_while_the_verdict_fits_the_handoff(
+    tmp_path, size, added
+):
+    # The hand-off carries at most 480000 base64 characters, 360,000 bytes of
+    # verdict: a line that crosses that would lose the whole review.
+    r = Run(tmp_path, CLEAN, "VERDICT: CLEAN")
+    for name in (INSTALL, REVIEW):
+        assert r.run(name).returncode == 0
+    before = big(size) + "\n"
+    (r.out / "codex.verdict.full").write_text(before)
+    done = r.run(RETRY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert r.asked() is not None
+    expected = before + "\nVERDICT: CLEAN\n" if added else before
+    assert r.verdict() == expected
+    assert ("too large to hand to the comment job" in done.stdout) == (not added)
+
+
+def test_the_limit_is_the_handoffs():
+    assert "-gt 480000 ]" in shipped(HANDOFF)
+    assert 'wc -c) ))" -gt 480000 ]' in shipped(RETRY)

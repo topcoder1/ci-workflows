@@ -1358,8 +1358,11 @@ jobs:
       # prints above the findings, never last.
       #
       # So where the comment job would read a clean or a regression verdict
-      # with no trailer, its lane-error case, this step asks Codex once more,
-      # in the same session (`codex exec resume` with the session id from the
+      # with no trailer, its lane-error case, this step adds the line. Where
+      # the gate already reads a blocking finding in the review, the line is
+      # VERDICT: REGRESSION, without asking: the gate holds on that finding
+      # whatever the last line says. Otherwise it asks Codex once more, in the
+      # same session (`codex exec resume` with the session id from the
       # review's banner), for that line alone, and adds it to the verdict only
       # when the answer is exactly one such line. A review that produced
       # nothing, or Codex's text in place of one, is never asked about. The
@@ -1371,7 +1374,9 @@ jobs:
       # command; see the sandbox note in the review step), on the pinned model.
       # Anything else leaves the verdict as it was, and the gate reads a lane
       # error as before: no session id, a call that fails or outlasts the time
-      # limit, another model, any other answer. The step's own failures do not
+      # limit, another model, any other answer, a review the gate's own reading
+      # fails on, or a line that would make the verdict too large to hand to
+      # the comment job. The step's own failures do not
       # fail the job (continue-on-error), and the verdict file is replaced
       # whole or not at all. Without a gate mode nothing reads the trailer, so
       # nothing is asked. Pinned by selftest/test_codex_verdict_line_retry.py.
@@ -1396,6 +1401,41 @@ jobs:
               echo "Nothing to ask: the verdict reads ${state:-no state}, its trailer ${trailer:-none}."
               exit 0 ;;
           esac
+
+          # The line goes last, in one spelling, and only while the verdict still fits the
+          # hand-off to the comment job (at most 480000 base64 characters: "Hand the verdict
+          # to the comment job"), past which that job would deliver none of the review.
+          add_line() {
+            { cat "$full"; printf '\nVERDICT: %s\n' "$1"; } > "${full}.new"
+            if [ "$(( $(base64 < "${full}.new" | tr -d '\n' | wc -c) ))" -gt 480000 ]; then
+              rm -f "${full}.new"
+              echo "::warning::review gate: with the VERDICT: line added, the verdict would be too large to hand to the comment job, so it stays as it was and the gate reads this run as a lane error."
+              return 1
+            fi
+            mv "${full}.new" "$full"
+          }
+
+          # The gate's own reading of the review (review-gate-core.mjs, fetched with the
+          # gate's mode): a review it already reads a blocking finding in ([P0]-[P2] items,
+          # `regression:` lines, VERDICT: REGRESSION anywhere) holds the pull request
+          # whatever its last line says, and a CLEAN line would only contradict that. Such a
+          # review gets the REGRESSION line without asking. Codex is asked only about a
+          # review the gate reads nothing blocking in, where its answer decides.
+          blocking_js='import { readFileSync } from "node:fs";
+          import { pathToFileURL } from "node:url";
+          const core = await import(pathToFileURL(process.argv[1]).href);
+          process.stdout.write(String(core.codexBlocking(core.parseCodexItems(readFileSync(process.argv[2], "utf8")))));'
+          if ! blocking=$(node --input-type=module -e "$blocking_js" "${CODEX_SCRIPTS:?}/review-gate-core.mjs" "$full" < /dev/null) \
+              || ! [[ $blocking =~ ^[0-9]+$ ]]; then
+            echo "::warning::review gate: could not read Codex's review as the gate reads it, so the gate reads this run as a lane error."
+            exit 0
+          fi
+          if [ "$blocking" -gt 0 ]; then
+            add_line REGRESSION || exit 0
+            echo "::notice::review gate: Codex's answer did not end in its VERDICT: line, and the gate reads ${blocking} blocking finding(s) in it, so VERDICT: REGRESSION is now its last line, added without asking."
+            echo "- Verdict line: added without asking, as the gate reads ${blocking} blocking finding(s) in the review: \`VERDICT: REGRESSION\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
 
           # The first value an ERE's group takes in a file's first 30 lines.
           banner() {
@@ -1464,8 +1504,7 @@ jobs:
               echo "::warning::review gate: asked again, Codex answered something other than one VERDICT: line (above), so the gate reads this run as a lane error."
               exit 0 ;;
           esac
-          { cat "$full"; printf '\nVERDICT: %s\n' "$word"; } > "${full}.new"
-          mv "${full}.new" "$full"
+          add_line "$word" || exit 0
           echo "::notice::review gate: Codex's answer did not end in its VERDICT: line; asked once more in the same session, it answered VERDICT: ${word}, now the verdict's last line."
           echo "- Verdict line: asked once more in the same session: \`VERDICT: ${word}\`" >> "$GITHUB_STEP_SUMMARY"
 
