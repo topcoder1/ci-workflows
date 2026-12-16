@@ -18,9 +18,10 @@ checklist has the rule). A per-name setting in any config scope overrides
 reads it whatever environment the model's shell is given.
 
 Layers:
-1. Discovery: the lanes with the step are exactly the model-git LANES that
-   test_review_lanes_base_attributes.py discovers, and the three copies of
-   the step are one script that runs whenever the model step does. The
+1. Discovery: the model steps after the step are exactly the model-git LANES
+   that test_review_lanes_base_attributes.py discovers, and the three copies
+   of the step, one per job, are one script that runs whenever a model step
+   does. The
    verifier's copy writes the PR checkout's .git/config, not the pinned
    ci-workflows checkout's inside it.
 2. Behavior: the shipped step runs in a fixture PR checkout (a detached merge
@@ -81,8 +82,16 @@ ADVERSARIAL = (
 )
 CODEX = ("codex-review.yml", "codex-review", "Run Codex adversarial review")
 VERIFIER = ("verifier-on-high-risk.yml", "verify", "Run verifier (claude-code-action)")
-# (workflow, job id, model step) of each lane that runs the step.
+# (workflow, job id, model step) of each lane that runs the step, one per job.
 SUBMODULE_LANES = {ADVERSARIAL, CODEX, VERIFIER}
+# Codex's second model step, later in the same job: the job's one copy of the
+# step covers it too.
+CODEX_RETRY = (
+    "codex-review.yml",
+    "codex-review",
+    "Ask Codex once more for the review gate's verdict line",
+)
+MODEL_GIT_STEPS = SUBMODULE_LANES | {CODEX_RETRY}
 
 LINK = "vendor/lib"  # the submodule's path
 # Submodule commits. The superproject records them without holding them.
@@ -442,7 +451,7 @@ def ignore_only_the_default_branch_sets(root):
 
 # name: (fixture, how the model's checkout is shaped, lanes)
 SHAPES = {
-    "bumped pointer": (bumped_pointer, None, SUBMODULE_LANES),
+    "bumped pointer": (bumped_pointer, None, MODEL_GIT_STEPS),
     "added by the PR, read from the index": (
         added_by_the_pr,
         Checkout.restore_config_from_base,
@@ -502,10 +511,10 @@ def prepare(shape, tmp_path, lane, script=None):
 
 
 def test_every_model_git_lane_runs_the_step():
-    assert SUBMODULE_LANES == LANES
+    assert MODEL_GIT_STEPS == LANES
 
 
-@pytest.mark.parametrize("lane", sorted(SUBMODULE_LANES), ids=lambda lane: lane[0])
+@pytest.mark.parametrize("lane", sorted(MODEL_GIT_STEPS), ids=lambda lane: lane[0])
 def test_the_step_runs_before_the_model_step_whenever_it_runs(lane):
     workflow, job, name = lane
     steps = load(workflow)["jobs"][job]["steps"]
@@ -513,7 +522,14 @@ def test_the_step_runs_before_the_model_step_whenever_it_runs(lane):
     assert names.count(STEP) == 1
     step, model = steps[names.index(STEP)], steps[names.index(name)]
     assert names.index(STEP) < names.index(name)
-    assert step.get("if") == model.get("if")
+    # The model step runs only where the step does: the same condition, or
+    # that condition and more.
+    condition, model_condition = step.get("if"), model.get("if")
+    assert model_condition == condition or (
+        condition is not None
+        and model_condition is not None
+        and model_condition.startswith(f"{condition} && ")
+    )
 
 
 def test_every_lane_runs_one_script():

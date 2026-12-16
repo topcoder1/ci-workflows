@@ -49,6 +49,11 @@ LANES = {
     ("verifier-on-high-risk.yml", "verify", "Run verifier (claude-code-action)"),
     ("claude-adversarial-review.yml", "adversarial-review", "Adversarial pass"),
     ("codex-review.yml", "codex-review", "Run Codex adversarial review"),
+    (
+        "codex-review.yml",
+        "codex-review",
+        "Ask Codex once more for the review gate's verdict line",
+    ),
 }
 
 # The git subcommands that print patches, as a model would run them against
@@ -229,20 +234,21 @@ def assert_model_sees_the_change(workflow, text, checkout):
     """Under the model step's environment, every patch-printing git command
     shows what the PR marks binary and still summarizes what the base marks
     -diff."""
-    _, job, name = next(lane for lane in LANES if lane[0] == workflow)
     document = load(workflow, text)
-    step = find_step(document, job, name)
-    environment = step_environment(document, job, step, checkout.event)
-    for command, argv in PATCH_COMMANDS.items():
-        shown = checkout.run(argv, environment)
-        for path, line in HIDDEN_BY_THE_PR.items():
-            assert line in shown, (
-                f"{workflow}: `git {command}` under {name!r}'s environment hides "
-                f"{path} (the PR's own .gitattributes decided what git prints)"
+    # Every lane of the workflow: a workflow may have more than one.
+    for _, job, name in sorted(lane for lane in LANES if lane[0] == workflow):
+        step = find_step(document, job, name)
+        environment = step_environment(document, job, step, checkout.event)
+        for command, argv in PATCH_COMMANDS.items():
+            shown = checkout.run(argv, environment)
+            for path, line in HIDDEN_BY_THE_PR.items():
+                assert line in shown, (
+                    f"{workflow}: `git {command}` under {name!r}'s environment hides "
+                    f"{path} (the PR's own .gitattributes decided what git prints)"
+                )
+            assert BASE_SUMMARY in shown, (
+                f"{workflow}: `git {command}` lost the base's own `*.lock -diff`"
             )
-        assert BASE_SUMMARY in shown, (
-            f"{workflow}: `git {command}` lost the base's own `*.lock -diff`"
-        )
 
 
 def test_every_model_step_that_runs_git_is_a_known_lane():
@@ -316,7 +322,7 @@ def test_the_fixture_hides_the_marked_files_from_plain_git(checkout):
         assert "+plain_marker = 3" in shown
 
 
-@pytest.mark.parametrize("workflow", sorted(lane[0] for lane in LANES))
+@pytest.mark.parametrize("workflow", sorted({lane[0] for lane in LANES}))
 def test_each_lanes_model_git_reads_attributes_from_the_base(checkout, workflow):
     assert_model_sees_the_change(workflow, None, checkout)
 
@@ -333,7 +339,7 @@ MUTATIONS = {
 
 
 @pytest.mark.parametrize("mutation", sorted(MUTATIONS))
-@pytest.mark.parametrize("workflow", sorted(lane[0] for lane in LANES))
+@pytest.mark.parametrize("workflow", sorted({lane[0] for lane in LANES}))
 def test_a_lane_that_reads_the_prs_attributes_fails(checkout, workflow, mutation):
     text = (WORKFLOWS / workflow).read_text()
     mutated = MUTATIONS[mutation](text)
