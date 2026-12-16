@@ -1363,6 +1363,10 @@ jobs:
       # review's banner), for that line alone, and adds it to the verdict only
       # when the answer is exactly one such line. A review that produced
       # nothing, or Codex's text in place of one, is never asked about. The
+      # question offers a third answer, REVIEW INCOMPLETE, for a review that
+      # did not read the whole change: without the line such a review was a
+      # lane error, and a question with only two answers could turn it into a
+      # clean one. That answer, too, leaves the lane error. The
       # question runs in Codex's read-only sandbox (on a runner it can start no
       # command; see the sandbox note in the review step), on the pinned model.
       # Anything else leaves the verdict as it was, and the gate reads a lane
@@ -1410,10 +1414,11 @@ jobs:
             exit 0
           fi
 
-          prompt="Your review above does not end with the verdict line it was asked for. Do not run any command and do not review again. Reply with exactly one of these two lines and nothing else:
+          prompt="Your review above does not end with the verdict line it was asked for. Do not run any command and do not review again. Reply with exactly one of these three lines and nothing else:
           VERDICT: REGRESSION
           VERDICT: CLEAN
-          Reply VERDICT: REGRESSION if the review above reports any regression or other problem not marked [P3], and VERDICT: CLEAN if it reports none, or only [P3] items."
+          REVIEW INCOMPLETE
+          Reply REVIEW INCOMPLETE if the review above did not read the whole change, for example because a diff, file or command it needed failed or was cut short. Otherwise reply VERDICT: REGRESSION if it reports any regression or other problem not marked [P3], and VERDICT: CLEAN if it reports none, or only [P3] items."
           # As in the review step: stderr, the running transcript, through the
           # redactor into this log; stdout, the answer alone, to a file.
           if ! codex exec resume \
@@ -1442,15 +1447,23 @@ jobs:
           # Exactly one line, and that line the trailer, read as the gate and
           # codex-verdict.mjs read the last line: backticks, `*` and `_`
           # blanked, then trimmed. The verdict gets the line in one spelling.
+          # REVIEW INCOMPLETE, read the same way, only names its warning.
           python3 "${RUNNER_TEMP}/secret-redactor/redact_secrets.py" /tmp/codex.retry.answer
           one_line='const lines = require("fs").readFileSync(process.argv[1], "utf8").replace(/[`*_]/g, " ").split("\n").map((l) => l.trim()).filter((l) => l !== "");
-          const m = lines.length === 1 && lines[0].match(/^verdict:\s*(clean|regression)\s*\.?$/i);
-          if (m) process.stdout.write(m[1].toUpperCase());'
+          const one = lines.length === 1 ? lines[0] : "";
+          const m = one.match(/^verdict:\s*(clean|regression)\s*\.?$/i);
+          if (m) process.stdout.write(m[1].toUpperCase());
+          else if (/^review\s+incomplete\s*\.?$/i.test(one)) process.stdout.write("INCOMPLETE");'
           word=$(node -e "$one_line" /tmp/codex.retry.answer < /dev/null)
-          if [ -z "$word" ]; then
-            echo "::warning::review gate: asked again, Codex answered something other than one VERDICT: line (above), so the gate reads this run as a lane error."
-            exit 0
-          fi
+          case "$word" in
+            CLEAN|REGRESSION) ;;
+            INCOMPLETE)
+              echo "::warning::review gate: asked again, Codex says its review did not read the whole change, so the gate reads this run as a lane error."
+              exit 0 ;;
+            *)
+              echo "::warning::review gate: asked again, Codex answered something other than one VERDICT: line (above), so the gate reads this run as a lane error."
+              exit 0 ;;
+          esac
           { cat "$full"; printf '\nVERDICT: %s\n' "$word"; } > "${full}.new"
           mv "${full}.new" "$full"
           echo "::notice::review gate: Codex's answer did not end in its VERDICT: line; asked once more in the same session, it answered VERDICT: ${word}, now the verdict's last line."
@@ -1859,10 +1872,11 @@ jobs:
       # attempt's replacing the first's: reviewed with the whole verdict,
       # only where "Evaluate Codex verdict" read a clean or a regression
       # verdict ending in its `VERDICT:` trailer (the model job asks Codex
-      # once more for a trailer it left out: "Ask Codex once more for the
-      # review gate's verdict line"); skipped with the cost gate's kind of
-      # skip; or error for anything else (no verdict, no trailer even after
-      # that question) and any failed or cancelled job (fail_on_regression's
+      # once more for a trailer it left out, where it can: "Ask Codex once
+      # more for the review gate's verdict line"); skipped with the cost
+      # gate's kind of skip; or error for anything else (no verdict, no
+      # trailer when that question was not asked or brought no line) and any
+      # failed or cancelled job (fail_on_regression's
       # failure too: the gate reads it as a lane error, to re-run). The lane
       # script and the core it imports are fetched afresh, as the verdict
       # script is. None of these steps fails the job: each continues on
@@ -1935,7 +1949,7 @@ jobs:
               clean/clean|regression/clean|regression/regression)
                 outcome=(--outcome reviewed --verdict-file /tmp/codex.verdict.full --model-file /tmp/codex.model) ;;
               clean/|regression/)
-                echo "::warning::review gate: Codex's verdict does not end in the VERDICT: trailer the prompt asks for, even after the model job asked once more, so this run publishes a lane error, not a review (the gate reads only a verdict's items); re-run all jobs for a new review."
+                echo "::warning::review gate: Codex's verdict does not end in the VERDICT: trailer the prompt asks for, and the model job could not add it by asking once more (its log says whether it asked and what came back), so this run publishes a lane error, not a review (the gate reads only a verdict's items); re-run all jobs for a new review."
                 outcome=(--outcome error) ;;
               *) outcome=(--outcome error) ;;
             esac

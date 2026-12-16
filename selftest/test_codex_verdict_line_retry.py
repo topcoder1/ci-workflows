@@ -43,10 +43,13 @@ NO_VERDICT = "(Codex produced no parseable verdict — see workflow logs)"
 QUESTION = (
     "Your review above does not end with the verdict line it was asked for. "
     "Do not run any command and do not review again. Reply with exactly one of "
-    "these two lines and nothing else:\n"
+    "these three lines and nothing else:\n"
     "VERDICT: REGRESSION\n"
     "VERDICT: CLEAN\n"
-    "Reply VERDICT: REGRESSION if the review above reports any regression or "
+    "REVIEW INCOMPLETE\n"
+    "Reply REVIEW INCOMPLETE if the review above did not read the whole change, "
+    "for example because a diff, file or command it needed failed or was cut "
+    "short. Otherwise reply VERDICT: REGRESSION if it reports any regression or "
     "other problem not marked [P3], and VERDICT: CLEAN if it reports none, or "
     "only [P3] items."
 )
@@ -68,6 +71,8 @@ FINDINGS = (
 )
 FINDINGS_VERDICT = FINDINGS + "\n"
 CLEAN = "No regressions found in test coverage, state mutations or contract drift."
+# A review that did not read the change; without the line, a lane error.
+UNREAD = "I could not inspect the changes: git diff against the base failed."
 
 # CLI 0.158.0 on a runner, as selftest/test_codex_verdict_prints_once.py stands
 # in for it: `review` prints its banner (with the session id), the prompt and
@@ -323,6 +328,8 @@ def test_the_line_is_read_as_the_gate_reads_a_trailer_and_added_in_one_spelling(
         "The verdict is CLEAN.",
         "VERDICT: MAYBE",
         "VERDICT: CLEAN VERDICT: REGRESSION",
+        "REVIEW INCOMPLETE\nVERDICT: CLEAN",
+        "REVIEW COMPLETE",
         "",
         "Review was interrupted. Please re-run /review and wait for it to complete.",
     ],
@@ -334,6 +341,23 @@ def test_any_other_answer_leaves_the_verdict_as_it_was(tmp_path, answer):
     assert r.asked() is not None
     assert r.verdict() == r.before == FINDINGS_VERDICT
     assert "Codex answered something other than one VERDICT: line" in done.stdout
+    assert r.summary.read_text() == ""
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["REVIEW INCOMPLETE", "**review incomplete.**", "  `Review  Incomplete`\n"],
+)
+def test_a_review_that_did_not_read_the_change_stays_a_lane_error(tmp_path, answer):
+    # The question's third answer: a review that never read the change must
+    # not turn into a clean one because the question had only two answers.
+    r = Run(tmp_path, UNREAD, answer)
+    done = r.steps()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert r.asked() is not None
+    assert r.verdict() == r.before == UNREAD + "\n"
+    assert reading(r.out / "codex.verdict.full") == ("clean", "", "false")
+    assert "Codex says its review did not read the whole change" in done.stdout
     assert r.summary.read_text() == ""
 
 
