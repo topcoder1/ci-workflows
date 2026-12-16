@@ -1262,6 +1262,7 @@ COMMENTS_STEP = "Read the PR's earlier Codex reviews"
 NODE_STEP = "Setup Node for the review gate"
 RESULT_STEP = "Write the review gate's lane result"
 UPLOAD_STEP = "Upload the review gate's lane result"
+RETRY_STEP = "Ask Codex once more for the review gate's verdict line"
 CLAUDE_GATE_ON = "${{ always() && steps.gate_mode.outputs.mode != '' }}"
 COMMENT_GATE_ON = "${{ always() && needs.codex-review.outputs.review_gate_mode != '' }}"
 HEAD = "c" * 40
@@ -1454,6 +1455,7 @@ def test_the_codex_comment_job_publishes_last_and_only_with_a_mode():
         (CLAUDE_LANE, "review", RESULT_STEP),
         (CODEX_LANE, "codex-review", MODE_STEP),
         (CODEX_LANE, "codex-review", COMMENTS_STEP),
+        (CODEX_LANE, "codex-review", RETRY_STEP),
         (CODEX_LANE, "comment", RESULT_STEP),
     ],
 )
@@ -1473,7 +1475,8 @@ def test_each_new_step_is_hardened(name, job, step_name):
 # Each review-gate step of the lanes has its own time limit, well above the few seconds it takes,
 # so a slow GitHub read can't take the job's: 2 minutes for a step that reads GitHub with three
 # tries (at most 75 s of waits between them, 15 s for each read that fails twice), 1 for setting
-# up Node, writing the result from files at hand and uploading it. The Claude job's four take at most its 40 minutes less its
+# up Node, writing the result from files at hand and uploading it, and 5 for asking Codex once more for
+# its verdict line (a few seconds and one model call). The Claude job's four take at most its 40 minutes less its
 # review step's 30 and 5 for the steps before the review; the Codex jobs have GitHub's 360-minute default. A step that runs out of time
 # fails, and continue-on-error lets the job go on: GitHub's runner marks a timed-out step failed
 # before it applies continue-on-error (actions/runner, StepsRunner.cs).
@@ -1484,6 +1487,7 @@ STEP_TIMEOUTS = {
     (CLAUDE_LANE, "review", UPLOAD_STEP): 1,
     (CODEX_LANE, "codex-review", MODE_STEP): 2,
     (CODEX_LANE, "codex-review", COMMENTS_STEP): 2,
+    (CODEX_LANE, "codex-review", RETRY_STEP): 5,
     (CODEX_LANE, "comment", NODE_STEP): 1,
     (CODEX_LANE, "comment", RESULT_STEP): 2,
     (CODEX_LANE, "comment", UPLOAD_STEP): 1,

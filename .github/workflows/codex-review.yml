@@ -1345,6 +1345,117 @@ jobs:
             exit 1
           fi
 
+      # THE VERDICT LINE, ASKED FOR ONCE MORE (review gate only). The review
+      # gate takes a Codex review only when its answer ends in the `VERDICT:`
+      # line the prompt asks for; any other answer is a lane error (the
+      # comment job's "Write the review gate's lane result" says why). In
+      # December 2026 almost no answer ended in it, and the cause is the CLI,
+      # not the model: `codex review` has the model reply in a fixed shape
+      # (findings, a correctness field, an explanation) and prints the
+      # explanation, then the findings, dropping the correctness field
+      # (codex-rs/protocol/src/review_format.rs, render_review_output_text, in
+      # the pinned 0.158.0). A verdict line the model puts in its explanation
+      # prints above the findings, never last.
+      #
+      # So where the comment job would read a clean or a regression verdict
+      # with no trailer, its lane-error case, this step asks Codex once more,
+      # in the same session (`codex exec resume` with the session id from the
+      # review's banner), for that line alone, and adds it to the verdict only
+      # when the answer is exactly one such line. A review that produced
+      # nothing, or Codex's text in place of one, is never asked about. The
+      # question runs in Codex's read-only sandbox (on a runner it can start no
+      # command; see the sandbox note in the review step), on the pinned model.
+      # Anything else leaves the verdict as it was, and the gate reads a lane
+      # error as before: no session id, a call that fails or outlasts the time
+      # limit, another model, any other answer. The step's own failures do not
+      # fail the job (continue-on-error), and the verdict file is replaced
+      # whole or not at all. Without a gate mode nothing reads the trailer, so
+      # nothing is asked. Pinned by selftest/test_codex_verdict_line_retry.py.
+      - name: Ask Codex once more for the review gate's verdict line
+        if: steps.gate.outputs.should_run == 'true' && steps.gate_mode.outputs.mode != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          full=/tmp/codex.verdict.full
+          # The comment job's reading of the verdict ("Evaluate Codex verdict"):
+          # its state and trailer, with nothing printed or summarized here.
+          state_file=$(mktemp)
+          env -u GITHUB_STEP_SUMMARY -u FAIL_ON_REGRESSION -u STRICT_FINDINGS \
+            VERDICT_FILE="$full" GITHUB_OUTPUT="$state_file" \
+            node "${CODEX_SCRIPTS:?}/codex-verdict.mjs" > /dev/null < /dev/null
+          state=$(sed -n 's/^verdict_state=//p' "$state_file")
+          trailer=$(sed -n 's/^trailer=//p' "$state_file")
+          case "${state}/${trailer}" in
+            clean/|regression/) ;;
+            *)
+              echo "Nothing to ask: the verdict reads ${state:-no state}, its trailer ${trailer:-none}."
+              exit 0 ;;
+          esac
+
+          # The first value an ERE's group takes in a file's first 30 lines.
+          banner() {
+            local n=0 line
+            while [ "$n" -lt 30 ] && IFS= read -r line; do
+              n=$((n + 1))
+              if [[ $line =~ $1 ]]; then
+                printf '%s' "${BASH_REMATCH[1]}"
+                return 0
+              fi
+            done < "$2"
+          }
+          session=$(banner '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$' /tmp/codex.out)
+          if [ -z "$session" ]; then
+            echo "::warning::review gate: Codex's verdict does not end in the VERDICT: line, and the review's banner names no session to ask again, so the gate reads this run as a lane error."
+            exit 0
+          fi
+
+          prompt="Your review above does not end with the verdict line it was asked for. Do not run any command and do not review again. Reply with exactly one of these two lines and nothing else:
+          VERDICT: REGRESSION
+          VERDICT: CLEAN
+          Reply VERDICT: REGRESSION if the review above reports any regression or other problem not marked [P3], and VERDICT: CLEAN if it reports none, or only [P3] items."
+          # As in the review step: stderr, the running transcript, through the
+          # redactor into this log; stdout, the answer alone, to a file.
+          if ! codex exec resume \
+              -c model="$CODEX_MODEL" \
+              -c model_reasoning_effort=low \
+              -c sandbox_mode=read-only \
+              "$session" "$prompt" 2>&1 >/tmp/codex.retry.answer < /dev/null \
+              | python3 "${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor/redact_secrets.py" \
+              | tee /tmp/codex.retry.out; then
+            echo "::warning::review gate: asking Codex again for its VERDICT: line failed, so the gate reads this run as a lane error."
+            exit 0
+          fi
+
+          # The pin, as the review step reads it: a different model's answer
+          # is not used; a banner with no model only warns.
+          model=$(banner '^[Mm][Oo][Dd][Ee][Ll]:[[:space:]]*([A-Za-z0-9._-]+)' /tmp/codex.retry.out)
+          pin=$(printf '%s' "$CODEX_MODEL" | tr '[:upper:]' '[:lower:]')
+          reported=$(printf '%s' "$model" | tr '[:upper:]' '[:lower:]')
+          if [ -z "$model" ]; then
+            echo "::warning::review gate: asked again, Codex did not report its model; the ${CODEX_MODEL} pin could not be verified for that answer"
+          elif [ "$reported" != "$pin" ]; then
+            echo "::warning::review gate: asked again, Codex ran ${model}, not the pinned ${CODEX_MODEL}; its answer is not used, so the gate reads this run as a lane error."
+            exit 0
+          fi
+
+          # Exactly one line, and that line the trailer, read as the gate and
+          # codex-verdict.mjs read the last line: backticks, `*` and `_`
+          # blanked, then trimmed. The verdict gets the line in one spelling.
+          python3 "${RUNNER_TEMP}/secret-redactor/redact_secrets.py" /tmp/codex.retry.answer
+          one_line='const lines = require("fs").readFileSync(process.argv[1], "utf8").replace(/[`*_]/g, " ").split("\n").map((l) => l.trim()).filter((l) => l !== "");
+          const m = lines.length === 1 && lines[0].match(/^verdict:\s*(clean|regression)\s*\.?$/i);
+          if (m) process.stdout.write(m[1].toUpperCase());'
+          word=$(node -e "$one_line" /tmp/codex.retry.answer < /dev/null)
+          if [ -z "$word" ]; then
+            echo "::warning::review gate: asked again, Codex answered something other than one VERDICT: line (above), so the gate reads this run as a lane error."
+            exit 0
+          fi
+          { cat "$full"; printf '\nVERDICT: %s\n' "$word"; } > "${full}.new"
+          mv "${full}.new" "$full"
+          echo "::notice::review gate: Codex's answer did not end in its VERDICT: line; asked once more in the same session, it answered VERDICT: ${word}, now the verdict's last line."
+          echo "- Verdict line: asked once more in the same session: \`VERDICT: ${word}\`" >> "$GITHUB_STEP_SUMMARY"
+
       # The verdict, the model and the CLI version, handed to the job "Codex
       # Review" below as job outputs, each in base64, so every byte of the
       # redacted text arrives as it left, on one line. Two limits shape it.
@@ -1747,9 +1858,11 @@ jobs:
       # result goes to the artifact `review-gate-lane-codex`, a re-run
       # attempt's replacing the first's: reviewed with the whole verdict,
       # only where "Evaluate Codex verdict" read a clean or a regression
-      # verdict ending in its `VERDICT:` trailer; skipped with the cost
-      # gate's kind of skip; or error for anything else (no verdict, no
-      # trailer) and any failed or cancelled job (fail_on_regression's
+      # verdict ending in its `VERDICT:` trailer (the model job asks Codex
+      # once more for a trailer it left out: "Ask Codex once more for the
+      # review gate's verdict line"); skipped with the cost gate's kind of
+      # skip; or error for anything else (no verdict, no trailer even after
+      # that question) and any failed or cancelled job (fail_on_regression's
       # failure too: the gate reads it as a lane error, to re-run). The lane
       # script and the core it imports are fetched afresh, as the verdict
       # script is. None of these steps fails the job: each continues on
@@ -1822,7 +1935,7 @@ jobs:
               clean/clean|regression/clean|regression/regression)
                 outcome=(--outcome reviewed --verdict-file /tmp/codex.verdict.full --model-file /tmp/codex.model) ;;
               clean/|regression/)
-                echo "::warning::review gate: Codex's verdict does not end in the VERDICT: trailer the prompt asks for, so this run publishes a lane error, not a review (the gate reads only a verdict's items); re-run all jobs for a new review."
+                echo "::warning::review gate: Codex's verdict does not end in the VERDICT: trailer the prompt asks for, even after the model job asked once more, so this run publishes a lane error, not a review (the gate reads only a verdict's items); re-run all jobs for a new review."
                 outcome=(--outcome error) ;;
               *) outcome=(--outcome error) ;;
             esac
