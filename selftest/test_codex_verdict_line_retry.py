@@ -250,7 +250,9 @@ def test_the_step_runs_after_the_review_only_with_a_gate_mode():
     )
     assert s["continue-on-error"] is True
     assert s["timeout-minutes"] == 5
-    assert "env" not in s  # no secret, no token: the login is already in CODEX_HOME
+    # No secret, no token (the login is already in CODEX_HOME): only the base's
+    # attributes for any git command Codex runs, as in the review step.
+    assert s["env"] == {"GIT_ATTR_SOURCE": "${{ github.event.pull_request.base.sha }}"}
 
 
 def test_a_review_the_gate_reads_blocking_findings_in_gets_regression_unasked(
@@ -265,10 +267,10 @@ def test_a_review_the_gate_reads_blocking_findings_in_gets_regression_unasked(
     assert r.asked() is None
     assert r.verdict() == FINDINGS_VERDICT + "\nVERDICT: REGRESSION\n"
     assert reading(r.out / "codex.verdict.full") == ("regression", "regression", "true")
-    assert "gate reads 2 blocking finding(s) in it" in done.stdout
+    assert "(the comment job: clean; the gate: 2 blocking finding(s))" in done.stdout
     assert r.summary.read_text() == (
-        "- Verdict line: added without asking, as the gate reads 2 blocking "
-        "finding(s) in the review: `VERDICT: REGRESSION`\n"
+        "- Verdict line: added without asking, as the review already reads as a "
+        "regression: `VERDICT: REGRESSION`\n"
     )
 
 
@@ -509,4 +511,65 @@ def test_the_line_is_added_only_while_the_verdict_fits_the_handoff(
 
 def test_the_limit_is_the_handoffs():
     assert "-gt 480000 ]" in shipped(HANDOFF)
-    assert 'wc -c) ))" -gt 480000 ]' in shipped(RETRY)
+    assert '[ "$((chars))" -gt 480000 ]' in shipped(RETRY)
+
+
+def gate_blocking(text):
+    """How many blocking findings the gate reads in a review."""
+    done = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            f"import * as core from {json.dumps((SCRIPTS / 'review-gate-core.mjs').as_uri())};"
+            "process.stdout.write(String(core.codexBlocking(core.parseCodexItems(process.argv[1]))));",
+            text,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return int(done.stdout)
+
+
+def test_a_review_only_the_comment_job_reads_as_a_regression_gets_no_clean_line(
+    tmp_path,
+):
+    # A marker mid-line: codex-verdict.mjs reads a regression, the gate's own
+    # parser nothing. A CLEAN answer would have let the gate pass it.
+    review = "One regression: ./app.py:3 - the retry never stops"
+    assert gate_blocking(review) == 0
+    r = Run(tmp_path, review, "VERDICT: CLEAN")
+    for name in (INSTALL, REVIEW):
+        assert r.run(name).returncode == 0
+    assert reading(r.out / "codex.verdict.full") == ("regression", "", "false")
+    done = r.run(RETRY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert r.asked() is None
+    assert r.verdict() == review + "\n\nVERDICT: REGRESSION\n"
+    assert reading(r.out / "codex.verdict.full") == ("regression", "regression", "true")
+
+
+@pytest.mark.parametrize(
+    "tool, shim",
+    [
+        # a copy that stops partway, and a count that fails after printing one
+        ("cp", 'head -c 10 "$1" > "$2"; exit 1'),
+        ("base64", "cat > /dev/null; echo QUJD; exit 1"),
+    ],
+)
+def test_a_failed_write_never_replaces_the_verdict(tmp_path, tool, shim):
+    r = Run(tmp_path, CLEAN, "VERDICT: CLEAN")
+    for name in (INSTALL, REVIEW):
+        assert r.run(name).returncode == 0
+    before = r.verdict()
+    fake = r.tmp / "bin" / tool
+    fake.write_text(f"#!/bin/bash\n{shim}\n")
+    fake.chmod(0o755)
+    done = r.run(RETRY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert r.asked() is not None
+    assert r.verdict() == before
+    assert not (r.out / "codex.verdict.full.new").exists()
+    assert "could not write the verdict with its VERDICT: line" in done.stdout

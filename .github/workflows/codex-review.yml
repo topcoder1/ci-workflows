@@ -1359,9 +1359,9 @@ jobs:
       #
       # So where the comment job would read a clean or a regression verdict
       # with no trailer, its lane-error case, this step adds the line. Where
-      # the gate already reads a blocking finding in the review, the line is
-      # VERDICT: REGRESSION, without asking: the gate holds on that finding
-      # whatever the last line says. Otherwise it asks Codex once more, in the
+      # the review already reads as a regression, to the comment job or to the
+      # gate, the line is VERDICT: REGRESSION, without asking. Otherwise it
+      # asks Codex once more, in the
       # same session (`codex exec resume` with the session id from the
       # review's banner), for that line alone, and adds it to the verdict only
       # when the answer is exactly one such line. A review that produced
@@ -1378,12 +1378,16 @@ jobs:
       # fails on, or a line that would make the verdict too large to hand to
       # the comment job. The step's own failures do not
       # fail the job (continue-on-error), and the verdict file is replaced
-      # whole or not at all. Without a gate mode nothing reads the trailer, so
-      # nothing is asked. Pinned by selftest/test_codex_verdict_line_retry.py.
+      # whole or not at all. Without a gate mode the step does not run: the
+      # gate is the reader that needs the line. Pinned by selftest/test_codex_verdict_line_retry.py.
       - name: Ask Codex once more for the review gate's verdict line
         if: steps.gate.outputs.should_run == 'true' && steps.gate_mode.outputs.mode != ''
         continue-on-error: true
         timeout-minutes: 5
+        env:
+          # As in the review step: any git command Codex runs reads the base
+          # commit's attributes, never the PR's own .gitattributes.
+          GIT_ATTR_SOURCE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           full=/tmp/codex.verdict.full
@@ -1405,22 +1409,38 @@ jobs:
           # The line goes last, in one spelling, and only while the verdict still fits the
           # hand-off to the comment job (at most 480000 base64 characters: "Hand the verdict
           # to the comment job"), past which that job would deliver none of the review.
+          # Callers use `add_line ... || exit 0`, which turns errexit off inside it, so each
+          # command is checked here: a copy or a count that failed partway never replaces
+          # the verdict.
           add_line() {
-            { cat "$full"; printf '\nVERDICT: %s\n' "$1"; } > "${full}.new"
-            if [ "$(( $(base64 < "${full}.new" | tr -d '\n' | wc -c) ))" -gt 480000 ]; then
+            local chars
+            if ! cp "$full" "${full}.new" \
+                || ! printf '\nVERDICT: %s\n' "$1" >> "${full}.new" \
+                || ! chars=$(base64 < "${full}.new" | tr -d '\n' | wc -c) \
+                || ! [[ $chars =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]]; then
+              rm -f "${full}.new"
+              echo "::warning::review gate: could not write the verdict with its VERDICT: line, so it stays as it was and the gate reads this run as a lane error."
+              return 1
+            fi
+            if [ "$((chars))" -gt 480000 ]; then
               rm -f "${full}.new"
               echo "::warning::review gate: with the VERDICT: line added, the verdict would be too large to hand to the comment job, so it stays as it was and the gate reads this run as a lane error."
               return 1
             fi
-            mv "${full}.new" "$full"
+            if ! mv "${full}.new" "$full"; then
+              rm -f "${full}.new"
+              echo "::warning::review gate: could not write the verdict with its VERDICT: line, so it stays as it was and the gate reads this run as a lane error."
+              return 1
+            fi
           }
 
-          # The gate's own reading of the review (review-gate-core.mjs, fetched with the
-          # gate's mode): a review it already reads a blocking finding in ([P0]-[P2] items,
-          # `regression:` lines, VERDICT: REGRESSION anywhere) holds the pull request
-          # whatever its last line says, and a CLEAN line would only contradict that. Such a
-          # review gets the REGRESSION line without asking. Codex is asked only about a
-          # review the gate reads nothing blocking in, where its answer decides.
+          # Both readings of the review: the comment job's (codex-verdict.mjs, the state
+          # above) and the gate's own (review-gate-core.mjs, fetched with the gate's mode).
+          # A review either one already reads as a regression ([P0]-[P2] items,
+          # `regression:` lines, VERDICT: REGRESSION anywhere, as each reads them) gets the
+          # REGRESSION line without asking: a CLEAN line would contradict it, and where only
+          # the comment job read it so, would let the gate pass it. Codex is asked only
+          # about a review both read as clean, where its answer decides.
           blocking_js='import { readFileSync } from "node:fs";
           import { pathToFileURL } from "node:url";
           const core = await import(pathToFileURL(process.argv[1]).href);
@@ -1430,10 +1450,10 @@ jobs:
             echo "::warning::review gate: could not read Codex's review as the gate reads it, so the gate reads this run as a lane error."
             exit 0
           fi
-          if [ "$blocking" -gt 0 ]; then
+          if [ "$state" = regression ] || [ "$blocking" -gt 0 ]; then
             add_line REGRESSION || exit 0
-            echo "::notice::review gate: Codex's answer did not end in its VERDICT: line, and the gate reads ${blocking} blocking finding(s) in it, so VERDICT: REGRESSION is now its last line, added without asking."
-            echo "- Verdict line: added without asking, as the gate reads ${blocking} blocking finding(s) in the review: \`VERDICT: REGRESSION\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::review gate: Codex's answer did not end in its VERDICT: line, and it already reads as a regression (the comment job: ${state}; the gate: ${blocking} blocking finding(s)), so VERDICT: REGRESSION is now its last line, added without asking."
+            echo "- Verdict line: added without asking, as the review already reads as a regression: \`VERDICT: REGRESSION\`" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
