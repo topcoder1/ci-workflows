@@ -1095,9 +1095,10 @@ function commitsOf(s) {
 
 // --- the lanes ---------------------------------------------------------------------------
 
-// Each lane's newest run of its configured workflow file on this head. Each page is an object
-// with a list of runs, each a workflow run as the gate reads one (isWorkflowRun); zero pages
-// (see pages) or an answer of another shape is a failed read.
+// Each lane's newest run of its configured workflow file on this head that did not end
+// skipped, or its newest run when every one did (the comment in the loop says why). Each page
+// is an object with a list of runs, each a workflow run as the gate reads one (isWorkflowRun);
+// zero pages (see pages) or an answer of another shape is a failed read.
 function laneStates(s) {
   const { ctx, head } = s;
   const runs = pages(ctx, `repos/${ctx.repo}/actions/runs?head_sha=${head}&event=pull_request&per_page=100`).flatMap(
