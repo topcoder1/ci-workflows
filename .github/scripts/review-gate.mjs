@@ -1109,12 +1109,17 @@ function laneStates(s) {
       return page;
     }
   );
+  const newest = (list) => list.reduce((n, r) => (n === null || r.id > n.id ? r : n), null);
   const lanes = {};
   for (const lane of LANES) {
     const path = ctx.config[`${lane}_workflow`];
-    const run = runs
-      .filter((r) => r?.path === path && r.event === 'pull_request' && r.head_sha === head)
-      .reduce((newest, r) => (newest === null || r.id > newest.id ? r : newest), null);
+    const mine = runs.filter((r) => r?.path === path && r.event === 'pull_request' && r.head_sha === head);
+    // A run whose every job skipped reviewed nothing. A pull request taken from draft to ready
+    // gets one beside the ready_for_review run when an event's payload still read draft (the
+    // callers keep draft-payload runs in a concurrency group of their own, so neither cancels
+    // the other), and it can take the higher id (whois-api-llc/wxa_ssl#78). The lane reads its
+    // newest run that did not end skipped, and its newest run only when every one did.
+    const run = newest(mine.filter((r) => r.conclusion !== 'skipped')) ?? newest(mine);
     lanes[lane] = run === null ? { state: 'none' } : laneState(s, lane, run);
   }
   return lanes;
