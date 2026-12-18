@@ -219,7 +219,8 @@ name: Review Gate
 #   that holds that commit still can.
 # - A pull request that shared its head commit with another can fail as a lane error once
 #   the other leaves that commit (closed, or pushed on): the newest review-lane runs there
-#   may be the other's, and the gate reads only the newest. Re-running its own lane runs
+#   may be the other's, and the gate reads only each lane's newest run that did not end
+#   skipped (its newest run, when every one did). Re-running its own lane runs
 #   doesn't help, as the other's stay newer; a push to it, or closing and reopening it,
 #   runs its lanes again.
 # - Two open pull requests on one head commit whose base branches set different modes show

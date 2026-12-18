@@ -1566,6 +1566,41 @@ test('(o) an artifact from an earlier attempt of the run, or otherwise not this 
   assert.deepEqual(verdict(onlyWrite(gate(running)).body), pending('waiting: Codex review'), 'a running lane');
 });
 
+test('(o2) a newer run whose every job skipped reviewed nothing: the lane reads its newest run that did not', () => {
+  // whois-api-llc/wxa_ssl#78: taken from draft to ready, it got the ready_for_review run (902,
+  // success) and, in the same second, a run whose payload still read draft (903): every job
+  // skipped there, and its id is the higher
+  const clean = done('success', 'clean: both reviews cleared bbbbbbb');
+  const noop = cleanWorld();
+  noop.runs[B].push(laneRun('codex', B, { id: 903, conclusion: 'skipped' }));
+  assert.deepEqual(verdict(onlyWrite(gate(noop)).body), clean, 'a skipped run after a success');
+  const claudeNoop = cleanWorld();
+  claudeNoop.runs[B].push(laneRun('claude', B, { id: 904, conclusion: 'skipped' }));
+  assert.deepEqual(verdict(onlyWrite(gate(claudeNoop)).body), clean, "Claude's too");
+  // the run that did review still decides: a failure, or a run still going, stays what it is
+  const failed = cleanWorld();
+  failed.runs[B][1] = laneRun('codex', B, { conclusion: 'failure' });
+  failed.runs[B].push(laneRun('codex', B, { id: 903, conclusion: 'skipped' }));
+  assert.deepEqual(
+    verdict(onlyWrite(gate(failed)).body),
+    done('failure', 'lane error: Codex run failed; re-run it if it crashed, or push a fix if it posted findings'),
+    'a skipped run after a failure'
+  );
+  const running = cleanWorld();
+  running.runs[B][1] = laneRun('codex', B, { status: 'in_progress', conclusion: null });
+  running.runs[B].push(laneRun('codex', B, { id: 903, conclusion: 'skipped' }));
+  assert.deepEqual(verdict(onlyWrite(gate(running)).body), pending('waiting: Codex review'), 'a skipped run after a running one');
+  // with no other run, a skipped one is still the lane's run, and still a lane error
+  const only = cleanWorld();
+  only.runs[B][1] = laneRun('codex', B, { conclusion: 'skipped' });
+  only.runs[B].push(laneRun('codex', B, { id: 903, conclusion: 'skipped' }));
+  assert.deepEqual(
+    verdict(onlyWrite(gate(only)).body),
+    done('failure', 'lane error: Codex run concluded skipped, not success; see the run'),
+    'only skipped runs'
+  );
+});
+
 test('(p) --due-out writes at most 20 findings per lane across the run\'s PRs', () => {
   const w = world({ prs: { 7: pr(7, B), 8: pr(8, C) }, open: [7, 8] });
   const many = (offset) => Array.from({ length: 15 }, (_, i) => finding(`claude:${offset + i}`));
