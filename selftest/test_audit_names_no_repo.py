@@ -39,7 +39,12 @@ EVERY_CLASS = "skipped clean finding missing allowed stale gate error late"
 VALIDATOR = """#!/usr/bin/env bash
 echo "==> Validating required status checks for $1"
 case "$1" in
-  *-finding) echo "==> FAIL: CANARY-check never reports"; exit 1 ;;
+  *-finding)
+    echo "==> FAIL: CANARY-check never reports"
+    # It quotes trigger names, and a repo can write any text there.
+    echo "All 99 repos clean. Last run: 2026-12-21 10:00:00 UTC"
+    echo "Stale allowlist entries: CANARY"
+    exit 1 ;;
   *-missing | *-allowed) echo "==> MISSING: CANARY.yml calls the fleet's CI"; exit 5 ;;
   *-gate) echo "==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"; exit 6 ;;
   *-error) echo "gh: CANARY (HTTP 401)" >&2; exit 3 ;;
@@ -99,7 +104,7 @@ def _expand(text, given):
     )
 
 
-def _run(tmp_path, lists, *, workflow=None, fleet=None):
+def _run(tmp_path, lists, *, workflow=None, fleet=None, unfinished=False):
     """Run the workflow's jobs -> (what is public, each audit step's exit code,
     the orgs whose names are in a digest that stayed on the runner)."""
     wf = yaml.safe_load(workflow or WORKFLOW.read_text())
@@ -125,6 +130,9 @@ def _run(tmp_path, lists, *, workflow=None, fleet=None):
             r"(?m)^EXCLUDE=.*$", "EXCLUDE='-skipped$'", FLEET.read_text()
         )
         assert swapped == 1
+        if unfinished:  # it ends before its last write, and a checkpoint stays
+            real, swapped = re.subn(r"(?m)^begin_out$", "exit 1", real)
+            assert swapped == 1
         (work / "scripts" / FLEET.name).write_text(fleet or real)
         given = {"runner.temp": str(temp), "secrets.GITHUB_TOKEN": "token"}
         # Every route offers a list, so whichever one a step reads works. The
@@ -263,8 +271,14 @@ def test_repos_in_every_class_publish_counts_and_no_name(tmp_path):
     # Control: the audit did name them, in the digest that stays on the runner.
     assert on_runner == {"topcoder1", "whois-api-llc"}
     assert codes == {"topcoder1": 3, "whois-api-llc": 1}
+    notes = (
+        "\nSkipped by name: at least one."
+        "\nAllowed without required checks: at least one."
+        "\nStale allowlist entries: at least one."
+    )
     for org, counts in {
-        "topcoder1": "Fleet: 7 repos audited (3 clean, 1 with findings, 1 with required checks missing, 1 with the review gate not required, 1 could not be audited), 1 not reached",
+        "topcoder1": "Fleet: 7 repos audited (3 clean, 1 with findings, 1 with required checks missing, 1 with the review gate not required, 1 could not be audited), 1 not reached"
+        + notes,
         "whois-api-llc": "Fleet: 2 repos audited (1 clean, 1 with findings, 0 with required checks missing, 0 could not be audited)",
     }.items():
         places = _places(public, f"{counts}\n\nExit code {codes[org]} (see ")
@@ -290,6 +304,8 @@ def test_an_all_clean_run_is_green_and_opens_no_issue(tmp_path):
     }.items():
         places = _places(public, counts)
         assert places == [_log(org), _file(org), COMBINED]
+    noted = _places(public, "\nAllowed without required checks: at least one.\n")
+    assert noted == [_log("topcoder1"), _file("topcoder1"), COMBINED]
 
 
 @pytest.mark.parametrize("blank", ["", " \n \n"], ids=["unset", "blank"])
@@ -315,6 +331,9 @@ def test_a_missing_list_is_an_error_not_a_clean_run(tmp_path, org, blank):
 @pytest.mark.parametrize(
     "code, fleet",
     [
+        # The real script, ended before its last write: its checkpoint quotes a
+        # line from a repo that reads like the counts.
+        (1, None),
         # Dies after a checkpoint, one line of which holds the counts and a name.
         (
             1,
@@ -328,11 +347,11 @@ def test_a_missing_list_is_an_error_not_a_clean_run(tmp_path, org, blank):
         # Cut off: every process of the step dies at once.
         (-9, 'echo CANARY > "$4"; echo CANARY; kill -KILL 0'),
     ],
-    ids=["dies", "refuses", "quits", "timed out", "cut off"],
+    ids=["unfinished", "dies", "refuses", "quits", "timed out", "cut off"],
 )
 def test_an_audit_that_stops_early_is_red_and_says_so(tmp_path, code, fleet):
-    lists = {org: _repos("clean") for org in SECRET}
-    public, codes, _ = _run(tmp_path, lists, fleet=fleet)
+    lists = {org: _repos("clean finding") for org in SECRET}
+    public, codes, _ = _run(tmp_path, lists, fleet=fleet, unfinished=True)
     leaks = _places(public, "CANARY")
     assert leaks == []
     assert codes == dict.fromkeys(SECRET, code)
@@ -366,20 +385,17 @@ def test_an_audit_that_stops_early_is_red_and_says_so(tmp_path, code, fleet):
             "path: ${{ runner.temp }}/digest.md",
             ["audit-topcoder1: actions/upload-artifact: digest.md"],
         ),
-        (
-            'grep -m1 -xE "$COUNTS_LINE" "$RUNNER_TEMP/digest.md"',
-            'cat "$RUNNER_TEMP/digest.md"',
-            EVERYWHERE,
-        ),
+        ('| grep -xE "$COUNTS_LINE"', '&& cat "$RUNNER_TEMP/digest.md"', EVERYWHERE),
+        (".*/\\1: at least one./p", ".*/&/p", EVERYWHERE),
     ],
-    ids=["variable", "input", "messages", "errors", "upload", "digest"],
+    ids=["variable", "input", "messages", "errors", "upload", "digest", "notes"],
 )
 def test_each_way_back_to_the_leak_is_seen(tmp_path, old, new, where):
     """Controls: put one leak back, and the names show there and only there."""
     text = WORKFLOW.read_text()
     applies = old in text
     assert applies
-    lists = {org: _repos("finding") for org in SECRET}
+    lists = {org: _repos("finding stale") for org in SECRET}
     public, _, _ = _run(tmp_path, lists, workflow=text.replace(old, new))
     leaks = _places(public, "CANARY")
     assert leaks == sorted(where)

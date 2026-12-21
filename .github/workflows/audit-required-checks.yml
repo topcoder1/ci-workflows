@@ -35,9 +35,10 @@ name: Audit required checks
 #     secrets there (whole, and line by line), so the list is never written
 #     into the script, a variable or a dispatch input.
 #   - The fleet script's messages and digest name repos, so they stay on the
-#     runner. Only the digest's line of counts (COUNTS_LINE) and the exit code
-#     leave it, or a line saying that the audit stopped early. To see which
-#     repos, run scripts/audit-required-checks-fleet.sh over the same list.
+#     runner. Only the digest's line of counts (COUNTS_LINE), which notes it
+#     has (NOTES) and the exit code leave it, or a line saying that the audit
+#     stopped early. To see which repos, run
+#     scripts/audit-required-checks-fleet.sh over the same list.
 
 on:
   schedule:
@@ -52,6 +53,8 @@ permissions:
 env:
   # The digest's line of counts, whole: numbers and fixed words.
   COUNTS_LINE: 'All [0-9]+ repos clean\. Last run: [0-9: -]+ UTC|Fleet: [0-9]+ repos audited \([0-9]+ clean, [0-9]+ with findings, [0-9]+ with required checks missing,( [0-9]+ with the review gate not required,)? [0-9]+ could not be audited\)(, [0-9]+ not reached)?'
+  # The notes below that line name repos: this leaves only which notes there are.
+  NOTES: '2,7s/^(Skipped by name|Allowed without required checks|Stale allowlist entries).*/\1: at least one./p'
 
 concurrency:
   group: audit-required-checks
@@ -120,17 +123,20 @@ jobs:
           export REVIEW_GATE_MODE_HELPER="$PWD/scripts/review-gate-mode.mjs"
 
           # What the fleet script prints and writes names repos, so it stays on
-          # the runner; only the counts and the exit code are published. The
-          # "stopped" line is written first, so that a step cut off by its
-          # timeout has said so, and no line of counts is never a clean run.
+          # the runner; only the counts, which notes there are and the exit code
+          # are published. The "stopped" line is written first, so that a step
+          # cut off by its timeout has said so, and no line of counts is never a
+          # clean run.
           published=per-org-digest-topcoder1.md
           echo "The audit stopped before it finished." > "$published"
           rc=0
           bash scripts/audit-required-checks-fleet.sh \
             --repos "$FLEET_REPOS" \
             --out "$RUNNER_TEMP/digest.md" > /dev/null 2>&1 || rc=$?
-          if counts="$(grep -m1 -xE "$COUNTS_LINE" "$RUNNER_TEMP/digest.md" 2> /dev/null)"; then
-            echo "$counts" > "$published"
+          # The counts are in the first four lines of a finished digest only. A
+          # line further down may be a repo's own text, quoted by the validator.
+          if counts="$(head -n 4 "$RUNNER_TEMP/digest.md" 2> /dev/null | grep -xE "$COUNTS_LINE")"; then
+            { echo "$counts"; sed -nE "$NOTES" "$RUNNER_TEMP/digest.md"; } > "$published"
           elif [[ $rc -eq 0 ]]; then
             rc=3
           fi
@@ -199,17 +205,20 @@ jobs:
           export REVIEW_GATE_MODE_HELPER="$PWD/scripts/review-gate-mode.mjs"
 
           # What the fleet script prints and writes names repos, so it stays on
-          # the runner; only the counts and the exit code are published. The
-          # "stopped" line is written first, so that a step cut off by its
-          # timeout has said so, and no line of counts is never a clean run.
+          # the runner; only the counts, which notes there are and the exit code
+          # are published. The "stopped" line is written first, so that a step
+          # cut off by its timeout has said so, and no line of counts is never a
+          # clean run.
           published=per-org-digest-whois-api-llc.md
           echo "The audit stopped before it finished." > "$published"
           rc=0
           bash scripts/audit-required-checks-fleet.sh \
             --repos "$FLEET_REPOS" \
             --out "$RUNNER_TEMP/digest.md" > /dev/null 2>&1 || rc=$?
-          if counts="$(grep -m1 -xE "$COUNTS_LINE" "$RUNNER_TEMP/digest.md" 2> /dev/null)"; then
-            echo "$counts" > "$published"
+          # The counts are in the first four lines of a finished digest only. A
+          # line further down may be a repo's own text, quoted by the validator.
+          if counts="$(head -n 4 "$RUNNER_TEMP/digest.md" 2> /dev/null | grep -xE "$COUNTS_LINE")"; then
+            { echo "$counts"; sed -nE "$NOTES" "$RUNNER_TEMP/digest.md"; } > "$published"
           elif [[ $rc -eq 0 ]]; then
             rc=3
           fi
