@@ -86,17 +86,39 @@ jobs:
           # Both files come from the same already-retried API call pattern, so
           # this job now depends on ONE external service instead of two; npm was
           # a fleet-wide wedge vector in front of a fail-closed gate.
-          dir="$(mktemp -d "${RUNNER_TEMP:?}/pr-classify.XXXXXX")"
-          fetch_script() {
-            gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/$1" --jq '.content'
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
           }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/pr-classify.XXXXXX")"
           for s in classify.mjs classifier-deps.mjs; do
-            retry fetch_script "$s" | base64 -d > "$dir/$s"
+            retry take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/$s" "$dir/$s" || true
             # An empty file imports cleanly as a module with no exports, which
             # would surface much later as "parse is not a function". Fail here,
             # where the message names the actual problem.
             if [ ! -s "$dir/$s" ]; then
-              echo "::error::fetched an empty $s from topcoder1/ci-workflows — refusing to classify."
+              echo "::error::could not fetch a whole, non-empty $s from topcoder1/ci-workflows — refusing to classify."
               exit 1
             fi
           done

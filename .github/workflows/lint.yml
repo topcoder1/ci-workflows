@@ -354,8 +354,32 @@ jobs:
             checker="$dir/check_draft_gate_triggers.py"
             # ?ref=main in the URL keeps this a GET pinned to main, the source this
             # reusable documents (@main); a -f ref=main field would make it a POST.
-            gh api "repos/topcoder1/ci-workflows/contents/selftest/check_draft_gate_triggers.py?ref=main" \
-              --jq .content | base64 -d > "$checker"
+            # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+            # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+            # number. A file over 1 MB answers with encoding "none" and no content, and a
+            # script cut between two statements can still run and exit 0; either fails
+            # here, and leaves no file behind.
+            whole_answer() {  # $1: a contents API answer, $2: the file to write
+              local size
+              if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                  | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+                jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+                [ "$(wc -c < "$2")" -eq "$size" ]; then
+                return 0
+              fi
+              rm -f "$2"
+              return 1
+            }
+            take_whole() {  # $1: a contents API path, $2: the file to write
+              local answer
+              if answer="$(gh api "$1" < /dev/null)"; then
+                whole_answer "$answer" "$2"
+                return
+              fi
+              rm -f "$2"
+              return 1
+            }
+            take_whole "repos/topcoder1/ci-workflows/contents/selftest/check_draft_gate_triggers.py?ref=main" "$checker" || true
             if [ ! -s "$checker" ]; then
               echo "::error::fetched an empty draft-gate checker from topcoder1/ci-workflows; refusing to report the check as passed."
               exit 1

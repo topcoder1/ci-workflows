@@ -183,6 +183,8 @@ echo "✓ extracted classifier_hold step ($(wc -l < "$T/hold.sh" | tr -d ' ') li
 #     STUB_RISK_FILE         — BASE-ref risk-paths.yml fixture; '' = 404
 #     STUB_RISK_DEFAULT_FILE — DEFAULT-branch fixture; '' = 404
 #     STUB_RISK_RC           — nonzero: base-ref read fails NON-404
+#     STUB_RISK_CUT          — nonzero: the base-ref answer is cut, its first
+#                              half beside the whole file's size
 #     STUB_FILES             — file holding the changed-file list
 #     STUB_FILES_RC          — nonzero: the changed-file listing fails
 #     STUB_RENAMES           — newline-separated rename SOURCES
@@ -211,10 +213,10 @@ case "$args" in
     printf '%s\n' "$STUB_HEAD"
     ;;
   *contents/.github/scripts/classify.mjs*)
-    base64 < "${STUB_CLASSIFY_FILE:-$REAL_CLASSIFY}"
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "${STUB_CLASSIFY_FILE:-$REAL_CLASSIFY}" | tr -d ' ')" "$(base64 < "${STUB_CLASSIFY_FILE:-$REAL_CLASSIFY}" | tr -d '\n')"
     ;;
   *contents/.github/scripts/classifier-deps.mjs*)
-    base64 < "$REAL_DEPS"
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$REAL_DEPS" | tr -d ' ')" "$(base64 < "$REAL_DEPS" | tr -d '\n')"
     ;;
   *contents/.github/risk-paths.yml*)
     _ref=""
@@ -226,11 +228,16 @@ case "$args" in
       base)
         [ "${STUB_RISK_RC:-0}" != "0" ] && { echo "gh: Internal Server Error (HTTP 500)" >&2; exit 1; }
         [ -z "${STUB_RISK_FILE:-}" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-        base64 < "$STUB_RISK_FILE"
+        _size=$(wc -c < "$STUB_RISK_FILE" | tr -d ' ')
+        if [ "${STUB_RISK_CUT:-0}" != "0" ]; then
+          printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$_size" "$(head -c $((_size / 2)) "$STUB_RISK_FILE" | base64 | tr -d '\n')"
+        else
+          printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$_size" "$(base64 < "$STUB_RISK_FILE" | tr -d '\n')"
+        fi
         ;;
       default)
         [ -z "${STUB_RISK_DEFAULT_FILE:-}" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-        base64 < "$STUB_RISK_DEFAULT_FILE"
+        printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$STUB_RISK_DEFAULT_FILE" | tr -d ' ')" "$(base64 < "$STUB_RISK_DEFAULT_FILE" | tr -d '\n')"
         ;;
       *)
         echo "gh-stub: risk-paths read with an unexpected ref (head read?): $args" >&2
@@ -279,6 +286,7 @@ CASE_BASE_REF="main"; CASE_DEFAULT_BRANCH="main"; CASE_STANDING_ARM=""
 STUB_HEAD="$STUB_HEAD_DEFAULT"; STUB_HEAD_RC=0; STUB_CALLS="$T/calls.log"
 
 reset_case() {
+  STUB_RISK_CUT=0
   STUB_RISK_FILE=""; STUB_RISK_DEFAULT_FILE=""; STUB_RISK_RC=0
   STUB_FILES_RC=0; STUB_RENAMES=""; STUB_RENAMES_RC=0; STUB_CLASSIFY_FILE=""
   CASE_BASE_REF="main"; CASE_DEFAULT_BRANCH="main"; CASE_STANDING_ARM=""
@@ -297,7 +305,7 @@ run_hold() {
     DEFAULT_BRANCH="$CASE_DEFAULT_BRANCH" STANDING_ARM="$CASE_STANDING_ARM" \
     GITHUB_OUTPUT="$OUT_FILE" GH_TOKEN=stub \
     STUB_RISK_FILE="$STUB_RISK_FILE" STUB_RISK_DEFAULT_FILE="$STUB_RISK_DEFAULT_FILE" \
-    STUB_RISK_RC="$STUB_RISK_RC" STUB_FILES="$STUB_FILES" STUB_FILES_RC="$STUB_FILES_RC" \
+    STUB_RISK_RC="$STUB_RISK_RC" STUB_RISK_CUT="${STUB_RISK_CUT:-0}" STUB_FILES="$STUB_FILES" STUB_FILES_RC="$STUB_FILES_RC" \
     STUB_RENAMES="$STUB_RENAMES" STUB_RENAMES_RC="$STUB_RENAMES_RC" \
     STUB_CLASSIFY_FILE="$STUB_CLASSIFY_FILE" \
     REAL_CLASSIFY="$REAL_CLASSIFY" REAL_DEPS="$REAL_DEPS" \
@@ -433,6 +441,22 @@ STUB_RISK_RC=1
 printf '%s\n' "docs/notes.md" > "$STUB_FILES"
 run_hold
 expect "unreadable risk-paths.yml (HTTP 500 ×3) ⇒ held, not armed" 1 rules-unreadable
+
+# A cut rules answer: its first half beside the whole file's size. Read as it
+# came, it would lose the second half's entries.
+reset_case
+STUB_RISK_FILE="$T/risk-fixture.yml"
+STUB_RISK_CUT=1
+printf '%s\n' "docs/notes.md" > "$STUB_FILES"
+run_hold
+expect "a cut risk-paths.yml answer (content shorter than its size) ⇒ held, not armed" 1 rules-unreadable
+if grep -q "was not whole" <<<"$HOLD_LOG"; then
+  echo "✓ a cut risk-paths.yml answer is named as not whole"
+else
+  echo "✗ a cut risk-paths.yml answer is named as not whole. Output:"
+  echo "$HOLD_LOG" | sed 's/^/    /'
+  failed=1
+fi
 
 reset_case
 STUB_RISK_FILE="$T/risk-fixture.yml"

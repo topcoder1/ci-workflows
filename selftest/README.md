@@ -1222,6 +1222,23 @@ arbitrary helper scripts; that's a different kind of repo.
   alone, a pipe appended to each script that it must report on that script's
   last line, a file it cannot parse failing rather than passing, and a floor
   on the number of scripts read.
+- `test_contents_reads_whole.py` — every file a workflow reads through
+  the contents API is taken whole or not at all, as `review-gate.yml` took
+  its scripts from the start: `encoding` base64 and a string `content` that
+  decodes to exactly `size` bytes, a whole number. The other workflows took
+  `.content` through gh's `--jq` and decoded whatever came, so a file over
+  1 MB (encoding "none", no content) or a cut answer could still run as a
+  script, or parse as a rules file with its last entries gone. Static: no
+  workflow takes `.content` through `--jq`; every contents read is a
+  `take_whole` call, a `whole_answer` read, the gate's inline form, or
+  claude-review's caller check (blob sha only); every copy of the helper is
+  the same text. Run in bash: a whole answer is written byte for byte
+  (non-ASCII across base64 lines, binary, past 128 KiB, empty); thirteen
+  answers that are not whole, and a failing `gh`, fail and leave no file.
+  The automerge lanes' rules file is pinned where its step runs:
+  `STUB_RISK_CUT` in `test_automerge_riskfile_gate.sh` and
+  `test_safe_paths_classifier_hold.sh` serves its first half beside the
+  whole file's size, and each lane must fail closed or hold.
 - `test_workflow_guards.py` — pytest wrapper that runs the `.sh`
   selftests above, so `tests-runner.yml`'s self-test path enforces them
   in CI.

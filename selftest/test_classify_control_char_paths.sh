@@ -203,9 +203,9 @@ case "$args" in
   *"--jq .head.sha"*) printf '%s\n' "$STUB_HEAD" ;;
   *auto_merge*) echo none ;;
   *labels*) : ;;
-  *contents/.github/risk-paths.yml*) base64 < "$STUB_RULES" ;;
-  *contents/.github/scripts/classify.mjs*) base64 < "$STUB_SCRIPTS/classify.mjs" ;;
-  *contents/.github/scripts/classifier-deps.mjs*) base64 < "$STUB_SCRIPTS/classifier-deps.mjs" ;;
+  *contents/.github/risk-paths.yml*) printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$STUB_RULES" | tr -d ' ')" "$(base64 < "$STUB_RULES" | tr -d '\n')" ;;
+  *contents/.github/scripts/classify.mjs*) printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$STUB_SCRIPTS/classify.mjs" | tr -d ' ')" "$(base64 < "$STUB_SCRIPTS/classify.mjs" | tr -d '\n')" ;;
+  *contents/.github/scripts/classifier-deps.mjs*) printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$STUB_SCRIPTS/classifier-deps.mjs" | tr -d ' ')" "$(base64 < "$STUB_SCRIPTS/classifier-deps.mjs" | tr -d '\n')" ;;
   *) echo "gh-stub: unexpected call: $args" >&2; exit 64 ;;
 esac
 STUB
