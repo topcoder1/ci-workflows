@@ -1522,14 +1522,22 @@ def fetch_script(tmp_path, failures):
     bin_dir.mkdir()
     calls = tmp_path / "gh-calls"
     naps = tmp_path / "sleeps"
-    encoded = base64.b64encode(SCRIPT_TEXT.encode()).decode()
+    # A contents answer as GitHub sends one: base64 content beside its size in bytes.
+    answer = json.dumps(
+        {
+            "type": "file",
+            "encoding": "base64",
+            "size": len(SCRIPT_TEXT.encode()),
+            "content": base64.b64encode(SCRIPT_TEXT.encode()).decode(),
+        }
+    )
     (bin_dir / "gh").write_text(
         "#!/usr/bin/env bash\n"
         f'printf "%s\\n" "$*" >> "{calls}"\n'
         f'if [ "$(wc -l < "{calls}")" -le {failures} ]; then\n'
         '  echo \'{"message":"Service Unavailable","status":"503"}\'; exit 1\n'
         "fi\n"
-        f"printf '%s\\n' '{encoded}'\n"
+        f"printf '%s\\n' '{answer}'\n"
     )
     (bin_dir / "sleep").write_text(f'#!/usr/bin/env bash\necho "$1" >> "{naps}"\n')
     for stub in ("gh", "sleep"):
