@@ -14,9 +14,10 @@
 // (isTestRequest). A Claude finding's severity is the one it opens with (claudePrio). A [P3], a
 // Claude [P2] and a test request never block; the summary lists them, and counts the findings by
 // severity, those with none too. An earlier blocking finding is re-checked once per new head
-// (never at the head that raised it) and closes only when both re-check runs say `fixed` or
-// `obsolete`. A finding the repositories' owner accepted (review-gate.mjs, acceptances) stays
-// recorded, with who, when, which comment and why, and holds nothing while that comment stands.
+// (never at the head that raised it, nor at one where the pull request's own patch is the same:
+// isDue) and closes only when both re-check runs say `fixed` or `obsolete`. A finding the
+// repositories' owner accepted (review-gate.mjs, acceptances) stays recorded, with who, when,
+// which comment and why, and holds nothing while that comment stands.
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
@@ -579,6 +580,11 @@ function ledgerProblem(l) {
   if (!Number.isInteger(l.pr)) return 'pr is not a number';
   if (typeof l.updated_at !== 'string') return 'updated_at is not a string';
   if (!Array.isArray(l.findings)) return 'findings is not a list';
+  // absent in a ledger written before results were carried to a head with the same patch
+  const heads = l.lanes === undefined ? {} : l.lanes;
+  if (!heads || typeof heads !== 'object' || !LANES.every((lane) => heads[lane] === undefined || typeof heads[lane] === 'string')) {
+    return 'lanes does not name heads';
+  }
   return findingsProblem(l.findings);
 }
 
@@ -620,8 +626,9 @@ function isAcceptance(a) {
 }
 
 // The union of one PR's ledgers by finding id. An id in several takes its entry from
-// the ledger with the latest `updated_at`; no id is ever dropped. Callers pass only
-// the ledgers of one PR (a commit can head two PRs).
+// the ledger with the latest `updated_at`; no id is ever dropped. Each lane's head (`lanes`,
+// where the result the gate last used was made) is the latest one's that names it. Callers pass
+// only the ledgers of one PR (a commit can head two PRs).
 export function mergeLedgers(ls) {
   if (ls.length === 0) throw new Error('mergeLedgers: no ledgers to merge');
   if (ls.some((l) => l.pr !== ls[0].pr)) throw new Error('mergeLedgers: the ledgers are of different PRs');
@@ -647,7 +654,8 @@ export function mergeLedgers(ls) {
     }
   }
   const latest = byAge[byAge.length - 1];
-  return { v: 1, pr: latest.pr, updated_at: latest.updated_at, findings };
+  const lanes = Object.assign({}, ...byAge.map((l) => l.lanes));
+  return { v: 1, pr: latest.pr, updated_at: latest.updated_at, ...(Object.keys(lanes).length > 0 && { lanes }), findings };
 }
 
 // Whether a finding can hold the pull request: it blocks, and nobody accepted it.
@@ -664,9 +672,12 @@ function fingerprint(f) {
 }
 
 // Due for a re-check at `head`: open, holding, raised at another head (an unknown
-// head counts as earlier) and not yet re-checked at this one.
-export function isDue(f, head) {
-  return f.state === 'open' && holds(f) && f.first_head !== head && f.last_rechecked_head !== head;
+// head counts as earlier) and not yet re-checked at this one. A head where the pull request's
+// own patch is the same (`same`, asked only when the answer turns on it) is no other head: a
+// merge from the base branch leaves nothing new to check, and uses up no re-check.
+export function isDue(f, head, same = () => false) {
+  const here = (sha) => sha === head || (sha !== null && same(sha));
+  return f.state === 'open' && holds(f) && !here(f.first_head) && !here(f.last_rechecked_head);
 }
 
 // One re-check (two independent runs) of a finding at `head`. A finding not due there
@@ -674,8 +685,8 @@ export function isDue(f, head) {
 // or `obsolete` close it; anything else, or a missing run, leaves it open, split when
 // exactly one run closed it and disputed when either disputed it. Left open by its
 // fifth re-check, it is capped and never re-checked again.
-export function applyRecheck(f, runs, head) {
-  if (!isDue(f, head)) return f;
+export function applyRecheck(f, runs, head, same) {
+  if (!isDue(f, head, same)) return f;
   const pair = [runs?.[0], runs?.[1]];
   const closing = pair.filter((r) => r?.status === 'fixed' || r?.status === 'obsolete').length;
   const rechecks = f.rechecks + 1;
@@ -704,7 +715,8 @@ export function applyRecheck(f, runs, head) {
 
 // A finding closed at a commit the current head doesn't descend from (a force-push
 // dropped it) is open again, its re-check count kept; one that has had its five
-// re-checks comes back capped, never re-checked a sixth time.
+// re-checks comes back capped, never re-checked a sixth time. review-gate.mjs also takes a
+// commit with the head's own patch (a rebase) as one it descends from.
 export function reopenDropped(l, descends) {
   return {
     ...l,
@@ -716,15 +728,16 @@ export function reopenDropped(l, descends) {
   };
 }
 
-// A done lane's result the gate can read: this lane's, for this PR and head; a skip,
-// whose reason rule 8 judges, or a review carrying Claude's count of findings or Codex's
+// A done lane's result the gate can read: this lane's, for this PR and head, or for the earlier
+// head its state names (`head`), where review-gate.mjs found the pull request's patch the same; a
+// skip, whose reason rule 8 judges, or a review carrying Claude's count of findings or Codex's
 // verdict in the VERDICT trailer, read as codex-verdict.mjs reads the trailer
 // (hasVerdictTrailer). A Codex lane must name its run and attempt, which its finding ids
 // carry, and its result must be theirs.
 function readableResult(lane, laneState, head, pr) {
   const result = laneState.result;
   if (!result || typeof result !== 'object') return false;
-  if (result.schema !== 1 || result.lane !== lane || result.pr !== pr || result.head_sha !== head) return false;
+  if (result.schema !== 1 || result.lane !== lane || result.pr !== pr || result.head_sha !== (laneState.head ?? head)) return false;
   if (lane === 'codex') {
     const { runId, runAttempt } = laneState;
     if (!isRunNumber(runId) || !isRunNumber(runAttempt)) return false;
@@ -808,6 +821,7 @@ export function decide(input) {
   if (!Array.isArray(input.workflowFilesChanged)) throw new Error('decide: workflowFilesChanged is not a list');
   const head = input.headSha;
   const pr = input.ledger.pr;
+  const same = input.samePatch ?? (() => false);
   // Whether a finding is accepted is read afresh, never taken from the ledger, so deleting or
   // editing the comment takes the acceptance back.
   const findings = input.ledger.findings.map(({ accepted, ...f }) => f);
@@ -853,7 +867,7 @@ export function decide(input) {
   if (codex?.state === 'done' && readableResult('codex', codex, head, pr) && codex.result.outcome === 'reviewed') {
     const review = codex.result.verdict_text;
     const prefix = `codex:${codex.runId}.${codex.runAttempt}`;
-    for (const f of codexFindings(parseCodexItems(review), prefix, head, review)) record(f, true);
+    for (const f of codexFindings(parseCodexItems(review), prefix, codex.head ?? head, review)) record(f, true);
   }
   for (const { id, fingerprint: said, ...acceptance } of input.accepted ?? []) {
     const i = at.get(id);
@@ -868,10 +882,10 @@ export function decide(input) {
       recheckFailed.add(lane);
       continue;
     }
-    if (result.head_sha !== head) continue; // a re-check of another head
+    if (result.head_sha !== head && !same(result.head_sha)) continue; // a re-check of another head
     for (const { id, runs } of result.results) {
       const i = at.get(id);
-      if (i !== undefined && findings[i].lane === lane) findings[i] = applyRecheck(findings[i], runs, head);
+      if (i !== undefined && findings[i].lane === lane) findings[i] = applyRecheck(findings[i], runs, head, same);
     }
   }
   // A posted finding it can't record (no id, an unknown lane, ...) throws here, so the run
@@ -883,6 +897,10 @@ export function decide(input) {
   // A pass that rests on an acceptance says so, whichever rule passes it.
   const waived = findings.filter((f) => f.blocking && f.state !== 'closed' && f.accepted).length;
   if (conclusion === 'success' && waived > 0) title += `; ${waived} finding${waived > 1 ? 's' : ''} accepted by ${OWNER}`;
+  // So does one that rests on a review of an earlier head, where the pull request's patch is the same.
+  const carried = LANES.filter((lane) => input.lanes[lane]?.head !== undefined);
+  const from = (lane) => input.lanes[lane].head.slice(0, 7);
+  if (conclusion === 'success' && carried.length > 0) title += `; carried over: ${carried.map((lane) => `${LANE_NAME[lane]} from ${from(lane)}`).join(', ')}`;
   // Every workflow with `checks: write` posts its check runs as GitHub Actions, the app the
   // required check names, so a PR that adds or changes a workflow, or an action one runs, can
   // post a `review-gate` of its own, and a green one can't be told from the gate's. Such a PR
@@ -894,19 +912,25 @@ export function decide(input) {
     conclusion = 'failure';
     title = `needs Jonathan: changes workflow files (${JSON.stringify(workflows[0])}${more}); ${title}`;
   }
-  // The record takes the gate's own result, before shadow mode makes it a pass.
-  const reviews = reviewsOf(input, facts, conclusion, findings);
+  // The record takes the gate's own result, before shadow mode makes it a pass, and what each lane
+  // did on this very head: a review carried from an earlier one (`head`) is none of this one, so
+  // the lane is read as it stands here (`here`).
+  const onHead = { ...input, lanes: Object.fromEntries(LANES.map((lane) => [lane, input.lanes[lane]?.here ?? input.lanes[lane]])) };
+  const reviews = reviewsOf(onHead, laneFacts(onHead, findings), conclusion, findings);
   if (input.mode === 'shadow') {
     title = `shadow, would be ${conclusion ?? 'pending'}: ${title}`;
     conclusion = 'success';
   }
-  const summary = summarize(title, findings, reviews);
-  return { conclusion, title, summary, ledger: { ...input.ledger, findings }, due, reviews };
+  const lanes = { ...input.ledger.lanes };
+  for (const lane of LANES) if (input.lanes[lane]?.state === 'done') lanes[lane] = input.lanes[lane].head ?? head;
+  const told = carried.map((lane) => `${LANE_NAME[lane]}'s review is carried over from ${from(lane)}: this pull request's own changes are the same there.`);
+  const summary = summarize(title, findings, reviews, told);
+  return { conclusion, title, summary, ledger: { ...input.ledger, lanes, findings }, due, reviews };
 }
 
 // What each lane did on this PR's head, as the rules read it: judge's rules and the reviews
 // record (reviewsOf) read the lanes through this one reading, so the record never says more
-// than the rules saw.
+// than the rules saw. It says less where a review is carried over (decide).
 function laneFacts(input, findings) {
   const head = input.headSha;
   const pr = input.ledger.pr;
@@ -988,7 +1012,7 @@ function judge(input, findings, recheckFailed, facts) {
   }
 
   const due = {};
-  for (const lane of LANES) due[lane] = findings.filter((f) => f.lane === lane && isDue(f, head));
+  for (const lane of LANES) due[lane] = findings.filter((f) => f.lane === lane && isDue(f, head, input.samePatch));
   const failed = LANES.find((lane) => due[lane].length > 0 && recheckFailed.has(lane));
   if (failed) {
     return result('failure', `lane error: ${LANE_NAME[failed]} re-check failed; the next gate run retries`, due);
@@ -1273,18 +1297,20 @@ export function escapeSummary(text) {
   return text.replace(/[\\<]/g, '\\$&');
 }
 
-// The title, the reviews record in words, a count of the findings by severity, then a table of
-// them: blocking ones still open first, each with its explanation, if any, and the line that
-// accepts it, then accepted ones, then advisory ones, then closed ones with their commit and
-// evidence; then how to accept one; last, the record whole (writeReviews). At most SUMMARY_ROWS
-// rows, each cell cut, so the summary stays under the check-run output limit unless nearly that many rows have cells full
-// of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
-// loses the record, which a reader then takes as none. The title goes in a code span as a cell
-// does, uncut, for the path it can hold. The title itself (output.title) stays as written.
-function summarize(title, findings, reviews) {
+// The title, the reviews record in words, a line for each review carried from an earlier head, a
+// count of the findings by severity, then a table of them: blocking ones still open first, each with
+// its explanation, if any, and the line that accepts it, then accepted ones, then advisory ones, then
+// closed ones with their commit and evidence; then how to accept one; last, the record whole
+// (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the summary stays under the check-run
+// output limit unless nearly that many rows have cells full of multi-byte text, or the title is very
+// long; a summary review-gate.mjs still has to cut loses the record, which a reader then takes as
+// none. The title goes in a code span as a cell does, uncut, for the path it can hold. The title
+// itself (output.title) stays as written.
+function summarize(title, findings, reviews, carried) {
   const heading = code(oneLine(title, Infinity));
   const record = `\n\n${writeReviews(reviews)}`;
-  if (findings.length === 0) return `${heading}\n\n${reviewsLine(reviews)}\n\nNo findings recorded on this PR.${record}`;
+  const onHead = [reviewsLine(reviews), ...carried].join('\n\n');
+  if (findings.length === 0) return `${heading}\n\n${onHead}\n\nNo findings recorded on this PR.${record}`;
   const rank = (f) => (!f.blocking ? 2 : f.state === 'closed' ? 3 : f.accepted ? 1 : 0);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
   const count = (prio) => findings.filter((f) => f.prio === prio).length;
@@ -1292,7 +1318,7 @@ function summarize(title, findings, reviews) {
   const lines = [
     heading,
     '',
-    reviewsLine(reviews),
+    onHead,
     '',
     `Findings by severity: ${counts}, ${count(null)} with none.`,
     '',

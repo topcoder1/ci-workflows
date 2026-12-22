@@ -2479,6 +2479,7 @@ test('decide adds posted findings, then the current Codex verdict, keeping recor
   const before = structuredClone(given);
   const out = decide(given);
   assert.deepEqual(out.ledger, {
+    lanes: { claude: B, codex: B },
     v: 1,
     pr: 7,
     updated_at: '2026-12-05T19:00:00Z',
@@ -2728,7 +2729,7 @@ test('a re-check result for another head, lane or finding changes nothing', () =
       },
     })
   );
-  assert.deepEqual(out.ledger, l);
+  assert.deepEqual(out.ledger, { ...l, lanes: { claude: B, codex: B } });
   assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 2 earlier finding(s)' });
 });
 
@@ -3732,4 +3733,42 @@ test('a summary escapes each backslash as it escapes `<`, so no `<` it quotes is
   assert.equal(skip.title, said(`config/${BS.repeat(2)}<a>.yml`));
   assert.equal(skip.summary.split('\n')[0], `\` ${said(`config/${BS.repeat(5)}<a>.yml`)} \``);
   assert.doesNotMatch(lessMarker(skip.summary), rawLt);
+});
+
+test('a head with the same patch is no other head for a re-check, and an unknown one always is', () => {
+  const same = (sha) => sha === C;
+  for (const [over, due] of [
+    [{ first_head: C }, false],
+    [{ first_head: A, last_rechecked_head: C }, false],
+    [{ first_head: A, last_rechecked_head: A }, true],
+    [{ first_head: null }, true],
+    [{ first_head: null, last_rechecked_head: C }, false],
+  ]) {
+    assert.equal(isDue(finding(over), B, same), due, JSON.stringify(over));
+    assert.equal(isDue(finding(over), B), true, 'told of no other head with the patch, it is due');
+  }
+  const closing = [run('fixed'), run('fixed')];
+  const l = ledger([finding({ first_head: A })]);
+  const out = decide(input({ ledger: l, samePatch: same, rechecks: { claude: recheck('claude', C, [{ id: 'claude:101', runs: closing }]) } }));
+  assert.deepEqual([out.ledger.findings[0].state, out.ledger.findings[0].closed_head], ['closed', B]);
+});
+
+test("a ledger keeps the head each lane's result was made on, through a merge of ledgers and a lane still running", () => {
+  const older = { ...ledger([], { updated_at: '2026-12-10T10:00:00Z' }), lanes: { claude: A, codex: A } };
+  const newer = { ...ledger([], { updated_at: '2026-12-10T11:00:00Z' }), lanes: { codex: B } };
+  assert.deepEqual(mergeLedgers([newer, older]).lanes, { claude: A, codex: B });
+  assert.equal('lanes' in mergeLedgers([ledger([])]), false, 'one written before they were kept has none');
+  const out = decide(input({ ledger: older, lanes: { claude: { state: 'running' }, codex: codexReviewed() } }));
+  assert.deepEqual(out.ledger.lanes, { claude: A, codex: B });
+  assert.deepEqual(readLedger(writeLedger(out.ledger)).lanes, { claude: A, codex: B });
+  for (const lanes of [null, 'x', { claude: 3 }]) {
+    assert.throws(() => readLedger(writeLedger({ ...older, lanes })), /lanes does not name heads/, JSON.stringify(lanes));
+  }
+});
+
+test('a re-check already counted at a head with the same patch is not counted again', () => {
+  const l = ledger([finding({ first_head: A, rechecks: 1, last_rechecked_head: C })]);
+  const again = { claude: recheck('claude', C, [{ id: 'claude:101', runs: [run('still_valid'), run('still_valid')] }]) };
+  const out = decide(input({ ledger: l, samePatch: (sha) => sha === C, rechecks: again }));
+  assert.deepEqual([out.ledger.findings[0].rechecks, out.ledger.findings[0].last_rechecked_head], [1, C]);
 });

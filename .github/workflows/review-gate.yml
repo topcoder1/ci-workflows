@@ -42,6 +42,14 @@ name: Review Gate
 # paid answers go unused, its findings stay due, and a later run pays to re-check them
 # again. It never closes a finding.
 #
+# A new head whose own patch is the earlier head's (a merge from the base branch, or a rebase
+# that changed nothing) carries on from it. While a review lane has no result there, the gate
+# takes the newest that lane left on an earlier head with the same patch, the check's summary
+# naming that head; the lane's own result on the new head counts instead as soon as there is
+# one. Such a head uses up none of a finding's five re-checks. The two patches are compared
+# through GitHub, each from where it left the base branch (review-gate.mjs, samePatch), and
+# whatever can't be compared, or read, counts as a change.
+#
 # compute and apply ask for exactly what the caller template grants its one job, and the
 # re-check jobs for less; a reusable job asking for more fails the whole run at startup.
 # compute and apply end on the script's exit. It exits 1 when it held a pull request (left
@@ -213,6 +221,12 @@ name: Review Gate
 #     repository can edit it, and GitHub dates both alike. An edit in the second it was posted
 #     can't be told from none.
 #   - The gate says nothing of a comment it refuses: the finding stays listed as open.
+# - A review carried to a head with the same patch says nothing of how that patch works with
+#   what the base branch brought in: the lanes' own runs there do, and the gate can pass before
+#   they finish. A file's mode is not in GitHub's comparison: a push that only turns an already
+#   changed file executable, or back, reads as the same patch. A merge that touched lines next to
+#   the pull request's own, or a file it renamed, deleted or added too, counts as a change even
+#   where nothing changed, and a pull request of 300 files or more always does.
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
