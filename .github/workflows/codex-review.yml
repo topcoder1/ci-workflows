@@ -194,12 +194,35 @@ jobs:
           # whole dependency tree on every PR — ~1000 packages instead of 4 in
           # wxa-jake-ai, with a measured 7m03s worst case. codex-verdict.mjs
           # imports only node:fs and needs nothing.
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
+          }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
           dir="$(mktemp -d "${RUNNER_TEMP:?}/codex-review.XXXXXX")"
           for s in codex-gate.mjs codex-verdict.mjs classifier-deps.mjs; do
-            gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/$s" \
-              --jq '.content' | base64 -d > "$dir/$s"
-            if [ ! -s "$dir/$s" ]; then
-              echo "::error::fetched an empty $s from topcoder1/ci-workflows — refusing to run the gate."
+            if ! take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/$s" "$dir/$s" || [ ! -s "$dir/$s" ]; then
+              echo "::error::could not fetch a whole, non-empty $s from topcoder1/ci-workflows — refusing to run the gate."
               exit 1
             fi
           done
@@ -245,12 +268,36 @@ jobs:
             echo "mode=" >> "$GITHUB_OUTPUT"
             exit 0
           }
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
+          }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
           dir="${CODEX_SCRIPTS:?}"
           for s in review-gate-lane.mjs review-gate-core.mjs; do
             ok=""
             for attempt in 1 2 3; do
-              if gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" \
-                --jq '.content' < /dev/null | base64 -d > "$dir/$s"; then
+              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" "$dir/$s"; then
                 ok=1
                 break
               fi
@@ -1667,18 +1714,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
+          }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
           dir="$(mktemp -d "${RUNNER_TEMP:?}/codex-review.XXXXXX")"
           for i in 1 2 3 4 5 6; do
-            if content=$(gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/codex-verdict.mjs" --jq '.content'); then
+            if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/codex-verdict.mjs" "$dir/codex-verdict.mjs"; then
               break
             fi
             if [ "$i" -eq 6 ]; then
-              echo "::error::could not fetch codex-verdict.mjs from topcoder1/ci-workflows after 6 attempts over two and a half minutes — refusing to classify the verdict. Re-run the failed jobs: the review is kept."
+              echo "::error::could not fetch a whole codex-verdict.mjs from topcoder1/ci-workflows after 6 attempts over two and a half minutes — refusing to classify the verdict. Re-run the failed jobs: the review is kept."
               exit 1
             fi
             sleep "$((i * 10))"
           done
-          printf '%s' "$content" | base64 -d > "$dir/codex-verdict.mjs"
           if [ ! -s "$dir/codex-verdict.mjs" ]; then
             echo "::error::fetched an empty codex-verdict.mjs from topcoder1/ci-workflows — refusing to classify the verdict."
             exit 1
@@ -1976,12 +2047,36 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
+          }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
           dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-scripts.XXXXXX")"
           for s in review-gate-lane.mjs review-gate-core.mjs classifier-deps.mjs; do
             ok=""
             for attempt in 1 2 3; do
-              if gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" \
-                --jq '.content' < /dev/null | base64 -d > "$dir/$s"; then
+              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" "$dir/$s"; then
                 ok=1
                 break
               fi

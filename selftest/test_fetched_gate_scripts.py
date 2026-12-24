@@ -38,7 +38,10 @@ args="$*"
 case "$args" in
   *"/contents/.github/scripts/"*)
     name="${args##*/contents/.github/scripts/}"
-    base64 < "$SCRIPTS_SOURCE/${name%% *}" | tr -d '\\n' ;;
+    # A contents answer as GitHub sends one: base64 content beside its size in bytes.
+    f="$SCRIPTS_SOURCE/${name%% *}"
+    printf '{"encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$f" | tr -d ' ')" \\
+      "$(base64 < "$f" | tr -d '\\n')" ;;
   *"/contents/.github/risk-paths.yml"*)
     # The base branch's rules, as the contents API returns a file: its size beside its bytes.
     printf '{"encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$STUB_BASE_RULES" | tr -d ' ')" \\

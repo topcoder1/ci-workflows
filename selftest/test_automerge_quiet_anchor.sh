@@ -184,7 +184,7 @@ case "$*" in
     [ -f "$T_DIR/fail_timeline" ] && exit 1
     cat "$T_DIR/timeline.json"; exit 0 ;;
   *contents/.github/scripts/unaddressed-findings.sh*)
-    base64 < "$T_DIR/checker_stub.sh"; exit 0 ;;
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$T_DIR/checker_stub.sh" | tr -d ' ')" "$(base64 < "$T_DIR/checker_stub.sh" | tr -d '\n')"; exit 0 ;;
   *issues/*/comments*--jq*)
     exit 0 ;;
   *issues/*/comments*)

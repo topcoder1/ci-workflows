@@ -212,7 +212,7 @@ case "$*" in
     # selftest/test_automerge_quiet_anchor.sh.
     echo '[]'; exit 0 ;;
   *contents/.github/scripts/unaddressed-findings.sh*)
-    base64 < "$T_DIR/checker_stub.sh"; exit 0 ;;
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$T_DIR/checker_stub.sh" | tr -d ' ')" "$(base64 < "$T_DIR/checker_stub.sh" | tr -d '\n')"; exit 0 ;;
   *issues/*/comments*--jq*)
     # sticky-comment lookup: report no existing comment
     exit 0 ;;

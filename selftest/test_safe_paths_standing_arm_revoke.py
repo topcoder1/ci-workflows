@@ -485,11 +485,11 @@ case "$url" in
     fi
     [ -e "$d/risk_500" ] && { echo "gh: Internal Server Error (HTTP 500)" >&2; exit 1; }
     [ -e "$d/risk.yml" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-    base64 < "$d/risk.yml" | tr -d '\n'; echo; exit ;;
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$d/risk.yml" | tr -d ' ')" "$(base64 < "$d/risk.yml" | tr -d '\n')"; exit ;;
   "repos/topcoder1/ci-workflows/contents/.github/scripts/classify.mjs")
-    base64 < "$d/classify.mjs" | tr -d '\n'; echo; exit ;;
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$d/classify.mjs" | tr -d ' ')" "$(base64 < "$d/classify.mjs" | tr -d '\n')"; exit ;;
   "repos/topcoder1/ci-workflows/contents/.github/scripts/classifier-deps.mjs")
-    base64 < "__DEPS__" | tr -d '\n'; echo; exit ;;
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "__DEPS__" | tr -d ' ')" "$(base64 < "__DEPS__" | tr -d '\n')"; exit ;;
 esac
 echo "gh-stub: unexpected call: $*" >&2
 exit 64

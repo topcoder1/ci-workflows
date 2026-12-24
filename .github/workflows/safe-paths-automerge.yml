@@ -924,6 +924,31 @@ jobs:
         run: |
           set -euo pipefail
           retry() { local i out; for i in 1 2 3; do if out=$("$@"); then printf '%s' "$out"; return 0; fi; [ "$i" -lt 3 ] && sleep $((i * 5)); done; return 1; }
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
+          }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
 
           # Fail-closed WITHOUT exiting nonzero. Every other branch of this
           # workflow exits 0 with a reason, and that is load-bearing here: a
@@ -944,25 +969,30 @@ jobs:
 
           # Rules file for a given ref. A 404 is definitive (file absent at
           # that ref); anything else retries, then holds — never arm under an
-          # unreadable policy. Sets rp_state=present|absent and rp_b64.
+          # unreadable policy. Sets rp_state=present|absent and rp_file.
           # Read from the BASE ref, never the head: a PR must not be able to
           # edit its own risk file to escape the gate.
           rp_state=""
-          rp_b64=""
+          rp_file="$(mktemp)"
           read_rules() {
-            local ref="$1" i rp_err
+            local ref="$1" i rp_err answer
             rp_state=""
             for i in 1 2 3; do
               rp_err=$(mktemp)
-              if rp_b64=$(gh api -X GET \
+              if answer=$(gh api -X GET \
                     "repos/${REPO}/contents/.github/risk-paths.yml" \
-                    -f ref="$ref" --jq '.content' 2>"$rp_err"); then
-                rp_state="present"; rm -f "$rp_err"; return 0
-              fi
-              if grep -q 'HTTP 404' "$rp_err"; then
+                    -f ref="$ref" 2>"$rp_err"); then
+                # Whole or not at all: a cut rules file can drop a blocked pattern.
+                if whole_answer "$answer" "$rp_file"; then
+                  rp_state="present"; rm -f "$rp_err"; return 0
+                fi
+                echo "::warning::the contents answer for .github/risk-paths.yml@${ref} was not whole (not base64, no whole-number size, or a different byte count); trying again."
+              elif grep -q 'HTTP 404' "$rp_err"; then
                 rp_state="absent"; rm -f "$rp_err"; return 0
+              else
+                cat "$rp_err" >&2
               fi
-              cat "$rp_err" >&2; rm -f "$rp_err"
+              rm -f "$rp_err"
               [ "$i" -lt 3 ] && sleep $((i * 5))
             done
             hold "rules-unreadable" \
@@ -1048,16 +1078,12 @@ jobs:
           # matcher across all three lanes, zero glob-semantics drift.
           work=$(mktemp -d)
           mkdir -p "$work/repo/.github"
-          printf '%s' "$rp_b64" | base64 -d > "$work/repo/.github/risk-paths.yml"
-          fetch_mjs() {
-            gh api "repos/topcoder1/ci-workflows/contents/.github/scripts/$1" \
-              --jq '.content'
-          }
+          cp "$rp_file" "$work/repo/.github/risk-paths.yml"
           for s in classify.mjs classifier-deps.mjs; do
-            retry fetch_mjs "$s" | base64 -d > "$work/$s" || true
+            retry take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/$s" "$work/$s" || true
             if [ ! -s "$work/$s" ]; then
               hold "classifier-unreadable" \
-                "fetched an empty $s from topcoder1/ci-workflows — refusing to arm auto-merge (fail closed)."
+                "could not fetch a whole, non-empty $s from topcoder1/ci-workflows — refusing to arm auto-merge (fail closed)."
             fi
           done
 
