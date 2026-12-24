@@ -1038,7 +1038,7 @@ jobs:
         # or failing. Pinned by the test_coverage_floor_comment_* tests in
         # the same file.
         continue-on-error: true
-        uses: marocchino/sticky-pull-request-comment@v3
+        uses: marocchino/sticky-pull-request-comment@v4
         with:
           header: coverage-floor
           only_update: ${{ job.status == 'success' && steps.take.outputs.mode != 'seed' }}
