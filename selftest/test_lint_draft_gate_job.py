@@ -116,7 +116,10 @@ def run_job(
         f'for argument; do printf \'%s\\n\' "$argument"; done >> "{calls}"\n'
         f"echo '--end-of-call--' >> \"{calls}\"\n"
         f"{failure}"
-        f'base64 < "{body}"\n'
+        # A contents answer as GitHub sends one: base64 content beside its size in bytes.
+        f'jq -nc --arg c "$(base64 < "{body}" | tr -d \'\\n\')" '
+        f'--argjson s "$(wc -c < "{body}" | tr -d \' \')" '
+        "'{type: \"file\", encoding: \"base64\", size: $s, content: $c}'\n"
     )
     stub.chmod(0o755)
     runner_temp = tmp_path / "runner-temp"
@@ -183,8 +186,6 @@ def test_a_clean_caller_passes_and_the_workspace_is_left_alone(tmp_path):
             "api",
             "repos/topcoder1/ci-workflows/contents/selftest/"
             "check_draft_gate_triggers.py?ref=main",
-            "--jq",
-            ".content",
         ]
     ]
     (call,) = calls

@@ -1532,7 +1532,9 @@ case "$*" in
     # On "$*" as one word: ${*##...} would trim each argument on its own.
     args="$*"
     name="${args##*/contents/.github/scripts/}"
-    base64 < "$SCRIPTS_SOURCE/${name%% *}" | tr -d '\n' ;;
+    # A contents answer as GitHub sends one: base64 content beside its size in bytes.
+    f="$SCRIPTS_SOURCE/${name%% *}"
+    printf '{"encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$f" | tr -d ' ')" "$(base64 < "$f" | tr -d '\n')" ;;
   *"/contents/.github/risk-paths.yml"*)
     case "${GH_RULES:-missing}" in
       missing) echo '{"message":"Not Found"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;

@@ -219,6 +219,8 @@ fi
 #       STUB_RISK_FILE         — BASE-ref risk-paths.yml fixture; '' = 404
 #       STUB_RISK_DEFAULT_FILE — DEFAULT-branch fixture; '' = 404
 #       STUB_RISK_RC           — nonzero: base-ref read fails NON-404
+#       STUB_RISK_CUT          — nonzero: the base-ref answer is cut, its first
+#                                half beside the whole file's size
 #       STUB_FILES             — newline-separated changed-file list (path)
 #       STUB_RENAMES           — newline-separated rename SOURCES
 #                                (.previous_filename); '' = no renames
@@ -256,10 +258,10 @@ case "$args" in
     printf '%s\n' "$STUB_HEAD"
     ;;
   *contents/.github/scripts/classify.mjs*)
-    base64 < "${STUB_CLASSIFY_FILE:-$REAL_CLASSIFY}"
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "${STUB_CLASSIFY_FILE:-$REAL_CLASSIFY}" | tr -d ' ')" "$(base64 < "${STUB_CLASSIFY_FILE:-$REAL_CLASSIFY}" | tr -d '\n')"
     ;;
   *contents/.github/scripts/classifier-deps.mjs*)
-    base64 < "$REAL_DEPS"
+    printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$REAL_DEPS" | tr -d ' ')" "$(base64 < "$REAL_DEPS" | tr -d '\n')"
     ;;
   *contents/.github/risk-paths.yml*)
     _ref=""
@@ -271,11 +273,16 @@ case "$args" in
       base)
         [ "${STUB_RISK_RC:-0}" != "0" ] && { echo "gh: Internal Server Error (HTTP 500)" >&2; exit 1; }
         [ -z "${STUB_RISK_FILE:-}" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-        base64 < "$STUB_RISK_FILE"
+        _size=$(wc -c < "$STUB_RISK_FILE" | tr -d ' ')
+        if [ "${STUB_RISK_CUT:-0}" != "0" ]; then
+          printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$_size" "$(head -c $((_size / 2)) "$STUB_RISK_FILE" | base64 | tr -d '\n')"
+        else
+          printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$_size" "$(base64 < "$STUB_RISK_FILE" | tr -d '\n')"
+        fi
         ;;
       default)
         [ -z "${STUB_RISK_DEFAULT_FILE:-}" ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-        base64 < "$STUB_RISK_DEFAULT_FILE"
+        printf '{"type":"file","encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$STUB_RISK_DEFAULT_FILE" | tr -d ' ')" "$(base64 < "$STUB_RISK_DEFAULT_FILE" | tr -d '\n')"
         ;;
       *)
         echo "gh-stub: risk-paths read with an unexpected ref (head read?): $args" >&2
@@ -332,6 +339,7 @@ STUB_FILES="$T/files.txt"; CASE_BASE_REF="main"; CASE_DEFAULT_BRANCH="main"
 STUB_HEAD="$STUB_HEAD_DEFAULT"; STUB_HEAD_RC=0; STUB_CALLS="$T/calls.log"
 
 reset_case() {
+  STUB_RISK_CUT=0
   STUB_LABELS=""; STUB_LABELS_FILE=""; STUB_LABELS_RC=0; STUB_RISK_FILE=""; STUB_RISK_DEFAULT_FILE=""
   STUB_RISK_RC=0; STUB_CLASSIFY_FILE=""; STUB_RENAMES=""; STUB_RENAMES_RC=0
   CASE_BASE_REF="main"; CASE_DEFAULT_BRANCH="main"
@@ -351,7 +359,7 @@ run_gate() {
     GITHUB_OUTPUT="$OUT_FILE" GH_TOKEN=stub \
     STUB_LABELS="$STUB_LABELS" STUB_LABELS_FILE="$STUB_LABELS_FILE" STUB_LABELS_RC="$STUB_LABELS_RC" \
     STUB_RISK_FILE="$STUB_RISK_FILE" STUB_RISK_DEFAULT_FILE="$STUB_RISK_DEFAULT_FILE" \
-    STUB_RISK_RC="$STUB_RISK_RC" STUB_CLASSIFY_FILE="$STUB_CLASSIFY_FILE" \
+    STUB_RISK_RC="$STUB_RISK_RC" STUB_RISK_CUT="${STUB_RISK_CUT:-0}" STUB_CLASSIFY_FILE="$STUB_CLASSIFY_FILE" \
     STUB_FILES="$STUB_FILES" REAL_CLASSIFY="$REAL_CLASSIFY" \
     STUB_RENAMES="$STUB_RENAMES" STUB_RENAMES_RC="$STUB_RENAMES_RC" \
     REAL_DEPS="$REAL_DEPS" STUB_HEAD="$STUB_HEAD" STUB_HEAD_RC="$STUB_HEAD_RC" \
@@ -506,6 +514,17 @@ STUB_RISK_RC=1
 printf '%s\n' "src/anything.py" > "$STUB_FILES"
 run_gate
 expect_fail_closed "unreadable risk-paths.yml (HTTP 500 ×3) fails closed" "refusing to arm auto-merge"
+
+# 7b. FAIL CLOSED: a cut rules answer. Its first half (the blocked list, no
+#     sensitive list) beside the whole file's size: read as it came, the
+#     sensitive path below would arm.
+reset_case
+STUB_RISK_FILE="$T/risk-fixture.yml"
+STUB_RISK_CUT=1
+printf '%s\n' "src/agent/runtime/loop.py" > "$STUB_FILES"
+run_gate
+expect_fail_closed "a cut risk-paths.yml answer (content shorter than its size) fails closed" "refusing to arm auto-merge"
+expect_fail_closed "a cut risk-paths.yml answer is named as not whole" "was not whole"
 
 # 8. FAIL CLOSED: 3000-file listing cap.
 reset_case
