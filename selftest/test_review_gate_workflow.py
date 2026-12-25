@@ -1357,7 +1357,7 @@ def test_the_claude_lane_publishes_last_and_only_with_a_mode():
         "REVIEW_OUTCOME": "${{ steps.claude.outcome }}",
         "REVIEWED": "${{ steps.ran.outputs.reviewed }}",
         "SUMMARY_FILE": "${{ steps.summary.outputs.file }}",
-        "EXECUTION_FILE": "${{ steps.claude.outputs.execution_file }}",
+        "EXECUTION_FILE": "${{ runner.temp }}/claude-execution-output.json",
         "REPO": "${{ github.repository }}",
         "PR": "${{ github.event.pull_request.number }}",
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",

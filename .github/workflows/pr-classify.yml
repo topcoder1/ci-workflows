@@ -127,7 +127,7 @@ jobs:
           mkdir -p .github
           retry take_whole "repos/${GITHUB_REPOSITORY}/contents/.github/risk-paths.yml?ref=${GITHUB_SHA:?}" .github/risk-paths.yml || true
           if [ ! -f .github/risk-paths.yml ]; then
-            echo "::error::.github/risk-paths.yml is missing, or GitHub did not return it whole in 3 tries (gh's message above says which) — every repo using pr-classify.yml MUST have one. See: https://github.com/topcoder1/ci-workflows/blob/main/README.md#pr-classifier"
+            echo "::error::.github/risk-paths.yml is missing, is over the 1 MB GitHub's API returns whole, or could not be read in 3 tries — every repo using pr-classify.yml MUST have one. See: https://github.com/topcoder1/ci-workflows/blob/main/README.md#pr-classifier"
             exit 1
           fi
 

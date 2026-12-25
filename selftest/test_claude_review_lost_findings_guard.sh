@@ -165,8 +165,8 @@ else:
         if want not in cond:
             problems.append(f"guard `if:` lacks {want!r}: {cond!r}")
     env = guard.get("env", {})
-    if env.get("EXECUTION_FILE") != "${{ steps.claude.outputs.execution_file }}":
-        problems.append(f"guard EXECUTION_FILE not wired to steps.claude.outputs.execution_file: {env.get('EXECUTION_FILE')!r}")
+    if env.get("EXECUTION_FILE") != "${{ runner.temp }}/claude-execution-output.json":
+        problems.append(f"guard EXECUTION_FILE is not the file the action writes: {env.get('EXECUTION_FILE')!r}")
     if env.get("STARTED_AT") != "${{ steps.clock.outputs.started_at }}":
         problems.append(f"guard STARTED_AT not wired to steps.clock.outputs.started_at: {env.get('STARTED_AT')!r}")
     # claude[bot] on the App token, github-actions[bot] when the caller check

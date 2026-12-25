@@ -316,6 +316,7 @@ else:
         "REPO": "${{ github.repository }}",
         "PR": "${{ github.event.pull_request.number }}",
         "CONCLUSION": "${{ steps.claude.outputs.conclusion }}",
+        "EXECUTION_FILE": "${{ runner.temp }}/claude-execution-output.json",
         "CALLER_CHANGED": "${{ steps.caller.outputs.changed }}",
         "CALLER_CAUSE": "${{ steps.caller.outputs.cause }}",
         "CALLER_PATH": "${{ steps.caller.outputs.path }}",
@@ -656,6 +657,7 @@ run_ran() {
   set +e
   GH_LOG="$T/gh.log" GH_CALLS="$T/calls" PATH="$T/bin:$PATH" GH_TOKEN=stub \
     REPO=o/r PR=7 CONCLUSION="${CONCLUSION-}" \
+    EXECUTION_FILE="$T/runner_temp/claude-execution-output.json" \
     CALLER_CHANGED="${CALLER_CHANGED-}" CALLER_CAUSE="${CALLER_CAUSE-}" CALLER_PATH="${CALLER_PATH_IN-}" \
     RUN_URL="${RUN_URL_IN-https://github.example/o/r/actions/runs/42}" \
     RUNNER_TEMP="$T/runner_temp" GITHUB_OUTPUT="$T/ran.$name.out" \
@@ -680,6 +682,7 @@ echo '[]' > "$T/none.json"
 HEADING='### ⚠️ Not reviewed: `review / Claude Review` did not review this PR'
 JOB_TOKEN_EDIT="This PR changes its calling workflow \`$CALLER_FILE\`. The action's App-token exchange refuses such a PR (workflow validation), so this run gave the action the job token instead."
 
+echo '[{"type":"result"}]' > "$T/runner_temp/claude-execution-output.json"
 for c in success failure; do
   CONCLUSION="$c" CALLER_CHANGED=true CALLER_CAUSE=edit CALLER_PATH_IN="$CALLER_FILE" run_ran r1
   if [ "$RC" -eq 0 ] && [ "$REVIEWED" = true ] && [ ! -s "$T/gh.log" ]; then
@@ -688,6 +691,19 @@ for c in success failure; do
     show_ran "R1 conclusion=$c" r1
   fi
 done
+
+rm -f "$T/runner_temp/claude-execution-output.json"
+
+# R1b: a conclusion with no transcript. The runner also takes a step's outputs
+# from commands in its log, and Bun can print a line of the PR's package.json
+# there before the action's own code runs, so a conclusion alone proves nothing.
+CONCLUSION=success CALLER_CHANGED=false CALLER_CAUSE=same CALLER_PATH_IN="$CALLER_FILE" run_ran r1b
+if [ "$RC" -eq 1 ] && [ "$REVIEWED" = false ] && [ "$(posts)" -eq 1 ] \
+   && grep -q "^::error::claude-code-action exited without reviewing PR #7 (step success, conclusion 'success'; " "$T/ran.r1b.txt"; then
+  pass "R1b conclusion=success with no transcript from the action: reviewed=false, exit 1"
+else
+  show_ran "R1b" r1b
+fi
 
 # R2: the gap itself, on a caller edit the job token did not cure.
 CONCLUSION="" CALLER_CHANGED=true CALLER_CAUSE=edit CALLER_PATH_IN="$CALLER_FILE" run_ran r2

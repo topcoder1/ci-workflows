@@ -1003,8 +1003,13 @@ arbitrary helper scripts; that's a different kind of repo.
   name the repository to `gh` themselves. Left open, in the lanes that need
   the PR's tree: `actions/checkout` still prints git's warnings about the PR's
   `.gitattributes` and `.gitmodules` (those lanes' posting jobs refuse a value
-  that did not arrive, so the review goes red, never missing in silence), and
-  `anthropics/claude-code-action` can print a comment's path and first words.
+  that did not arrive, so the review goes red, never missing in silence).
+  `anthropics/claude-code-action` escapes its own log, but Bun, which runs it
+  among the PR's files, first prints a line of the PR's `package.json` it can't
+  use, and a command there can set the action's outputs on a run that then ends
+  early, as a fork's does. So the Claude, adversarial and verifier lanes
+  believe an output only beside the transcript the action writes, read at its
+  own path in `RUNNER_TEMP`.
 - `test_review_lanes_base_attributes.py` — every review lane whose model
   runs git in the PR checkout (the verifier, the adversarial pass, Codex)
   must give that model `GIT_ATTR_SOURCE=<base sha>`, so `.gitattributes`

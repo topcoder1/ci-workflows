@@ -638,6 +638,7 @@ jobs:
         working-directory: ${{ env.VERIFIER_SCRATCH }}
         env:
           STRUCTURED_OUTPUT: ${{ steps.verifier.outputs.structured_output }}
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
         run: |
           set -euo pipefail
           mkdir -p evidence
@@ -647,8 +648,12 @@ jobs:
           # classify. Empty/missing fields produce a verdict token that
           # is intentionally neither PASS nor FAIL, so the verifier
           # step downgrades to failure with a precise reason.
-          if [[ -z "${STRUCTURED_OUTPUT}" ]]; then
-            echo "structured_output is empty — verifier action likely crashed or model did not return JSON" >&2
+          #
+          # The output counts only beside the transcript the action writes: a
+          # line of the PR's package.json that Bun prints in the action's log
+          # can set it (see the review-ran check in claude-review.yml).
+          if [[ -z "${STRUCTURED_OUTPUT}" || ! -s "${EXECUTION_FILE}" ]]; then
+            echo "structured_output is empty, or the action left no transcript — verifier action likely crashed or model did not return JSON" >&2
             echo "verifier-error: structured_output empty (action did not produce JSON; see action step log)" > evidence/transcript.md
             printf 'MISSING' > evidence/verdict.txt
             exit 0

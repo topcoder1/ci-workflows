@@ -1020,6 +1020,7 @@ class Harness:
             "GH_CALLS": str(self.calls),
             "GH_HEAD": VALUES["github.event.pull_request.head.sha"],
         }
+        values = {"runner.temp": str(self.runner_temp), **values}
         for name, value in (step.get("env") or {}).items():
             def evaluate(match):
                 assert match.group(1) in values, f"no fixture value for {match.group(0)}"
@@ -1081,7 +1082,8 @@ def planted_message():
 
 
 def transcript(tmp_path, result, denials=()):
-    path = tmp_path / "claude-execution-output.json"
+    """The action's transcript, where the action leaves it."""
+    path = tmp_path / "runner_temp" / "claude-execution-output.json"
     path.write_text(
         json.dumps(
             [
@@ -1129,7 +1131,8 @@ def run_final_message(harness, lane, step_id, values, extra_env=None, script=Non
 def test_a_claude_lane_posts_and_logs_its_final_message_redacted(tmp_path, lane, step_id, comment_api):
     harness = Harness(tmp_path)
     message, planted = planted_message()
-    values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
+    transcript(tmp_path, message)
+    values = {**VALUES, "steps.claude.outcome": "success"}
     proc = run_final_message(harness, lane, step_id, values, {"GH_COMMENT_FAIL": "1" if comment_api == "down" else "0"})
     assert_gone(harness.everything(), planted)
     if comment_api == "healthy":
@@ -1149,7 +1152,8 @@ def test_a_claude_lane_posts_and_logs_its_final_message_redacted(tmp_path, lane,
 def test_a_claude_lane_without_the_redactor_posts_nothing_and_fails(tmp_path, lane, step_id):
     harness = Harness(tmp_path, with_redactor=False)
     message, planted = planted_message()
-    values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
+    transcript(tmp_path, message)
+    values = {**VALUES, "steps.claude.outcome": "success"}
     proc = run_final_message(harness, lane, step_id, values)
     assert proc.returncode != 0
     assert harness.posts() == []
@@ -1166,8 +1170,8 @@ def denied_inline(body, path="config.py", line=12):
 
 def run_review_tail(harness, tmp_path, message, denials, inline_json="[]", guard_script=None, before_guard=None):
     """The summary step, then the lost-findings guard, as the runner runs them."""
-    execution = transcript(tmp_path, message, denials)
-    values = {**VALUES, "steps.claude.outputs.execution_file": str(execution), "steps.claude.outcome": "success"}
+    transcript(tmp_path, message, denials)
+    values = {**VALUES, "steps.claude.outcome": "success"}
     pulls = tmp_path / "pulls.json"
     pulls.write_text(inline_json)
     harness.run(find(REVIEW, step_id="summary"), values)
@@ -1223,7 +1227,7 @@ def landed_redacted_comment(tmp_path, guard_script=None):
     harness = Harness(tmp_path)
     key = "at_" + rand(29)
     body = f"config.py:12 commits `{key}` in plain text."
-    execution = tmp_path / "claude-execution-output.json"
+    execution = harness.runner_temp / "claude-execution-output.json"
     execution.write_text(
         json.dumps(
             [
@@ -1243,7 +1247,7 @@ def landed_redacted_comment(tmp_path, guard_script=None):
                "body": "config.py:12 commits `[REDACTED whoisxml-api-key]` in plain text."}]
     pulls = tmp_path / "pulls.json"
     pulls.write_text(json.dumps(posted))
-    values = {**VALUES, "steps.claude.outputs.execution_file": str(execution), "steps.claude.outcome": "success"}
+    values = {**VALUES, "steps.claude.outcome": "success"}
     harness.run(find(REVIEW, step_id="summary"), values)
     values["steps.summary.outputs.file"] = re.search(r"^file=(.*)$", harness.output.read_text(), re.M).group(1)
     proc = harness.run(find(REVIEW, step_id="guard"), values, {"GH_PULLS_JSON": str(pulls)}, script=guard_script)
@@ -1560,7 +1564,8 @@ def test_a_posting_step_without_its_redaction_is_caught(tmp_path, lane, step_id,
     mutant = script.replace(call, "true", 1)
     harness = Harness(tmp_path)
     message, planted = planted_message()
-    values = {**VALUES, "steps.claude.outputs.execution_file": str(transcript(tmp_path, message)), "steps.claude.outcome": "success"}
+    transcript(tmp_path, message)
+    values = {**VALUES, "steps.claude.outcome": "success"}
     run_final_message(harness, lane, step_id, values, script=mutant)
     with pytest.raises(AssertionError):
         assert_gone(harness.everything(), planted)

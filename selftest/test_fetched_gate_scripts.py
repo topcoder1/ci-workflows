@@ -269,3 +269,6 @@ def test_the_classifier_refuses_a_repository_without_rules(tmp_path):
     assert output is None
     assert "::error::.github/risk-paths.yml is missing" in log
     assert not (tmp_path / "checkout" / ".github" / "risk-paths.yml").exists()
+    # Three tries: a passing API error must not turn a caller's check red.
+    calls = (tmp_path / "gh-log").read_text()
+    assert calls.count("/contents/.github/risk-paths.yml?ref=") == 3

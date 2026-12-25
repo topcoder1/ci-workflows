@@ -830,7 +830,11 @@ jobs:
         if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
         env:
           PR: ${{ github.event.pull_request.number }}
-          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          # The transcript at the action's own path, never the one its
+          # `execution_file` output names: a line of the PR's package.json that
+          # Bun prints in the action's log can set that output (see the
+          # review-ran check in claude-review.yml).
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
           CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
         run: |
           set -euo pipefail
