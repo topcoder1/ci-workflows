@@ -115,8 +115,8 @@
 #    7w. tier 3 listed nothing (no caller policy, empty TIER3_HEAD) ⇒ arms.
 #    7x. a mismatched tier-3 head with an empty classified head ⇒ the clean
 #        stand-down: a positive mismatch is decided before an unknown head.
-#    8.  no PAT, author dependabot[bot] ⇒ arms (wxa-mcp-server's
-#        docs/package.json bumps take this path).
+#    8.  no PAT, author dependabot[bot] ⇒ the script alone still arms. The
+#        step's `if:`, which this test does not run, keeps such a PR out.
 #    6b. no PAT + a BOT's arm ⇒ the bot's arm is removed, then the refusal.
 #    8b. user PAT + a BOT's arm ⇒ removed, as github-actions[bot], before
 #        the head read, then the bound arm as the user.
@@ -1060,9 +1060,9 @@ fi
 
 run_step "$T/sp.sh" 0 "dependabot[bot]"
 if armed && has "$T/out.log" "rc=0" && [ "$(user_calls)" = "0" ] && ! disarmed; then
-  pass "8: safe-paths, no PAT, dependabot[bot] ⇒ arms (exception kept, no bot-arm check)"
+  pass "8: safe-paths, no PAT, dependabot[bot] ⇒ the script alone arms (the step's if: keeps such a PR out)"
 else
-  fail "8: safe-paths must keep arming Dependabot's own safe-paths PRs"; dump
+  fail "8: safe-paths' script changed for dependabot[bot], which its step's if: keeps out: update or drop this case"; dump
 fi
 
 export STUB_ARMED_BY="bot"

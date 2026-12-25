@@ -1857,6 +1857,67 @@ def test_a_classify_failure_on_a_dependabot_docs_diff_keeps_its_arm(tmp_path, fi
     )
 
 
+DOCS_UPDATE = ["docs/package.json", "docs/package-lock.json"]
+
+
+@pytest.mark.parametrize("armed", [False, True], ids=["unarmed", "armed-by-its-own-lane"])
+def test_a_dependabot_docs_update_is_never_armed_here(tmp_path, armed):
+    """An arm from here merged the major versions dependabot-auto-merge had
+    left for a person, as github-actions[bot], so no workflow ran on main:
+    two of them broke a caller's docs build and main stayed green."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(DOCS_UPDATE, armed=armed, **DEPENDABOT))
+    assert job.out("classify").get("all_safe") == "1", str(job)
+    assert job.outcome(ENABLE) == "skipped" and job.arms == 0, (
+        f"safe-paths armed a Dependabot PR:\n{job}"
+    )
+    # A skipped enable step is not a failed one: the other lane's arm stays.
+    assert job.outcome(REVOKE) == "skipped" and job.disables == 0, str(job)
+    assert job.arm == ("ON" if armed else "OFF"), str(job)
+
+
+def test_the_same_docs_update_from_a_person_is_still_armed(tmp_path):
+    """Control: the author, not the files, keeps the step from arming."""
+    stub = Stub(tmp_path)
+    job = run_job(stub, PR(DOCS_UPDATE))
+    assert job.outcome(ENABLE) == "success" and job.arms == 1, str(job)
+    assert job.arm == "ON" and job.disables == 0, str(job)
+
+
+DEPENDABOT_LANE = yaml.safe_load(
+    (ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml").read_text()
+)
+DEPENDABOT_ARM = next(
+    s
+    for s in DEPENDABOT_LANE["jobs"]["auto-merge"]["steps"]
+    if "gh pr merge --auto" in s.get("run", "")
+)
+
+
+@pytest.mark.parametrize(
+    "bump, allow_minor, arms",
+    [("patch", True, True), ("minor", True, True), ("minor", False, False), ("major", True, False)],
+    ids=["patch", "minor", "minor-not-allowed", "major"],
+)
+def test_dependabots_own_lane_leaves_major_versions_for_a_person(bump, allow_minor, arms):
+    """The rule the two tests above lean on. With safe-paths out of the way,
+    only this condition keeps a major docs update from merging itself. It does
+    not keep two patch or minor updates apart: each merges on checks that ran
+    without the other, and main's own docs build is what shows a clash."""
+    ctx = {
+        "inputs": {"allow_minor": allow_minor},
+        "steps": {
+            "meta": {
+                "outputs": {
+                    "package-ecosystem": "npm_and_yarn",
+                    "update-type": f"version-update:semver-{bump}",
+                }
+            }
+        },
+    }
+    assert step_runs(DEPENDABOT_ARM, ctx, False) is arms
+
+
 def test_a_tier_2_hold_on_a_dependabot_docs_diff_still_revokes(tmp_path):
     """Control: only the error path is narrowed. A positive tier-2 verdict on a
     docs/tests-only Dependabot diff still revokes, as before."""
@@ -1864,6 +1925,24 @@ def test_a_tier_2_hold_on_a_dependabot_docs_diff_still_revokes(tmp_path):
     job = run_job(stub, PR(TIER_2_DOCS, armed=True, **DEPENDABOT))
     assert job.out("classify").get("reason") == "risk-tier-hold", str(job)
     assert job.arm == "OFF" and job.disarmed_by[:1] == [GITHUB_TOKEN], str(job)
+
+
+@pytest.mark.parametrize("tier", ["blocked", "sensitive"])
+def test_a_tier_3_hold_on_a_dependabot_docs_update_still_revokes(tmp_path, tier):
+    """Never arming a Dependabot PR is no reason to skip tier 3 on one: the
+    caller's own policy still takes the other lane's arm away."""
+    stub = Stub(tmp_path)
+    policy = f"{tier}:\n  - docs/**\n"
+    job = run_job(stub, PR(DOCS_UPDATE, armed=True, policy=policy, **DEPENDABOT))
+    assert job.arm == "OFF" and job.disarmed_by[:1] == [GITHUB_TOKEN], str(job)
+
+
+def test_the_job_itself_still_runs_on_a_dependabot_pr():
+    """run_job() does not evaluate the job's own `if:`. Moving the author
+    condition there would lose both revokes above and fail no other test."""
+    assert DOC["jobs"]["safe_paths_automerge"]["if"] == (
+        "github.event.pull_request.draft == false"
+    )
 
 
 # ---------------------------------------------------------------------------

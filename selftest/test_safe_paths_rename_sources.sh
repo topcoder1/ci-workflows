@@ -82,7 +82,7 @@ enable_if=$(step_if 'Enable auto-merge' \
   | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')
 # The last clause: an arm resting on the bypass label also needs the label's
 # re-read right before the arm to hold (Codex round 2).
-want_if="steps.classify.outputs.all_safe == '1' && steps.classify.outputs.renames_safe == '1' && steps.classifier_hold.outputs.hold == '0' && (steps.classify.outputs.risk_released == '0' || steps.bypass_recheck.outputs.hold == '0')"
+want_if="github.event.pull_request.user.login != 'dependabot[bot]' && steps.classify.outputs.all_safe == '1' && steps.classify.outputs.renames_safe == '1' && steps.classifier_hold.outputs.hold == '0' && (steps.classify.outputs.risk_released == '0' || steps.bypass_recheck.outputs.hold == '0')"
 if [ "$enable_if" = "$want_if" ]; then
   echo "✓ the enable step arms only when all_safe, renames_safe and tier 3 all clear the diff, and a bypass still holds"
 else
