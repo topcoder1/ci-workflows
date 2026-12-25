@@ -839,9 +839,10 @@ function reviewsOf(input, facts, conclusion, findings) {
 // - error `claimed_not_found`: a Claude review of this head that found fewer findings than it
 //   claims (rule 7's count), whichever rule decided: rule 3's dependency-bot pass comes first;
 // - reviewed: a review of this head the rules read (readableResult), from its run and attempt;
+// - skipped, not by design: a skip the rules refuse (rule 8, `allowedSkip`), with the lane's
+//   reason when its list holds it, else `other`, even where Codex isn't expected, which the
+//   gate's own rules count as Codex skipping by design;
 // - skipped by design (`by_design`): a skip the rules pass, with its reason;
-// - skipped, not by design: a skip the rules refuse, with the lane's reason when its list
-//   holds it, else `other`;
 // - error `expectation_unreadable`: Codex, when whether it is expected can't be read;
 // - pending: `not_started` or `running`;
 // - error: `run_<conclusion>` for a run that ended other than success (`run_failed` when
@@ -868,12 +869,12 @@ function laneEntry(lane, input, facts, head) {
     }
     return bound && head !== null ? entry('reviewed', null, { onHead: true }) : entry('error', 'no_run_binding');
   }
-  if (facts.byDesign[lane] !== null) {
-    return entry('skipped', reasonOf(facts.byDesign[lane]), { byDesign: true, onHead: outcome === 'skipped' });
-  }
-  if (outcome === 'skipped') {
+  if (outcome === 'skipped' && !facts.allowedSkip(lane)) {
     const said = facts.reason(lane);
     return entry('skipped', SKIP_REASONS[lane].includes(said) ? said : 'other', { onHead: true });
+  }
+  if (facts.byDesign[lane] !== null) {
+    return entry('skipped', reasonOf(facts.byDesign[lane]), { byDesign: true, onHead: outcome === 'skipped' });
   }
   if (lane === 'codex' && !facts.codexKnown) return entry('error', 'expectation_unreadable');
   if (state === 'none') return entry('pending', 'not_started');

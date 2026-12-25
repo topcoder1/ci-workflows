@@ -2301,6 +2301,22 @@ test('the record: a skip the rules refuse is skipped, not by design; a reason ou
   assert.deepEqual(readReviews(crafted.summary), crafted.reviews);
 });
 
+test("the record: a Codex skip the rules refuse is not by design where Codex isn't expected either; one they pass still is", () => {
+  const notExpected = { expected: false, reason: 'not run for class trivial' };
+  const refused = decide(input({ codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex: skipped('codex', 'foo') } }));
+  // the gate's own result, as before: it refuses the skip
+  assert.equal(refused.conclusion, 'failure');
+  assert.match(refused.title, /^lane error: Codex skipped \(/);
+  assert.deepEqual(refused.reviews.lanes.codex, laneEntry('skipped', 'other', { state: 'done', run_id: 902, run_attempt: 1, head_sha: B }));
+  assert.ok(refused.summary.includes('; Codex skipped, not allowed (other).\n'), refused.summary);
+  // a skip in Codex's list, where Codex isn't expected, is by design, for the expectation's reason
+  const passed = decide(input({ codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_small') } }));
+  assert.deepEqual(
+    passed.reviews.lanes.codex,
+    { ...laneEntry('skipped', 'not run for class trivial', { state: 'done', run_id: 902, run_attempt: 1, head_sha: B }), by_design: true }
+  );
+});
+
 test("the record: a Codex whose expectation can't be read is an error unless it reviewed this head; the verdict fails either way", () => {
   const unknown = { reason: 'class standard is reviewed by Codex' };
   const running = reviewsFor({ codexExpected: unknown, lanes: { claude: claudeReviewed(), codex: { state: 'running' } } });
