@@ -93,15 +93,21 @@
 #     `${{ secrets.AUTOMERGE_PAT }}` would inject the secret into the script;
 #   * exactly ONE non-comment `gh pr merge --auto` in the workflow, still
 #     bound with --match-head-commit (both arms go through it);
-#   * USING_PAT derives from secrets.automerge_pat, and GH_TOKEN keeps its
-#     GITHUB_TOKEN fallback (the no-PAT arm runs on it);
+#   * USING_PAT derives from the App's token or secrets.automerge_pat, and
+#     GH_TOKEN takes the App's token first, then the PAT, and keeps its
+#     GITHUB_TOKEN fallback (the no-PAT arm runs on it). The App's token is
+#     minted only for a caller that sets app_client_id and app_private_key;
+#     for every other caller it is empty and the step behaves as before, so
+#     each case below covers it with USING_PAT=1. The App's own steps are
+#     pinned by selftest/test_dependabot_app_token.py;
 #   * automerge_pat stays `required: false` — a required secret would fail
 #     every unprovisioned caller at startup, revoke-stale-arm included;
-#   * the only action the reusable uses is dependabot/fetch-metadata, pinned
-#     by commit SHA, and nothing checks out the PR. Callers run this on
-#     pull_request_target with the Actions secrets, which is safe only while
-#     no PR code runs; a moved tag is how tj-actions/changed-files harvested
-#     secrets from runner memory (CVE-2025-30066).
+#   * the only actions the reusable uses are dependabot/fetch-metadata and
+#     actions/create-github-app-token, each pinned by commit SHA, and nothing
+#     checks out the PR. Callers run this on pull_request_target with the
+#     Actions secrets, which is safe only while no PR code runs; a moved tag
+#     is how tj-actions/changed-files harvested secrets from runner memory
+#     (CVE-2025-30066).
 #
 # Run from the repo root:
 #   bash selftest/test_dependabot_pat_warning.sh
@@ -159,9 +165,9 @@ else
 fi
 
 block=$(step_block "$WF")
-if grep -qF "USING_PAT: \${{ secrets.automerge_pat != '' && '1' || '0' }}" <<<"$block" \
-  && grep -qF 'GH_TOKEN: ${{ secrets.automerge_pat || secrets.GITHUB_TOKEN }}' <<<"$block"; then
-  pass "USING_PAT derives from secrets.automerge_pat; GH_TOKEN keeps its GITHUB_TOKEN fallback"
+if grep -qF "USING_PAT: \${{ (steps.app.outputs.token || secrets.automerge_pat) && '1' || '0' }}" <<<"$block" \
+  && grep -qF 'GH_TOKEN: ${{ steps.app.outputs.token || secrets.automerge_pat || secrets.GITHUB_TOKEN }}' <<<"$block"; then
+  pass "USING_PAT derives from the App's token or secrets.automerge_pat; GH_TOKEN keeps its GITHUB_TOKEN fallback"
 else
   fail "the arm step's USING_PAT / GH_TOKEN wiring changed"
 fi
@@ -173,10 +179,11 @@ else
 fi
 
 uses=$(awk '!/^[[:space:]]*#/ && /^[[:space:]]+(- )?uses:/ { sub(/^[[:space:]]+(- )?uses:[[:space:]]*/, ""); sub(/[[:space:]]+#.*/, ""); print }' "$WF")
-if grep -Eqx 'dependabot/fetch-metadata@[0-9a-f]{40}' <<<"$uses"; then
-  pass "the only action is dependabot/fetch-metadata, pinned by commit SHA (nothing checks out PR code)"
+unexpected=$(grep -Evx '(dependabot/fetch-metadata|actions/create-github-app-token)@[0-9a-f]{40}' <<<"$uses" || true)
+if [ -z "$unexpected" ] && grep -Eqx 'dependabot/fetch-metadata@[0-9a-f]{40}' <<<"$uses"; then
+  pass "the only actions are fetch-metadata and create-github-app-token, each pinned by commit SHA (nothing checks out PR code)"
 else
-  fail "the reusable uses an action other than a SHA-pinned fetch-metadata: $(printf '%s' "$uses" | tr '\n' ' ')"
+  fail "the reusable uses an action other than a SHA-pinned fetch-metadata or create-github-app-token: $(printf '%s' "$uses" | tr '\n' ' ')"
 fi
 
 # ---------------------------------------------------------------------------

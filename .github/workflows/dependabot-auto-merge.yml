@@ -13,6 +13,20 @@ on:
         required: false
         type: boolean
         default: true
+      app_client_id:
+        description: >-
+          Client ID of a GitHub App installed on the caller repository with
+          Contents and Pull requests write. With app_private_key it takes
+          automerge_pat's place: the arm, and the revoke's fallback, run on a
+          one-hour token of that App, limited to the caller repository and
+          those two permissions. GitHub attributes the merge to the App's bot,
+          and an App's merge still fires the caller's push workflows, so no
+          user's token needs to reach this workflow. Not a secret. Set both
+          or neither: either one alone fails the arm job, which then arms
+          nothing rather than arming with another token.
+        required: false
+        type: string
+        default: ""
     secrets:
       automerge_pat:
         description: >-
@@ -27,6 +41,13 @@ on:
           reaches every Dependabot-triggered job that references it, while
           the bumped code runs. Without it the arm still happens, on
           GITHUB_TOKEN, with a warning annotation.
+        required: false
+      app_private_key:
+        description: >-
+          Private key of the App that app_client_id names. Map it explicitly
+          from the caller's Actions store, as automerge_pat, never from the
+          Dependabot store. With both App settings, automerge_pat is not
+          used.
         required: false
     # GITHUB_TOKEN is automatically passed to reusable workflows; no need to declare.
 
@@ -147,7 +168,27 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    env:
+      # Whether the caller mapped an App key; a step's `if:` cannot read
+      # secrets.
+      APP_KEY_SET: ${{ secrets.app_private_key != '' }}
     steps:
+      - name: Check the App settings
+        # A caller that names an App means to arm as that App. With one of
+        # the two settings missing, fail here rather than arm with
+        # automerge_pat or GITHUB_TOKEN instead. Left to the action, a client
+        # ID without a key would try a keyless (OIDC) sign-in and fail with an
+        # error that names neither setting.
+        if: inputs.app_client_id != '' || env.APP_KEY_SET == 'true'
+        env:
+          CLIENT_ID_SET: ${{ inputs.app_client_id != '' }}
+        run: |
+          if [ "$CLIENT_ID_SET" != "true" ] || [ "$APP_KEY_SET" != "true" ]; then
+            echo "::error::Only one of app_client_id and app_private_key reached this workflow (app_client_id set: ${CLIENT_ID_SET}; app_private_key set: ${APP_KEY_SET}). Map both, the key from the Actions store, or neither. Not arming with another token."
+            exit 1
+          fi
+          echo "Arming as the GitHub App, not with automerge_pat or GITHUB_TOKEN."
+
       - name: Fetch Dependabot metadata
         id: meta
         # Pinned by commit SHA: this job holds the caller's PAT, and a moved
@@ -157,6 +198,28 @@ jobs:
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mint the App's token
+        id: app
+        # Only for a caller that set both App settings (the check above fails
+        # the job otherwise), and only for a bump the next step arms (its
+        # condition, repeated). A failed mint fails the job: nothing arms with
+        # another token. The token covers the caller repository only (no
+        # owner or repositories input) with the two permissions the arm needs,
+        # never Workflows or Administration, and the action revokes it when
+        # the job ends. Pinned by commit SHA for the same reason as
+        # fetch-metadata above: this job holds the App's key.
+        if: |
+          inputs.app_client_id != '' && env.APP_KEY_SET == 'true'
+          && steps.meta.outputs.package-ecosystem != 'github_actions'
+          && (steps.meta.outputs.update-type == 'version-update:semver-patch'
+              || (inputs.allow_minor && steps.meta.outputs.update-type == 'version-update:semver-minor'))
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.app_private_key }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Auto-merge patch (and optionally minor) bumps
         # Skip github-actions ecosystem — those run in CI with GITHUB_TOKEN and
@@ -213,7 +276,10 @@ jobs:
           fi
           arm
           # A PAT arm counts only if it is the first: re-arming keeps the
-          # original enabler (measured, #217). safe-paths-automerge runs on
+          # original enabler (measured, #217). Everything said here of the PAT
+          # holds for the App's token too, which takes its place when the
+          # caller sets app_client_id and app_private_key: USING_PAT is 1 for
+          # either. safe-paths-automerge runs on
           # pull_request, whose Dependabot store holds no PAT, and arms
           # docs/tests-only Dependabot PRs with GITHUB_TOKEN seconds earlier
           # (wxa-mcp-server#436). Replace a GitHub Actions arm with the PAT
@@ -231,7 +297,7 @@ jobs:
           if [ "$USING_PAT" = "1" ]; then
             state=$(pr_state)
             if [ "$state" = "actions" ]; then
-              echo "::notice::GitHub Actions (GITHUB_TOKEN) armed this PR first; replacing its arm with the PAT user's so the merge fires push workflows."
+              echo "::notice::GitHub Actions (GITHUB_TOKEN) armed this PR first; replacing its arm with this workflow's own token (the App's, or the PAT user's) so the merge fires push workflows."
               disarmed=""
               for _ in 1 2 3; do
                 head_now=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid 2>/dev/null || echo "")
@@ -281,8 +347,8 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           METHOD: ${{ inputs.merge_method }}
-          GH_TOKEN: ${{ secrets.automerge_pat || secrets.GITHUB_TOKEN }}
-          USING_PAT: ${{ secrets.automerge_pat != '' && '1' || '0' }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.automerge_pat || secrets.GITHUB_TOKEN }}
+          USING_PAT: ${{ (steps.app.outputs.token || secrets.automerge_pat) && '1' || '0' }}
 
   # The counterweight: withdraw an arm granted by an earlier run once the PR
   # stops being the thing that was armed. The gate above only prevents NEW
@@ -318,14 +384,32 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    env:
+      APP_KEY_SET: ${{ secrets.app_private_key != '' }}
     steps:
+      - name: Mint the App's token
+        id: app
+        # The fallback's token for a caller that set both App settings, as in
+        # the arm job. continue-on-error: a mint that fails must never stop
+        # the revoke itself, which runs as github-actions[bot] first and then
+        # simply has no fallback (it fails closed, as for a caller without
+        # automerge_pat). A half-set pair is reported by the arm job.
+        if: inputs.app_client_id != '' && env.APP_KEY_SET == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.app_private_key }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Revoke the arm if a non-bot commit is present
         env:
-          GH_TOKEN: ${{ secrets.automerge_pat || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.automerge_pat || secrets.GITHUB_TOKEN }}
           # The disarm runs as github-actions[bot] first; see disarm_as() in
           # the script.
           BOT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          USING_PAT: ${{ secrets.automerge_pat != '' && '1' || '0' }}
+          USING_PAT: ${{ (steps.app.outputs.token || secrets.automerge_pat) && '1' || '0' }}
           PR: ${{ github.event.pull_request.number }}
           ACTOR: ${{ github.event.pull_request.user.login }}
           REPO: ${{ github.repository }}
@@ -407,7 +491,9 @@ jobs:
           # GITHUB_TOKEN can disable an arm the PAT user placed
           # (whois-api-llc/wxa_webcat#1715). The PAT is the fallback only,
           # after the bot's attempts, so the revoke stays fail-closed; a disarm
-          # that needed it is recorded as the PAT user, the old hold. Only a
+          # that needed it is recorded as the PAT user, the old hold (or as the
+          # App's bot, when the caller set the App: any actor but
+          # github-actions[bot] reads as that hold). Only a
           # verified OFF counts, and the head is re-read before every attempt,
           # the PAT's included: a push landing while they retry leaves its arm
           # to that head's own run. Pinned by
@@ -429,8 +515,8 @@ jobs:
           }
           state="UNKNOWN"
           if ! disarm_as "$BOT_TOKEN" "github-actions[bot]" && [ "$USING_PAT" = "1" ]; then
-            echo "::warning::auto-merge is still '${state}' after 3 attempts as github-actions[bot] — retrying as the automerge_pat user (fail closed). claude-author-automerge reads a disarm by that user as a manual hold, so it will not re-arm a Claude-authored PR until someone re-arms it by hand."
-            disarm_as "$GH_TOKEN" "the automerge_pat user" || true
+            echo "::warning::auto-merge is still '${state}' after 3 attempts as github-actions[bot] — retrying with this workflow's own token, the App's or the automerge_pat user's (fail closed). claude-author-automerge reads a disarm by that actor as a manual hold, so it will not re-arm a Claude-authored PR until someone re-arms it by hand."
+            disarm_as "$GH_TOKEN" "this workflow's own token" || true
           fi
           if [ "$state" != "OFF" ]; then
             echo "::error::could not verify auto-merge is off on PR #${PR} (state=${state}) after every revoke attempt — the stale arm can still merge commits its dependabot metadata never described. Disable auto-merge on this PR by hand."
