@@ -994,7 +994,17 @@ arbitrary helper scripts; that's a different kind of repo.
   work, and that a failed fetch still fails. Negative controls: each Codex
   step with its filter taken out, and git's raw output, are obeyed. Every
   command in the file is built from two pieces, since a review of the file
-  prints it into a log.
+  prints it into a log. An action's log can't be filtered, so two pins keep
+  actions away from the PR's files instead: no review job sets up Node after a
+  checkout (`actions/setup-node` prints what npm and yarn say after reading
+  the PR's `.npmrc` and `.yarnrc`), and `pr-classify.yml` checks nothing out,
+  since a masked class is a withheld `risk_class`, and the reviews that run
+  only on that class would be skipped with nothing red. Its later steps then
+  name the repository to `gh` themselves. Left open, in the lanes that need
+  the PR's tree: `actions/checkout` still prints git's warnings about the PR's
+  `.gitattributes` and `.gitmodules` (those lanes' posting jobs refuse a value
+  that did not arrive, so the review goes red, never missing in silence), and
+  `anthropics/claude-code-action` can print a comment's path and first words.
 - `test_review_lanes_base_attributes.py` — every review lane whose model
   runs git in the PR checkout (the verifier, the adversarial pass, Codex)
   must give that model `GIT_ATTR_SOURCE=<base sha>`, so `.gitattributes`

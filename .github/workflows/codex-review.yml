@@ -150,6 +150,15 @@ jobs:
       review_gate_mode: ${{ steps.gate_mode.outputs.mode }}
       skip_kind: ${{ steps.gate.outputs.skip_kind }}
     steps:
+      # Before the checkout: among the PR's files it would print what npm and
+      # yarn say after reading the PR's .npmrc and .yarnrc, and the runner
+      # obeys a workflow command in that text. Pinned by
+      # selftest/test_review_lanes_log_commands.py.
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
       - name: Checkout (full history for diff against base)
         uses: actions/checkout@v7
         with:
@@ -160,11 +169,6 @@ jobs:
           # this passes its token to that git command alone: see "Fetch the
           # base branch for the review".
           persist-credentials: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
 
       # Cost gate: skip the (paid) Codex run on PRs unlikely to surface
       # regressions — small diffs and docs/test-only diffs. `always_review:`

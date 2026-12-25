@@ -560,6 +560,11 @@ REFUSED = {
         f"sensitive:\n  - 'src/{legacy('add-mask', MARK)}'\n",
         "app.py",
     ),
+    # YAML reads the escape as a carriage return, which starts a line.
+    "a pattern with a carriage return": (
+        'sensitive:\n  - "a[\\r' + command("add-mask", MARK) + '"\n',
+        "app.py",
+    ),
     "a path that ends in a space": (
         "sensitive:\n  - 'src/**'\n",
         "src/" + legacy("add-mask", MARK) + " ",
@@ -750,3 +755,94 @@ def test_an_evidence_file_it_cannot_scrub_is_not_obeyed(mode, tmp_path):
     assert found == []
     assert proc.returncode != 0
     assert MARK in proc.stdout.decode()
+
+
+# ---------------------------------------------------------------------------
+# Actions, whose log no step can filter, kept away from the PR's files.
+#
+# actions/setup-node runs `npm config get cache` and `yarn --version` in the
+# workspace and prints what they print, and the PR's .npmrc and .yarnrc decide
+# that. actions/checkout prints git's warnings about the PR's .gitattributes
+# and .gitmodules; the lanes that need the PR's tree live with that and fail
+# closed (selftest/README.md), but the classifier must not: a run whose class
+# the runner withheld would skip the reviews that wait for it.
+
+REVIEW_WORKFLOWS = [
+    "claude-adversarial-review.yml",
+    "claude-review.yml",
+    "codex-review.yml",
+    "pr-classify.yml",
+    "review-gate.yml",
+    "verifier-on-high-risk.yml",
+]
+
+
+def actions_used(workflow):
+    """Each job's actions, in order: {job: ["checkout", "setup-node", ...]}."""
+    jobs = yaml.safe_load((WORKFLOWS / workflow).read_text())["jobs"]
+    return {
+        name: [
+            step["uses"].split("@")[0].removeprefix("actions/")
+            for step in job.get("steps", [])
+            if "uses" in step
+        ]
+        for name, job in jobs.items()
+    }
+
+
+@pytest.mark.parametrize("workflow", REVIEW_WORKFLOWS)
+def test_node_is_never_set_up_among_the_prs_files(workflow):
+    jobs = actions_used(workflow)
+    assert any(jobs.values())
+    for job, used in jobs.items():
+        if "checkout" in used:
+            assert "setup-node" not in used[used.index("checkout") :], job
+
+
+def test_the_classifier_checks_nothing_out():
+    assert actions_used("pr-classify.yml") == {"classify": ["setup-node"]}
+    # Control: the lanes that do check the PR out are seen to.
+    assert "checkout" in actions_used("codex-review.yml")["codex-review"]
+
+
+# gh as it is with no checkout around it: `gh api` names its repository, and
+# any other command needs GH_REPO, or it stops.
+GH_OUTSIDE_A_CHECKOUT = """#!/usr/bin/env bash
+if [ "$1" != api ] && [ -z "${GH_REPO:-}" ]; then
+  echo "failed to run git: fatal: not a git repository" >&2
+  exit 1
+fi
+echo "${GH_REPO:-} $*" >> "$GH_LOG"
+"""
+
+
+@pytest.mark.parametrize(
+    "name, call",
+    [
+        ("Set risk label on PR", "o/r pr edit 7 --add-label risk:blocked"),
+        (
+            "Annotate `blocked` class (manual-merge required)",
+            "o/r pr comment 7 --body <!-- pr-classify:blocked -->",
+        ),
+    ],
+)
+def test_the_classifiers_gh_calls_need_no_checkout(name, call, tmp_path):
+    stub = executable(tmp_path / "bin" / "gh", GH_OUTSIDE_A_CHECKOUT)
+    executable(tmp_path / "bin" / "sleep", "#!/bin/sh\n")
+    calls = tmp_path / "calls"
+    status, log = run_step(
+        shipped_step("pr-classify.yml", "classify", name),
+        tmp_path,
+        {
+            "github.token": "fixture",
+            "github.repository": "o/r",
+            "github.event.pull_request.number": "7",
+            "steps.compute.outputs.class": "blocked",
+        },
+        {
+            "PATH": f"{stub.parent}{os.pathsep}{os.environ['PATH']}",
+            "GH_LOG": str(calls),
+        },
+    )
+    assert status == 0, log.decode()
+    assert call in calls.read_text().splitlines()

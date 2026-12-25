@@ -1460,7 +1460,6 @@ def test_the_check_is_the_last_step_and_runs_after_any_posting_step():
     after = steps(REVIEW)[names.index(CHECK) + 1 :]
     assert [s.get("name") for s in after] == [
         "Read the review gate's mode",
-        "Setup Node for the review gate",
         "Write the review gate's lane result",
         "Upload the review gate's lane result",
     ]
@@ -1470,9 +1469,7 @@ def test_the_check_is_the_last_step_and_runs_after_any_posting_step():
             r"\bgh\s+(?:pr|issue)\s+(?:comment|review|edit)\b|-X\s*(?:POST|PATCH|PUT|DELETE)\b|--method\b|-[fF]\s+body=",
             text,
         ), s.get("name")
-        assert not str(s.get("uses", "")) or str(s["uses"]).startswith(
-            ("actions/setup-node@", "actions/upload-artifact@")
-        ), s.get("name")
+        assert not str(s.get("uses", "")) or str(s["uses"]).startswith("actions/upload-artifact@"), s.get("name")
     condition = find(REVIEW, name=CHECK)["if"]
     for want in ("!cancelled()", "steps.bot_check.outputs.skipped != 'true'", "steps.claude.outcome != 'skipped'"):
         assert want in condition

@@ -2093,10 +2093,10 @@ jobs:
       # whose reads try three times (at most 75 s of waits between tries:
       # 15 s for each of its three script fetches, for the base branch's
       # rules file and, with none there, for the default branch's),
-      # and 1 for each of the others. That is 5 in all; with the review
-      # step's 30 and 5 for the steps before the review, the job's 40. The
-      # job's own limit can end these steps only when the steps before them
-      # took more than 35 minutes.
+      # and 1 for each of the others. That is 4 in all; with the review
+      # step's 30 and 5 for the steps before the review, 39 of the job's 40.
+      # The job's own limit can end these steps only when the steps before
+      # them took more than 36 minutes.
       # Pinned by selftest/test_review_gate_workflow.py (with the job's
       # permissions, which these steps leave as they were) and
       # selftest/test_fetched_gate_scripts.py.
@@ -2166,14 +2166,11 @@ jobs:
             *) off "review-gate-lane.mjs printed no mode" ;;
           esac
 
-      - name: Setup Node for the review gate
-        if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-
+      # It runs the lane script on the runner's own Node, as the step above
+      # does. No actions/setup-node here: among the PR's files it prints what
+      # npm and yarn say after reading the PR's .npmrc and .yarnrc, and the
+      # runner obeys a workflow command in that text. Pinned by
+      # selftest/test_review_lanes_log_commands.py.
       - name: Write the review gate's lane result
         id: gate_result
         if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
