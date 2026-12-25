@@ -17,6 +17,27 @@
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
 //
+// decide also gives `reviews` (reviewsOf): what each review lane did on the head it judged,
+// read as the rules read the lanes (laneFacts), and the gate's own result before shadow mode
+// makes it a pass. The summary says it in words on its third line and ends with it whole: the
+// line REVIEWS_MARKER, then its JSON on one line in a json fence (writeReviews), which
+// readReviews reads back, refusing any other shape. The marker is an HTML comment, so it
+// starts with `<`, which every text a summary quotes has escaped (escapeSummary): nothing the
+// gate quotes, in a decided summary or in one review-gate.mjs makes itself, can make a line the
+// reader takes for it. It goes in the summary, not in the text beside the ledger:
+// review-gate.mjs keeps a run's text across later writes (a hold, a "superseded" mark),
+// while every write sets a run's title, summary and conclusion together,
+// so the record goes with the result it came with and never outlives it. A result
+// review-gate.mjs makes itself (a hold, a config error) carries none. The gate reads it
+// nowhere: it is for a reader that holds a merge to a stricter rule than the gate's, such as
+// an unattended merge that takes only an actual review by both lanes on the head, never a skip
+// by design. Such a reader can trust it no more than the check it is on: a workflow that can
+// write checks can post a `review-gate` of its own (review-gate.yml's known limits), and so
+// can any other app that can write checks, so a reader takes the check only from GitHub
+// Actions, as review-gate.mjs reads the gate's own runs (gateRuns). The record holds a Claude
+// review that found fewer findings than it claims (rule 7) as an error even where an earlier
+// rule decided, as rule 3's dependency-bot pass does.
+//
 // rulesKind is what a .github/risk-paths.yml means to the gate, for every reader of it:
 // review-gate.mjs, the lanes' review-gate-lane.mjs and codex-gate.mjs. It and wholeFile
 // alone touch globals: rulesKind holds back the process warning yaml gives while it converts
@@ -24,6 +45,9 @@
 // Node's Buffer.
 
 export const LEDGER_MARKER = '<!-- review-gate-ledger v1 -->';
+// The line before the reviews record at the end of a decided result's summary (writeReviews):
+// an HTML comment, so no line of text a summary quotes can be it (escapeSummary).
+export const REVIEWS_MARKER = '<!-- review-gate reviews v1 -->';
 // classify.mjs's classes.
 export const CLASSES = ['blocked', 'sensitive', 'standard', 'safe_test', 'safe_deps', 'safe_config', 'trivial'];
 
@@ -38,6 +62,16 @@ const LANE_NAME = { claude: 'Claude', codex: 'Codex' };
 const SKIP_REASONS = { claude: ['docs_only', 'bot_pr'], codex: ['cost_gate_small', 'cost_gate_docs_tests'] };
 // The conclusions of a lane run that failed; any other but success is named in rule 6's title.
 const RUN_FAILED = ['failure', 'timed_out', 'cancelled', 'startup_failure'];
+// How a lane run in `error` ended, as GitHub names a conclusion other than success; the
+// reviews record calls one that ended another way, or with none, failed.
+const RUN_ENDINGS = [...RUN_FAILED, 'neutral', 'skipped', 'action_required', 'stale'];
+// The lane states review-gate.mjs gives; the reviews record calls any other `other`.
+const LANE_STATES = ['none', 'running', 'done', 'error', 'unreadable'];
+const REVIEW_STATUSES = ['reviewed', 'skipped', 'error', 'pending'];
+// A reason as the reviews record carries one: a skip's from the lanes' lists, the gate's own
+// words for a Codex it doesn't expect, or one of the record's own; anything else is `other`.
+const REVIEW_REASON = /^[A-Za-z0-9_][\w .:/-]{0,99}$/;
+const SHA = /^[0-9a-f]{40}$/;
 
 // A Codex item as the dotclaude merge guard reads one (hooks/guard_merge_findings.py,
 // _CODEX_ITEM), widened to [P0]-[P3]: a `-`, `*` or `+` bullet holding `[Pn]`, with its
@@ -616,7 +650,8 @@ export function decide(input) {
   // fails without writing a ledger every later run would refuse to read.
   const problem = findingsProblem(findings);
   if (problem) throw new Error(`decide: ${problem}`);
-  let { conclusion, title, due } = judge(input, findings, recheckFailed);
+  const facts = laneFacts(input, findings);
+  let { conclusion, title, due } = judge(input, findings, recheckFailed, facts);
   // Every workflow with `checks: write` posts its check runs as GitHub Actions, the app the
   // required check names, so a PR that adds or changes a workflow, or an action one runs, can
   // post a `review-gate` of its own, and a green one can't be told from the gate's. Such a PR
@@ -628,32 +663,23 @@ export function decide(input) {
     conclusion = 'failure';
     title = `needs Jonathan: changes workflow files (${JSON.stringify(workflows[0])}${more}); ${title}`;
   }
+  // The record takes the gate's own result, before shadow mode makes it a pass.
+  const reviews = reviewsOf(input, facts, conclusion, findings);
   if (input.mode === 'shadow') {
     title = `shadow, would be ${conclusion ?? 'pending'}: ${title}`;
     conclusion = 'success';
   }
-  return { conclusion, title, summary: summarize(title, findings), ledger: { ...input.ledger, findings }, due };
+  const summary = summarize(title, findings, reviews);
+  return { conclusion, title, summary, ledger: { ...input.ledger, findings }, due, reviews };
 }
 
-// The first rule that matches, in order. `due` lists findings only while the gate
-// waits on their re-check (rule 4), oldest first.
-function judge(input, findings, recheckFailed) {
+// What each lane did on this PR's head, as the rules read it: judge's rules and the reviews
+// record (reviewsOf) read the lanes through this one reading, so the record never says more
+// than the rules saw.
+function laneFacts(input, findings) {
   const head = input.headSha;
   const pr = input.ledger.pr;
-  const result = (conclusion, title, due = { claude: [], codex: [] }) => ({ conclusion, title, due });
-  if (input.draft) return result(null, 'waiting: draft');
-  if (input.callerFilesChanged.length > 0) {
-    return result('failure', `needs Jonathan: changes review workflow files (${input.callerFilesChanged.join(', ')})`);
-  }
-  // Rule 3: a dependency-bot PR passes at once, so a clean one doesn't wait on lanes that
-  // get no secrets; on an always-review path, or with a finding open, it goes on.
-  const blocking = findings.filter((f) => f.blocking === true);
-  const hits = input.alwaysReviewHit;
-  if (input.depBotOnly && hits.length === 0 && blocking.every((f) => f.state === 'closed')) {
-    return result('success', 'skipped by design: dependency bot');
-  }
-
-  const lanes = input.lanes;
+  const lanes = input.lanes ?? {};
   // Whether Codex is expected must be a boolean. Anything else is rule 6's lane error
   // below, and until then Codex is neither waited for nor skipped by design: read as
   // "not expected", a missing value would pass the PR without waiting for Codex.
@@ -682,6 +708,37 @@ function judge(input, findings, recheckFailed) {
     claude: laneSkip('claude'),
     codex: codexKnown && !expected.codex && codexNotReviewing ? named(input.codexExpected.reason) : laneSkip('codex'),
   };
+  // Rule 7's count, read here so the record holds it whichever rule decides (rule 3 passes a
+  // dependency-bot PR before rule 7): what a Claude review claims, and how many of the ids it
+  // found are recorded as Claude findings, which alone count. Null for no Claude review.
+  let claudeCount = null;
+  if (outcome('claude') === 'reviewed') {
+    const recorded = new Set(findings.filter((f) => f.lane === 'claude').map((f) => f.id));
+    const found = new Set((lanes.claude.found ?? []).filter((id) => recorded.has(id))).size;
+    claudeCount = { claimed: lanes.claude.result.claimed_count, found };
+  }
+  return { codexKnown, expected, state, outcome, reason, riskClass, allowedSkip, byDesign, claudeCount };
+}
+
+// The first rule that matches, in order. `due` lists findings only while the gate
+// waits on their re-check (rule 4), oldest first.
+function judge(input, findings, recheckFailed, facts) {
+  const head = input.headSha;
+  const result = (conclusion, title, due = { claude: [], codex: [] }) => ({ conclusion, title, due });
+  if (input.draft) return result(null, 'waiting: draft');
+  if (input.callerFilesChanged.length > 0) {
+    return result('failure', `needs Jonathan: changes review workflow files (${input.callerFilesChanged.join(', ')})`);
+  }
+  // Rule 3: a dependency-bot PR passes at once, so a clean one doesn't wait on lanes that
+  // get no secrets; on an always-review path, or with a finding open, it goes on.
+  const blocking = findings.filter((f) => f.blocking === true);
+  const hits = input.alwaysReviewHit;
+  if (input.depBotOnly && hits.length === 0 && blocking.every((f) => f.state === 'closed')) {
+    return result('success', 'skipped by design: dependency bot');
+  }
+
+  const lanes = input.lanes;
+  const { codexKnown, expected, state, outcome, reason, riskClass, allowedSkip, byDesign, claudeCount } = facts;
   // Rule 3b: a skip by design passes only when no changed path is always-review. Decided
   // at once, never pending: a Codex that isn't expected never runs, so waiting for it would
   // wait forever. The path is the PR's, so it is JSON-quoted, as the re-check quotes places:
@@ -722,14 +779,9 @@ function judge(input, findings, recheckFailed) {
   }
   if (unreadable) return result('failure', `lane error: ${LANE_NAME[unreadable]} left no readable result; re-run it`);
 
-  // Rule 7 counts only the found ids recorded as Claude findings.
-  const claude = lanes.claude;
-  if (outcome('claude') === 'reviewed') {
-    const recorded = new Set(findings.filter((f) => f.lane === 'claude').map((f) => f.id));
-    const found = new Set((claude.found ?? []).filter((id) => recorded.has(id))).size;
-    if (found < claude.result.claimed_count) {
-      return result('failure', `lane error: Claude claimed ${claude.result.claimed_count} findings, found ${found}`);
-    }
+  // Rule 7: a Claude review found every finding it claims (laneFacts counts them).
+  if (claudeCount !== null && claudeCount.found < claudeCount.claimed) {
+    return result('failure', `lane error: Claude claimed ${claudeCount.claimed} findings, found ${claudeCount.found}`);
   }
 
   const refused = LANES.find((lane) => outcome(lane) === 'skipped' && !allowedSkip(lane));
@@ -757,6 +809,184 @@ function judge(input, findings, recheckFailed) {
 // A reason as a title shows it: 'no reason' when there is none.
 function named(reason) {
   return typeof reason === 'string' && reason !== '' ? reason : 'no reason';
+}
+
+// --- the reviews record -----------------------------------------------------------------
+
+// The record a decided result carries (see the header). `conclusion` is the gate's own,
+// after the workflow-files rule and before shadow mode. Fail closed: a lane is `reviewed`
+// only from a result the rules read as its review of this head, with the run and attempt it
+// came from; every other lane is `skipped`, `pending` or `error`, never `reviewed`. Every
+// value is one the gate makes or one of a fixed set: a lane's skip reason outside its list is
+// `other`.
+function reviewsOf(input, facts, conclusion, findings) {
+  const head = typeof input.headSha === 'string' && SHA.test(input.headSha) ? input.headSha : null;
+  const pr = input.ledger.pr;
+  return {
+    v: 1,
+    pr: Number.isInteger(pr) && pr > 0 ? pr : null,
+    head_sha: head,
+    mode: input.mode === 'shadow' ? 'shadow' : 'enforce',
+    verdict: conclusion === 'success' || conclusion === 'failure' ? conclusion : 'pending',
+    risk_class: facts.riskClass,
+    // blocking findings still open, or capped at their fifth re-check
+    open_blocking: findings.filter((f) => f.blocking === true && ['open', 'capped'].includes(f.state)).length,
+    lanes: { claude: laneEntry('claude', input, facts, head), codex: laneEntry('codex', input, facts, head) },
+  };
+}
+
+// One lane in the record, the first of these that fits:
+// - error `claimed_not_found`: a Claude review of this head that found fewer findings than it
+//   claims (rule 7's count), whichever rule decided: rule 3's dependency-bot pass comes first;
+// - reviewed: a review of this head the rules read (readableResult), from its run and attempt;
+// - skipped, not by design: a skip the rules refuse (rule 8, `allowedSkip`), with the lane's
+//   reason when its list holds it, else `other`, even where Codex isn't expected, which the
+//   gate's own rules count as Codex skipping by design;
+// - skipped by design (`by_design`): a skip the rules pass, with its reason;
+// - error `expectation_unreadable`: Codex, when whether it is expected can't be read;
+// - pending: `not_started` or `running`;
+// - error: `run_<conclusion>` for a run that ended other than success (`run_failed` when
+//   GitHub names no such conclusion), `no_readable_result`, or `unknown_state`.
+// A review whose run, attempt or head the record can't name is error `no_run_binding`: a
+// reader binds a review to all three. `head_sha` is the head only beside a result for it.
+function laneEntry(lane, input, facts, head) {
+  const laneState = input.lanes?.[lane];
+  const state = facts.state(lane);
+  const outcome = facts.outcome(lane);
+  const bound = state === 'done' && isRunNumber(laneState.runId) && isRunNumber(laneState.runAttempt);
+  const entry = (status, reason, { byDesign = false, onHead = false } = {}) => ({
+    status,
+    by_design: byDesign,
+    reason,
+    state: LANE_STATES.includes(state) ? state : 'other',
+    run_id: bound ? laneState.runId : null,
+    run_attempt: bound ? laneState.runAttempt : null,
+    head_sha: onHead ? head : null,
+  });
+  if (outcome === 'reviewed') {
+    if (lane === 'claude' && facts.claudeCount.found < facts.claudeCount.claimed) {
+      return entry('error', 'claimed_not_found', { onHead: true });
+    }
+    return bound && head !== null ? entry('reviewed', null, { onHead: true }) : entry('error', 'no_run_binding');
+  }
+  if (outcome === 'skipped' && !facts.allowedSkip(lane)) {
+    const said = facts.reason(lane);
+    return entry('skipped', SKIP_REASONS[lane].includes(said) ? said : 'other', { onHead: true });
+  }
+  if (facts.byDesign[lane] !== null) {
+    return entry('skipped', reasonOf(facts.byDesign[lane]), { byDesign: true, onHead: outcome === 'skipped' });
+  }
+  if (lane === 'codex' && !facts.codexKnown) return entry('error', 'expectation_unreadable');
+  if (state === 'none') return entry('pending', 'not_started');
+  if (state === 'running') return entry('pending', 'running');
+  if (state === 'error') {
+    const ended = laneState.conclusion;
+    return entry('error', RUN_ENDINGS.includes(ended) ? `run_${ended}` : 'run_failed');
+  }
+  return entry('error', state === 'done' || state === 'unreadable' ? 'no_readable_result' : 'unknown_state');
+}
+
+// A reason the record can carry, else `other`.
+function reasonOf(reason) {
+  return typeof reason === 'string' && REVIEW_REASON.test(reason) ? reason : 'other';
+}
+
+// The record in words, for a person reading the check.
+function reviewsLine(r) {
+  const words = (l) => {
+    if (l.status === 'reviewed') return 'reviewed';
+    if (l.status === 'skipped') return `${l.by_design ? 'skipped by design' : 'skipped, not allowed'} (${l.reason})`;
+    if (l.status === 'pending') return l.reason === 'running' ? 'running' : 'not started';
+    return `error (${l.reason})`;
+  };
+  const on = r.head_sha === null ? 'this head' : r.head_sha.slice(0, 7);
+  return escapeSummary(`Reviews on ${on}: Claude ${words(r.lanes.claude)}; Codex ${words(r.lanes.codex)}.`);
+}
+
+// The record as a summary ends with it: REVIEWS_MARKER, then its JSON on one line in a json
+// fence. The marker's comment, whole on its line, is the one raw `<` and `-->` in a decided
+// summary, and it hides only itself. `<`, `>` and `&` in the JSON are written as JSON escapes,
+// which JSON.parse reads back, so the record adds no other.
+export function writeReviews(r) {
+  const json = JSON.stringify(r).replace(/[<>&]/g, (c) => `\\u00${c.charCodeAt(0).toString(16)}`);
+  return `${REVIEWS_MARKER}\n\`\`\`json\n${json}\n\`\`\``;
+}
+
+// The record in a check run's summary: null when no line is REVIEWS_MARKER (a result the gate
+// made itself, a check written before the record, a summary cut before it); no line of text
+// the summary quotes is, as each `<` in it is escaped (escapeSummary). It throws on the
+// marker line seen twice, one not followed by one JSON line in a json fence, or JSON that is
+// not a record of this version. A reader that holds a merge to the record takes all of these
+// as no record. It checks the record's own shape only: that it belongs to the check, pull
+// request and head the reader holds is the reader's to check.
+export function readReviews(summary) {
+  const lines = String(summary ?? '').split('\n');
+  const at = lines.flatMap((line, i) => (line === REVIEWS_MARKER ? [i] : []));
+  if (at.length === 0) return null;
+  if (at.length > 1) throw new Error('readReviews: the reviews marker appears more than once');
+  const [i] = at;
+  if (lines[i + 1] !== '```json' || lines[i + 3] !== '```') {
+    throw new Error('readReviews: the reviews marker is not followed by one JSON line in a json fence');
+  }
+  let r;
+  try {
+    r = JSON.parse(lines[i + 2]);
+  } catch (e) {
+    throw new Error(`readReviews: the record's JSON does not parse (${e.message})`);
+  }
+  const problem = reviewsProblem(r);
+  if (problem) throw new Error(`readReviews: ${problem}`);
+  return r;
+}
+
+const REVIEWS_KEYS = ['v', 'pr', 'head_sha', 'mode', 'verdict', 'risk_class', 'open_blocking', 'lanes'];
+const LANE_KEYS = ['status', 'by_design', 'reason', 'state', 'run_id', 'run_attempt', 'head_sha'];
+
+function reviewsProblem(r) {
+  if (!hasKeys(r, REVIEWS_KEYS)) return 'the record is not an object with the fields of version 1';
+  if (r.v !== 1) return `unknown record version ${JSON.stringify(r.v)}`;
+  if (r.pr !== null && !(Number.isInteger(r.pr) && r.pr > 0)) return 'pr';
+  if (r.head_sha !== null && !(typeof r.head_sha === 'string' && SHA.test(r.head_sha))) return 'head_sha';
+  if (!['enforce', 'shadow'].includes(r.mode)) return 'mode';
+  if (!['success', 'failure', 'pending'].includes(r.verdict)) return 'verdict';
+  if (r.risk_class !== null && !CLASSES.includes(r.risk_class)) return 'risk_class';
+  if (!Number.isInteger(r.open_blocking) || r.open_blocking < 0) return 'open_blocking';
+  if (!hasKeys(r.lanes, LANES)) return 'lanes';
+  for (const lane of LANES) {
+    const problem = laneProblem(r.lanes[lane], r.head_sha);
+    if (problem) return `${lane}: ${problem}`;
+  }
+  return null;
+}
+
+// A lane entry as laneEntry writes one: run ids only for a done lane, a head only the record's
+// own, and a review only with its run, attempt and head.
+function laneProblem(l, head) {
+  if (!hasKeys(l, LANE_KEYS)) return 'not a lane entry of version 1';
+  if (!REVIEW_STATUSES.includes(l.status)) return 'status';
+  if (typeof l.by_design !== 'boolean' || (l.by_design && l.status !== 'skipped')) return 'by_design';
+  const reasonOk = l.status === 'reviewed' ? l.reason === null : typeof l.reason === 'string' && REVIEW_REASON.test(l.reason);
+  if (!reasonOk) return 'reason';
+  if (![...LANE_STATES, 'other'].includes(l.state)) return 'state';
+  if ((l.run_id === null) !== (l.run_attempt === null)) return 'run_id and run_attempt';
+  for (const key of ['run_id', 'run_attempt']) if (l[key] !== null && !isRunNumber(l[key])) return key;
+  if (l.run_id !== null && l.state !== 'done') return 'run_id';
+  if (l.head_sha !== null && l.head_sha !== head) return 'head_sha';
+  if (l.status === 'reviewed' && (l.state !== 'done' || l.run_id === null || l.head_sha === null)) {
+    return 'a review without its run or head';
+  }
+  return null;
+}
+
+// A plain object with exactly these keys.
+function hasKeys(o, keys) {
+  return (
+    !!o &&
+    typeof o === 'object' &&
+    !Array.isArray(o) &&
+    Object.keys(o).length === keys.length &&
+    keys.every((k) => Object.hasOwn(o, k))
+  );
 }
 
 // A contents-API answer's file as its bytes, or null when the answer didn't bring the whole
@@ -793,24 +1023,30 @@ export function isIssueComment(c) {
 // backslash in the text is lost, and no `<` in it opens an HTML tag or comment that hides
 // the rest of the summary. Escaping `<` alone isn't enough: a backslash before it would
 // escape the added one instead, leaving the `<` raw. review-gate.mjs escapes the summaries
-// it makes itself with it too (own).
+// it makes itself with it too (own). It is also what keeps quoted text from making the reviews
+// record's marker line, which starts with `<` (REVIEWS_MARKER).
 export function escapeSummary(text) {
   return text.replace(/[\\<]/g, '\\$&');
 }
 
-// The title, then a table of findings: blocking ones still open first, then advisory
-// [P3] items, then closed ones with their commit and evidence. At most SUMMARY_ROWS
-// rows, each cell cut, so the summary stays far under the check-run output limit. The
-// title is escaped as a cell is (escapeSummary): a path it quotes must not open an HTML
-// tag or comment that hides the rest of the summary, nor lose a backslash. The title
-// itself (output.title) stays as written.
-function summarize(title, findings) {
+// The title, the reviews record in words, then a table of findings: blocking ones still
+// open first, then advisory [P3] items, then closed ones with their commit and evidence;
+// last, the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
+// summary stays under the check-run output limit unless nearly that many rows have cells full
+// of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
+// loses the record, which a reader then takes as none. The title is escaped as a cell is
+// (escapeSummary): a path it quotes must not open an HTML tag or comment that hides the rest
+// of the summary, nor lose a backslash. The title itself (output.title) stays as written.
+function summarize(title, findings, reviews) {
   const heading = escapeSummary(title);
-  if (findings.length === 0) return `${heading}\n\nNo findings recorded on this PR.`;
+  const record = `\n\n${writeReviews(reviews)}`;
+  if (findings.length === 0) return `${heading}\n\n${reviewsLine(reviews)}\n\nNo findings recorded on this PR.${record}`;
   const rank = (f) => (!f.blocking ? 1 : f.state === 'closed' ? 2 : 0);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
   const lines = [
     heading,
+    '',
+    reviewsLine(reviews),
     '',
     '| State | Lane | Priority | Where | Finding | Evidence |',
     '| --- | --- | --- | --- | --- | --- |',
@@ -827,7 +1063,7 @@ function summarize(title, findings) {
     lines.push(`| ${cells.join(' | ')} |`);
   }
   if (rows.length > SUMMARY_ROWS) lines.push('', `${rows.length - SUMMARY_ROWS} more finding(s) are in the ledger.`);
-  return lines.join('\n');
+  return `${lines.join('\n')}${record}`;
 }
 
 function stateText(f) {

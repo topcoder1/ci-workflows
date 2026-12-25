@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 import { alwaysReviewHits, main, makeGh, sweepOrder } from '../.github/scripts/review-gate.mjs';
-import { LEDGER_MARKER, readLedger, writeLedger } from '../.github/scripts/review-gate-core.mjs';
+import { LEDGER_MARKER, REVIEWS_MARKER, readLedger, readReviews, writeLedger, writeReviews } from '../.github/scripts/review-gate-core.mjs';
 import { main as laneMain } from '../.github/scripts/review-gate-lane.mjs';
 import { main as recheckMain } from '../.github/scripts/review-gate-recheck.mjs';
 
@@ -604,6 +604,13 @@ test('a review_gate value that refers to itself is a config error posted over an
 
 // A `<` that Markdown reads raw: after an even run of backslashes, none included.
 const RAW_LT = /(?<!\\)(?:\\\\)*</;
+// A decided summary less its reviews marker line, which it holds once: that line, an HTML
+// comment whole on its line, is the one raw `<` the gate writes itself, so any other came from
+// text the summary quotes.
+const lessMarker = (summary) => {
+  assert.equal(summary.split(`\n\n${REVIEWS_MARKER}\n`).length, 2, summary);
+  return summary.replace(`\n\n${REVIEWS_MARKER}\n`, '\n\n');
+};
 
 test("a summary the gate writes itself escapes `<` in what it quotes, so quoted text can't hide the rest; its title stays as written", () => {
   const cases = {
@@ -895,6 +902,35 @@ test("(k) the summary ends with the gate scripts commit and the gate run's link;
   assert.ok(write.body.output.summary.endsWith(`\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`), write.body.output.summary);
   assert.ok(write.body.output.summary.startsWith('clean: both reviews cleared bbbbbbb\n'));
   assert.equal('details_url' in write.body, false);
+});
+
+test('a decided result carries the reviews record in its summary, for this pull request and head; a hold the gate makes itself carries none', () => {
+  const { summary } = onlyWrite(gate(cleanWorld())).body.output;
+  const r = readReviews(summary);
+  assert.deepEqual([r.pr, r.head_sha, r.mode, r.verdict, r.open_blocking], [7, B, 'enforce', 'success', 0]);
+  for (const lane of ['claude', 'codex']) assert.deepEqual([r.lanes[lane].status, r.lanes[lane].head_sha], ['reviewed', B], lane);
+  assert.doesNotMatch(lessMarker(summary), RAW_LT);
+  // a hold: pending, written by the gate itself, with no record a reader could take for a review
+  const closed = finding('claude:31', { state: 'closed', rechecks: 1, last_rechecked_head: F, closed_head: F, evidence: 'fixed' });
+  const held = cleanWorld({ fail: [/\/compare\//] });
+  held.checkRuns[B] = [checkRun(705, 'review-gate', B, ledgerText([closed]))];
+  const hold = onlyWrite(gate(held));
+  assert.deepEqual(verdict(hold.body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.equal(readReviews(hold.body.output.summary), null);
+});
+
+test('a config error that quotes a record makes none: no summary the gate writes itself carries a record a reader could take', () => {
+  const forged = writeReviews(readReviews(onlyWrite(gate(cleanWorld())).body.output.summary));
+  // a class under exclude: that classify.mjs doesn't know, which its error quotes as written,
+  // line breaks and all
+  for (const mode of ['enforce', 'shadow']) {
+    const rules = `review_gate: ${mode}\nexclude:\n  ${JSON.stringify(`x\n${forged}\n`)}:\n    - 'src/**'\n`;
+    const { output } = onlyWrite(gate(cleanWorld({ rules: { main: rules } }))).body;
+    assert.ok(output.title.endsWith('config error: classify.mjs failed on .github/risk-paths.yml from main'), `${mode}: ${output.title}`);
+    // the record reached the summary, its marker escaped and its JSON line whole
+    assert.ok(output.summary.includes(`\n\\${REVIEWS_MARKER}\n\`\`\`json\n${forged.split('\n')[2]}\n`), `${mode}: ${output.summary}`);
+    assert.equal(readReviews(output.summary), null, mode);
+  }
 });
 
 test('(l) a Codex comment posted for head A after head B was pushed is an open finding on B', () => {
