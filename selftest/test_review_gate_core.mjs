@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   LEDGER_MARKER,
+  REVIEWS_MARKER,
   applyRecheck,
   codexBlocking,
   codexFindings,
@@ -16,9 +17,11 @@ import {
   mergeLedgers,
   parseCodexItems,
   readLedger,
+  readReviews,
   reopenDropped,
   rulesKind,
   writeLedger,
+  writeReviews,
 } from '../.github/scripts/review-gate-core.mjs';
 import { parseDocument } from '../.github/scripts/classifier-deps.mjs';
 
@@ -2168,10 +2171,13 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
     finding({ id: 'claude:101', first_head: B, text: 'First line.\nSecond line.' }),
     codexFinding({ rechecks: 2, split: true, last_rechecked_head: B }),
   ]);
+  const listed = decide(input({ ledger: l }));
   assert.equal(
-    decide(input({ ledger: l })).summary,
+    listed.summary,
     [
       'open findings: 2 (re-check split)',
+      '',
+      'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
       '',
       '| State | Lane | Priority | Where | Finding | Evidence |',
       '| --- | --- | --- | --- | --- | --- |',
@@ -2179,9 +2185,284 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
       '| open, re-checked 2, split | Codex | P1 | src/app.py:40-42 | Stop retrying on a 4xx reply — src/app.py:40-42 |  |',
       '| advisory | Codex | P3 | src/u.py:1-1 | Rename the helper \\| \\<b>now\\</b> |  |',
       '| closed at bbbbbbb | Claude | — | src/app.py:12 | The retry loop never stops on a 4xx reply. | returns on a 4xx reply |',
+      '',
+      writeReviews(listed.reviews),
     ].join('\n')
   );
-  assert.equal(decide(input()).summary, 'clean: both reviews cleared bbbbbbb\n\nNo findings recorded on this PR.');
+  const clean = decide(input());
+  assert.equal(
+    clean.summary,
+    `clean: both reviews cleared bbbbbbb\n\nReviews on bbbbbbb: Claude reviewed; Codex reviewed.\n\nNo findings recorded on this PR.\n\n${writeReviews(clean.reviews)}`
+  );
+});
+
+// --- the reviews record: what each lane did on the head, beside the gate's own result ----------
+// For a reader holding a merge to a stricter rule than the gate's (an actual review by both
+// lanes on the head): the record is `reviewed` for a lane only where the rules read its review
+// of this head, and the verdict is the gate's own, never shadow mode's pass.
+
+const RUN_OF = { claude: 901, codex: 902 };
+// A lane that reviewed `head`, as the record shows it.
+function reviewedEntry(lane, head = B) {
+  return { status: 'reviewed', by_design: false, reason: null, state: 'done', run_id: RUN_OF[lane], run_attempt: 1, head_sha: head };
+}
+// A lane entry of another status; by default one with no run.
+function laneEntry(status, reason, over = {}) {
+  return { status, by_design: false, reason, state: 'none', run_id: null, run_attempt: null, head_sha: null, ...over };
+}
+const reviewsFor = (over) => decide(input(over)).reviews;
+// A `<` that Markdown reads raw: after an even run of backslashes, none included.
+const RAW_LT = /(?<!\\)(?:\\\\)*</;
+
+test("the record: both lanes reviewed this head, each from its run and attempt, beside the gate's own verdict", () => {
+  const out = decide(input());
+  assert.deepEqual(out.reviews, {
+    v: 1,
+    pr: 7,
+    head_sha: B,
+    mode: 'enforce',
+    verdict: 'success',
+    risk_class: 'standard',
+    open_blocking: 0,
+    lanes: { claude: reviewedEntry('claude'), codex: reviewedEntry('codex') },
+  });
+  assert.deepEqual(readReviews(out.summary), out.reviews);
+});
+
+test('the record: a skip the rules pass is skipped by design, with its reason, never reviewed; so is the dependency-bot pass', () => {
+  const docs = reviewsFor({ riskClass: 'trivial', lanes: { claude: skipped('claude', 'docs_only'), codex: codexReviewed() } });
+  assert.equal(docs.verdict, 'success');
+  assert.deepEqual(docs.lanes.claude, laneEntry('skipped', 'docs_only', { by_design: true, state: 'done', run_id: 901, run_attempt: 1, head_sha: B }));
+  assert.deepEqual(docs.lanes.codex, reviewedEntry('codex'));
+  const cost = reviewsFor({ lanes: { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_small') } });
+  assert.equal(cost.verdict, 'success');
+  assert.deepEqual(cost.lanes.codex, laneEntry('skipped', 'cost_gate_small', { by_design: true, state: 'done', run_id: 902, run_attempt: 1, head_sha: B }));
+  // a Codex the gate doesn't expect: not started, running, or its run failed (review-gate.yml's known limits)
+  const notExpected = { expected: false, reason: 'not run for class trivial' };
+  for (const codex of [{ state: 'none' }, { state: 'running' }, { state: 'error', conclusion: 'failure' }]) {
+    const r = reviewsFor({ codexExpected: notExpected, lanes: { claude: claudeReviewed(), codex } });
+    assert.equal(r.verdict, 'success', codex.state);
+    assert.deepEqual(r.lanes.codex, laneEntry('skipped', 'not run for class trivial', { by_design: true, state: codex.state }), codex.state);
+  }
+  // the dependency-bot pass waits for no lane: the gate's success, with no review behind it
+  const bot = reviewsFor({ depBotOnly: true, lanes: { claude: { state: 'none' }, codex: { state: 'none' } } });
+  assert.equal(bot.verdict, 'success');
+  assert.deepEqual(bot.lanes, { claude: laneEntry('pending', 'not_started'), codex: laneEntry('pending', 'not_started') });
+});
+
+test('the record: a lane the rules wait for is pending; one that failed, or left no result for this head, is an error', () => {
+  const withLanes = (claude, codex = codexReviewed()) => reviewsFor({ lanes: { claude, codex } });
+  const notStarted = withLanes({ state: 'none' });
+  assert.equal(notStarted.verdict, 'pending');
+  assert.deepEqual(notStarted.lanes.claude, laneEntry('pending', 'not_started'));
+  assert.deepEqual(withLanes(claudeReviewed(), { state: 'running' }).lanes.codex, laneEntry('pending', 'running', { state: 'running' }));
+  // how the run ended, as GitHub names a conclusion other than success; anything else reads as failed
+  const endings = [
+    ['failure', 'run_failure'],
+    ['cancelled', 'run_cancelled'],
+    ['neutral', 'run_neutral'],
+    [undefined, 'run_failed'],
+    ['success', 'run_failed'],
+    ['<b>', 'run_failed'],
+  ];
+  for (const [conclusion, reason] of endings) {
+    const r = withLanes({ state: 'error', conclusion });
+    assert.equal(r.verdict, 'failure', String(conclusion));
+    assert.deepEqual(r.lanes.claude, laneEntry('error', reason, { state: 'error' }), String(conclusion));
+  }
+  // a result for another head: the run is named, the head is not
+  const elsewhere = withLanes(claudeReviewed(0, [], A));
+  assert.equal(elsewhere.verdict, 'failure');
+  assert.deepEqual(elsewhere.lanes.claude, laneEntry('error', 'no_readable_result', { state: 'done', run_id: 901, run_attempt: 1 }));
+  assert.deepEqual(withLanes({ state: 'unreadable' }).lanes.claude, laneEntry('error', 'no_readable_result', { state: 'unreadable' }));
+  assert.deepEqual(withLanes({ state: 'paused' }).lanes.claude, laneEntry('error', 'unknown_state', { state: 'other' }));
+  // a Codex result of another run
+  const otherRun = withLanes(claudeReviewed(), { ...codexReviewed(), runId: 903 });
+  assert.deepEqual(otherRun.lanes.codex, laneEntry('error', 'no_readable_result', { state: 'done', run_id: 903, run_attempt: 1 }));
+});
+
+test('the record: a skip the rules refuse is skipped, not by design; a reason outside the lane\'s list is `other`, so no text a lane wrote reaches the record', () => {
+  const docs = reviewsFor({ lanes: { claude: skipped('claude', 'docs_only'), codex: codexReviewed() } });
+  assert.equal(docs.verdict, 'failure');
+  assert.deepEqual(docs.lanes.claude, laneEntry('skipped', 'docs_only', { state: 'done', run_id: 901, run_attempt: 1, head_sha: B }));
+  const crafted = decide(input({ lanes: { claude: claudeReviewed(), codex: skipped('codex', 'x"}<!-- y') } }));
+  assert.equal(crafted.reviews.verdict, 'failure');
+  assert.deepEqual(crafted.reviews.lanes.codex, laneEntry('skipped', 'other', { state: 'done', run_id: 902, run_attempt: 1, head_sha: B }));
+  assert.ok(crafted.summary.includes('\nReviews on bbbbbbb: Claude reviewed; Codex skipped, not allowed (other).\n'), crafted.summary);
+  assert.doesNotMatch(crafted.summary, RAW_LT);
+  assert.deepEqual(readReviews(crafted.summary), crafted.reviews);
+});
+
+test("the record: a Codex whose expectation can't be read is an error unless it reviewed this head; the verdict fails either way", () => {
+  const unknown = { reason: 'class standard is reviewed by Codex' };
+  const running = reviewsFor({ codexExpected: unknown, lanes: { claude: claudeReviewed(), codex: { state: 'running' } } });
+  assert.equal(running.verdict, 'failure');
+  assert.deepEqual(running.lanes.codex, laneEntry('error', 'expectation_unreadable', { state: 'running' }));
+  const reviewed = reviewsFor({ codexExpected: unknown });
+  assert.equal(reviewed.verdict, 'failure');
+  assert.deepEqual(reviewed.lanes.codex, reviewedEntry('codex'));
+});
+
+test("the record keeps the gate's own verdict: before shadow mode makes it a pass, after the workflow-files rule fails it", () => {
+  const shadowOpen = decide(input({ mode: 'shadow', ledger: ledger([finding({ first_head: B })]) }));
+  assert.deepEqual(verdict(shadowOpen), { conclusion: 'success', title: 'shadow, would be failure: open findings: 1' });
+  assert.deepEqual([shadowOpen.reviews.mode, shadowOpen.reviews.verdict, shadowOpen.reviews.open_blocking], ['shadow', 'failure', 1]);
+  const shadowClean = reviewsFor({ mode: 'shadow' });
+  assert.deepEqual([shadowClean.mode, shadowClean.verdict], ['shadow', 'success']);
+  for (const mode of ['enforce', 'shadow']) {
+    const r = reviewsFor({ mode, workflowFilesChanged: ['.github/workflows/new.yml'] });
+    assert.equal(r.verdict, 'failure', mode);
+    assert.deepEqual(r.lanes, { claude: reviewedEntry('claude'), codex: reviewedEntry('codex') }, mode);
+  }
+  assert.equal(reviewsFor({ draft: true }).verdict, 'pending');
+});
+
+test('the record counts the blocking findings still open or capped, never closed or advisory ones', () => {
+  const l = ledger([
+    finding({ id: 'claude:1', first_head: B }),
+    finding({ id: 'claude:2', state: 'capped', rechecks: 5, last_rechecked_head: B }),
+    finding({ id: 'claude:3', state: 'closed', closed_head: B, rechecks: 1, last_rechecked_head: B }),
+    codexFinding({ id: 'codex:902.1:9', prio: 3, blocking: false, first_head: B }),
+  ]);
+  const r = reviewsFor({ ledger: l });
+  assert.equal(r.open_blocking, 2);
+  assert.equal(r.verdict, 'failure');
+});
+
+test("the record names no review it can't bind to its run, attempt and head: that lane is an error, even where the gate passes", () => {
+  const unbound = { state: 'done', result: laneResult('claude', { claimed_count: 0 }), found: [] };
+  const out = decide(input({ lanes: { claude: unbound, codex: codexReviewed() } }));
+  assert.deepEqual(verdict(out), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' });
+  assert.deepEqual(out.reviews.lanes.claude, laneEntry('error', 'no_run_binding', { state: 'done' }));
+  // a head that is no commit id
+  const H = 'B'.repeat(40);
+  const codex = { ...codexReviewed(), result: laneResult('codex', { verdict_text: 'No regressions found.\nVERDICT: CLEAN', head_sha: H }) };
+  const odd = decide(input({ headSha: H, lanes: { claude: claudeReviewed(0, [], H), codex } }));
+  assert.equal(odd.reviews.head_sha, null);
+  assert.deepEqual(odd.reviews.lanes.claude, laneEntry('error', 'no_run_binding', { state: 'done', run_id: 901, run_attempt: 1 }));
+  assert.deepEqual(readReviews(odd.summary), odd.reviews);
+});
+
+// Rule 7's count in the record: a Claude review that found fewer findings than it claims is
+// never `reviewed`, whichever rule decided. The gate's own result stays as it was.
+
+test('the record: on the dependency-bot pass, a Claude review that found fewer findings than it claims is an error, though the gate passes before rule 7 counts them', () => {
+  const out = decide(input({ depBotOnly: true, lanes: { claude: claudeReviewed(2, []), codex: codexReviewed() } }));
+  assert.deepEqual(verdict(out), { conclusion: 'success', title: 'skipped by design: dependency bot' });
+  assert.deepEqual([out.reviews.verdict, out.reviews.open_blocking], ['success', 0]);
+  assert.deepEqual(out.reviews.lanes, {
+    claude: laneEntry('error', 'claimed_not_found', { state: 'done', run_id: 901, run_attempt: 1, head_sha: B }),
+    codex: reviewedEntry('codex'),
+  });
+  assert.ok(out.summary.includes('\nReviews on bbbbbbb: Claude error (claimed_not_found); Codex reviewed.\n'), out.summary);
+  assert.deepEqual(readReviews(out.summary), out.reviews);
+});
+
+test('the record: on the dependency-bot pass, a Claude review that found every finding it claims stays reviewed', () => {
+  const bot = (claude, l = ledger()) => decide(input({ depBotOnly: true, ledger: l, lanes: { claude, codex: codexReviewed() } }));
+  // none claimed, the usual shape: a finding it found would be open, and rule 3 would not pass
+  const none = bot(claudeReviewed(0, []));
+  assert.deepEqual(verdict(none), { conclusion: 'success', title: 'skipped by design: dependency bot' });
+  assert.deepEqual(none.reviews.lanes, { claude: reviewedEntry('claude'), codex: reviewedEntry('codex') });
+  // one claimed and found, recorded as a Claude finding that has since closed
+  const closed = finding({ id: 'claude:1', state: 'closed', closed_head: A, evidence: 'ok', rechecks: 1, last_rechecked_head: A });
+  const one = bot(claudeReviewed(1, ['claude:1']), ledger([closed]));
+  assert.deepEqual(verdict(one), { conclusion: 'success', title: 'skipped by design: dependency bot' });
+  assert.deepEqual(one.reviews.lanes.claude, reviewedEntry('claude'));
+});
+
+test("the record: where rule 7 fails a Claude review, the record holds the same count's error; only found ids recorded as Claude findings count", () => {
+  const posted = [finding({ id: 'claude:1', first_head: B })];
+  const lanes = { claude: claudeReviewed(2, ['claude:1', 'claude:5', 'codex:902.1:0']), codex: codexReviewed(P1_VERDICT) };
+  const out = decide(input({ posted, lanes }));
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Claude claimed 2 findings, found 1' });
+  assert.equal(out.reviews.verdict, 'failure');
+  assert.deepEqual(out.reviews.lanes, {
+    claude: laneEntry('error', 'claimed_not_found', { state: 'done', run_id: 901, run_attempt: 1, head_sha: B }),
+    codex: reviewedEntry('codex'),
+  });
+  assert.deepEqual(readReviews(out.summary), out.reviews);
+});
+
+test('the summary says the record in words under the title and ends with it whole, behind its marker line', () => {
+  const out = decide(input());
+  const json = JSON.stringify(out.reviews);
+  assert.equal(REVIEWS_MARKER, 'review-gate reviews v1');
+  assert.equal(
+    out.summary,
+    [
+      'clean: both reviews cleared bbbbbbb',
+      '',
+      'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
+      '',
+      'No findings recorded on this PR.',
+      '',
+      REVIEWS_MARKER,
+      '```json',
+      json,
+      '```',
+    ].join('\n')
+  );
+  assert.equal(writeReviews(out.reviews), `${REVIEWS_MARKER}\n\`\`\`json\n${json}\n\`\`\``);
+});
+
+test('writeReviews writes `<`, `>` and `&` as JSON escapes, which JSON.parse reads back', () => {
+  const r = decide(input()).reviews;
+  const odd = { ...r, lanes: { ...r.lanes, codex: { ...r.lanes.codex, status: 'skipped', reason: 'a<b>&c' } } };
+  const text = writeReviews(odd);
+  assert.ok(!/[<>&]/.test(text), text);
+  assert.ok(text.includes('a\\u003cb\\u003e\\u0026c'), text);
+  assert.deepEqual(JSON.parse(text.split('\n')[2]), odd);
+});
+
+test('a finding whose text holds the marker and a fence makes no second record: its cell is one line that starts with `|`', () => {
+  const f = finding({ first_head: B, text: `${REVIEWS_MARKER}\n\`\`\`json\n{"v":1}\n\`\`\`` });
+  const out = decide(input({ ledger: ledger([f]) }));
+  assert.deepEqual(readReviews(out.summary), out.reviews);
+});
+
+test('readReviews: none without the marker line; it refuses the marker twice, a broken fence and a record of another shape', () => {
+  const good = decide(input());
+  const block = writeReviews(good.reviews);
+  assert.equal(readReviews('clean: both reviews cleared bbbbbbb\n\nNo findings recorded on this PR.'), null);
+  assert.equal(readReviews(''), null);
+  assert.equal(readReviews(undefined), null);
+  // the marker only as a whole line: indented, with a trailing blank, in a cell or before a CR, it is none
+  for (const near of [` ${REVIEWS_MARKER}`, `${REVIEWS_MARKER} `, `| ${REVIEWS_MARKER} |`, `${REVIEWS_MARKER}\r`]) {
+    assert.equal(readReviews(`title\n\n${near}\n\`\`\`json\n{}\n\`\`\``), null, JSON.stringify(near));
+  }
+  // what review-gate.mjs adds after the summary (the scripts commit and the run's link) is not read
+  assert.deepEqual(readReviews(`${good.summary}\n\ngate scripts: 1234abc; gate run: https://example.invalid/runs/1`), good.reviews);
+  const refuses = (summary, pattern) => assert.throws(() => readReviews(summary), pattern, summary);
+  refuses(`${block}\n\n${block}`, /appears more than once/);
+  const [marker, open, json, close] = block.split('\n');
+  refuses([marker, json, close].join('\n'), /json fence/);
+  refuses([marker, open, json].join('\n'), /json fence/);
+  refuses([marker, open, json, json, close].join('\n'), /json fence/);
+  refuses([marker, open, `${json.slice(0, 40)}…`, close].join('\n'), /does not parse/);
+  const changed = (change) => {
+    const r = structuredClone(good.reviews);
+    change(r);
+    return writeReviews(r);
+  };
+  const cases = [
+    [(r) => (r.v = 2), /unknown record version 2/],
+    [(r) => (r.extra = true), /fields of version 1/],
+    [(r) => delete r.open_blocking, /fields of version 1/],
+    [(r) => (r.verdict = 'passed'), /verdict/],
+    [(r) => (r.mode = 'off'), /mode/],
+    [(r) => (r.head_sha = 'B'.repeat(40)), /head_sha/],
+    [(r) => (r.lanes = { claude: r.lanes.claude }), /lanes/],
+    [(r) => (r.lanes.codex.status = 'approved'), /codex: status/],
+    [(r) => (r.lanes.claude.by_design = true), /claude: by_design/],
+    [(r) => (r.lanes.claude.reason = 'clean'), /claude: reason/],
+    [(r) => (r.lanes.claude.head_sha = A), /claude: head_sha/],
+    [(r) => (r.lanes.claude.run_id = null), /claude: run_id and run_attempt/],
+    [(r) => Object.assign(r.lanes.claude, { run_id: null, run_attempt: null }), /claude: a review without its run or head/],
+    [(r) => (r.lanes.codex.head_sha = null), /codex: a review without its run or head/],
+    [(r) => (r.lanes.codex.state = 'running'), /codex: run_id$/],
+  ];
+  for (const [change, pattern] of cases) refuses(changed(change), pattern);
 });
 
 // --- rulesKind: what a .github/risk-paths.yml means to the gate --------------------------------
@@ -2289,7 +2570,10 @@ test("the summary's first line escapes `<` in a path the title quotes, as a cell
   );
   assert.equal(skip.title, 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/<!-- a -->.yml" is always-review');
   assert.equal(firstLine(skip), 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/\\<!-- a -->.yml" is always-review');
-  assert.equal(skip.summary, `${firstLine(skip)}\n\nNo findings recorded on this PR.`);
+  assert.equal(
+    skip.summary,
+    `${firstLine(skip)}\n\nReviews on bbbbbbb: Claude reviewed; Codex skipped by design (not run for class standard).\n\nNo findings recorded on this PR.\n\n${writeReviews(skip.reviews)}`
+  );
   // a workflow file, over a table of findings
   const closed = finding({ state: 'closed', closed_head: B, evidence: 'returns on a 4xx reply', rechecks: 1, last_rechecked_head: B });
   const changed = decide(input({ workflowFilesChanged: ['.github/workflows/<!--x.yml'], ledger: ledger([closed]) }));

@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 import { alwaysReviewHits, main, makeGh, sweepOrder } from '../.github/scripts/review-gate.mjs';
-import { LEDGER_MARKER, readLedger, writeLedger } from '../.github/scripts/review-gate-core.mjs';
+import { LEDGER_MARKER, readLedger, readReviews, writeLedger } from '../.github/scripts/review-gate-core.mjs';
 import { main as laneMain } from '../.github/scripts/review-gate-lane.mjs';
 import { main as recheckMain } from '../.github/scripts/review-gate-recheck.mjs';
 
@@ -895,6 +895,21 @@ test("(k) the summary ends with the gate scripts commit and the gate run's link;
   assert.ok(write.body.output.summary.endsWith(`\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`), write.body.output.summary);
   assert.ok(write.body.output.summary.startsWith('clean: both reviews cleared bbbbbbb\n'));
   assert.equal('details_url' in write.body, false);
+});
+
+test('a decided result carries the reviews record in its summary, for this pull request and head; a hold the gate makes itself carries none', () => {
+  const { summary } = onlyWrite(gate(cleanWorld())).body.output;
+  const r = readReviews(summary);
+  assert.deepEqual([r.pr, r.head_sha, r.mode, r.verdict, r.open_blocking], [7, B, 'enforce', 'success', 0]);
+  for (const lane of ['claude', 'codex']) assert.deepEqual([r.lanes[lane].status, r.lanes[lane].head_sha], ['reviewed', B], lane);
+  assert.doesNotMatch(summary, RAW_LT);
+  // a hold: pending, written by the gate itself, with no record a reader could take for a review
+  const closed = finding('claude:31', { state: 'closed', rechecks: 1, last_rechecked_head: F, closed_head: F, evidence: 'fixed' });
+  const held = cleanWorld({ fail: [/\/compare\//] });
+  held.checkRuns[B] = [checkRun(705, 'review-gate', B, ledgerText([closed]))];
+  const hold = onlyWrite(gate(held));
+  assert.deepEqual(verdict(hold.body), pending('waiting: a GitHub read failed; the next gate run retries'));
+  assert.equal(readReviews(hold.body.output.summary), null);
 });
 
 test('(l) a Codex comment posted for head A after head B was pushed is an open finding on B', () => {
