@@ -82,6 +82,14 @@ def redact(text: str) -> str:
     return out
 
 
+def _shown(raw: str) -> str:
+    """A file name for the log. The model can name files in evidence/, and the
+    runner obeys a workflow command it reads in a log line: `::` at the start
+    of one (a carriage return starts one too), or the legacy `##[` anywhere in
+    one. Pinned by selftest/test_review_lanes_log_commands.py."""
+    return re.sub(r"[\x00-\x1f\x7f]", "?", raw).replace("##[", "#?[")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     if not args:
@@ -90,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     for raw in args:
         p = Path(raw)
         if not p.is_file():
-            print(f"verifier-redact-secrets: not a file: {raw}", file=sys.stderr)
+            print(f"verifier-redact-secrets: not a file: {_shown(raw)}", file=sys.stderr)
             return 2
         try:
             content = p.read_text()
@@ -100,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         scrubbed = redact(content)
         if scrubbed != content:
             p.write_text(scrubbed)
-            print(f"verifier-redact-secrets: redacted {raw}", file=sys.stderr)
+            print(f"verifier-redact-secrets: redacted {_shown(raw)}", file=sys.stderr)
     return 0
 
 

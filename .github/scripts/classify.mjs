@@ -93,8 +93,14 @@ const NOCASE_CLASSES = new Set(['blocked', 'sensitive']);
 // fewer paths, which is the safe direction.
 const EXCLUDE_KEY = 'exclude';
 
+// A message can quote the rules file or a changed path, the PR's own text, and
+// the runner obeys a workflow command it reads in a log line: `::` at the start
+// of one, or the legacy `##[` anywhere in one. So a message's later lines (the
+// YAML parser's show the source) get `| ` in front, and `##[` becomes `#?[`.
+// Pinned by selftest/test_review_lanes_log_commands.py.
 function fail(msg) {
-	process.stderr.write(`classify.mjs: ${msg}\n`);
+	const shown = msg.replace(/##\[/g, '#?[').replace(/\r\n?|\n/g, '\n    | ');
+	process.stderr.write(`classify.mjs: ${shown}\n`);
 	process.exit(1);
 }
 

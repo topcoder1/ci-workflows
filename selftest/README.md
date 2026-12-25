@@ -973,6 +973,27 @@ arbitrary helper scripts; that's a different kind of repo.
   `disableAllHooks: false`, the matcher and `--settings` mutated, a key
   added to the settings file beyond the hook and its switch, and the
   check's time filter removed are each caught.
+- `test_review_lanes_log_commands.py` — no text from a pull request, a model
+  or a tool runs as a workflow command in the review workflows. The runner
+  obeys a command in any line a step prints: `::` at a line start (leading
+  whitespace ignored, and a carriage return starts a line too), or the legacy
+  `##[` anywhere in a line. On 2026-12-24 a test in
+  whois-api-llc/wxa_vpn#3215 held the legacy masking command, Codex printed
+  the diff, the runner masked every "0" and withheld the verdict's outputs,
+  and the review was lost. The test models the runner's reading (from
+  actions/runner's `ActionCommand.cs`), runs each step or script as shipped
+  on hostile text and checks which commands the runner would obey: Codex's
+  transcript in both steps that run it, whether Codex succeeds or fails;
+  submodule names (three lanes); git's own warnings, which quote the PR's
+  `.gitattributes` and `.gitmodules`; changed file names in `pr-classify.yml`
+  and in `codex-gate.mjs`'s reason; what `classify.mjs` refuses; and the
+  paths, verdict and evidence file names the verifier prints. Also pins that
+  the kept transcript is byte for byte what Codex printed, that the log stays
+  live, that the steps' own errors and the fetch step's credential mask still
+  work, and that a failed fetch still fails. Negative controls: each Codex
+  step with its filter taken out, and git's raw output, are obeyed. Every
+  command in the file is built from two pieces, since a review of the file
+  prints it into a log.
 - `test_review_lanes_base_attributes.py` — every review lane whose model
   runs git in the PR checkout (the verifier, the adversarial pass, Codex)
   must give that model `GIT_ATTR_SOURCE=<base sha>`, so `.gitattributes`

@@ -225,4 +225,6 @@ if (process.env.GITHUB_STEP_SUMMARY) {
     `### Codex cost gate\n\n- Decision: \`${shouldRun ? 'RUN' : 'SKIP'}\`\n- Reason: ${reason}\n- Files: ${files.length}\n- Lines changed: ${lines}\n`
   );
 }
-console.log(`Gate: should_run=${shouldRun}; ${reason}`);
+// The reason can name changed paths, and the runner obeys a legacy `##[name]`
+// command anywhere in a log line, so that prefix is broken.
+console.log(`Gate: should_run=${shouldRun}; ${reason.replace(/##\[/g, '#?[')}`);

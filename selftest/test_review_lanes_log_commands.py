@@ -187,7 +187,15 @@ def run_step(step, cwd, values, environment, script=None):
 
     env = {k: EXPRESSION.sub(evaluate, str(v)) for k, v in step.get("env", {}).items()}
     proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script or step["run"]],
+        [
+            "bash",
+            "--noprofile",
+            "--norc",
+            "-eo",
+            "pipefail",
+            "-c",
+            script or step["run"],
+        ],
         cwd=cwd,
         env={**git_environment(), **env, **environment},
         stdin=subprocess.DEVNULL,
@@ -294,7 +302,11 @@ class CodexJob:
 
     def run(self, script=None):
         return run_step(
-            self.step, self.checkout, self.values, self.environment, script or self.script
+            self.step,
+            self.checkout,
+            self.values,
+            self.environment,
+            script or self.script,
         )
 
 

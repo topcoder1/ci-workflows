@@ -180,8 +180,14 @@ jobs:
           echo "class=$class" >> "$GITHUB_OUTPUT"
           echo "Computed risk class: $class"
           echo "Classified paths (changed files, then any rename sources):"
-          # shellcheck disable=SC2001 # multiline indent — sed is clearer than ${var//.../...}
-          echo "$changed" | sed 's/^/  /'
+          # The names are the PR's, and the runner obeys a workflow command it
+          # reads in a log line: `::` at the start of one, leading spaces
+          # ignored, or the legacy `##[` anywhere in one. A name that masked
+          # `sensitive` would have the runner withhold this job's risk_class,
+          # and a caller that reviews only on that class would skip the review.
+          # So each line gets `| ` in front and `##[` becomes `#?[`. Pinned by
+          # selftest/test_review_lanes_log_commands.py.
+          printf '%s\n' "$changed" | sed -e 's/##\[/#?[/g' -e 's/^/    | /'
 
       - name: Set risk label on PR
         if: ${{ !inputs.skip_label }}
