@@ -1901,8 +1901,10 @@ DEPENDABOT_ARM = next(
 )
 def test_dependabots_own_lane_leaves_major_versions_for_a_person(bump, allow_minor, arms):
     """The rule the two tests above lean on. With safe-paths out of the way,
-    only this condition keeps a major docs update from merging itself. It does
-    not keep two patch or minor updates apart: each merges on checks that ran
+    only this condition keeps a major docs update that only Dependabot has
+    touched from merging itself. (claude-author-automerge may arm one of any
+    version that carries a Claude commit or its override label.) It does not
+    keep two patch or minor updates apart: each merges on checks that ran
     without the other, and main's own docs build is what shows a clash."""
     ctx = {
         "inputs": {"allow_minor": allow_minor},

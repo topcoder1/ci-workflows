@@ -23,8 +23,10 @@ name: Safe-paths Auto-merge (reusable)
 # paths — judged against its built-in lists and the caller's base-ref
 # .github/risk-paths.yml — so any author whose PR touches only safe,
 # ungated paths gets auto-merge: the path classification itself is the
-# safety argument. Any author but Dependabot: dependabot-auto-merge.yml
-# decides which of its updates merge themselves.
+# safety argument. Any author but Dependabot, whose PRs this workflow
+# never arms: dependabot-auto-merge.yml arms the updates that may merge
+# themselves, and claude-author-automerge.yml may arm one that carries a
+# Claude commit or its override label.
 
 on:
   workflow_call:
@@ -1370,11 +1372,13 @@ jobs:
       # Never on a Dependabot PR. dependabot-auto-merge arms the updates that
       # may merge themselves (patch, and minor unless the caller turns it off),
       # with the caller's App or PAT when it passes one, and leaves major
-      # versions for a person. An arm from here merged those too, as
-      # github-actions[bot], so no push workflow ran on main: two major
-      # updates broke a caller's docs build, and main stayed green until the
-      # next ordinary merge. The updates that lane arms still merge on checks
-      # that ran without each other. The condition is on this step, not the
+      # versions for a person. (claude-author-automerge may still arm one of
+      # any version that carries a Claude commit or its override label.) An
+      # arm from here merged the majors too, as github-actions[bot], so no
+      # push workflow ran on main: two major updates broke a caller's docs
+      # build, and main stayed green until the next ordinary merge. The
+      # updates dependabot-auto-merge arms still merge on checks that ran
+      # without each other. The condition is on this step, not the
       # job or tier 3: the revoke step below still acts on a Dependabot PR's
       # must-not-merge verdicts.
       - name: Enable auto-merge
@@ -1433,10 +1437,10 @@ jobs:
           # step: this check must never block a click-merge, and a red run
           # here would carry no more information than the annotation.
           # The PR_AUTHOR exceptions date from when this step also armed
-          # Dependabot's own PRs; its `if:` now leaves those to
-          # dependabot-auto-merge. A present secret must also BE a user
-          # credential: an App installation token arms as its bot, and GET
-          # /user answers only for a user (installation tokens get a 403).
+          # Dependabot's own PRs; its `if:` now keeps those out. A present
+          # secret must also BE a user credential: an App installation token
+          # arms as its bot, and GET /user answers only for a user
+          # (installation tokens get a 403).
           refuse_unattributed_arm() {
             msg="$1 Arming here would make GitHub merge this PR as a bot, which skips the automatic head-branch deletion (a later push to the surviving branch never reaches main) and silences push-on-main workflows. Not arming. Fix the caller: pass the repo's AUTOMERGE_PAT secret — a USER PAT — explicitly as automerge_pat; secrets: inherit passes nothing to a reusable owned by another account. Or click-merge."
             echo "::error::$msg"
