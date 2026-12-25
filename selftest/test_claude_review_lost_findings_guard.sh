@@ -116,7 +116,7 @@ problems = []
 
 review = by_id.get("claude")
 if review is None:
-    problems.append("the claude-code-action step has no `id: claude` — the guard reads steps.claude.outputs.execution_file")
+    problems.append("the claude-code-action step has no `id: claude` — the guard's `if:` reads steps.claude.outcome")
 else:
     # Every rule of every --disallowedTools and --allowedTools, as
     # claude-code-action reads claude_args (selftest/claude_args.py): no

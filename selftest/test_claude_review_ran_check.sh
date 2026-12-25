@@ -695,8 +695,9 @@ done
 rm -f "$T/runner_temp/claude-execution-output.json"
 
 # R1b: a conclusion with no transcript. The runner also takes a step's outputs
-# from commands in its log, and Bun can print a line of the PR's package.json
-# there before the action's own code runs, so a conclusion alone proves nothing.
+# from commands in its log, and Bun itself prints a line of the PR's
+# package.json there, past the action's escaping, so a conclusion alone proves
+# nothing.
 CONCLUSION=success CALLER_CHANGED=false CALLER_CAUSE=same CALLER_PATH_IN="$CALLER_FILE" run_ran r1b
 if [ "$RC" -eq 1 ] && [ "$REVIEWED" = false ] && [ "$(posts)" -eq 1 ] \
    && grep -q "^::error::claude-code-action exited without reviewing PR #7 (step success, conclusion 'success'; " "$T/ran.r1b.txt"; then

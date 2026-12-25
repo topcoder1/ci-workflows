@@ -809,12 +809,13 @@ def test_the_classifier_checks_nothing_out():
 # ---------------------------------------------------------------------------
 # The action's outputs.
 #
-# Bun runs claude-code-action in the workspace. Before any of the action's code
-# runs, it reads the PR's package.json and prints a line it can't use as a
-# warning, and the runner takes a step's outputs from commands in its log. An
-# action that then stops early (a fork's pull request without credentials) ends
-# green with the PR's outputs. So nothing is believed without the transcript
-# the action writes in RUNNER_TEMP, and it is read from there by name.
+# Bun runs claude-code-action in the workspace, and itself prints a line of the
+# PR's package.json it can't use. The action escapes only what it prints through
+# `console`, so that line gets past it, and the runner takes a step's outputs
+# from commands in its log. A run that ends early (a fork's pull request without
+# credentials) ends green with the PR's outputs. So nothing is believed without
+# the transcript the action writes in RUNNER_TEMP, read from there by name. A
+# session that errors leaves a transcript too, and then fails its step.
 
 TRANSCRIPT = "claude-execution-output.json"
 PASSED = {"verdict": "PASS", "transcript_markdown": "checked every path\n" * 20}
@@ -864,9 +865,17 @@ def test_an_adversarial_verdict_is_only_the_actions_own(wrote, tmp_path):
         assert (status, verdict) == (0, "1 regression.\n"), log.decode()
 
 
-@pytest.mark.parametrize("wrote, verdict", [("", "MISSING"), ("[]", "PASS")])
-def test_a_verifier_verdict_needs_the_actions_transcript(wrote, verdict, tmp_path):
+@pytest.mark.parametrize(
+    "wrote, outcome, verdict",
+    [
+        ("", "success", "MISSING"),
+        ("[]", "failure", "MISSING"),
+        ("[]", "success", "PASS"),
+    ],
+)
+def test_a_verifier_verdict_needs_a_finished_session(wrote, outcome, verdict, tmp_path):
     workspace, values = forged(tmp_path)
+    values["steps.verifier.outcome"] = outcome
     if wrote:
         (Path(values["runner.temp"]) / TRANSCRIPT).write_text(wrote)
     status, log = run_step(

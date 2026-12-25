@@ -1370,15 +1370,16 @@ jobs:
       #
       # Nor on a conclusion with no transcript. The runner also takes a step's
       # outputs from commands in its log, and Bun, which runs the action among
-      # the PR's files, prints a line of the PR's package.json it can't use
-      # before any of the action's code runs, so before the action's own
-      # escaping. On a run that then ends early, a fork's, the PR would have
-      # set both outputs. The transcript is a file only the action writes, so
-      # every step below reads it at its own path, never at the one the
+      # the PR's files, itself prints a line of the PR's package.json it can't
+      # use. The action escapes only what it prints through `console`, so that
+      # line gets past it, and on a run that ends early the PR would have set
+      # both outputs. The transcript is a file only the action writes, so every
+      # step below reads it at its own path, never at the one the
       # `execution_file` output names.
       #
-      # With the caller check in place this fires only on a skip nobody
-      # expected, which is exactly when a human has to look.
+      # With the caller check in place this fires on a fork's PR, which the
+      # action always skips, and on a skip nobody expected: both are when a
+      # human has to look.
       #
       # Decision first, reporting second, as in the bot-skip step:
       # `reviewed=false` is written before any API call, and the exit 1 stands
