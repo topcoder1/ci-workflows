@@ -23,7 +23,10 @@ name: Safe-paths Auto-merge (reusable)
 # paths — judged against its built-in lists and the caller's base-ref
 # .github/risk-paths.yml — so any author whose PR touches only safe,
 # ungated paths gets auto-merge: the path classification itself is the
-# safety argument.
+# safety argument. Any author but Dependabot, whose PRs this workflow
+# never arms: dependabot-auto-merge.yml arms the updates that may merge
+# themselves, and claude-author-automerge.yml may arm one that carries a
+# Claude commit or its override label.
 
 on:
   workflow_call:
@@ -63,7 +66,7 @@ on:
           Fine-grained USER PAT used to enable auto-merge, so the merge
           is attributed to the PAT user. Without it, or when it is not a
           user credential (GET /user must answer type=User), this workflow
-          does not arm (Dependabot PRs excepted): a GITHUB_TOKEN arm merges as
+          does not arm: a GITHUB_TOKEN arm merges as
           github-actions[bot], and GitHub then skips the repo's automatic
           head-branch deletion (the merged branch survives and a later
           push to it never reaches main — wxa-graph#553) and suppresses
@@ -71,7 +74,8 @@ on:
           GITHUB_TOKEN is itself an App installation token (measured), and
           other Apps' merges are reported to keep the branch too (untested
           here). Same contract as
-          claude-author-automerge.yml. Required scopes - repo contents r/w,
+          claude-author-automerge.yml, except that this workflow never arms
+          a Dependabot PR. Required scopes - repo contents r/w,
           pull-requests r/w. Pass it EXPLICITLY; `secrets: inherit` passes
           nothing to a reusable owned by a different account.
         required: false
@@ -886,7 +890,9 @@ jobs:
       # dependency bumps without consulting this list — so:
       #  - The would-arm branch (all_safe == '1'): every changed file is
       #    safe-by-glob and clean under both fleet-wide tiers, and a hold
-      #    here withholds this workflow's own arm.
+      #    here withholds this workflow's own arm. A docs/tests-only
+      #    Dependabot PR takes this route too, though this workflow never arms
+      #    it: a hold revokes the arm another workflow placed, on purpose.
       #  - The STANDING-ARM CHECK (standing_arm_check == '1'): a diff with a
       #    non-safe file on a non-Dependabot PR with an auto-merge arm
       #    standing. A hold there revokes that arm and arms nothing. It
@@ -1362,9 +1368,23 @@ jobs:
       # script), so it has a timeout like every step that reads the timeline,
       # and its id lets the revoke step after it disarm when it fails or times
       # out.
+      #
+      # Never on a Dependabot PR. dependabot-auto-merge arms the updates that
+      # may merge themselves (patch, and minor unless the caller turns it off),
+      # with the caller's App or PAT when it passes one, and leaves major
+      # versions for a person. (claude-author-automerge may still arm one of
+      # any version that carries a Claude commit or its override label.) An
+      # arm from here merged the majors too, as github-actions[bot], so no
+      # push workflow ran on main: two major updates broke a caller's docs
+      # build, and main stayed green until the next ordinary merge. The
+      # updates dependabot-auto-merge arms still merge on checks that ran
+      # without each other. The condition is on this step, not the
+      # job or tier 3: the revoke step below still acts on a Dependabot PR's
+      # must-not-merge verdicts.
       - name: Enable auto-merge
         id: enable
         if: >-
+          github.event.pull_request.user.login != 'dependabot[bot]' &&
           steps.classify.outputs.all_safe == '1' &&
           steps.classify.outputs.renames_safe == '1' &&
           steps.classifier_hold.outputs.hold == '0' &&
@@ -1373,9 +1393,9 @@ jobs:
         env:
           # The caller's PAT, so the merge is user-attributed: GitHub then
           # deletes the head branch and push-on-main workflows run. The
-          # github.token fallback only serves the head read and a Dependabot
-          # PR's arm; the attribution gate in the script refuses every other
-          # arm without the PAT. See the `automerge_pat` secret docstring.
+          # github.token fallback only serves the reads around removing a
+          # bot's arm; the attribution gate in the script refuses every arm
+          # without the PAT. See the `automerge_pat` secret docstring.
           GH_TOKEN: ${{ secrets.automerge_pat || github.token }}
           # The removal of a bot's arm runs as github-actions[bot] first; see
           # remove_arm() in the script.
@@ -1391,7 +1411,8 @@ jobs:
           METHOD: ${{ inputs.merge_method }}
           USING_PAT: ${{ secrets.automerge_pat != '' && '1' || '0' }}
           # The PR's author login — the one field no PR contents can set, so
-          # only Dependabot's own PRs can take the exception below.
+          # only Dependabot's own PRs could take the exceptions below, which
+          # this step's `if:` now keeps from being reached.
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           # For the bypass label's last look before the arm: whether the arm
           # rests on the label, its name, and where the head's pushes are logged.
@@ -1415,12 +1436,11 @@ jobs:
           # revoked, and a bot's arm is removed below). Not a failing
           # step: this check must never block a click-merge, and a red run
           # here would carry no more information than the annotation.
-          # Dependabot's own PRs keep the old behavior — their runs never
-          # receive Actions secrets, and Dependabot deletes its branch after
-          # the merge (wxa-mcp-server's docs/package.json bumps take this
-          # path). A present secret must also BE a user credential: an App
-          # installation token arms as its bot, and GET /user answers only
-          # for a user (installation tokens get a 403).
+          # The PR_AUTHOR exceptions date from when this step also armed
+          # Dependabot's own PRs; its `if:` now keeps those out. A present
+          # secret must also BE a user credential: an App installation token
+          # arms as its bot, and GET /user answers only for a user
+          # (installation tokens get a 403).
           refuse_unattributed_arm() {
             msg="$1 Arming here would make GitHub merge this PR as a bot, which skips the automatic head-branch deletion (a later push to the surviving branch never reaches main) and silences push-on-main workflows. Not arming. Fix the caller: pass the repo's AUTOMERGE_PAT secret — a USER PAT — explicitly as automerge_pat; secrets: inherit passes nothing to a reusable owned by another account. Or click-merge."
             echo "::error::$msg"
@@ -1569,7 +1589,7 @@ jobs:
             sleep 2
           done
           if [ -z "$now" ]; then
-            echo "::error::could not read the live head before arming after 3 attempts (gh's error, if it gave one, is in the log) — not arming (fail closed). Re-run this PR's newest safe-paths run (re-running an older one can cancel a newer head's run); if it fails the same way, the token cannot read this PR: check automerge_pat, or github.token on a Dependabot PR."
+            echo "::error::could not read the live head before arming after 3 attempts (gh's error, if it gave one, is in the log) — not arming (fail closed). Re-run this PR's newest safe-paths run (re-running an older one can cancel a newer head's run); if it fails the same way, the token cannot read this PR: check automerge_pat."
             exit 1
           fi
           if [ "$now" != "$HEAD_SHA" ]; then
@@ -2055,7 +2075,8 @@ jobs:
       # Scoped to the two routes tier 3 runs on, which is what keeps it
       # from fighting a sibling: with all_safe == '1', or would_arm_route
       # == '1' before the step got that far, every changed file is
-      # safe-by-glob, so this workflow is the one that arms, and the
+      # safe-by-glob, so this workflow is the one that arms (all but a
+      # Dependabot PR, whose arm an error here also revokes), and the
       # standing-arm route has the scope above, which would_arm_route
       # shares: the classify step never sets it on a Dependabot PR, whose
       # arm is dependabot-auto-merge's (Codex round 3, 2026-12-08). The

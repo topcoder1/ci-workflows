@@ -26,10 +26,10 @@
 # only a GITHUB_TOKEN-attributed merge is denied push workflows.
 #
 # A PAT arm counts only if it is the FIRST one: re-arming keeps the original
-# enabler (measured, #217). safe-paths-automerge runs on `pull_request`,
-# reads the empty Dependabot store, and arms docs/tests-only Dependabot PRs
-# with GITHUB_TOKEN 2-44 s before this job (wxa-mcp-server#436 and 6 more,
-# found by the independent review of dotclaude#411). So with a PAT, the step
+# enabler (measured, #217). safe-paths-automerge used to arm docs/tests-only
+# Dependabot PRs with GITHUB_TOKEN 2-44 s before this job (measured on seven
+# PRs); it no longer arms Dependabot PRs, but an older arm can still stand. So
+# with a PAT, the step
 # reads the PR back and replaces a GitHub Actions (GITHUB_TOKEN) arm with the
 # PAT user's. Only that enabler is replaced: another App's merge still fires
 # push workflows (Codex round 1).

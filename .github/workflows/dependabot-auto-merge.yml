@@ -279,10 +279,10 @@ jobs:
           # original enabler (measured, #217). Everything said here of the PAT
           # holds for the App's token too, which takes its place when the
           # caller sets app_client_id and app_private_key: USING_PAT is 1 for
-          # either. safe-paths-automerge runs on
-          # pull_request, whose Dependabot store holds no PAT, and arms
-          # docs/tests-only Dependabot PRs with GITHUB_TOKEN seconds earlier
-          # (wxa-mcp-server#436). Replace a GitHub Actions arm with the PAT
+          # either. safe-paths-automerge used to arm docs/tests-only Dependabot
+          # PRs with GITHUB_TOKEN seconds earlier; it no longer arms Dependabot
+          # PRs, but an older arm can still stand. Replace a GitHub Actions arm
+          # with the PAT
           # user's. A user's or another App's arm is never touched, nor is a
           # newer head's: before EVERY disarm the head is re-read, as in
           # revoke-stale-arm, and only a positively read Actions arm is

@@ -243,7 +243,8 @@ arbitrary helper scripts; that's a different kind of repo.
   sleep between a good read and the arm) and a failed arm's re-read stand
   down only on a read that succeeds with a different SHA (an HTTP error's
   JSON body, which `gh api --jq` prints to stdout, or an empty read fails
-  the step); Dependabot's own PRs keep the old path by exact login match.
+  the step); Dependabot's own PRs keep the old path by exact login match (in
+  safe-paths the step's `if:` keeps them out before the script runs).
   Each arm also binds to the heads its gates LISTED: the listing steps
   (safe-paths' classify step and tier 3, claude-author's classifier and
   risk-tier steps) record the head they read just before listing, and the
@@ -408,11 +409,12 @@ arbitrary helper scripts; that's a different kind of repo.
   store, and the PR is still armed exactly once, head-bound; a PAT arms
   silently with no `GET /user` probe; a failed arm still fails the step.
   Structural pins: the run block is `${{ }}`-free, there is one arm call
-  site, `automerge_pat` stays `required: false`, and the only action is a
-  SHA-pinned `dependabot/fetch-metadata`, so nothing checks out PR code for
+  site, `automerge_pat` stays `required: false`, and the only actions are
+  `dependabot/fetch-metadata` and `actions/create-github-app-token`, both
+  SHA-pinned, so nothing checks out PR code for
   callers on `pull_request_target`. With a PAT, a GitHub Actions arm that
-  came first (safe-paths-automerge arms docs/tests-only Dependabot PRs with
-  GITHUB_TOKEN seconds earlier; wxa-mcp-server#436) is replaced with the PAT
+  came first (safe-paths-automerge armed docs/tests-only Dependabot PRs with
+  GITHUB_TOKEN until it stopped arming Dependabot) is replaced with the PAT
   user's, and the non-atomic read/disarm gap is a documented residual, as in
   revoke-stale-arm. The replacement's guarantees:
   - the head is re-read before every disarm, so a newer head's arm is never
