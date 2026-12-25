@@ -21,8 +21,10 @@
 // read as the rules read the lanes (laneFacts), and the gate's own result before shadow mode
 // makes it a pass. The summary says it in words on its third line and ends with it whole: the
 // line REVIEWS_MARKER, then its JSON on one line in a json fence (writeReviews), which
-// readReviews reads back, refusing any other shape. It goes in the summary, not in the text
-// beside the ledger: review-gate.mjs keeps a run's text across later writes (a hold, a
+// readReviews reads back, refusing any other shape. The marker is an HTML comment, so it
+// starts with `<`, which every text a summary quotes has escaped (escapeSummary): nothing the
+// gate quotes, in a decided summary or in one review-gate.mjs makes itself, can make a line the
+// reader takes for it. It goes in the summary, not in the text beside the ledger: review-gate.mjs keeps a run's text across later writes (a hold, a
 // "superseded" mark), while every write sets a run's title, summary and conclusion together,
 // so the record goes with the result it came with and never outlives it. A result
 // review-gate.mjs makes itself (a hold, a config error) carries none. The gate reads it
@@ -42,8 +44,9 @@
 // Node's Buffer.
 
 export const LEDGER_MARKER = '<!-- review-gate-ledger v1 -->';
-// The line before the reviews record at the end of a decided result's summary (writeReviews).
-export const REVIEWS_MARKER = 'review-gate reviews v1';
+// The line before the reviews record at the end of a decided result's summary (writeReviews):
+// an HTML comment, so no line of text a summary quotes can be it (escapeSummary).
+export const REVIEWS_MARKER = '<!-- review-gate reviews v1 -->';
 // classify.mjs's classes.
 export const CLASSES = ['blocked', 'sensitive', 'standard', 'safe_test', 'safe_deps', 'safe_config', 'trivial'];
 
@@ -899,15 +902,17 @@ function reviewsLine(r) {
 }
 
 // The record as a summary ends with it: REVIEWS_MARKER, then its JSON on one line in a json
-// fence. `<`, `>` and `&` are written as JSON escapes, which JSON.parse reads back, so the
-// summary gets no `<` that Markdown reads raw (the gate's summaries hold none) and no `-->`.
+// fence. The marker's comment, whole on its line, is the one raw `<` and `-->` in a decided
+// summary, and it hides only itself. `<`, `>` and `&` in the JSON are written as JSON escapes,
+// which JSON.parse reads back, so the record adds no other.
 export function writeReviews(r) {
   const json = JSON.stringify(r).replace(/[<>&]/g, (c) => `\\u00${c.charCodeAt(0).toString(16)}`);
   return `${REVIEWS_MARKER}\n\`\`\`json\n${json}\n\`\`\``;
 }
 
 // The record in a check run's summary: null when no line is REVIEWS_MARKER (a result the gate
-// made itself, a check written before the record, a summary cut before it). It throws on the
+// made itself, a check written before the record, a summary cut before it); no line of text
+// the summary quotes is, as each `<` in it is escaped (escapeSummary). It throws on the
 // marker line seen twice, one not followed by one JSON line in a json fence, or JSON that is
 // not a record of this version. A reader that holds a merge to the record takes all of these
 // as no record. It checks the record's own shape only: that it belongs to the check, pull
@@ -1016,7 +1021,8 @@ export function isIssueComment(c) {
 // backslash in the text is lost, and no `<` in it opens an HTML tag or comment that hides
 // the rest of the summary. Escaping `<` alone isn't enough: a backslash before it would
 // escape the added one instead, leaving the `<` raw. review-gate.mjs escapes the summaries
-// it makes itself with it too (own).
+// it makes itself with it too (own). It is also what keeps quoted text from making the reviews
+// record's marker line, which starts with `<` (REVIEWS_MARKER).
 export function escapeSummary(text) {
   return text.replace(/[\\<]/g, '\\$&');
 }

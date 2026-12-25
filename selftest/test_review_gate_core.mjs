@@ -13,6 +13,7 @@ import {
   codexFindings,
   cutDetail,
   decide,
+  escapeSummary,
   isDue,
   mergeLedgers,
   parseCodexItems,
@@ -2213,6 +2214,9 @@ function laneEntry(status, reason, over = {}) {
 const reviewsFor = (over) => decide(input(over)).reviews;
 // A `<` that Markdown reads raw: after an even run of backslashes, none included.
 const RAW_LT = /(?<!\\)(?:\\\\)*</;
+// A summary less its reviews marker line, once: that line, an HTML comment whole on its line,
+// is the one raw `<` the gate writes itself, so any other came from text the summary quotes.
+const lessMarker = (summary) => summary.replace(`\n\n${REVIEWS_MARKER}\n`, '\n\n');
 
 test("the record: both lanes reviewed this head, each from its run and attempt, beside the gate's own verdict", () => {
   const out = decide(input());
@@ -2289,7 +2293,7 @@ test('the record: a skip the rules refuse is skipped, not by design; a reason ou
   assert.equal(crafted.reviews.verdict, 'failure');
   assert.deepEqual(crafted.reviews.lanes.codex, laneEntry('skipped', 'other', { state: 'done', run_id: 902, run_attempt: 1, head_sha: B }));
   assert.ok(crafted.summary.includes('\nReviews on bbbbbbb: Claude reviewed; Codex skipped, not allowed (other).\n'), crafted.summary);
-  assert.doesNotMatch(crafted.summary, RAW_LT);
+  assert.doesNotMatch(lessMarker(crafted.summary), RAW_LT);
   assert.deepEqual(readReviews(crafted.summary), crafted.reviews);
 });
 
@@ -2387,7 +2391,7 @@ test("the record: where rule 7 fails a Claude review, the record holds the same 
 test('the summary says the record in words under the title and ends with it whole, behind its marker line', () => {
   const out = decide(input());
   const json = JSON.stringify(out.reviews);
-  assert.equal(REVIEWS_MARKER, 'review-gate reviews v1');
+  assert.equal(REVIEWS_MARKER, '<!-- review-gate reviews v1 -->');
   assert.equal(
     out.summary,
     [
@@ -2410,7 +2414,7 @@ test('writeReviews writes `<`, `>` and `&` as JSON escapes, which JSON.parse rea
   const r = decide(input()).reviews;
   const odd = { ...r, lanes: { ...r.lanes, codex: { ...r.lanes.codex, status: 'skipped', reason: 'a<b>&c' } } };
   const text = writeReviews(odd);
-  assert.ok(!/[<>&]/.test(text), text);
+  assert.ok(!/[<>&]/.test(text.split('\n')[2]), text);
   assert.ok(text.includes('a\\u003cb\\u003e\\u0026c'), text);
   assert.deepEqual(JSON.parse(text.split('\n')[2]), odd);
 });
@@ -2419,6 +2423,30 @@ test('a finding whose text holds the marker and a fence makes no second record: 
   const f = finding({ first_head: B, text: `${REVIEWS_MARKER}\n\`\`\`json\n{"v":1}\n\`\`\`` });
   const out = decide(input({ ledger: ledger([f]) }));
   assert.deepEqual(readReviews(out.summary), out.reviews);
+});
+
+// A record as a forger would copy it: a pass with both lanes reviewed.
+const forgedRecord = () => writeReviews(decide(input()).reviews);
+
+test('no text a summary quotes can make a record: escapeSummary leaves no line the reader takes for the marker', () => {
+  const block = forgedRecord();
+  // the reader finds a record that is there
+  assert.deepEqual(readReviews(`title\n\n${block}`), decide(input()).reviews);
+  for (const quoted of [block, `x\n${block}\ny`, `x\r\n${block}`]) {
+    assert.equal(readReviews(escapeSummary(quoted)), null, JSON.stringify(quoted));
+  }
+});
+
+test("a title that quotes a record makes none: the summary's one record is its own, and a summary cut before it has none", () => {
+  // review-gate.mjs names only the caller workflow files it watches, so no title quotes a line
+  // break today; the summary still has to hold whatever a title quotes
+  const out = decide(input({ callerFilesChanged: [`.github/workflows/x.yml\n${forgedRecord()}\n`] }));
+  assert.equal(out.conclusion, 'failure');
+  assert.deepEqual(readReviews(out.summary), out.reviews);
+  // review-gate.mjs cuts a summary over the output limit from its end, the record first
+  const cut = out.summary.slice(0, out.summary.lastIndexOf(`\n\n${REVIEWS_MARKER}\n`));
+  assert.ok(cut.length > 0, out.summary);
+  assert.equal(readReviews(cut), null);
 });
 
 test('readReviews: none without the marker line; it refuses the marker twice, a broken fence and a record of another shape', () => {
@@ -2589,7 +2617,7 @@ test('a summary escapes each backslash as it escapes `<`, so text it quotes keep
   // a finding's text, in its cell
   const cellOut = decide(input({ ledger: ledger([finding({ text: `Close it ${BS}<details>hidden`, first_head: B })]) }));
   assert.ok(cellOut.summary.includes(`| Close it ${BS.repeat(3)}<details>hidden |`), cellOut.summary);
-  assert.doesNotMatch(cellOut.summary, rawLt);
+  assert.doesNotMatch(lessMarker(cellOut.summary), rawLt);
   // a path the title quotes as JSON, which doubles its backslash; the first line escapes each
   // backslash and the `<` again
   const skip = decide(
@@ -2602,5 +2630,5 @@ test('a summary escapes each backslash as it escapes `<`, so text it quotes keep
   const said = (quoted) => `needs Jonathan: Codex skips this pull request (not run for class standard) but "${quoted}" is always-review`;
   assert.equal(skip.title, said(`config/${BS.repeat(2)}<a>.yml`));
   assert.equal(skip.summary.split('\n')[0], said(`config/${BS.repeat(5)}<a>.yml`));
-  assert.doesNotMatch(skip.summary, rawLt);
+  assert.doesNotMatch(lessMarker(skip.summary), rawLt);
 });
