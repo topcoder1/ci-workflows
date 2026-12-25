@@ -491,7 +491,7 @@ jobs:
           # with the runner's workflow-command prefixes broken, as this
           # workflow's other steps print text that is not theirs; pipefail
           # still stops the step when git fails.
-          quoted() { tr '\r' '\n' | sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
+          quoted() { tr '\r' '\n' | sed -e 's/##\[/#?[/g' -e 's/^/    | /' >&2; }
           git ls-files -z --others --modified 2>&1 > "$dir/not-committed" | quoted
           select_names "$protected" < "$dir/not-committed" > "$dir/drift"
           if [ -s "$dir/drift" ]; then

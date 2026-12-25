@@ -986,8 +986,9 @@ arbitrary helper scripts; that's a different kind of repo.
   transcript in both steps that run it, whether Codex succeeds or fails;
   submodule names (three lanes); git's own warnings, which quote the PR's
   `.gitattributes` and `.gitmodules`; changed file names in `pr-classify.yml`
-  and in `codex-gate.mjs`'s reason; what `classify.mjs` refuses; and the
-  paths, verdict and evidence file names the verifier prints. Also pins that
+  and in `codex-gate.mjs`'s reason; the yaml library's warnings about the
+  rules file; what `classify.mjs` refuses; and the paths, verdict and
+  evidence file names the verifier prints. Also pins that
   the kept transcript is byte for byte what Codex printed, that the log stays
   live, that the steps' own errors and the fetch step's credential mask still
   work, and that a failed fetch still fails. Negative controls: each Codex

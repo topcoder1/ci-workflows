@@ -579,10 +579,10 @@ def test_what_the_classifier_refuses_is_not_obeyed(case, tmp_path):
     assert MARK in log.decode()
 
 
-def test_a_path_in_the_codex_gates_reason_is_not_obeyed(tmp_path):
+def codex_gate(tmp_path, rules, path):
+    """codex-gate.mjs on a PR that changes `path`; returns its log."""
     (tmp_path / ".github").mkdir()
-    (tmp_path / ".github" / "risk-paths.yml").write_text("always_review:\n  - '**'\n")
-    path = "docs/" + legacy("add-mask", MARK)
+    (tmp_path / ".github" / "risk-paths.yml").write_text(rules)
     output = tmp_path / "output"
     proc = subprocess.run(
         ["node", str(SCRIPTS / "codex-gate.mjs")],
@@ -596,11 +596,34 @@ def test_a_path_in_the_codex_gates_reason_is_not_obeyed(tmp_path):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    found = obeyed(proc.stdout)
-    assert found == []
     assert proc.returncode == 0
     assert "should_run=true" in output.read_text().splitlines()
-    assert MARK in proc.stdout.decode()
+    return proc.stdout
+
+
+def test_a_path_in_the_codex_gates_reason_is_not_obeyed(tmp_path):
+    path = "docs/" + legacy("add-mask", MARK)
+    log = codex_gate(tmp_path, "always_review:\n  - '**'\n", path)
+    found = obeyed(log)
+    assert found == []
+    assert MARK in log.decode()
+
+
+# Rules the yaml library reads with a warning, which quotes the PR's file. The
+# matched pattern shows the gate still read the rest of it.
+WARNED = {
+    "an unresolved tag": f"  - !x y # {legacy('add-mask', MARK)}\n",
+    "a list as a key": f'? [a, "{legacy("add-mask", MARK)}"]\n: b\n',
+}
+
+
+@pytest.mark.parametrize("case", WARNED)
+def test_the_codex_gates_yaml_warnings_are_not_obeyed(case, tmp_path):
+    rules = "always_review:\n  - 'docs/**'\n" + WARNED[case]
+    log = codex_gate(tmp_path, rules, "docs/a.md")
+    found = obeyed(log)
+    assert found == []
+    assert "docs/a.md" in log.decode()
 
 
 # ---------------------------------------------------------------------------
@@ -657,6 +680,11 @@ def test_a_matched_path_the_verifier_refuses_is_not_obeyed(tmp_path):
     assert MARK in log.decode()
 
 
+# The step reads the verdict with mapfile, which macOS's own bash 3.2 lacks.
+HAS_MAPFILE = subprocess.run(["bash", "-c", "type mapfile"], capture_output=True)
+
+
+@pytest.mark.skipif(HAS_MAPFILE.returncode != 0, reason="bash here has no mapfile")
 def test_a_verdict_the_verifier_refuses_is_not_obeyed(tmp_path):
     evidence = tmp_path / "evidence"
     evidence.mkdir()
@@ -700,3 +728,25 @@ def test_an_evidence_file_name_is_not_obeyed(tmp_path):
     assert proc.returncode == 2
     assert [key in path.read_text() for path in (first, second)] == [False, False]
     assert proc.stdout.decode().count(MARK) == 3
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes any file")
+@pytest.mark.parametrize("mode", [0o000, 0o400], ids=["unreadable", "read-only"])
+def test_an_evidence_file_it_cannot_scrub_is_not_obeyed(mode, tmp_path):
+    path = tmp_path / f"a{legacy('add-mask', MARK)}.md"
+    path.write_text("AKIA" + "Q" * 16)
+    path.chmod(mode)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "verifier-redact-secrets.py"),
+            path.name,
+        ],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    found = obeyed(proc.stdout)
+    assert found == []
+    assert proc.returncode != 0
+    assert MARK in proc.stdout.decode()

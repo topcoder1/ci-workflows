@@ -102,13 +102,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         try:
             content = p.read_text()
+            scrubbed = redact(content)
+            if scrubbed != content:
+                p.write_text(scrubbed)
+                print(f"verifier-redact-secrets: redacted {_shown(raw)}", file=sys.stderr)
         except UnicodeDecodeError:
             # Binary file — skip (evidence bundle may include tar/gz).
             continue
-        scrubbed = redact(content)
-        if scrubbed != content:
-            p.write_text(scrubbed)
-            print(f"verifier-redact-secrets: redacted {_shown(raw)}", file=sys.stderr)
+        except OSError as e:
+            # Fails the step as the traceback did, which printed the name as it is.
+            print(f"verifier-redact-secrets: {_shown(raw)}: {e.strerror}", file=sys.stderr)
+            return 2
     return 0
 
 
