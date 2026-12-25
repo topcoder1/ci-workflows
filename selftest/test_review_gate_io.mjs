@@ -604,9 +604,13 @@ test('a review_gate value that refers to itself is a config error posted over an
 
 // A `<` that Markdown reads raw: after an even run of backslashes, none included.
 const RAW_LT = /(?<!\\)(?:\\\\)*</;
-// A summary less its reviews marker line, once: that line, an HTML comment whole on its line,
-// is the one raw `<` the gate writes itself, so any other came from text the summary quotes.
-const lessMarker = (summary) => summary.replace(`\n\n${REVIEWS_MARKER}\n`, '\n\n');
+// A decided summary less its reviews marker line, which it holds once: that line, an HTML
+// comment whole on its line, is the one raw `<` the gate writes itself, so any other came from
+// text the summary quotes.
+const lessMarker = (summary) => {
+  assert.equal(summary.split(`\n\n${REVIEWS_MARKER}\n`).length, 2, summary);
+  return summary.replace(`\n\n${REVIEWS_MARKER}\n`, '\n\n');
+};
 
 test("a summary the gate writes itself escapes `<` in what it quotes, so quoted text can't hide the rest; its title stays as written", () => {
   const cases = {
@@ -923,8 +927,8 @@ test('a config error that quotes a record makes none: no summary the gate writes
     const rules = `review_gate: ${mode}\nexclude:\n  ${JSON.stringify(`x\n${forged}\n`)}:\n    - 'src/**'\n`;
     const { output } = onlyWrite(gate(cleanWorld({ rules: { main: rules } }))).body;
     assert.ok(output.title.endsWith('config error: classify.mjs failed on .github/risk-paths.yml from main'), `${mode}: ${output.title}`);
-    // the record's JSON line reached the summary, whole
-    assert.ok(output.summary.includes(`\n${forged.split('\n')[2]}\n`), `${mode}: ${output.summary}`);
+    // the record reached the summary, its marker escaped and its JSON line whole
+    assert.ok(output.summary.includes(`\n\\${REVIEWS_MARKER}\n\`\`\`json\n${forged.split('\n')[2]}\n`), `${mode}: ${output.summary}`);
     assert.equal(readReviews(output.summary), null, mode);
   }
 });

@@ -2214,9 +2214,13 @@ function laneEntry(status, reason, over = {}) {
 const reviewsFor = (over) => decide(input(over)).reviews;
 // A `<` that Markdown reads raw: after an even run of backslashes, none included.
 const RAW_LT = /(?<!\\)(?:\\\\)*</;
-// A summary less its reviews marker line, once: that line, an HTML comment whole on its line,
-// is the one raw `<` the gate writes itself, so any other came from text the summary quotes.
-const lessMarker = (summary) => summary.replace(`\n\n${REVIEWS_MARKER}\n`, '\n\n');
+// A decided summary less its reviews marker line, which it holds once: that line, an HTML
+// comment whole on its line, is the one raw `<` the gate writes itself, so any other came from
+// text the summary quotes.
+const lessMarker = (summary) => {
+  assert.equal(summary.split(`\n\n${REVIEWS_MARKER}\n`).length, 2, summary);
+  return summary.replace(`\n\n${REVIEWS_MARKER}\n`, '\n\n');
+};
 
 test("the record: both lanes reviewed this head, each from its run and attempt, beside the gate's own verdict", () => {
   const out = decide(input());

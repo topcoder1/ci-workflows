@@ -24,8 +24,9 @@
 // readReviews reads back, refusing any other shape. The marker is an HTML comment, so it
 // starts with `<`, which every text a summary quotes has escaped (escapeSummary): nothing the
 // gate quotes, in a decided summary or in one review-gate.mjs makes itself, can make a line the
-// reader takes for it. It goes in the summary, not in the text beside the ledger: review-gate.mjs keeps a run's text across later writes (a hold, a
-// "superseded" mark), while every write sets a run's title, summary and conclusion together,
+// reader takes for it. It goes in the summary, not in the text beside the ledger:
+// review-gate.mjs keeps a run's text across later writes (a hold, a "superseded" mark),
+// while every write sets a run's title, summary and conclusion together,
 // so the record goes with the result it came with and never outlives it. A result
 // review-gate.mjs makes itself (a hold, a config error) carries none. The gate reads it
 // nowhere: it is for a reader that holds a merge to a stricter rule than the gate's, such as
