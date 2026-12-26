@@ -581,19 +581,27 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # the same titles the same way (ci-workflows review-gate-core.mjs,
 # isTestRequest, which says more; its selftest runs both on one corpus).
 #
-# In a Codex comment (github-actions[bot], first line `### Codex review`) that
-# holds one, each such item loses its [Pn] tag, and VERDICT: REGRESSION is
-# dropped: it is those items' verdict, and any other finding is still judged by
-# its own marker. The tests below then read what is left, so another item, a
-# `regression:` line, or a severity named anywhere else still counts. What
-# stays a finding, because this LEAVES THINGS OUT and so must be narrow:
+# A Codex comment is left out when test requests are all it reports: take each
+# one's [Pn] tag off, and VERDICT: REGRESSION, which is their verdict, and
+# FINDING_RE, the widest test here, matches nothing in the rest. If it matches
+# anything there (another item, a `regression:` line, a severity named in a
+# title or in prose), the comment is judged WHOLE, by the tests below, never by
+# what was left of it: a clean phrase about another axis cancels a mid-line
+# [P1], so with the item's own tag gone a real finding on its line would pass.
+# What stays a finding, because this LEAVES THINGS OUT and so must be narrow:
 #   * an item whose place alone is about tests (`— tests/test_app.py:12`): a
 #     defect in a test file is a defect. TEST_ITEM_RE splits the title from its
 #     place, and an item with no place it can read, or its title on a line of
 #     its own, keeps its tag;
-#   * a test request in any other comment, whoever wrote it.
-# Both patterns are linear: a jq regex abort would empty the finding list.
+#   * a test request in any other comment, whoever wrote it. Codex's has
+#     `### Codex review` first AND its workflow's `<sub>Model: ...</sub>` last,
+#     with at most the review gate's marker after it. The first line alone
+#     proves nothing: Claude Adversarial Review opens with its MODEL'S text, as
+#     the same bot, and only the line its workflow adds last tells them apart
+#     (see REVIEW_FOOTER_RE).
+# All of these are linear: a jq regex abort would empty the finding list.
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
+CODEX_FOOTER_RE='(^|\n)<sub>Model: [^\n]*</sub>[[:space:]]*(<!-- review-gate [^\n]*-->[[:space:]]*)?$'
 TEST_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P[012]\](?<title>.*[^[:space:]])[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
 TEST_WORDS_RE='\b(tests?|tested|testing|untested|coverage|assert\w*)\b'
 
@@ -873,23 +881,25 @@ check_pr() {
                  --arg sev "$SEVERITY_RE" --arg rmark "$_REGRESSION_MARKER_RAW" \
                  --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
                  --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" \
-                 --arg codex "$CODEX_REVIEW_RE" --arg titem "$TEST_ITEM_RE" --arg twords "$TEST_WORDS_RE" '
-    def test_request: any(capture($titem); .title | test($twords; "i"));
-    def judged_body: (.body // "") as $raw
-      | if .user.login == "github-actions[bot]" and ($raw | test($codex))
-          and any($raw | split("\n")[]; test_request)
-        then $raw | split("\n")
-          | map(if test_request then sub("\\[P[012]\\]"; "[test request]") else . end)
-          | join("\n") | gsub("verdict:[[:space:]]*regression"; ""; "i")
-        else $raw end;
+                 --arg codex "$CODEX_REVIEW_RE" --arg cfoot "$CODEX_FOOTER_RE" \
+                 --arg titem "$TEST_ITEM_RE" --arg twords "$TEST_WORDS_RE" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
+    def test_request: any(capture($titem); .title | test($twords; "i"));
+    def only_test_requests: .user.login == "github-actions[bot]"
+      and ((.body // "")
+           | test($codex) and test($cfoot) and any(split("\n")[]; test_request)
+             and (split("\n")
+                  | map(if test_request then sub("\\[P[012]\\]"; "") else . end)
+                  | join("\n") | gsub("verdict:[[:space:]]*regression"; ""; "i")
+                  | canon | test($find; "i") | not));
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
           | select((.user.login == "github-actions[bot]"
                     and ((.body // "") | test($notice))
                     and ((.body // "") | test($footer) | not)) | not)
-          | select(judged_body as $raw
-                   | ($raw | canon) as $body
+          | select(only_test_requests | not)
+          | select(((.body // "") | canon) as $body
+                   | ((.body // "")) as $raw
                    | ($body | test($find; "i"))
                      and ((($raw | test($clean; "i")) | not)
                           or ($raw | test($sev; "i"))

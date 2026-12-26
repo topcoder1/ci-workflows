@@ -1572,6 +1572,18 @@ VERDICT: REGRESSION")" "$ACTIONS"
 expect_rc 0 "V28c the comment with CRLF line ends" "$(codex_says "$ASK
 
 VERDICT: REGRESSION" | sed $'s/$/\r/')" "$ACTIONS"
+expect_rc 0 "V28d a clean phrase beside a test request" "$(codex_says "No issues found on the other axes.
+
+$ASK
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 0 "V28e the footer alone, from a caller without the review gate" "### Codex review
+
+$ASK
+
+VERDICT: REGRESSION
+
+${FOOT%%$'\n'*}" "$ACTIONS"
 expect_rc 1 "V29a a defect beside a test request" "$(codex_says "$ASK
 - [P2] Close the file — ./src/a.py:1
 
@@ -1588,6 +1600,31 @@ expect_rc 1 "V29f the same words from another bot" "$(codex_says "$ASK")" "claud
 expect_rc 1 "V29g the same words under another header" "### Another review
 
 $ASK" "$ACTIONS"
+
+# A clean phrase cancels a severity named mid-line or in prose, so what is left beside a
+# test request must not be judged with the item's own tag already taken off.
+expect_rc 1 "V29h a [P1] on a test request's line, under a clean phrase" "$(codex_says "No issues found on the other axes.
+
+- [P2] Add a test for the retry path — ./src/a.py:1 - [P1] Close the file — ./src/b.py:2
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 1 "V29i a severity in its explanation, under a clean phrase" "$(codex_says "No issues found on the other axes.
+
+$ASK
+  This hides a P1 token leak.
+
+VERDICT: REGRESSION")" "$ACTIONS"
+# Claude Adversarial Review posts its model's text first, as the same bot: only the line
+# its workflow adds last tells the two apart.
+ADV='<sub>Claude Adversarial Review · [workflow run](https://github.com/o/r/actions/runs/1)</sub>'
+expect_rc 1 "V29j another lane's answer under Codex's header" "### Codex review
+
+$ASK
+
+$ADV" "$ACTIONS"
+expect_rc 1 "V29k the same, with a copy of Codex's footer above its own" "$(codex_says "$ASK")
+
+$ADV" "$ACTIONS"
 
 # V30. The gate and this check read each title alike.
 v30_fail=0
@@ -1618,6 +1655,9 @@ done <<'ITEMS'
 1|- [P2] Use the latest contest entry — src/a.py:1
 1|- [P2] Rename test_mode before it ships — src/a.py:1
 1|- [P2] Check the attestation signature — src/a.py:1
+1|- [P2] Fix the тестtest defect — src/a.py:1
+1|- [P2] Fix the testтест defect — src/a.py:1
+0|- [P2] Проверка: add a test — src/a.py:1
 1|- [P2] Add a test for the retry path
 1|- [P2] Close the file — tests/my app.py:3
 1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
@@ -1634,6 +1674,16 @@ fi
 for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%020000d' 0)"; do
   expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
 - [P1] Close the file — src/a.py:1")" "$ACTIONS"
+done
+for tail in "<sub>Model: $(printf '</sub> %.0s' {1..5000})x" "<sub>Model: x</sub>$(printf '%*s' 20000 '')x" \
+  "$(printf '<sub>Model: x</sub>\n%.0s' {1..3000})x" "<sub>Model: x</sub>
+$(printf '<!-- review-gate -->\n%.0s' {1..3000})x"; do
+  expect_rc 1 "V31 a defect above a hostile footer of ${#tail} characters" "### Codex review
+
+$ASK
+- [P1] Close the file — src/a.py:1
+
+$tail" "$ACTIONS"
 done
 
 echo

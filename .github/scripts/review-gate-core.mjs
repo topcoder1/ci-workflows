@@ -97,9 +97,11 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // does one whose title names another priority: two items on one line are read as one item. A
 // `regression:` line is no item and always blocks. unaddressed-findings.sh reads the same
 // titles the same way (its V30 in selftest/test_automerge_findings_gate.sh holds the two
-// together).
-const TEST_WORDS = /\b(?:tests?|tested|testing|untested|coverage|assert\w*)\b/i;
-const ANOTHER_PRIORITY = /\bP[012]\b/;
+// together). jq's `\b` knows every script's letters where JavaScript's knows ASCII's, so the
+// word edges are spelled out here, as Unicode defines `\w` (UTS #18, annex C).
+const EDGE = '[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}]';
+const TEST_WORDS = new RegExp(`(?<!${EDGE})(?:tests?|tested|testing|untested|coverage|assert${EDGE}*)(?!${EDGE})`, 'iu');
+const ANOTHER_PRIORITY = new RegExp(`(?<!${EDGE})P[012](?!${EDGE})`, 'u');
 // An item's explanation (`detail`), as Codex prints a finding (codex-rs review_format.rs):
 // the bullet `- <title> — <place>`, then each line of the finding's body two blanks in. The
 // lines after the item's text that sit indented under its bullet, and the blank lines among
