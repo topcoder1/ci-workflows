@@ -371,7 +371,11 @@ jobs:
             # The checkout has every branch. A fork's head is on none of them,
             # nor is a head that a force-push has replaced since this event.
             if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
-              git fetch --quiet --no-tags --no-recurse-submodules origin "$HEAD_SHA"
+              for attempt in 1 2 3; do
+                git fetch --quiet --no-tags --no-recurse-submodules origin "$HEAD_SHA" && break
+                [ "$attempt" -lt 3 ] || exit 1
+                sleep 5
+              done
             fi
             if bodies=$(git log --format=%B "$BASE_SHA..$HEAD_SHA") && grep -qiE '^Co-Authored-By:\s*Claude' <<<"$bodies"; then
               claude=1

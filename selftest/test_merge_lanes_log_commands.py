@@ -824,19 +824,40 @@ def test_authorship_is_read_without_the_prs_files(fetched, trailer, tmp_path):
     assert f"claude_authored={int(trailer)}" in output
 
 
-def test_a_head_that_cannot_be_fetched_fails_the_detection(tmp_path):
-    """Never "not Claude's": the revoke that covers a failed step then runs."""
+@pytest.mark.parametrize("comes_back", [True, False])
+def test_a_head_that_cannot_be_fetched_fails_the_detection(comes_back, tmp_path):
+    """After three tries. Never "not Claude's", which skips every gate in green."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q", "-b", "main")
+    git(origin, "commit", "-q", "--allow-empty", "-m", "x\n\nCo-Authored-By: Claude")
+    head = git(origin, "rev-parse", "HEAD").strip()
+    origin.rename(tmp_path / "away")
     git(tmp_path, "init", "-q", "-b", "main", "work-tree")
     lane = Lane(tmp_path, as_shipped)
     lane.cwd = tmp_path / "work-tree"
     git(lane.cwd, "commit", "-q", "--allow-empty", "-m", "base")
-    git(lane.cwd, "remote", "add", "origin", str(tmp_path / "gone"))
+    git(lane.cwd, "remote", "add", "origin", str(origin))
+    # The second wait ends with the repository back, or not.
+    back = f"[ $n -lt 2 ] || mv {tmp_path / 'away'} {origin}" if comes_back else ":"
+    lane.stub(
+        "sleep",
+        f"echo >> {tmp_path / 'waits'}\nn=$(wc -l < {tmp_path / 'waits'})\n{back}\n",
+    )
     values = {
+        "github.event.pull_request.base.sha": git(
+            lane.cwd, "rev-parse", "HEAD"
+        ).strip(),
+        "github.event.pull_request.head.sha": head,
         "inputs.override_label": "claude-authored",
         "toJson(github.event.pull_request.labels)": "[]",
     }
     status, _ = lane.run(
         AUTOMERGE, "automerge", "Detect Claude authorship", values=values
     )
-    assert status != 0
-    assert "claude_authored" not in lane.output.read_text()
+    assert (tmp_path / "waits").read_text() == "\n\n"
+    output = lane.output.read_text().splitlines()
+    if comes_back:
+        assert (status, output[0]) == (0, "claude_authored=1")
+    else:
+        assert (status != 0, output) == (True, [])

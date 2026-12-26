@@ -49,7 +49,12 @@ trap 'rm -rf "$tmp"' EXIT
   ln -s missing.md dangling.md
 
   TARGETS=(real.md link.md dangling.md)
-  eval "$snippet" > /dev/null
+  eval "$snippet" > log
+  if ! grep -Fxq '    | link.md' log || ! grep -Fxq '    | dangling.md' log; then
+    echo "✗ expected the dropped symlinks in the log, got:"
+    sed 's/^/    /' log
+    exit 1
+  fi
   if [ "${#TARGETS[@]}" -eq 1 ] && [ "${TARGETS[0]}" = "real.md" ]; then
     echo "✓ filter keeps regular files, drops symlinks (incl. dangling)"
   else

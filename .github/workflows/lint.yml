@@ -797,12 +797,6 @@ jobs:
             exit 0
           fi
 
-          # The runner obeys a workflow command in any line a step prints, and a
-          # file name can hold one, so names reach the log through this: every
-          # line gets something of ours in front, and the older form, two hashes
-          # and a bracket, loses its bracket.
-          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
-
           # Prettier hard-errors on explicitly specified symlinks
           # ("Explicitly specified pattern '<path>' is a symbolic link") —
           # some repos track symlinked files by convention (dotclaude's
@@ -815,6 +809,11 @@ jobs:
           for f in "${TARGETS[@]}"; do
             if [ -L "$f" ]; then SYMLINKS+=("$f"); else KEPT+=("$f"); fi
           done
+          # The runner obeys a workflow command in any line a step prints, and a
+          # file name can hold one, so names reach the log through this: every
+          # line gets something of ours in front, and the older form, two hashes
+          # and a bracket, loses its bracket.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
           if [ "${#SYMLINKS[@]}" -gt 0 ]; then
             echo "Skipping ${#SYMLINKS[@]} symlink(s) (prettier rejects explicit symlink targets):"
             printf '%s\n' "${SYMLINKS[@]}" | quoted
