@@ -7,7 +7,7 @@
 # only `pull_request: edited`, which no caller subscribes to, so the arm step
 # re-reads the live body right before arming and stands down on ANY change.
 #
-# Incident (topcoder1/ipgeo_core#387, 2026-11-22): a description quoting
+# Incident (a fleet pull request, 2026-11-22): a description quoting
 # `\u0000` twice stood down as "PR body changed" on every run and was
 # labeled automerge:body-changed, though nobody had edited it. The re-read
 # went through `gh api --jq`, and gh passes every JSON response through

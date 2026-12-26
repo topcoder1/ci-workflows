@@ -15,7 +15,8 @@
 #     `(^|/)deploy.*\.(sh|ya?ml)$`, while neither half does.
 # A gated path then reads as plain docs: the automerge bot arms standard and
 # trivial PRs, and safe-paths arms docs-only ones. Found by the Codex
-# pre-review of topcoder1/dotclaude#738 (2026-11-24), which fixes the same hole
+# pre-review of a pull request in the fleet's private Claude configuration repository
+# (2026-11-24), which fixes the same hole
 # in the babysit-prs loop.
 #
 # The steps:

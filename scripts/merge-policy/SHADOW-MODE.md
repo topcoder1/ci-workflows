@@ -20,10 +20,10 @@ may prepare files and commands; it does not mint tags, rulesets or secrets.
 1. PR-A merged: `.github/scripts/merge-policy-review-dispatch.mjs` and the
    template `scripts/merge-policy/staging/review-dispatch.workflow.yml` on
    `main`.
-2. In the producer repository (Stage A: `topcoder1/techrecon-merge-policy-staging`):
+2. In the producer repository (Stage A: the private staging repository):
    the workflow file at `.github/workflows/merge-policy-review-dispatch.yml`
-   from the template, with the job condition's repository literals for that
-   repository; the entrypoint and its imports at the same commit; the tag
+   from the template, with the job condition's repository ID and owner ID
+   for that repository; the entrypoint and its imports at the same commit; the tag
    `merge-policy-review-v5` on that commit; rulesets that forbid updating or
    deleting the tag and creating a same-name branch (the v2 packet procedure);
    the secret `MERGE_POLICY_REVIEW_API_KEY`. Node is pinned in the template
@@ -53,7 +53,8 @@ may prepare files and commands; it does not mint tags, rulesets or secrets.
    `gh api -i repos/<producer>/actions/artifacts/<id>/zip`. Adding an origin is
    an intervention.
 5. A log location per the plan: `docs/audits/merge-policy-shadow-<start-date>/`
-   in techrecon, holding `shadow.jsonl` and the `dispatch/` records.
+   in the pilot's target repository, holding `shadow.jsonl` and the `dispatch/`
+   records.
 6. **Land at least one more commit on `main` before the first cycle.** The tag is
    cut at `main`'s head, so until `main` moves, every new pull request's base _is_
    the producer's own source commit and the entrypoint refuses the dispatch with
@@ -84,7 +85,7 @@ may prepare files and commands; it does not mint tags, rulesets or secrets.
 
 ```bash
 node .github/scripts/merge-policy-shadow.mjs cycle \
-  --repo topcoder1/techrecon-merge-policy-staging --pr <N> \
+  --repo <owner>/<staging-repo> --pr <N> \
   --control-repo <owner>/<control> --producer shadow \
   --download-origin 'https://productionresultssa*.blob.core.windows.net' \
   --dispatch-dir <audit-dir>/dispatch --log <audit-dir>/shadow.jsonl

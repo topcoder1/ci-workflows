@@ -2,7 +2,7 @@
 """verifier-redact-secrets — in-place secret-scrub on evidence files.
 
 Scans each input file against the broadened secret-pattern list (mirrored
-from the B2 verifier in attaxion_dev/tools/regenerate-plan-proofs.py).
+from the B2 verifier in a fleet repository's tools/regenerate-plan-proofs.py).
 Replaces each match with `[REDACTED:{N}ch]` in place.
 
 Used by verifier-on-high-risk.yml AFTER the verifier agent emits its

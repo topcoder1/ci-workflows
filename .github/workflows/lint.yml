@@ -14,7 +14,7 @@ name: Lint
 #         lint:
 #           uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main
 #    A copy-paste-ready caller lives at templates/ci-workflows/callers/lint.yml
-#    in the private topcoder1/dotclaude repo.
+#    in the fleet's private Claude configuration repository.
 #
 # What it checks:
 #   - actionlint on every .github/workflows/*.yml (catches GHA-specific bugs)
@@ -31,7 +31,7 @@ name: Lint
 #   - ruff format --check on the SAME scope and pin (run_ruff_format, opt-in,
 #     default OFF). Separate from run_ruff because the two catch DISJOINT
 #     problems: a tree can pass every lint rule and still be format-dirty.
-#     That is not a hypothetical — webcrawl#429 found 10 of 12 files under
+#     That is not a hypothetical — a fleet pull request found 10 of 12 files under
 #     scripts/ format-dirty while raising ZERO lint errors, so `ruff check`
 #     called that tree clean right up until formatting was finally gated. A
 #     fleet audit on 2026-08-14 found the same shape in 4 of the 7 repos that
@@ -42,11 +42,12 @@ name: Lint
 #     direction matters. This comment said "scope mirrors bb-preflight's local
 #     gate", but BOTH sides simply hardcoded src/+tests/ — which is not a
 #     mirror, only a coincidence that holds while every repo lints exactly that
-#     pair. webcrawl#430 broke it by widening its own ci.yml to
+#     pair. A pull request in one caller repo broke it by widening its ci.yml to
 #     `src/ tests/ scripts/`; scripts/ was then gated in CI and invisible
-#     locally. dotclaude#227 fixed it at the source: bb-preflight now DERIVES
-#     its scope and ruff version from what the target repo's workflows actually
-#     run (ruff_paths here, else the literal invocation), so parity is computed
+#     locally. A pull request in the fleet's private Claude configuration
+#     repository fixed it at the source: bb-preflight now DERIVES its scope and
+#     ruff version from what the target repo's workflows actually run
+#     (ruff_paths here, else the literal invocation), so parity is computed
 #     rather than assumed. Changing the default below no longer silently
 #     desyncs the local gate — but do not reintroduce a hardcoded pair on the
 #     preflight side to "match" it.
@@ -304,7 +305,8 @@ jobs:
 
       # The checker lives in ci-workflows so consumers get fixes without a re-install --
       # the exact gap that made this bug survive two central fixes (ci-workflows#115 and
-      # dotclaude#156 both landed 2026-07-15; a sweep on 2026-07-16 still found 21
+      # a fix in the fleet's private Claude configuration repository both landed
+      # 2026-07-15; a sweep on 2026-07-16 still found 21
       # installed repos vulnerable, because neither was retroactive).
       #
       # Self-reference: in a reusable, `github.repository` is the CALLER's repo. When the
@@ -527,7 +529,7 @@ jobs:
                 body="$(show "$found" || true)"
                 # A here-string, never a pipe: grep -q exits at its first match,
                 # and under pipefail printf's EPIPE on its next write read a large
-                # config's plugins as absent (the race of topcoder1/dotclaude#458).
+                # config's plugins as absent (a race first seen in the fleet's private Claude configuration repository).
                 if grep -q 'plugins' <<<"$body"; then
                   echo "::warning::prettier-autofix: base prettier config '${found}' declares plugins; plugin code is not loaded. Formatting with an empty config (editorconfig honored)."
                   emit; exit 0
@@ -779,7 +781,7 @@ jobs:
 
           # Prettier hard-errors on explicitly specified symlinks
           # ("Explicitly specified pattern '<path>' is a symbolic link") —
-          # some repos track symlinked files by convention (dotclaude's
+          # some repos track symlinked files by convention (the fleet's private Claude configuration repository's
           # skills/*/SKILL.md). Drop them: the link target gets formatted
           # whenever it appears in the diff itself. Glob mode is unaffected
           # (prettier skips symlinks it expands from a glob on its own).
@@ -946,7 +948,7 @@ jobs:
     # Opt-in for callers, same reason as shellcheck above: repos that never
     # gated on ruff usually carry pre-existing lint drift that would flood
     # the first install PR. The motivating incident is the asymmetry in the
-    # other direction (topcoder1/dotclaude, fixed by its #183, 2026-07-31):
+    # other direction (the fleet's private Claude configuration repository, fixed by one of its pull requests, 2026-07-31):
     # bb-preflight.sh runs `ruff check` locally and verdicts NOT READY on
     # any violation, but no CI lane ran ruff at all — an F541 merged to
     # main with every check green, after which every LOCAL preflight was
@@ -986,7 +988,7 @@ jobs:
           # changes its DEFAULT rule set between minor releases, so the day
           # a release lands every consumer goes red with no code change.
           # Measured 2026-07-31 on the install PR itself — 0.15.10 (the
-          # workstation/bb-preflight baseline) reported dotclaude's tests/
+          # workstation/bb-preflight baseline) reported the fleet's private Claude configuration repository's tests/
           # clean while an unpinned CI resolve pulled 0.16.1 and failed with
           # 25 errors across ISC004/PLW1510/FURB167/RUF059/PIE810, none of
           # which are 0.15.10 defaults. Bump this pin deliberately, in a PR

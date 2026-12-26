@@ -4,7 +4,7 @@
 # Why the feature exists: a repo gating its deployed service entrypoint with
 # 'cmd/<svc>/**' under sensitive: cannot let a tests-only diff in that package
 # auto-merge, because classify() returns the FIRST matching class and sensitive
-# is checked before safe_test. Observed on whois-api-llc/techrecon#847 — a
+# is checked before safe_test. Observed on a fleet pull request — a
 # two-file, tests-only flake fix classified risk:sensitive and needed a manual
 # click.
 #
@@ -32,7 +32,7 @@ cp .github/scripts/classify.mjs .github/scripts/classifier-deps.mjs "$tmp/"
 mkdir -p "$tmp/repo/.github"
 failed=0
 
-# The techrecon shape: a broad sensitive glob over the deployed entrypoint,
+# That repo's shape: a broad sensitive glob over the deployed entrypoint,
 # the fleet-standard safe_test glob, and an exclusion carving tests back out.
 write_rules() {
   cat > "$tmp/repo/.github/risk-paths.yml" <<'YAML'

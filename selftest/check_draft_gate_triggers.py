@@ -14,14 +14,15 @@ GitHub counts a **skipped REQUIRED context as SATISFIED**, so the PR merges gree
 UNREVIEWED. Fleet policy makes DRAFT the standard auto-merge opt-out, so every
 manual-merge PR is draft->ready -- the recommended workflow was the one guaranteed to skip
 the review. (It can also fail CLOSED, leaving a PR stuck on "Expected -- Waiting for status
-to be reported", when no draft-phase run fired at all: domain-rank#33.)
+to be reported", when no draft-phase run fired at all, as on a fleet pull request.)
 
 WHY A CHECK AND NOT A COMMENT
 -----------------------------
 This exact mistake has been made twice fleet-wide: `reopened` was dropped first, then
 `ready_for_review` was dropped *directly below the comment warning about `reopened`*. A
 comment did not prevent the recurrence. And fixing it centrally does not fix consumers:
-ci-workflows#115 and dotclaude#156 both landed 2026-07-15, yet a sweep on 2026-07-16 still
+ci-workflows#115 and a fix in the fleet's private Claude configuration repository both
+landed 2026-07-15, yet a sweep on 2026-07-16 still
 found 21 installed repos vulnerable, because neither central fix is retroactive. This check
 runs inside the `lint.yml` reusable, against the CALLER's workflows, so installed-repo drift
 is caught on every PR rather than by a periodic manual audit.
@@ -160,7 +161,7 @@ def check_dir(workflows_dir: Path, reusables: frozenset[str]) -> list[str]:
             f"fire nothing this workflow hears -- so its check reports `skipped`, which "
             f"GitHub counts as a SATISFIED required context, and the PR merges green and "
             f"unreviewed. Fix: add `ready_for_review` to the types list. "
-            f"See ci-workflows#115, domain-rank#35."
+            f"See ci-workflows#115."
         )
     return violations
 

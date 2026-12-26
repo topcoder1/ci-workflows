@@ -6,8 +6,8 @@
 # can never match its own file — the gate is a silent no-op. GitHub
 # CODEOWNERS additionally ignores any line containing brackets, so the
 # lockstep CODEOWNERS mirror dies the same way. This exact failure shipped
-# in wxa-jake-ai (stream gate dead 2026-05-24 → 2026-07-04, fixed in
-# wxa-jake-ai#783; fleet audited same day — no other repo affected).
+# in one fleet repo (stream gate dead 2026-05-24 → 2026-07-04, fixed in
+# one of its pull requests; fleet audited same day — no other repo affected).
 # classify.mjs now fails closed on bracket patterns; this test bakes that
 # behavior AND the recommended '*' rewrite into version control.
 #
@@ -47,7 +47,7 @@ else
 fi
 
 # 2. The recommended '*' rewrite actually matches the real bracketed path
-#    (this is the wxa-jake-ai#783 fix, verified against the classifier's own
+#    (this is that repo's fix, verified against the classifier's own
 #    minimatch options).
 cat > "$tmp/repo/.github/risk-paths.yml" <<'YAML'
 blocked: []

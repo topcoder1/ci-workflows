@@ -2,7 +2,7 @@
 
 Until December 2026 each Codex comment printed its review twice, one copy
 after the other: all 125 that CLI 0.158.0 posted in a sample of the fleet's
-recent pull requests, topcoder1/dotclaude#1004 (2026-12-10) among them. Twelve
+recent pull requests, one from 2026-12-10 among them. Twelve
 of them also held a log line between the copies:
 
     2026-12-10T20:22:44.598349Z ERROR codex_core::session: failed to record rollout items: thread ... not found
@@ -18,7 +18,7 @@ verdict from stdout alone. CODEX_0158 below behaves as 0.158.0 does on a
 runner; the other stubs in selftest/ split their output the same way.
 
 Codex also names each file by its absolute path in the checkout
-(/home/runner/work/dotclaude/dotclaude/config/claude-accounts.json:101-102).
+(/home/runner/work/<repo>/<repo>/config/claude-accounts.json:101-102).
 The comment names it from the repository root, behind a ./ that keeps the
 name looking like a file to the readers that classify findings.
 
@@ -39,7 +39,7 @@ REVIEW = "Run Codex adversarial review"
 INSTALL = "Install the secret redactor"
 NO_VERDICT = "(Codex produced no parseable verdict — see workflow logs)"
 
-# What Codex answered on topcoder1/dotclaude#1004, cut short. {checkout} is the
+# What Codex answered on a fleet pull request (2026-12-10), cut short. {checkout} is the
 # directory Codex ran in; the stub writes its own working directory there.
 ANSWER = (
     "The roster mutations lack tests pinning their intended post-state.\n"

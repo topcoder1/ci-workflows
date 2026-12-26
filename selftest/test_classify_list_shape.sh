@@ -69,9 +69,8 @@ expect_fail "blocked: []
 always_review: 'internal/store/migrations.go'
 " "must be a LIST" "scalar always_review: fails closed"
 
-# 3. An EMPTY class key stays legal. Eight real repos ship one today
-#    (whois-api-qa, app-factory, wxa-graph, usdev, netsniper,
-#    domains_collector, dnssniper, ProfessionalServices) — hard-failing those
+# 3. An EMPTY class key stays legal. Eight real fleet repos ship one today
+#    (seven private and one public) — hard-failing those
 #    would take out their whole classify step for no safety gain.
 cat > "$tmp/repo/.github/risk-paths.yml" <<'YAML'
 blocked: []

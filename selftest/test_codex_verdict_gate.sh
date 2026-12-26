@@ -3,7 +3,7 @@
 # verdict fails the job or merely gets commented.
 #
 # Background: codex-review.yml posted Codex's verdict as a PR comment and
-# exited 0 no matter what it said. On topcoder1/domain-rank#74 and #79 (both
+# exited 0 no matter what it said. On two pull requests of a fleet repo (both
 # 2026-07-27) Codex reported a missing-test regression on each PR; the check
 # went green, nobody re-read the comment, and both merged with the finding
 # unaddressed. The verdicts those two PRs actually produced are replayed
@@ -19,7 +19,7 @@
 #      and on the text Codex writes in place of a review it never finished
 #      or that came back empty.
 #      Requiring the trailer was tried and failed the first real PR it ran
-#      on (domain-rank#82, below): the model ignores the instruction, and a
+#      on (the 2026-07-28 case below): the model ignores the instruction, and a
 #      clean review went red. Requiring a recognizable CLEAN phrase failed
 #      the same way. The accepted cost is that a finding phrased outside
 #      both forms is missed; the review comment still reaches a human.
@@ -70,16 +70,16 @@ check() {
 # shellcheck disable=SC2016  # the backticks are literal verdict text, not substitutions
 d74='regression: deploy/redeploy-code.sh:303 - No test forces either fallback `mv` failure and asserts that the new `failed=1` mutation produces an incomplete-restore status.
 regression: deploy/redeploy-code.sh:303 - No test forces either fallback `mv` failure and asserts that the new `failed=1` mutation produces an incomplete-restore status.'
-check "domain-rank#74 verdict fails under enforcement" "1 regression" "$(run true "$d74")"
-check "domain-rank#74 verdict is report-only by default" "0 regression" "$(run false "$d74")"
+check "first 2026-07-27 verdict fails under enforcement" "1 regression" "$(run true "$d74")"
+check "first 2026-07-27 verdict is report-only by default" "0 regression" "$(run false "$d74")"
 
 d79='regression: deploy/redeploy-code.sh:171 - no test exercises the new failure path when the resolved compose config cannot be read from the box'
-check "domain-rank#79 verdict fails under enforcement" "1 regression" "$(run true "$d79")"
+check "second 2026-07-27 verdict fails under enforcement" "1 regression" "$(run true "$d79")"
 
 # --- The trailer, when the model bothers to emit it --------------------------
 # The prompt asks the response to END with `VERDICT: CLEAN` or
 # `VERDICT: REGRESSION`, and it is read from the final non-empty line. It is
-# used when present and simply absent when not (see domain-rank#82 below);
+# used when present and simply absent when not (see the 2026-07-28 case below);
 # only `VERDICT: REGRESSION` can fail a PR on its own.
 check "CLEAN trailer passes" "0 clean" \
   "$(run true 'Reviewed the diff.
@@ -117,7 +117,7 @@ check "only the final line decides" "1 regression" \
 VERDICT: REGRESSION')"
 # KNOWN MISS, accepted deliberately. Prose after a CLEAN trailer is not read,
 # so a concern written there is not caught. Catching it means requiring the
-# trailer to be last, which requires the trailer — and domain-rank#82 below
+# trailer to be last, which requires the trailer — and the 2026-07-28 case below
 # shows that reddens clean PRs. The review comment still shows this to a human.
 check "prose after a CLEAN trailer is accepted (known miss)" "0 clean" \
   "$(run true 'VERDICT: CLEAN
@@ -125,12 +125,12 @@ Also, the new fallback branch has no test.')"
 check "trailer with a trailing period passes" "0 clean" "$(run true 'ok
 VERDICT: CLEAN.')"
 
-# THE CASE THAT DECIDED THE DESIGN. Verbatim from topcoder1/domain-rank#82,
-# 2026-07-28T04:57Z, the first real PR the gate ran on. The prompt asking for
+# THE CASE THAT DECIDED THE DESIGN. Verbatim from a pull request of the same
+# repo, 2026-07-28T04:57Z, the first real PR the gate ran on. The prompt asking for
 # the trailer was in that run's log; gpt-5.6-sol answered without it, the gate
 # scored no_verdict, and a clean PR went red. Requiring the trailer is
 # therefore not viable — this must pass.
-check "clean prose without the trailer passes (domain-rank#82)" "0 clean" \
+check "clean prose without the trailer passes (2026-07-28 case)" "0 clean" \
   "$(run true 'No regressions found in the requested coverage, state-mutation, or contract-drift axes.
 No regressions found in the requested coverage, state-mutation, or contract-drift axes.')"
 # Trailing CLI noise is harmless now that the trailer is not required to be
@@ -349,7 +349,7 @@ check "strict: P-token disclaimer over-matches (deliberate)" "1 regression" \
 
 # Strict must NOT red plain clean prose — the degrade path exists so a lost
 # CLEAN verdict stays green, and these are the real clean shapes.
-check "strict: domain-rank#82 clean prose stays clean" "0 clean" \
+check "strict: 2026-07-28 clean prose stays clean" "0 clean" \
   "$(run_strict true 'No regressions found in the requested coverage, state-mutation, or contract-drift axes.')"
 check "strict: clean trailer verdict stays clean" "0 clean" \
   "$(run_strict true 'Reviewed the diff.

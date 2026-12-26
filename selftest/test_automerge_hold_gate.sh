@@ -3,7 +3,7 @@
 # the step that keeps a HUMAN's explicit "do not auto-merge this" decision
 # in force across workflow re-runs.
 #
-# Incident context (whois-api-llc/techrecon#405, 2026-07-02): a human ran
+# Incident context (a fleet pull request, 2026-07-02): a human ran
 # `gh pr merge --disable-auto` and an in-flight run re-armed auto-merge 11
 # seconds later; the PR merged with no human click. The hold step (label +
 # timeline signals) exists to prevent exactly that. But both of its reads
@@ -444,7 +444,7 @@ expect_hold "the hold label in another case (Manual-Merge) ⇒ hold via label" 1
 #     was `echo "$labels" | grep -qxF` under pipefail. bash writes a label
 #     list one line per write(), grep -q exits at its first match, the next
 #     write takes EPIPE, and pipefail read the hold as absent: a manual-merge
-#     PR could arm (the race of topcoder1/dotclaude#458). A real list loses
+#     PR could arm (a race first seen in the fleet's private Claude configuration repository). A real list loses
 #     that race rarely; this size makes it deterministic. The control
 #     rebuilds the step with the old pipe and must miss the hold, or the
 #     fixture no longer exercises the race.

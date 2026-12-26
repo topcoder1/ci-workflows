@@ -1,6 +1,6 @@
 # Merge acceptance pilot
 
-This is an opt-in building block for a TechRecon staging pilot. It does not change any existing repository protection, review lane or auto-merge workflow. Other projects can reuse the engine with their own reviewed policy; there is no fleet-wide activation.
+This is an opt-in building block for a staging pilot on a private Go service repository. It does not change any existing repository protection, review lane or auto-merge workflow. Other projects can reuse the engine with their own reviewed policy; there is no fleet-wide activation.
 
 The engine requires completed, trusted reviews and persistent disposition of material findings. Existing native CI checks remain authoritative. The GitHub adapter stores policy and history outside the application repository, serializes operations with conditional Git-backed locks, and publishes `merge-policy / decision` from an expected dedicated App.
 
@@ -107,7 +107,7 @@ Limits remain explicit: check writes and merge operations are not one atomic tra
 3. Configure a real required check bound to that App, retain independent CI, and prevent ordinary bypass during the staging cases.
 4. Verify absent review, open finding, unrelated push, stale review, unauthorized disposition, expiry, duplicate event, deleted state, stale publisher, API outage, lock recovery and ambiguous shared-head cases. Verify a clean case can merge automatically. Test manual and API paths against the same enforcement.
 5. Prove application PRs cannot acquire the App credential, modify the authoritative policy/ledger, or satisfy the required context with a different publisher.
-6. Only then wire actual trusted reviewer receipts and run observationally on TechRecon. No production enforcement is enabled by these source files.
+6. Only then wire actual trusted reviewer receipts and run observationally on that repository. No production enforcement is enabled by these source files.
 
 The disconnected GitHub artifact client and in-memory ZIP extractor supply bounded, digest-verified storage retrieval. They explicitly leave artifact-attempt and actual-review comparison authentication unproved; they cannot substitute for the trusted execution verifier needed by intake. See [the retrieval boundary](TRUSTED-INTAKE.md#disconnected-artifact-retrieval) before using them.
 

@@ -2,19 +2,19 @@
 # Guards classify.mjs's case-insensitive path matching.
 #
 # minimatch defaults to case-SENSITIVE, so a lowercase-authored pattern
-# silently misses real-world case variants. '**/secrets*' in wxa-jake-ai's
+# silently misses real-world case variants. '**/secrets*' in one fleet repo's
 # `blocked:` matched 'docs/secrets.md' but NOT 'docs/SECRETS.md' — so the
 # production secrets ROTATION RUNBOOK, whose shell snippets are pasted
 # against prod hosts, fell through to 'docs/**' and classified risk:trivial
-# ("zero runtime impact"), auto-merge-eligible. wxa-jake-ai#875 had to be
-# opened as a draft to dodge it; the repo-side exact-case gate is
-# wxa-jake-ai#877. classify.mjs now matches with {nocase:true}; this test
+# ("zero runtime impact"), auto-merge-eligible. The runbook's pull request had
+# to be opened as a draft to dodge it; a second pull request added the
+# repo-side exact-case gate. classify.mjs now matches with {nocase:true}; this test
 # bakes that into version control.
 #
 # Fleet evidence gathered before shipping (2026-07-14): every blob in all 45
 # repos carrying a risk-paths.yml (18,604 files) was classified twice, nocase
 # off vs on. ZERO downgrades fleet-wide; exactly 2 upgrades, both real secrets
-# docs (wxa-jake-ai 'docs/SECRETS.md', inbox_superpilot
+# docs (one repo's 'docs/SECRETS.md', another's
 # 'docs/SECRETS_ROTATION.md').
 #
 # Run from the repo root:
@@ -47,7 +47,7 @@ expect() {
   fi
 }
 
-# The real wxa-jake-ai shape that produced the bug: a lowercase 'secrets' glob
+# The real repo shape that produced the bug: a lowercase 'secrets' glob
 # in blocked:, and a docs/** + **/*.md catch-all in trivial:. Before nocase,
 # 'docs/SECRETS.md' skipped blocked and landed in trivial.
 cat > "$tmp/repo/.github/risk-paths.yml" <<'YAML'

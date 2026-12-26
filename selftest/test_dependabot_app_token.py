@@ -1,8 +1,8 @@
 """dependabot-auto-merge can arm as a GitHub App instead of a user's PAT.
 
-whois-api-llc/wxa_webcat#2210 (2026-12): wxa-secrets' Dependabot caller maps
-AUTOMERGE_PAT, its owner's own token, so every bump is armed and merged as
-that user (wxa-secrets#52 was armed 19 seconds after Dependabot opened it). An
+Seen in 2026-12: one fleet repo's Dependabot caller maps AUTOMERGE_PAT, its
+owner's own token, so every bump is armed and merged as that user (one was
+armed 19 seconds after Dependabot opened it). An
 App's installation token does what the PAT is there for, a merge that still
 fires the caller's push workflows, with no user's token in the job. A caller
 cannot mint the token and hand it over: a job that calls a reusable has no

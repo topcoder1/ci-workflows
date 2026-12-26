@@ -30,7 +30,7 @@ name: Claude-author Auto-merge (reusable)
 #       depth. gitleaks reads its allowlists and its ignore list from the PR's
 #       own checkout, so a PR that leaks a secret could allowlist it in the
 #       same diff and turn a REQUIRED gitleaks check green. Lesson 2026-09-24,
-#       from an independent review of topcoder1/wxaintel-platform's gitleaks
+#       from an independent review of a fleet repository's gitleaks
 #       fix. The config file is not just .gitleaks.toml. Once that name
 #       exists, gitleaks lets Viper search for `.gitleaks`, which returns the
 #       first FILE among .gitleaks.<ext> (json before toml) or a bare
@@ -50,14 +50,14 @@ name: Claude-author Auto-merge (reusable)
 #     - NAF credit/billing gate code (naf.py / naf/ module at any depth —
 #       the validate_call/log_successful_call client that decides whether a
 #       customer API call is authorized and charged. Lesson 2026-05-28 from
-#       whois-api-llc/wxa_webcat#438: a fix to src/webcat/api/middleware/naf.py
+#       a fleet pull request: a fix to src/app/api/middleware/naf.py
 #       auto-merged because the path has no auth/billing keyword even though
 #       the file IS the billing gate. Matched specifically, not via a broad
 #       `middleware/` rule, to avoid over-blocking benign middleware.)
 #     - Go service entrypoints (main.go at any depth — wires routes,
 #       middleware, secrets loading, DB init; touching it can change
 #       auth or transport behavior. Lesson 2026-05-24 from
-#       whois-api-llc/wxa-mcp-server#193 + #197 where Claude PRs
+#       two fleet pull requests where Claude PRs
 #       modifying main.go + internal/oauth2/ auto-merged because the
 #       `oauth` alternation didn't catch `oauth2` and main.go had no
 #       pattern at all.) OPT-OUT: Go monorepos with many cmd/*/main.go
@@ -67,8 +67,8 @@ name: Claude-author Auto-merge (reusable)
 #       gate their real deployed entrypoint via .github/risk-paths.yml.
 #     - production infra: Dockerfile (and <name>.Dockerfile), compose files at
 #       ANY depth (docker-compose*.yml, and compose.yaml with its dotted
-#       variants — wxa_webcat#736, a nested monitoring compose file, merged
-#       27 s after it was marked ready), .github/workflows,
+#       variants — a fleet pull request's nested monitoring compose file
+#       merged 27 s after it was marked ready), .github/workflows,
 #       .github/action(s)/ (repo-local composite actions, singular or plural —
 #       executed CI code), .github/scripts/ (workflow-invoked scripts — executed
 #       CI code), any action.yml|action.yaml at ANY depth (GitHub's reserved
@@ -98,7 +98,7 @@ name: Claude-author Auto-merge (reusable)
 #     - .gitmodules at any depth. Git reads the root copy. A PR that repoints
 #       a submodule's `url` changes where CI fetches it from: a checkout with
 #       `submodules:` runs `git submodule sync` + `update --init`, which read
-#       the PR's .gitmodules (wxa_vpn's deploy workflows check out with
+#       the PR's .gitmodules (a fleet repository's deploy workflows check out with
 #       `submodules: recursive`). `ignore = all` hides a moved submodule
 #       pointer from a plain `git diff` or `git log -p` in the PR's checkout;
 #       `-c diff.ignoreSubmodules=none` does not bring it back, while
@@ -113,12 +113,12 @@ name: Claude-author Auto-merge (reusable)
 #       Specifically NOT risky under infra/: cron schedule files
 #       (infra/crontabs/*.crontab), runbook .md files, example configs.
 #       The earlier broad `^infra/.*` rule over-classified cron-only
-#       changes (lesson 2026-05-04, wxa_vpn#250) and was narrowed
+#       changes (lesson 2026-05-04, a fleet pull request) and was narrowed
 #       2026-05-20.
 #
 # Customer-copy diffs (legal / marketing / pricing wording) are MOSTLY not
-# detected by the global regex here — repo layouts differ (techrecon:
-# site/src/**; wxa-astro: src/content/** Tina JSON), so a central glob
+# detected by the global regex here — repo layouts differ (one fleet repo:
+# site/src/**; another: src/content/** Tina JSON), so a central glob
 # would over-block some repos and miss others. The enforcement for this
 # policy category is the caller's .github/risk-paths.yml `sensitive:`
 # list (item 1 above): marketing-site repos MUST list their
@@ -138,28 +138,28 @@ name: Claude-author Auto-merge (reusable)
 # also refuses these paths, but that is a revocation after the fact and
 # races this workflow's arm; matching here means a Claude-authored legal
 # change is never armed in the first place. Lesson 2026-07-25,
-# whois-api-llc/wxa_vpn#1268: an AUP change asserting all bulk deliveries
-# are watermarked (false for .mmdb and .parquet) auto-merged unreviewed.
+# a fleet pull request: an acceptable-use change with a claim that was
+# not true of every delivery auto-merged unreviewed.
 # Legal wording is the archetypal not-revertable-in-one-cycle category:
 # CI cannot check whether a clause is TRUE. Lesson 2026-07-02 from
-# whois-api-llc/techrecon#405: a marketing-copy PR auto-merge-armed
-# because techrecon's sensitive: list had no site/ entries; fixed in
-# techrecon#410 + wxa-astro#63. Claude Review still reviews copy
+# a fleet pull request: a marketing-copy PR auto-merge-armed
+# because its repo's sensitive: list had no site/ entries; fixed in
+# two follow-up pull requests. Claude Review still reviews copy
 # semantically, but it is not the merge gate for this category.
 #
 # SECOND EXCEPTION, same shape: `^docs/decisions/.*` (added 2026-08-27).
 # Decision records (ADRs) live at a fixed conventional path, and repo
-# contracts require explicit human approval to amend them (wxa-graph
-# AGENTS.md: "existing ADRs are amended only with explicit human
+# contracts require explicit human approval to amend them (one fleet
+# repo's AGENTS.md: "existing ADRs are amended only with explicit human
 # approval") — yet docs/** is trivial/safe-by-glob in every automerge
 # lane, so a docs-only ADR amendment auto-merged with no click
-# (verified 2026-08-27, whois-api-llc/wxa-graph#477 — that PR carries
+# (verified 2026-08-27 on a fleet pull request — that PR carries
 # the repo-side sensitive: + CODEOWNERS fix; this pattern is the durable
 # central gate, and the safe-paths tier-2 hold makes it effective on
 # docs-only diffs). Unlike docs/legal's tier-1 override, the tier-2 hold
 # is releasable by the bypass label — a label click on an ADR PR is a
 # human decision on that PR, which is what the contract asks. BB twin:
-# bb-automerge.py HIGH_RISK_PATTERNS (topcoder1/dotclaude#266).
+# bb-automerge.py HIGH_RISK_PATTERNS (in the fleet's private Claude configuration repository).
 #
 # THIRD EXCEPTION, same shape: `^docs/(marketing|pricing|product-page)`
 # (added 2026-08-30). Customer-facing PRICING wording — a wrong published
@@ -171,9 +171,9 @@ name: Claude-author Auto-merge (reusable)
 # differ, and this exception is scoped to the one layout that does not —
 # the conventional docs/ tree. Measured before adding, across all 140
 # repos in topcoder1 + whois-api-llc: exactly TWO carry any of these
-# directories — whois-api-llc/wxa_vpn and topcoder1/inbox_superpilot,
-# whose docs/marketing/ holds PRICING_FEATURE_MATRIX_AND_SPLIT_INBOX.md
-# and positioning-onepager.md, i.e. the same category. So it provably
+# directories — one in each org. The topcoder1 one's docs/marketing/ holds
+# PRICING_FEATURE_MATRIX_AND_SPLIT_INBOX.md and positioning-onepager.md, i.e.
+# the same category. So it provably
 # cannot over-block; 96 repos have no docs/ tree at all and 42 have one
 # with none of these names.
 #
@@ -183,7 +183,7 @@ name: Claude-author Auto-merge (reusable)
 # safe glob no matter what the caller classifies. A repo can follow the
 # paragraph above perfectly and still ship an unreviewed price change —
 # the caller-side listing is necessary and not sufficient. Lesson
-# 2026-08-30, whois-api-llc/wxa_vpn#1718: docs/marketing/
+# 2026-08-30, a fleet pull request: docs/marketing/
 # pricing-block-handoff.md is pasted verbatim into the CMS,
 # docs/product-page/*.html is the product page, and docs/marketing-launch/
 # 03-seo/schema-json-ld.html is shipped structured data with a literal
@@ -210,13 +210,13 @@ name: Claude-author Auto-merge (reusable)
 # Because the merge itself happens SERVER-SIDE the instant the last required
 # check goes green, nothing can consult a reviewer at merge time — so the
 # consultation happens at ARM time instead: the final gate before the arm
-# (see "Quiet period + unaddressed findings" below, wxa_vpn#1392) waits for
+# (see "Quiet period + unaddressed findings" below) waits for
 # findings_quiet_minutes of review silence, then runs the unaddressed-findings
 # detector, and declines + disarms when a finding is newer than the last
 # authored commit. It applies to every arm path (bypass labels included), is
 # not a required check, and never blocks the manual merge button.
 #
-# DECISION LABELS (wxa-graph#476/#478, 2026-08-28): every deliberate
+# DECISION LABELS (two fleet pull requests, 2026-08-28): every deliberate
 # abstention (risk-tier match, findings hold, quiet-cap, base refusal) ends
 # with a green run and autoMergeRequest=null — the same signature as the
 # cancel-in-progress wedge where no run consumed the state at all. The
@@ -257,7 +257,7 @@ on:
         type: string
         default: "manual-merge"
       nonmain_base_optin_label:
-        description: "Label that opts a PR based on a NON-default branch into auto-merge. Non-default bases refuse by default: branch rulesets are conventionally scoped to the default branch, so a feature-branch base has no required checks and `--auto` merges on the spot (wxa-jake-ai#1027). This label does NOT lift the unconditional refusal when the base is another OPEN PR's head. Set empty to refuse every non-default base with no opt-in path."
+        description: "Label that opts a PR based on a NON-default branch into auto-merge. Non-default bases refuse by default: branch rulesets are conventionally scoped to the default branch, so a feature-branch base has no required checks and `--auto` merges on the spot (a fleet pull request, 2026-07-28). This label does NOT lift the unconditional refusal when the base is another OPEN PR's head. Set empty to refuse every non-default base with no opt-in path."
         required: false
         type: string
         default: "auto-merge-nonmain"
@@ -272,7 +272,7 @@ on:
         type: boolean
         default: true
       findings_quiet_minutes:
-        description: "Quiet period (minutes) the PR must be free of new commits, review-bot comments and review triggers (ready_for_review / reopened) before auto-merge is armed, after which the unaddressed-findings check runs (wxa_vpn#1392: findings posted 3-16 min after the last push merged unanswered; #1512: a draft readied after 2h09m idle cleared the window without waiting at all and armed 35s before a REGRESSION verdict). Applies to EVERY arm path, bypass labels included — the escape for a wrong finding is the manual merge click, which this gate never blocks. Set 0 to disable the whole gate (no wait, no findings check)."
+        description: "Quiet period (minutes) the PR must be free of new commits, review-bot comments and review triggers (ready_for_review / reopened) before auto-merge is armed, after which the unaddressed-findings check runs (fleet pull requests: findings posted 3-16 min after the last push merged unanswered; on 2026-08-14 a draft readied after 2h09m idle cleared the window without waiting at all and armed 35s before a REGRESSION verdict). Applies to EVERY arm path, bypass labels included — the escape for a wrong finding is the manual merge click, which this gate never blocks. Set 0 to disable the whole gate (no wait, no findings check)."
         required: false
         type: number
         default: 20
@@ -295,7 +295,7 @@ on:
           Dependabot PRs excepted): a GITHUB_TOKEN arm merges as github-actions[bot],
           and GitHub then skips the repo's automatic head-branch deletion
           (the merged branch survives and a later push to it never
-          reaches main — wxa-graph#553) and suppresses every push-on-main
+          reaches main, as on a fleet pull request) and suppresses every push-on-main
           workflow. Use a USER PAT, not an App token: GITHUB_TOKEN is
           itself an App installation token and its merges keep the branch
           (measured); other Apps' merges are reported to as well (GitHub
@@ -323,7 +323,7 @@ jobs:
     # on every caller: the quiet gate could never read the review checks,
     # and the Codex bypass below (Option B) never fired on a private repo.
     # Listing `checks: read` here instead would startup_fail every caller
-    # that does not grant it (whois-api-llc/wxa-mcp-server#80, run
+    # that does not grant it (a fleet repository's install, run
     # 25292746179). Inheriting never asks for more than the caller grants,
     # so it cannot fail at startup. A private caller without checks: read
     # gets the quiet gate's documented fallback (one warning, comment
@@ -358,7 +358,7 @@ jobs:
           # 2. Co-Authored-By trailer in any PR commit. Captured, never piped:
           #    grep -q exits at its first match, git log takes EPIPE on the
           #    older commits it is still writing, and pipefail read a FOUND
-          #    trailer as none (the race of topcoder1/dotclaude#458).
+          #    trailer as none (a race first seen in the fleet's private Claude configuration repository).
           if [ "$claude" -eq 0 ]; then
             if bodies=$(git log --format=%B "$BASE_SHA..$HEAD_SHA") && grep -qiE '^Co-Authored-By:\s*Claude' <<<"$bodies"; then
               claude=1
@@ -390,7 +390,7 @@ jobs:
       # labels with GITHUB_TOKEN, and GITHUB_TOKEN-attributed events
       # NEVER trigger workflows (GitHub's recursion prevention). So when
       # this workflow won the race, nothing revoked the arm. Evidence,
-      # whois-api-llc/wxa-secrets#27 (2026-07-17 UTC): both workflows
+      # a fleet pull request (2026-07-17 UTC): both workflows
       # fired on ready_for_review at 00:40:37; this one read live labels
       # at 00:40:43 (none yet), armed at 00:40:46; pr-classify applied
       # risk:blocked at 00:40:50 — 4s late — and the PR merged at
@@ -423,7 +423,7 @@ jobs:
       # repos without pr-classify stay supported). No `checks: read` is
       # needed for any of this; the quiet gate's review-completion wait reads
       # check runs (review_check_names), and so does the opt-in Codex bypass
-      # below. (The wxa-secrets caller used
+      # below. (One fleet caller used
       # to omit it to keep the Codex bypass off; since 2026-09-29 the bypass
       # is opt-in via codex_check_name, so that reason is gone.)
       #
@@ -506,8 +506,8 @@ jobs:
           }
           # Here-strings, never pipes: bash writes a label list one line per
           # write(), grep -q exits at its first match, and under pipefail the
-          # writer's EPIPE read a present label as absent (the race of
-          # topcoder1/dotclaude#458).
+          # writer's EPIPE read a present label as absent (a race first
+          # seen in the fleet's private Claude configuration repository).
           if grep -qx 'risk:blocked' <<<"$labels"; then
             blocked=1; verdict_label="risk:blocked"; verdict_source="label"
           elif grep -qx 'risk:sensitive' <<<"$labels"; then
@@ -728,7 +728,7 @@ jobs:
             exit 1
           fi
 
-      # Durable manual hold (lesson 2026-07-02, whois-api-llc/techrecon#405):
+      # Durable manual hold (lesson 2026-07-02, a fleet pull request):
       # a human ran `gh pr merge --disable-auto` (timeline 17:16:40Z) and an
       # in-flight run of this workflow re-armed auto-merge 11 seconds later
       # (17:16:51Z); the PR then merged with no human click. `--disable-auto`
@@ -776,7 +776,7 @@ jobs:
       #         auto_rebase_enabled: 'd' < 'e'/'m'/'r'/'s'), so a human
       #         disable colliding in the same wall-clock second as an
       #         in-flight re-arm was silently dropped and auto-merge
-      #         re-armed against the human — the exact #405 defeat this step
+      #         re-armed against the human — the exact 2026-07-02 defeat this step
       #         exists to prevent. GitHub timeline created_at is
       #         whole-second precision, so same-second collisions are real.
       #
@@ -784,7 +784,7 @@ jobs:
       #         hold-label-revoke steps also emit auto_merge_disabled, via
       #         GITHUB_TOKEN, so they show actor `github-actions[bot]`.
       #         A human `gh pr merge --disable-auto` shows the human's login
-      #         (verified live: #405 disable = "topcoder1"; fleet
+      #         (verified live: the 2026-07-02 one = "topcoder1"; fleet
       #         classifier-revokes = "github-actions[bot]"). If we treated a
       #         bot revoke as a durable hold, a PR that was armed→revoked on
       #         the arm-before-classify race and later de-risked (sensitive
@@ -1114,7 +1114,7 @@ jobs:
       # the reason line, and BEFORE the risk/bypass lane so no bypass label
       # and no Codex pass can talk past it.
       #
-      # whois-api-llc/wxa-jake-ai#1027 (2026-07-28): a PR opened against
+      # A fleet pull request (2026-07-28): a PR opened against
       # another OPEN PR's head branch squash-merged 68 seconds after it was
       # created, growing that PR's diff from 6 files to 8 files AFTER its
       # 4-round codex review had completed — the human is then asked to
@@ -1127,7 +1127,7 @@ jobs:
       # routing quirk: every other protection in this lane is latency-shaped
       # (a caller-side classification gate, this workflow's own hold read)
       # and silently assumes there is a wait to lose. Remove the wait and
-      # the unguarded arm always wins. In #1027 the losing disarm started 7
+      # the unguarded arm always wins. On 2026-07-28 the losing disarm started 7
       # seconds after the merge had already landed.
       #
       # Policy: the default branch is the only ref the ruleset protects, so
@@ -1280,8 +1280,8 @@ jobs:
 
       # A PR body that says "closes #N <qualifier>" closes N in FULL on merge:
       # GitHub's keyword parser reads the keyword and the number and ignores
-      # everything after them. topcoder1/webcrawl#509 was closed on 2026-09-04
-      # by a body reading "closes #509 follow-up (b)"; the lane kept posting
+      # everything after them. A fleet issue was closed on 2026-09-04 by a
+      # body reading "closes #<that issue> follow-up (b)"; the lane kept posting
       # deploy records to a closed issue for a day before noticing. This gate
       # ABSTAINS (declines to arm — never a veto, manual merge stays available)
       # when a closing keyword's reference is followed by a qualifier on the
@@ -1521,10 +1521,10 @@ jobs:
       # Run BEFORE the risk-tier path-scan so a PR the scan can't
       # classify can still bypass-merge. Historically that meant any
       # >20k-line diff: the scan fetched names via `gh pr diff`, which
-      # HTTP-406s past 20k lines (topcoder1/attaxion_dev#71, 2026-05-04,
+      # HTTP-406s past 20k lines (a fleet pull request, 2026-05-04,
       # 261k-line data drop, died before consulting this label — hence
       # the ordering). The scan now lists names via the paginated files
-      # API (dotclaude#121, 2026-07-02), so diff size no longer kills it;
+      # API (since 2026-07-02), so diff size no longer kills it;
       # the remaining can't-run case is the REST 3000-file listing cap,
       # where the scan fails closed.
       #
@@ -1824,7 +1824,7 @@ jobs:
           fi
 
           # Changed-file names via the paginated files API — `gh pr diff
-          # --name-only` HTTP-406s on diffs >20k lines (dotclaude#121).
+          # --name-only` HTTP-406s on diffs >20k lines (fixed 2026-07-02).
           # The listing endpoint caps at 3000 files; past that the scan
           # can't see every path, so fail closed (the bypass label above
           # stays the human override). A name holding a control character
@@ -1868,11 +1868,11 @@ jobs:
           # Change a pattern in every copy at once: this block,
           # safe-paths-automerge.yml's tier-2 list, the mirror in
           # selftest/test_automerge_risk_patterns.sh, and HIGH_RISK_PATTERNS in
-          # topcoder1/dotclaude templates/ci-workflows/scripts/bb-automerge.py
+          # templates/ci-workflows/scripts/bb-automerge.py of the fleet's private Claude configuration repository
           # (its corpus selftest runs on workstations only, not in CI), with
           # RISKY and SAFE cases in selftest/risk_patterns_corpus.txt. If you add
           # a category, also update every list that names them, all in
-          # topcoder1/dotclaude: the CLAUDE.md policy block,
+          # that configuration repository: the CLAUDE.md policy block,
           # docs/reference/pr-policy.md (the unabridged list),
           # templates/ci-workflows/README.md §2, and
           # templates/ci-workflows/scripts/install-automerge-policy.sh.
@@ -1939,7 +1939,7 @@ jobs:
               p="${p#"${p%%[![:space:]]*}"}"
               [ -z "$p" ] && continue
               # Root .audit/ evidence dirs hold read-only analysis SQL committed
-              # with dated audit runs (wxa_webcat#978: two SELECT-only harness
+              # with dated audit runs (a fleet pull request: two SELECT-only harness
               # files blocked, 2026-08-26). Exempt them from the migrations-class
               # SQL pattern ONLY — other risk patterns still apply to .audit/
               # paths; nested sub/.audit/ and .audit2/ stay covered (anchor is
@@ -2031,7 +2031,7 @@ jobs:
           # Wrap each gh-api call in `|| echo '{}'` and run jq with a guard
           # so the step never crashes the workflow. Failure modes that
           # return invalid JSON: 403 from missing `checks: read` (caught
-          # on wxa-mcp-server#80 install run), 404 on commits that haven't
+          # on a fleet repository's install run), 404 on commits that haven't
           # propagated yet, network blips. In all cases we want bypass=0,
           # never a workflow crash. Caller's main path ("post the blocked
           # comment") still runs.
@@ -2413,7 +2413,7 @@ jobs:
           fi
           echo "arm_off=1" >> "$GITHUB_OUTPUT"
 
-      # Quiet period + unaddressed-findings gate (wxa_vpn#1392). Runs ONLY
+      # Quiet period + unaddressed-findings gate. Runs ONLY
       # when every earlier gate has cleared — i.e. the PR would otherwise
       # arm right now — and holds the arm until the review conversation has
       # actually gone quiet, then consults the findings detector. Review
@@ -2431,7 +2431,7 @@ jobs:
       #      `ready_for_review`/`reopened` event, and the PR's own creation
       #      time — the triggers that START a round of review, without
       #      which the clock is pre-expired on exactly the events that
-      #      begin one (wxa_vpn#1512; see c4/c5 above read_anchor for the
+      #      begin one (a fleet pull request, 2026-08-14; see c4/c5 above read_anchor for the
       #      measurement — `opened` is in the same `types:` list, so a
       #      branch whose commits idled before the PR was opened non-draft
       #      is the same hole through a different door). Sleeping here is
@@ -2451,19 +2451,19 @@ jobs:
       #      the cap still clears on that poll, as the window always has.
       #
       #   2. CONSULT — run the unaddressed-findings check (vendored twin
-      #      of dotclaude's bb-unaddressed-findings.sh, fetched from this
+      #      of bb-unaddressed-findings.sh in the fleet's private Claude configuration repository, fetched from this
       #      repo's default branch exactly like classify.mjs). A finding
       #      newer than the last authored commit ⇒ decline to arm, disarm
       #      any arm an earlier run placed, and leave a sticky comment.
       #      Pushing a commit re-gates via its own synchronize run; a
       #      wrong finding is overridden by the one thing this lane never
       #      blocks: the manual click-merge. Measured precision of the
-      #      detector on a fresh 25-PR corpus (#1369-#1401) is 90.9%, and
+      #      detector on a fresh 25-PR corpus from one fleet repo is 90.9%, and
       #      40% of merges carried a real unaddressed finding — the
       #      decline-to-manual cost is small and the caught class is not.
       #
       # This deliberately applies to the bypass-label and Codex-bypass arm
-      # paths too: wxa_vpn#1404 merged 56 seconds after a (false) Codex P1
+      # paths too: a fleet pull request merged 56 seconds after a (false) Codex P1
       # precisely because an approval decided minutes earlier raced a
       # review that had not finished speaking. An approval label says "I
       # read what was there", not "nothing further may be said".
@@ -2517,7 +2517,7 @@ jobs:
           # test_automerge_hold_gate.sh.
           #
           # c4 — THE REVIEW-TRIGGER ANCHOR, and the reason this gate armed
-          # over a live finding on wxa_vpn#1512 (2026-08-14). The other
+          # over a live finding on a fleet pull request (2026-08-14). The other
           # three anchors all measure silence that has ALREADY ELAPSED,
           # which is the right question only when the event that woke this
           # workflow did not itself start a review. `ready_for_review` and
@@ -2527,7 +2527,7 @@ jobs:
           # INSTANT — while every anchor the gate could read still dates
           # from before the PR was drafted.
           #
-          # Measured on #1512: the PR sat as a draft for 2h09m, so at
+          # Measured on that pull request: it sat as a draft for 2h09m, so at
           # ready_for_review the step logged
           #   Quiet: newest commit/review activity is 7757s old (>= 1200s)
           # cleared the 20-minute window without sleeping once, ran the
@@ -2535,14 +2535,14 @@ jobs:
           # got a legitimate "no unaddressed findings", and armed at
           # 05:38:26Z. Codex posted VERDICT: REGRESSION at 05:39:01Z — 35
           # seconds later — and the PR merged at 05:42:51Z carrying it.
-          # #1518 cleared the same way at 3074s (its review happened to
+          # The follow-up cleared the same way at 3074s (its review happened to
           # come back clean, so it was a near miss rather than a hit).
           #
           # The fix is not a longer window — no window helps when the clock
           # starts pre-expired. It is to anchor on the moment the CURRENT
           # round of review was triggered, so `ready_for_review` waits
           # exactly as long as a push does. That is not new policy: the
-          # push path already waits (wxa_vpn#1513 slept 1162s + 441s and
+          # push path already waits (the next fleet pull request slept 1162s + 441s and
           # merged clean), and this only stops the ready path from skipping
           # a wait the push path has always taken.
           #
@@ -2576,7 +2576,7 @@ jobs:
           # it is in the same review-lane `types:` list as ready_for_review,
           # so a branch whose commits idled before the PR was opened
           # NON-draft arrives with c1 pre-aged and would otherwise arm at
-          # the instant the reviews start — wxa_vpn#1512's hole through a
+          # the instant the reviews start — the 2026-08-14 hole through a
           # different door. It comes from the event payload (no API read);
           # an empty value (defensive — every pull_request payload carries
           # created_at) simply contributes no anchor.
@@ -2617,10 +2617,10 @@ jobs:
           # skipped attempt carries no review and never stands in for a real
           # one: readying a PR seconds after a push gives the same lane a
           # skipped draft-payload run that can carry the higher id
-          # (topcoder1/dotclaude#417). A lane posts its comment before its job completes, so
+          # (seen in the fleet's private Claude configuration repository). A lane posts its comment before its job completes, so
           # the detector then sees it. A failed, cancelled or timed-out
           # attempt has no accepted conclusion (it may or may not have
-          # posted findings), so it waits for a re-run, up to the cap (wxa_webcat#1695: a failed Claude Review re-run posted
+          # posted findings), so it waits for a re-run, up to the cap (a fleet pull request: a failed Claude Review re-run posted
           # its finding 14 s before the PR would have merged). Runs are
           # judged per app and name, so another app's same-named check
           # cannot hide a running review. A lane that runs its model in a job
@@ -2873,7 +2873,7 @@ jobs:
             echo '```'
             # A here-string, never a pipe: head exits after 40 lines, printf
             # takes EPIPE on its next write, and pipefail + errexit aborted
-            # the step before this comment posted (topcoder1/dotclaude#458).
+            # the step before this comment posted (a race first seen in the fleet's private Claude configuration repository).
             head -40 <<<"$report"
             echo '```'
             echo ""
@@ -2978,7 +2978,7 @@ jobs:
           # A stand-down arms nothing after its disarm, so that disarm is the
           # PR's newest auto-merge event, and under the PAT it held the PR on
           # every later run, not just until its next event. GITHUB_TOKEN can
-          # disable an arm the PAT user placed (whois-api-llc/wxa_webcat#1715).
+          # disable an arm the PAT user placed (seen on a fleet pull request).
           # The PAT is the fallback only, after the bot's attempts, so the
           # disarm stays fail-closed; one that needed it is recorded as the
           # PAT user, the old hold, and the PR then waits for a human to
@@ -3479,7 +3479,7 @@ jobs:
           # back as `\^@` (gh 2.89, measured 2026-11-23). The gate hashed the
           # event payload's exact text, so such a body never matched and every
           # run stood down as changed with nobody editing it
-          # (topcoder1/ipgeo_core#387). jq decodes the JSON exactly, as the
+          # (a fleet pull request). jq decodes the JSON exactly, as the
           # runner decodes the event payload. The token goes in on stdin, off
           # the command line; -f keeps an HTTP error body out of now_body, and
           # jq -e fails a reply with no JSON in it (exit 4) instead of reading
@@ -3503,7 +3503,7 @@ jobs:
             # this child, so nothing would re-gate it: a parent opened
             # between this run's gate read and here would let the child merge
             # into a branch that is now itself under review — precisely the
-            # #1027 shape, reassembled from the other side.
+            # 2026-07-28 shape, reassembled from the other side.
             now_heads=$(gh api "/repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" \
               --paginate --jq '.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY) | .head.ref') || {
               echo "::error::could not re-list open PRs before arming a non-default base — refusing to arm (fail closed)."
@@ -3530,7 +3530,7 @@ jobs:
           # for a USER-attributed merge. After a GITHUB_TOKEN arm, GitHub
           # performs the merge as github-actions[bot]: the head branch
           # survives, and a later push to it succeeds but never reaches
-          # main (wxa-graph#553: a review report pushed 12 minutes after the
+          # main (a fleet pull request: a review report pushed 12 minutes after the
           # merge sat off main for two days). The same merge
           # also suppresses every push-on-main workflow. Measured 2026-09-18
           # across the 44 caller repos: 0 of 97 bot-attributed merges since
@@ -3827,7 +3827,7 @@ jobs:
       # risk:blocked it CREATES no comment once pr-classify's notice is on
       # the PR (pr_classify_notice below, which waits up to 90 s for it). It
       # still creates one when the notice never appears — a repo without
-      # pr-classify (topcoder1/dotclaude and topcoder1/jz_skills on
+      # pr-classify (the fleet's private Claude configuration repository and topcoder1/jz_skills on
       # 2026-10-02) or pr-classify failing to post — and for every
       # risk:sensitive PR, which pr-classify never annotates. An existing
       # comment is still updated in place, since an edit notifies nobody.
@@ -4057,13 +4057,13 @@ jobs:
             gh pr comment "$PR" --body-file /tmp/automerge-comment.md
           fi
 
-      # Arbiter decision label (wxa-graph#476/#478, 2026-08-28): every
+      # Arbiter decision label (two fleet pull requests, 2026-08-28): every
       # deliberate abstention above ends with a GREEN run and
       # autoMergeRequest=null — at the surface operators actually probe
       # (`gh pr view --json labels,autoMergeRequest`, the PR list) that is
       # INDISTINGUISHABLE from the cancel-in-progress wedge where no run
-      # consumed the state at all. Both #476 (findings hold) and #478
-      # (risk-tier match) were diagnosed as wedges and label-refired /
+      # consumed the state at all. Both of those pull requests (a findings
+      # hold and a risk-tier match) were diagnosed as wedges and label-refired /
       # manually merged while the real decision sat in a sticky comment
       # and a green log's ::notice. This step publishes the standing
       # decision as exactly one `automerge:*` label so absence-of-arm

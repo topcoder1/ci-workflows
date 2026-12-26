@@ -13,7 +13,7 @@
 # quote the marker (round 2). Both workflows start from the
 # same event, so the step looks for the notice every 15 s for up to 90 s
 # before posting its own. Two automerge callers run no pr-classify at all
-# (topcoder1/dotclaude, topcoder1/jz_skills), and pr-classify never annotates
+# (the fleet's private Claude configuration repository and topcoder1/jz_skills), and pr-classify never annotates
 # risk:sensitive: there this step's comment is the only notice.
 #
 # The test EXTRACTS the step's bash from the workflow (the shipped script, not

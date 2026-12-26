@@ -24,7 +24,7 @@ set -euo pipefail
 # A stand-down arms nothing after its disarm, so that disarm is the
 # PR's newest auto-merge event, and under the PAT it held the PR on
 # every later run, not just until its next event. GITHUB_TOKEN can
-# disable an arm the PAT user placed (whois-api-llc/wxa_webcat#1715).
+# disable an arm the PAT user placed (seen on a fleet repository PR).
 # The PAT is the fallback only, after the bot's attempts, so the
 # disarm stays fail-closed; one that needed it is recorded as the
 # PAT user, the old hold, and the PR then waits for a human to
@@ -151,7 +151,7 @@ fi
 # back as `\^@` (gh 2.89, measured 2026-11-23). The gate hashed the
 # event payload's exact text, so such a body never matched and every
 # run stood down as changed with nobody editing it
-# (topcoder1/ipgeo_core#387). jq decodes the JSON exactly, as the
+# (a fleet PR on 2026-11-22). jq decodes the JSON exactly, as the
 # runner decodes the event payload. The token goes in on stdin, off
 # the command line; -f keeps an HTTP error body out of now_body, and
 # jq -e fails a reply with no JSON in it (exit 4) instead of reading
@@ -202,7 +202,7 @@ fi
 # for a USER-attributed merge. After a GITHUB_TOKEN arm, GitHub
 # performs the merge as github-actions[bot]: the head branch
 # survives, and a later push to it succeeds but never reaches
-# main (wxa-graph#553: a review report pushed 12 minutes after the
+# main (on a fleet PR: a review report pushed 12 minutes after the
 # merge sat off main for two days). The same merge
 # also suppresses every push-on-main workflow. Measured 2026-09-18
 # across the 44 caller repos: 0 of 97 bot-attributed merges since

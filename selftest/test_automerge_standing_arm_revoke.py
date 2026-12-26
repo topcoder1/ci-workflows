@@ -1388,7 +1388,7 @@ def test_removing_a_bots_arm_before_a_stand_down_does_not_read_as_a_human_hold(
 
 def test_the_arm_steps_disarm_falls_back_to_the_pat_when_the_bot_cannot(tmp_path):
     """GITHUB_TOKEN can disable an arm the PAT user placed
-    (whois-api-llc/wxa_webcat#1715), so the PAT is the fallback only: tried
+    (seen on a fleet pull request), so the PAT is the fallback only: tried
     after the bot's attempts, and verified like them, so the disarm stays
     fail-closed."""
     stub = armed_by_a_clean_revision(tmp_path)

@@ -2,7 +2,7 @@
 
 Runs a repo's **merge-gate pytest files** a second time, isolated from
 everything in the checkout that could switch them off. Extracted from
-[topcoder1/webcrawl#585](https://github.com/topcoder1/webcrawl/pull/585)'s
+a fleet repository's
 inline `ci.yml` step so every fleet repo whose merge gates are written as
 pytest tests can reuse it.
 
@@ -13,7 +13,7 @@ in a human-gated file", "every risk path is owned in CODEOWNERS", and so on. In
 a normal `pytest tests/ ...` run, a PR can turn such a test **off without
 touching it**, and the diff that does so needs no human click, so it
 auto-merges with the gate silently disabled. The routes (each reproduced in the
-webcrawl PR body):
+body of the pull request it was extracted from):
 
 - a `conftest.py` that adds a mark the run deselects;
 - a `--deselect` / `addopts` entry in `pyproject.toml`;
@@ -32,8 +32,8 @@ webcrawl PR body):
 It runs the gate files **early in the job, before the project is installed**,
 in a fresh venv holding only pytest and the packages the gates import, and
 **fails unless exactly `expected` tests pass**. Every flag is load-bearing —
-see the comments in [`action.yml`](action.yml) and the route table in the
-webcrawl PR:
+see the comments in [`action.yml`](action.yml) and the route table of the
+pull request it was extracted from:
 
 | Flag                                                                   | Route it closes                                                                                                                                                                                                    |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -88,7 +88,7 @@ jobs:
 A new job means a new required status context, which sits at
 `Expected — Waiting for status to be reported` on every open PR until the
 ruleset is updated, and reports nothing on a docs-only skip. Put the step
-inside an **existing** job that a required check already gates (webcrawl uses
+inside an **existing** job that a required check already gates (the first adopter uses
 `test`, whose failure fails the required `coverage-floor-gate`). Then no ruleset
 change is needed.
 

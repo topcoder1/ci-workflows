@@ -1,6 +1,6 @@
 """Guard: codex-review.yml must prove the Codex CLI runs before it reviews.
 
-2026-09-22 (PT), attaxion_dev#374 (run 35811980905, attempt 1): the install
+2026-09-22 (PT), a fleet pull request (run 35811980905, attempt 1): the install
 step ran `npm install -g @openai/codex@latest` 257 s after 0.156.1's
 linux-x64 binary was published. The native binary is a per-platform OPTIONAL
 dependency (`@openai/codex-linux-x64` = `npm:@openai/codex@0.156.1-linux-x64`)

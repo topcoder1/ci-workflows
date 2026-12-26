@@ -3,7 +3,7 @@
 # the step that keeps auto-merge pointed at the one ref a branch ruleset
 # actually protects.
 #
-# Incident context (whois-api-llc/wxa-jake-ai#1027, 2026-07-28): a PR opened
+# Incident context (a fleet pull request, 2026-07-28): a PR opened
 # against ANOTHER OPEN PR's head branch was squash-merged 68 seconds after
 # creation. It grew that PR's diff from 6 files to 8 AFTER its 4-round codex
 # review had completed, so the human being asked to click merge on the parent
@@ -15,7 +15,7 @@
 # `gh pr merge --auto` merges on the spot instead of waiting. Every other
 # protection in this lane is latency-shaped — the caller-side classification
 # gate, this workflow's own hold read — and silently assumes there is a wait
-# to lose. In #1027 the disarm that would have caught it started 7 seconds
+# to lose. On 2026-07-28 the disarm that would have caught it started 7 seconds
 # AFTER the merge landed. Remove the wait and the unguarded arm always wins,
 # which is why "the hold label protects main-targeted PRs" was true only by
 # accident of timing.
@@ -36,7 +36,7 @@
 #
 #   1.  base == default branch ⇒ no refusal…
 #   2.  …and not one API call is made.
-#   3.  #1027 replay: base is another open PR's head ⇒ refuse.
+#   3.  2026-07-28 replay: base is another open PR's head ⇒ refuse.
 #   4.  the opt-in label does NOT lift that refusal.
 #   5.  non-default base, not another PR's head, no opt-in ⇒ refuse.
 #   6.  non-default base + opt-in label ⇒ allowed.
@@ -367,12 +367,12 @@ run_gate
 expect_gate "base == default branch ⇒ no refusal" 0
 expect_calls "  … and no API call is made on the default-branch path" "" 0
 
-# 3. THE #1027 REPLAY.
+# 3. THE 2026-07-28 REPLAY.
 reset_case
 CASE_BASE_REF="fix/qa1104-credit-guard-residuals"
 STUB_OPEN_HEADS=$(printf '%s\n' 'fix/qa1104-estimate-shape-filter' 'fix/qa1104-credit-guard-residuals')
 run_gate
-expect_gate "#1027 replay: base is another open PR's head ⇒ refuse" 1 "head branch of another open PR"
+expect_gate "2026-07-28 replay: base is another open PR's head ⇒ refuse" 1 "head branch of another open PR"
 expect_calls "  … and the label read is skipped (that refusal is unconditional)" "/labels" 0
 
 # 4. The opt-in label must NOT lift the open-PR-head refusal — opting into a

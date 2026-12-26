@@ -7,7 +7,7 @@ accepts; a `toolchain` directive names the release it builds with
 then exports GOTOOLCHAIN=local, which makes `go` use what was installed and
 skip the toolchain line. So a repo that pinned a patched toolchain had its
 coverage measured on the unpatched floor, green and with no warning:
-whois-api-llc/techrecon#1213's required coverage-floor job (120625436528,
+a fleet pull request's required coverage-floor job (120625436528,
 2026-10-23) logged `Setup go version spec 1.26.1` and `go version go1.26.1`
 while its go.mod said `go 1.26.1` / `toolchain go1.26.10`, the pin taken for
 the crypto/x509 advisory GO-2026-6809.
@@ -96,7 +96,7 @@ def _detect(gomod, *, go_version="", pre_measured=""):
     "gomod, go_version, expected",
     [
         pytest.param(MODULE + "go 1.26.1\n", "", "1.26.1", id="go-line-only"),
-        # techrecon's go.mod at #1213, the shape that ran on go1.26.1.
+        # That repo's go.mod on 2026-10-23, the shape that ran on go1.26.1.
         pytest.param(
             MODULE + "go 1.26.1\n\ntoolchain go1.26.10\n",
             "",

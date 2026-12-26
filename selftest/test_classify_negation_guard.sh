@@ -14,7 +14,7 @@
 # classifies every file that is not blocked or sensitive as safe_test: all of
 # the repo's `standard` code, and every file a future PR adds, becomes
 # auto-merge eligible. Found by an independent code review during work on
-# topcoder1/webcrawl#579 (2026-09-22). The fleet audit taken before the ban was
+# a fleet pull request (2026-09-22). The fleet audit taken before the ban was
 # extended is recorded on the guard itself in classify.mjs.
 #
 # Case 5 covers a spelling the raw-string check could not see: brace expansion
@@ -120,7 +120,7 @@ premise=$(cd "$tmp" && node --input-type=module -e "
 import { minimatch } from './classifier-deps.mjs';
 const o = { dot: true, matchBase: false };
 console.log([
-  minimatch('src/webcrawl/aws_pipeline/crawl_lock.py', '!no_such_file', o),
+  minimatch('src/fleet_app/aws_pipeline/crawl_lock.py', '!no_such_file', o),
   minimatch('src/app.py', '!tests/fixtures/**', o),
   minimatch('tests/fixtures/data.json', '!tests/fixtures/**', o),
   minimatch('src/deploy.sh', 'src/!(*.md)', o),
@@ -262,7 +262,7 @@ expect_class standard "rewrite: src/app.py stays standard" src/app.py
 #    ANY entry and applies a negated entry as the valid glob it is. A negated
 #    entry forces review on every path EXCEPT the one it names, so that
 #    path's small and docs/tests-only diffs skip Codex. The finding
-#    (independent review on whois-api-llc/wxa_webcat#1612, 2026-09-23)
+#    (independent review on a fleet pull request, 2026-09-23)
 #    measured exactly this entry passing classify.mjs with exit 0. Every
 #    spelling the other guard sites reject is rejected here too.
 for pattern in '!scripts/la1_deploy_ssh_setup.sh' 'scripts/!(la1_deploy_ssh_setup.sh)' '{!,@}(scripts)/**'; do

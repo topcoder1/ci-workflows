@@ -4,8 +4,8 @@
 #
 # Prettier hard-errors on explicitly specified symlinks ("Explicitly
 # specified pattern '<path>' is a symbolic link.") — repos like
-# topcoder1/dotclaude track symlinked SKILL.md files by convention, which
-# turned every autofix/lint run red on PRs touching them (dotclaude#121).
+# the fleet's private Claude configuration repository track symlinked SKILL.md files by
+# convention, which turned every autofix/lint run red on PRs touching them.
 # Both workflows drop symlinks from the explicit target list before
 # invoking prettier.
 #

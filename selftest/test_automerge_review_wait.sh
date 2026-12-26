@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Behavioral test for the REVIEW-COMPLETION wait in claude-author-automerge.yml's
-# quiet-period gate (WS2 step 1 of the wxa_vpn maintenance program, 2026-09-29).
+# quiet-period gate (WS2 step 1 of a fleet repo's maintenance program, 2026-09-29).
 #
 # WHY. The quiet gate arms only after findings_quiet_minutes of silence since
 # the newest authored commit, inline comment, top-level bot comment,
@@ -10,7 +10,7 @@
 # at minute 16 is read by the detector before the arm. WS2 steps 2-5 stop the
 # clean comments. Without this wait the window would then be anchored on the
 # push alone, and a review that finishes after minute 20 (a slow model, a
-# queued runner) would post its finding after the arm: the wxa_vpn#1392 hole.
+# queued runner) would post its finding after the arm: the hole the gate closes.
 # So the gate now also requires the newest non-skipped attempt of each
 # matching review check (per app and name) on the head commit to have
 # completed with success, neutral or skipped before it consults the detector.
@@ -50,7 +50,7 @@
 #       anywhere in a line, is neutralised in printed names too.
 #   R19 a newer SKIPPED attempt cannot hide a running one: a PR readied
 #       seconds after a push gets a skipped draft-payload run of the same
-#       lane that can carry the higher id (topcoder1/dotclaude#417).
+#       lane that can carry the higher id (seen in the fleet's private Claude configuration repository).
 #   R20 the cap bounds the waiting, not the clearing: a review that
 #       completes during the poll that crosses the cap clears on that poll.
 #   R21 an all-skipped check counts as done: a lane that skipped every
@@ -295,7 +295,7 @@ if [ "$RC" -eq 0 ] && grep -q '^clear=0$' "$CASE/output" && grep -q '^reason=fin
    && [ "$(polls)" -eq 6 ] && grep -q 'disable-auto' "$CASE/calls.log"; then
   echo "✓ R1 a review still running past the window is waited for; its finding declines the arm"
 else
-  echo "✗ R1 the gate did not wait for the running review (the #1392 hole WS2 steps 2-5 would reopen)"
+  echo "✗ R1 the gate did not wait for the running review (the hole WS2 steps 2-5 would reopen)"
   report
   failed=1
 fi
@@ -453,7 +453,7 @@ fi
 # loss). That is not a finished review: the gate waits for the re-run, which
 # appears 300s from now, completes at 600s and posts a finding. Counting the
 # failure as done would consult now, before the finding exists, and arm
-# (wxa_webcat#1695's timeline, where only a manual-merge label stopped it).
+# (a fleet pull request's timeline, where only a manual-merge label stopped it).
 new_case
 REDO=$((NOW0 + 600))
 runs 1 "81|review / Claude Review|$REDO|$((NOW0 + 300))" "80|review / Claude Review|$PAST|||failure"
@@ -577,7 +577,7 @@ fi
 # R19. Readying a PR seconds after a push runs the review lanes twice on one
 # commit: the draft-payload run skips `review / Claude Review` (the lane is
 # gated on draft == false), and its check run can get the HIGHER id than the
-# live one (topcoder1/dotclaude#417: live 108465151842, skipped
+# live one (seen in the fleet's private Claude configuration repository: live 108465151842, skipped
 # 108465152578). A skipped attempt carries no review, so it must never
 # stand in for the live attempt that is still running.
 new_case

@@ -6,8 +6,8 @@ push that added a path the caller's .github/risk-paths.yml gates (or a tier-2
 risk-regex path) together with any non-docs/tests file sent the classify step
 down its defer branch: no reason, tiers 2 and 3 never ran, the revoke step
 never fired, and the earlier arm merged the gated change once checks went
-green. Found 2026-09-29 gating whois-api-llc/wxa_webcat's docs/website/
-(wxa_webcat#1716). claude-author-automerge does not cover a human-authored
+green. Found 2026-09-29 gating a fleet repo's docs/website/
+(on one of its pull requests). claude-author-automerge does not cover a human-authored
 PR: its revoke needs claude_authored == '1'.
 
 Every case runs the job as Actions does: the SHIPPED steps in order, each
@@ -136,7 +136,7 @@ GITHUB_TOKEN = "ghs_stub"  # github.token: acts as github-actions[bot]
 PAT = "pat_stub"  # secrets.automerge_pat: acts as the PAT's user
 NEW_HEAD = "b" * 40  # a head pushed while a revoke is still retrying
 
-# The wxa_webcat#1716 shape: docs/website/** is the caller's own `sensitive:`
+# That pull request's shape: docs/website/** is the caller's own `sensitive:`
 # entry, which neither fleet-wide tier knows about.
 POLICY = """\
 blocked:
@@ -1187,7 +1187,7 @@ def test_the_bypass_label_releases_the_tier_2_verdict_only(tmp_path):
 )
 def test_the_tier_2_verdict_keeps_the_siblings_audit_sql_exemption(tmp_path, sql, kept):
     """claude-author-automerge's risk step skips `.*\\.sql$` for root .audit/
-    evidence SQL (wxa_webcat#978) and applies every other pattern; the
+    evidence SQL (a fleet pull request, 2026-08-26) and applies every other pattern; the
     verdict here must agree, or it revokes what the source regex calls safe."""
     stub = Stub(tmp_path)
     job = run_job(stub, PR([sql, "scripts/audit.py"], armed=True))

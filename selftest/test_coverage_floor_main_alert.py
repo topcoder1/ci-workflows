@@ -1,11 +1,11 @@
 """Guard: coverage-floor.yml can alert someone when main falls below its floor.
 
-2026-12-02, topcoder1/dotclaude: main measured 85.3%, then 85.4%, against an
+2026-12-02, the fleet's private Claude configuration repository: main measured 85.3%, then 85.4%, against an
 86.0% floor for about six hours. A push run on main only logged
 "post-merge baseline: ... (no enforcement on main; PR gates handle
 regressions)" and passed. Every PR's coverage-floor check went red, but the
 check is not required there, so four PRs merged red and nobody was told until
-a session noticed the red PRs. dotclaude#831 restored the coverage.
+a session noticed the red PRs. A later pull request restored the coverage.
 
 A caller opts in with `alert_on_main_below_floor: true` and grants
 `issues: write`. The `alert` job then keeps one issue per floor file (label
@@ -341,7 +341,7 @@ def _main_step():
 @pytest.mark.parametrize(
     "measured, floor, below",
     [
-        ("85.3", "86.0", "true"),  # dotclaude, 2026-12-02
+        ("85.3", "86.0", "true"),  # the 2026-12-02 incident
         ("86.0", "86.0", "false"),  # at the floor passes, as on a PR
         ("92.4", "86.0", "false"),
         ("100.0", "99.5", "false"),  # a string comparison gets these two wrong

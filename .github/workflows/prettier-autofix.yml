@@ -28,11 +28,11 @@ name: Prettier Autofix
 #     another account, and this one lives in topcoder1 while callers include
 #     whois-api-llc/* repos, where an inherit caller fails at startup with
 #     "Secret automerge_pat is required, but not provided while calling"
-#     (verified 2026-05-10 on whois-api-llc/wxa-graph). In the caller's job:
+#     (verified 2026-05-10 on a whois-api-llc fleet repo). In the caller's job:
 #       secrets:
 #         automerge_pat: ${{ secrets.AUTOMERGE_PAT }}
-#     See `templates/ci-workflows/runbooks/prettier-autofix.md` in the
-#     private topcoder1/dotclaude repo.
+#     See `templates/ci-workflows/runbooks/prettier-autofix.md` in
+#     the fleet's private Claude configuration repository.
 #
 # Skip behavior:
 #   - Forks: skipped (cross-repo push not allowed).
@@ -52,7 +52,7 @@ name: Prettier Autofix
 #     `{**/*.{md,yml,yaml,json},.github/**/*.{md,yml,yaml,json}}`.
 #   - Changed-file listing failures (transient API errors): skipped after
 #     3 attempts — a scoping failure is never widened to a full-tree run
-#     (wxa-secrets#27: the old full-tree fallback reformatted pre-existing
+#     (a fleet pull request: the old full-tree fallback reformatted pre-existing
 #     drift in files the PR never touched and the push died on workflow
 #     scope).
 #   - Writes under .github/workflows/ are always reverted before commit:
@@ -289,7 +289,7 @@ jobs:
                 body="$(show "$found" || true)"
                 # A here-string, never a pipe: grep -q exits at its first match,
                 # and under pipefail printf's EPIPE on its next write read a large
-                # config's plugins as absent (the race of topcoder1/dotclaude#458).
+                # config's plugins as absent (a race first seen in the fleet's private Claude configuration repository).
                 if grep -q 'plugins' <<<"$body"; then
                   echo "::warning::prettier-autofix: base prettier config '${found}' declares plugins; plugin code is not loaded. Formatting with an empty config (editorconfig honored)."
                   emit; exit 0
@@ -385,7 +385,7 @@ jobs:
           # List the PR's changed files, with retries — the API can hiccup
           # (an HTML 5xx body makes gh's --jq die with "invalid character
           # '<' looking for beginning of value"; observed on
-          # whois-api-llc/wxa-secrets#27). On persistent failure SKIP this
+          # a fleet pull request). On persistent failure SKIP this
           # run instead of falling open to the full-tree glob: a full-tree
           # pass drags in pre-existing drift from files the PR never
           # touched, and those writes can be unpushable anyway
@@ -514,7 +514,7 @@ jobs:
 
           # Prettier hard-errors on explicitly specified symlinks
           # ("Explicitly specified pattern '<path>' is a symbolic link") —
-          # some repos track symlinked files by convention (dotclaude's
+          # some repos track symlinked files by convention (the fleet's private Claude configuration repository's
           # skills/*/SKILL.md). Drop them: the link target gets formatted
           # whenever it appears in the diff itself. Glob mode is unaffected
           # (prettier skips symlinks it expands from a glob on its own).
@@ -622,7 +622,7 @@ jobs:
           # automerge_pat deliberately lacks that scope (fleet policy) —
           # GitHub rejects the whole push ("refusing to allow a Personal
           # Access Token to create or update workflow ... without
-          # `workflow` scope"; whois-api-llc/wxa-secrets#27). Revert them:
+          # `workflow` scope"; seen on a fleet pull request). Revert them:
           # workflow-file formatting belongs in a human-pushed commit.
           if ! git diff --quiet -- .github/workflows; then
             echo "::notice::Reverting prettier write(s) under .github/workflows/ — automerge_pat has no workflow scope by design. Format workflow files in a human-pushed commit."

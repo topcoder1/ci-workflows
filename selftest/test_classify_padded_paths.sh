@@ -49,7 +49,8 @@
 #      verdict, so its error revoke disarms; safe-paths-automerge.yml's tier 3
 #      holds with `classifier-error`, which its revoke acts on. The same PR
 #      without the space classifies `trivial` in all three, as the exclusion
-#      says. (dotclaude's bb-pr-deploy-gated.sh, the fourth caller, reports a
+#      says. (bb-pr-deploy-gated.sh in the fleet's private Claude configuration repository,
+#      the fourth caller, reports a
 #      nonzero classify.mjs exit as FAIL-CLOSED; it is not in this repo.)
 #
 # Every fixture and expected verdict is HARDCODED, never read back from

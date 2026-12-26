@@ -32,9 +32,10 @@ import {
 } from "../.github/scripts/merge-policy-review-dispatch.mjs";
 import { prepareReviewIntake } from "../.github/scripts/merge-policy-intake.mjs";
 import { emptyLedger } from "../.github/scripts/merge-policy-state.mjs";
+import { assertPinnedToRepositoryId } from "./merge_policy_fixtures.mjs";
 
 const digest = (v) => createHash("sha256").update(v).digest("hex");
-const REPOSITORY = "topcoder1/techrecon-merge-policy-staging";
+const REPOSITORY = "topcoder1/example-repo";
 const REPOSITORY_ID = "1364800834";
 const clean = () => ({
   complete: true,
@@ -662,9 +663,8 @@ test("the inactive workflow template pins the entrypoint's ref, path, inputs and
   for (const line of [
     `  group: ${tag}`,
     `github.ref == '${expected}'`,
-    `github.repository == '${REPOSITORY}'`,
     `github.repository_id == '${REPOSITORY_ID}'`,
-    `github.workflow_ref == '${REPOSITORY}/${REVIEW_DISPATCH_WORKFLOW_PATH}@${expected}'`,
+    `github.workflow_ref == format('{0}/${REVIEW_DISPATCH_WORKFLOW_PATH}@${expected}', github.repository)`,
     "persist-credentials: false",
     "fetch-depth: 0",
     "run: node .github/scripts/merge-policy-review-dispatch.mjs",
@@ -676,6 +676,13 @@ test("the inactive workflow template pins the entrypoint's ref, path, inputs and
     `/${REVIEW_DISPATCH_DIRECTORY}/${REVIEW_DISPATCH_FAILURE_FILE}`,
   ])
     assert.ok(template.includes(line), `template is missing: ${line}`);
+  // Pinned by repository ID, never by name: run against hand-written runs.
+  assertPinnedToRepositoryId(template, {
+    repositoryId: "1364800834",
+    ownerId: "11801312",
+    workflowPath: ".github/workflows/merge-policy-review-dispatch.yml",
+    ref: expected,
+  });
   for (const name of REVIEW_DISPATCH_INPUTS) {
     assert.ok(
       template.includes(`      ${name}:\n`),

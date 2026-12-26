@@ -11,8 +11,8 @@ description: |
 
   This action runs first in a job (before the project is installed), in a venv
   holding only pytest and the packages the gates import, and fails unless
-  exactly `expected` tests pass. Extracted from topcoder1/webcrawl's inline
-  step (PR #585); its PR body has the full route table each flag closes.
+  exactly `expected` tests pass. Extracted from a fleet repository's inline
+  step; that pull request's body has the full route table each flag closes.
 
   USE AS A STEP inside a job that already feeds a REQUIRED status check, before
   installing the project. Do NOT wire it as its own job / required context: a

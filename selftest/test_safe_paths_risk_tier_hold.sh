@@ -3,7 +3,7 @@
 # the gate that stops a 100%-docs/tests diff from auto-merging when it
 # touches a risk-tier path.
 #
-# Incident (topcoder1/inbox_superpilot#215, 2026-08-10): a tests-only PR
+# Incident (a fleet pull request, 2026-08-10): a tests-only PR
 # touching web/tests/e2e/auth/signup.spec.ts drew "Auto-merge blocked —
 # risk-tier paths touched. Manual click-merge required" from
 # claude-author-automerge.yml, and then merged HERE 12 minutes later. The
@@ -313,9 +313,9 @@ run_case "risk-gitmodules-via-extra-glob" 0 risk-tier-hold ".gitmodules"
 run_case "extra-glob-arms-gitignore" 1 none ".gitignore"
 export EXTRA_GLOBS=""
 # An ADR amendment is 100% docs — safe-by-glob — and exactly the diff the
-# tier-2 hold must catch (wxa-graph gap, 2026-08-27; wxa-graph#477).
+# tier-2 hold must catch (a fleet repo's gap, 2026-08-27).
 run_case "risk-adr-amendment" 0 risk-tier-hold "docs/decisions/ADR-0003-cluster-algorithm.md"
-# Customer-facing pricing/marketing wording (wxa_vpn#1718, 2026-08-30). Also
+# Customer-facing pricing/marketing wording (a fleet pull request, 2026-08-30). Also
 # 100% docs, and the case the caller-side risk-paths.yml CANNOT reach: this
 # workflow never reads that file, so its `sensitive:` entry does not stop the
 # arm. Measured on origin/main before the pattern landed, all four armed.
@@ -358,7 +358,7 @@ run_case "bypass-releases-hold" 1 none "web/tests/e2e/auth/signup.spec.ts"
 # was `printf '%s\n' "$pr_labels" | grep -Fxq` under pipefail: grep -q exits
 # at its first match, printf's next write takes EPIPE, and pipefail read the
 # label as absent, so the hold stood (fail-closed, but a spurious hold; the
-# race of topcoder1/dotclaude#458). The control reverts the check to the old
+# race first seen in the fleet's private Claude configuration repository). The control reverts the check to the old
 # pipe and must keep the hold, or the fixture no longer exercises the race.
 LARGE_LABELS="auto-merge-approved
 $(awk 'BEGIN { for (i = 1; i <= 15000; i++) printf "filler-label-%05d\n", i }')"

@@ -25,6 +25,7 @@ import {
   STAGING_PROBE_TARGET,
   runTransportProbe,
 } from "../.github/scripts/merge-policy-transport-probe.mjs";
+import { assertPinnedToRepositoryId } from "./merge_policy_fixtures.mjs";
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const env = {
@@ -432,4 +433,31 @@ test("CLI entrypoint through a symlink must execute its refusal instead of silen
   assert.equal(result.status, 1);
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, "Transport probe: unexpected_arguments\n");
+});
+
+test("the inactive workflow template pins the probe's ref, workflow and repository ID", () => {
+  const template = readFileSync(
+    new URL(
+      "../scripts/merge-policy/staging/transport-probe.workflow.yml",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  // Literal on purpose: the constant and the template are separate artifacts.
+  const expected = "refs/tags/merge-policy-transport-probe-v1";
+  assert.equal(PROBE_REF, expected);
+  for (const line of [
+    `github.ref == '${expected}'`,
+    "github.repository_id == '1364800834'",
+    `github.workflow_ref == format('{0}/.github/workflows/merge-policy-selftest.yml@${expected}', github.repository)`,
+    "run: node .github/scripts/merge-policy-transport-probe.mjs",
+  ])
+    assert.ok(template.includes(line), `template is missing: ${line}`);
+  // Pinned by repository ID, never by name: run against hand-written runs.
+  assertPinnedToRepositoryId(template, {
+    repositoryId: "1364800834",
+    ownerId: "11801312",
+    workflowPath: ".github/workflows/merge-policy-selftest.yml",
+    ref: expected,
+  });
 });

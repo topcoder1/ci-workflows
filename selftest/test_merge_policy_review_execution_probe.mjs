@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { STAGING_PROBE_TARGET } from "../.github/scripts/merge-policy-transport-probe.mjs";
+import { assertPinnedToRepositoryId } from "./merge_policy_fixtures.mjs";
 import {
   REVIEW_PROBE_DIRECTORY,
   REVIEW_PROBE_FILE,
@@ -726,11 +727,17 @@ test("the inactive workflow template pins the same execution ref, workflow and t
   for (const line of [
     `  group: ${tag}`,
     `github.ref == '${expected}'`,
-    `github.repository == '${STAGING_PROBE_TARGET.repository}'`,
     `github.repository_id == '${STAGING_PROBE_TARGET.repositoryId}'`,
-    `github.workflow_ref == '${STAGING_PROBE_TARGET.repository}/${REVIEW_PROBE_WORKFLOW.path}@${expected}'`,
+    `github.workflow_ref == format('{0}/${REVIEW_PROBE_WORKFLOW.path}@${expected}', github.repository)`,
   ])
     assert.ok(template.includes(line), `template is missing: ${line}`);
+  // Pinned by repository ID, never by name: run against hand-written runs.
+  assertPinnedToRepositoryId(template, {
+    repositoryId: "1364800834",
+    ownerId: "11801312",
+    workflowPath: ".github/workflows/merge-policy-selftest.yml",
+    ref: expected,
+  });
   // Negative control: the consumed v1 ref must not survive anywhere in the template.
   assert.doesNotMatch(template, /merge-policy-review-execution-v1/);
 });

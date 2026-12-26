@@ -2,10 +2,12 @@
 # audit-required-checks-fleet.sh — fleet-fanout wrapper around
 # validate-required-checks.sh.
 #
-# Loops over the supplied repo list (default: hardcoded 14-repo GH fleet),
-# calls validate-required-checks.sh on each, and emits a digest body. Used
-# by the weekly audit-required-checks.yml cron GHA to decide whether to
-# open / update a digest issue.
+# Loops over the repo list given with --repos, calls
+# validate-required-checks.sh on each, and emits a digest body. Used by the
+# weekly audit-required-checks.yml cron GHA to decide whether to open / update
+# a digest issue. That workflow is public: it publishes the digest's line of
+# counts, which notes the digest has and the exit code, and the rest, which
+# names repos, stays on the runner. Run this script yourself to see it.
 #
 # Each repo is filed by the validator's exit code (see its header):
 #   0      clean: no digest block, counted in the "clean" total
@@ -55,10 +57,10 @@
 # its own repos.
 #
 # Attaxion repos are skipped by name, the same rule as the fleet red-workflow
-# digest (topcoder1/dotclaude templates/ci-workflows/scripts/
-# fleet-red-workflow-sweep.sh): the ERE '^(asm-|attaxion)' against the
-# lowercased repo name, owner excluded. Skipped names go to stderr and the
-# digest.
+# digest (templates/ci-workflows/scripts/fleet-red-workflow-sweep.sh in the
+# fleet's private Claude configuration repository): the ERE
+# '^(asm-|attaxion)' against the lowercased repo name, owner excluded. Skipped
+# names go to stderr and the digest.
 #
 # Exit codes (audit-required-checks.yml fails the org's job on any non-zero):
 #   0  every audited repo clean (allowlisted repos without required checks

@@ -5,7 +5,7 @@ name: Regression Convention
 # 1. Self-test: triggers on pull_request + push to main of *this repo*. Wired
 #    with `lessons_files: ""` (no Lessons section tracked in this repo); the
 #    workflow no-ops gracefully. Synthetic FAIL-path testing happens during
-#    Phase 3 install on dotclaude (which DOES have a `## Lessons` section).
+#    Phase 3 install on the fleet's private Claude configuration repository (which DOES have a `## Lessons` section).
 #
 # 2. Reusable: callers do
 #       jobs:
@@ -30,8 +30,8 @@ name: Regression Convention
 #     the lesson edit" so deletions are explicitly fine.)
 #
 # Why the per-repo config (no default lessons file): the fleet convention is
-# split. Global CLAUDE.md says "append to MEMORY.md", but `wxa_vpn` keeps
-# lessons in CLAUDE.md, `wxa-jake-ai` has both, several repos have neither
+# split. Global CLAUDE.md says "append to MEMORY.md", but one fleet repo keeps
+# lessons in CLAUDE.md, another has both, several repos have neither
 # file with Lessons. A single default would either fire on a file most repos
 # don't use or miss the file they do. The installer (Phase 2 Task 2.4)
 # auto-detects per repo and wires the explicit path(s) into the caller.
@@ -90,7 +90,7 @@ jobs:
           # Use merge-base, not base tip, so we only see what THIS PR changed —
           # not what main happened to add since the branch forked. Two-dot diff
           # against the moving base tip false-positives on stale-base PRs
-          # whenever main lands a Lessons edit in the interim (dotclaude#90).
+          # whenever main lands a Lessons edit in the interim (seen in a fleet pull request).
           BASE_TIP=$(git rev-parse "origin/$BASE_REF")
           HEAD_SHA=$(git rev-parse HEAD)
           BASE_SHA=$(git merge-base "$BASE_TIP" "$HEAD_SHA")
@@ -121,7 +121,7 @@ jobs:
           # on it alone lets a human land a Lessons bullet with no paired test
           # by pushing onto any dependabot branch — this is a REQUIRED check on
           # the fleet's main rulesets, so skipping it is the whole enforcement.
-          # Same defect that let whois-api-llc/wxa-jake-ai#1064 inherit a green
+          # Same defect that let a fleet pull request (2026-08-13) inherit a green
           # `review / Claude Review` from its opener; see claude-review.yml in
           # this repo for the full incident note.
           #
@@ -228,7 +228,7 @@ jobs:
       # Second gate: cap bullets that already have a paired test.
       #
       # Why this exists. The lessons file grows monotonically and every fixed
-      # budget eventually forces a loss. Measured on topcoder1/dotclaude: a
+      # budget eventually forces a loss. Measured on the fleet's private Claude configuration repository: a
       # manual compression cut it 71,436B -> 40,951B in 2026-07 (its `##
       # Lessons` section 20,217B -> 6,200B), and within two months that section
       # had regrown 29% to 8,013B — ~900B/month — while `## Process notes`
@@ -252,7 +252,7 @@ jobs:
       #   * disabled unless the caller passes a non-zero cap.
       #
       # Known limitation, stated rather than papered over: a cited test may
-      # live in ANOTHER repo (`techrecon internal/store/..._test.go`), which
+      # live in ANOTHER repo (`<repo> internal/store/..._test.go`), which
       # this job cannot see. Verifying that would mean cross-repo API calls
       # inside a lint gate — a network failure mode and a token scope for no
       # real gain — so the citation is taken at face value. The pairing gate
@@ -292,7 +292,7 @@ jobs:
               # return 1 as the statement's status and `set -e` would abort.
               # A here-string, never a pipe: grep -q exits at its first match,
               # and under pipefail printf's EPIPE on its next write turned a
-              # FOUND line into a miss (topcoder1/dotclaude#458).
+              # FOUND line into a miss (a race first seen in the fleet's private Claude configuration repository).
               if grep -Fxq -- "$line" <<<"$BASE_SECTION"; then
                 continue
               fi

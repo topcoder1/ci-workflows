@@ -8,7 +8,7 @@ pre-measured artifact" printed its error with
 GitHub writes a `${{ }}` value into the script's text before bash reads it,
 so the value ran as shell code, in the job that held contents: write and
 pull-requests: write and whose checkout kept the token in .git/config.
-whois-api-llc/wxa_vpn passes that input a name its pull-request job sets after
+One fleet caller passes that input a name its pull-request job sets after
 running the pull request's code, and an artifact name may hold `$`, `(`, `)`
 and spaces, so an artifact named `x$(cmd)` that lacked coverage-percent.txt
 ran cmd there. The same review found the artifact unpacked into the checkout:

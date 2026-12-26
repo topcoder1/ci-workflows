@@ -69,7 +69,7 @@ on:
           does not arm: a GITHUB_TOKEN arm merges as
           github-actions[bot], and GitHub then skips the repo's automatic
           head-branch deletion (the merged branch survives and a later
-          push to it never reaches main — wxa-graph#553) and suppresses
+          push to it never reaches main, as on a fleet pull request) and suppresses
           every push-on-main workflow. Use a USER PAT, not an App token:
           GITHUB_TOKEN is itself an App installation token (measured), and
           other Apps' merges are reported to keep the branch too (untested
@@ -89,13 +89,13 @@ on:
 # past cancellation. (Codex review round 8 P1.)
 #
 # Per PR AND per payload draft flag, as the callers' own groups are
-# (attaxion_dev#303; ci-workflows#110 and #116 split the review lanes). The
+# (a fleet pull request; ci-workflows#110 and #116 split the review lanes). The
 # job below skips a draft-payload run, but in a group shared with live runs
 # that run can still cancel a live run, or replace it while it waits, and
 # then skip. A push to a draft PR followed about a second later by `gh pr
 # ready` delivered the draft-payload `synchronize` after `ready_for_review`:
 # the ready run was cancelled, the synchronize run skipped, and nothing
-# armed (whois-api-llc/wxa_vpn#2258). A newer push to a live PR still
+# armed (a fleet pull request, 2026-10-16). A newer push to a live PR still
 # cancels a stale live run, as above. A push made while the PR is a draft no
 # longer does; the head checks in the enable and revoke steps stand that
 # stale run down instead. Residual, which no grouping fixes: `gh pr ready`
@@ -160,7 +160,7 @@ jobs:
             echo "classified_head=$classified_head" >> "$GITHUB_OUTPUT"
           fi
           # Changed-file names via the paginated files API — `gh pr diff
-          # --name-only` HTTP-406s on diffs >20k lines (dotclaude#121).
+          # --name-only` HTTP-406s on diffs >20k lines (fixed 2026-07-02).
           # (Also sidesteps the old "--repo required without a local
           # checkout" footgun — the API form never needs a checkout.)
           #
@@ -225,10 +225,9 @@ jobs:
           # that states contractual commitments to customers. A wrong clause
           # cannot be caught by CI and is not revertable in one cycle once
           # published, which is the repo protocol's own test for manual merge.
-          # Lesson 2026-07-25, whois-api-llc/wxa_vpn#1268: an AUP change
-          # asserting that all bulk deliveries are watermarked auto-merged
-          # here in ~seconds. The assertion was false for two formats (.mmdb,
-          # .parquet), and no human saw it before it landed on main.
+          # Lesson 2026-07-25, a fleet pull request: an acceptable-use
+          # change with a claim that was not true of every delivery auto-merged
+          # here in ~seconds, and no human saw it before it landed on main.
           #
           # NOTE this is deliberately a SEPARATE gate from the customer-copy
           # policy in claude-author-automerge.yml, which is enforced via the
@@ -253,7 +252,7 @@ jobs:
           # here. The two gates never disagreed in any resolvable sense:
           # one abstained while the other acted.
           #
-          # Incident, topcoder1/inbox_superpilot#215: a tests-only PR
+          # Incident, a fleet pull request (2026-08-10): a tests-only PR
           # touching web/tests/e2e/auth/signup.spec.ts drew "Auto-merge
           # blocked — risk-tier paths touched. Manual click-merge required"
           # from claude-author-automerge, then merged here 12 minutes
@@ -656,7 +655,7 @@ jobs:
             risk_released=0
             # The attribution pass also applies the sibling's one exemption,
             # exactly as its risk step does: root .audit/ evidence SQL
-            # (wxa_webcat#978) skips the `.*\.sql$` pattern and no other.
+            # (a fleet pull request, 2026-08-26) skips the `.*\.sql$` pattern and no other.
             while IFS= read -r f; do
               [ -z "$f" ] && continue
               while IFS= read -r p; do
@@ -676,7 +675,7 @@ jobs:
             pr_labels=$(gh api "repos/${REPO}/pulls/${PR}" --jq '.labels[].name' 2>/dev/null || echo "")
             # A here-string, never a pipe: grep -q exits at its first match,
             # and under pipefail printf's EPIPE on its next write read the
-            # label as absent (the race of topcoder1/dotclaude#458).
+            # label as absent (a race first seen in the fleet's private Claude configuration repository).
             if grep -Fxq "$bypass_label" <<<"$pr_labels"; then
               timeline=$(read_timeline "$REPO" "$PR") || timeline=""
               added_by=$(bypass_verdict "$timeline" "$bypass_label" "$HEAD_REPO" "$HEAD_REF" \
@@ -712,7 +711,7 @@ jobs:
             # any non-docs/tests file used to end right here: no reason, tiers
             # 2 and 3 never ran, the revoke step never fired, and the old arm
             # merged the gated change once checks went green (found gating
-            # whois-api-llc/wxa_webcat's docs/website/, wxa_webcat#1716).
+            # a fleet repo's docs/website/ on one of its pull requests).
             # claude-author-automerge closes none of this for a human's PR —
             # its classifier revoke needs claude_authored == '1' — and not the
             # tier-2 half for anyone: its risk-tier branch only comments.
@@ -876,7 +875,7 @@ jobs:
       # and claude-author-automerge.yml declining to arm it does not stop
       # that, because a decline is an ABSTENTION, not a veto: this workflow
       # is the only one that arms a docs/tests diff, so the permissive gate
-      # wins silently (inbox_superpilot#215, 2026-08-10).
+      # wins silently (a fleet pull request, 2026-08-10).
       #
       # The fleet has been patching this one pattern at a time — docs/legal,
       # docs/decisions, docs/marketing, docs/pricing, docs/product-page all
@@ -2030,7 +2029,7 @@ jobs:
       # must not auto-merge" verdicts, unlike the other all_safe=0 branches
       # which mean "defer to another workflow". Releasing the hold via the
       # bypass label sets no reason at all, so an operator who applies the
-      # label never trips this step. (Lesson 2026-08-10, inbox_superpilot#215.)
+      # label never trips this step. (Lesson 2026-08-10, a fleet pull request.)
       # `classifier_hold` joins the revoke set for exactly the reason the two
       # above it did: GitHub PRESERVES an auto-merge request across pushes,
       # so "PR touches only docs/notes.md (armed here) → push adds a path the
@@ -2042,7 +2041,7 @@ jobs:
       # `standing-arm-risk-tier`, and a tier-3 hold on the standing-arm
       # route, are the same verdicts on a diff with a non-safe file, where
       # the old arm used to survive because nothing here ran at all
-      # (wxa_webcat#1716). The classify step's STANDING-ARM CHECK emits them
+      # (a fleet pull request). The classify step's STANDING-ARM CHECK emits them
       # only for a non-Dependabot PR with an arm standing — the scope that
       # keeps them off every arm a sibling places legitimately, bar the
       # residual it names.
@@ -2117,7 +2116,7 @@ jobs:
           # and never re-arms after one (its manual-hold Signal 2), so a revoke
           # recorded as the PAT user would strand a Claude-authored PR that
           # later clears every gate. GITHUB_TOKEN can disable an arm the PAT
-          # user placed (whois-api-llc/wxa_webcat#1715, 2026-09-30). The PAT is
+          # user placed (a fleet pull request, 2026-09-30). The PAT is
           # the fallback only, used when the arm is still on after the bot's
           # attempts, so the step stays fail-closed; a disarm that needed it is
           # recorded as the PAT user, the old hold, and a Claude-authored PR

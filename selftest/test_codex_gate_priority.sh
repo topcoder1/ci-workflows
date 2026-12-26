@@ -11,7 +11,7 @@
 # nothing turns red. classify.mjs validates the always_review LIST (shape,
 # brackets, negation), but before this test nothing executed codex-gate.mjs at
 # all, so nothing pinned the ORDER. Raised by the independent review on
-# whois-api-llc/wxa_webcat#1612 (2026-09-23).
+# a fleet pull request (2026-09-23).
 #
 # Every RUN case has a control that differs from it only in the always_review
 # match and must SKIP. A gate that ran Codex unconditionally, or a harness that

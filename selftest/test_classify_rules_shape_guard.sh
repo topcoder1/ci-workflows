@@ -13,7 +13,8 @@
 #    'SENSITIVE:', 'blocked_paths:', 'exclusions:' — is a gate that does not
 #    exist. Unknown keys now fail closed against a STRICT allowlist of the nine
 #    keys the fleet uses: the eight this script reads, plus
-#    sensitive_deploy_gated, which dotclaude's /babysit-prs tooling reads. That
+#    sensitive_deploy_gated, which the /babysit-prs tooling in the fleet's private Claude configuration repository
+#    reads. That
 #    is the owner's pick over rejecting only keys within two edits of a known
 #    one, which lets 'SENSITIVE:' (nine edits) and 'blocked_paths:' through.
 #
@@ -439,7 +440,7 @@ expect_fail_closed "a '<<' merge key inside exclude: fails closed (it used to cr
   "'exclude:' uses a '<<' merge key"
 
 # 6. POSITIVE CONTROL: all nine keys load together — sensitive_deploy_gated in
-#    the {hold_variable, paths} shape dotclaude reads — and classify.
+#    the {hold_variable, paths} shape that tooling reads — and classify.
 cat > "$rules" <<'YAML'
 blocked:
   - '**/.env*'

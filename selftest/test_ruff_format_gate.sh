@@ -2,7 +2,7 @@
 # Behavioral test for the `ruff format --check` gate in lint.yml.
 #
 # Why the gate exists: `ruff check` and `ruff format --check` catch DISJOINT
-# problems, and until now this workflow could only do the former. webcrawl#429
+# problems, and until now this workflow could only do the former. A fleet pull request
 # found 10 of 12 files under scripts/ format-dirty while raising ZERO lint
 # errors — `ruff check` called that tree clean right up until formatting was
 # gated. A fleet audit on 2026-08-14 found the same shape in 4 of the 7 repos

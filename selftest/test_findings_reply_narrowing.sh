@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Behavioral test for the human-reply narrowing in the unaddressed-findings
-# detector (wxa_vpn#1392's false-positive half, measured on wxa_vpn#1523).
+# detector (the findings gate's false-positive half, measured on a fleet pull request).
 #
 # THE DEFECT. The detector's inline signal was "any inline comment newer than
 # the newest commit". A threaded REPLY that RESOLVES a finding ("Fixed in
@@ -8,7 +8,7 @@
 # replies citing the push — so every resolution round tripped the signal, and
 # the report re-flagged resolved threads forever.
 #
-# MEASURED, wxa_vpn#1523 (2026-08-14). The report's top three hits were the
+# MEASURED, a fleet pull request (2026-08-14). The report's top three hits were the
 # PR's own "Fixed in 38774043" replies, posted 7-12s after the fix commit.
 # Across the PR: 5/5 false positives carried in_reply_to_id; 0/14 genuine bot
 # findings did. A sweeper that cries wolf gets ignored — the detector's own
@@ -29,7 +29,7 @@
 #   S1. structural: the narrowing keys on in_reply_to_id == null OR (one
 #       login pipeline: null OR bot) — the connector is `or`, and the null
 #       test guards `endswith` structurally, not by arm order
-#   R1. THE #1523 SHAPE: human reply "Fixed in <sha>" after the last commit
+#   R1. THE 2026-08-14 SHAPE: human reply "Fixed in <sha>" after the last commit
 #       ⇒ rc=0, no unaddressed findings
 #   R2. over-correction guard: a BOT reply after the last commit ⇒ rc=1
 #   R2b. a reply whose author is UNKNOWN (.user null — deleted/suspended
@@ -162,7 +162,7 @@ run_case() {  # $1 expected-rc, $2 name, $3 inline-json, $4 issue-json (optional
   return 0
 }
 
-# R1. THE #1523 SHAPE.
+# R1. THE 2026-08-14 SHAPE.
 run_case 0 "R1 human 'Fixed in <sha>' reply is not a finding (rc=0)" '[
   {"created_at":"'"$AFTER"'","user":{"login":"topcoder1"},"path":"infra/x.yml",
    "in_reply_to_id":3787072809,
