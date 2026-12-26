@@ -330,12 +330,20 @@ jobs:
     # activity alone) and no Codex bypass, exactly as before; a public
     # repo's check runs are readable without the grant.
     steps:
-      - name: Checkout PR head
+      # On the default branch, with every branch's history: this job needs the
+      # PR's commit messages ("Detect Claude authorship") and none of its files.
+      # With the PR's files here, two actions print text the PR wrote, into a
+      # log no step of ours can filter, and the runner obeys workflow commands
+      # in it: actions/checkout prints the subject of a commit it is given by
+      # SHA and git's warnings about .gitattributes, and actions/setup-node what
+      # npm and yarn say after reading .npmrc and .yarnrc. Pinned by
+      # selftest/test_merge_lanes_log_commands.py.
+      - name: Checkout the default branch, with all history
         id: checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.repository.default_branch }}
 
       - name: Detect Claude authorship
         id: detect
@@ -345,8 +353,16 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OVERRIDE_LABEL: ${{ inputs.override_label }}
           LABELS_JSON: ${{ toJson(github.event.pull_request.labels) }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
+          # Under pull_request_target a fork's PR would run with this job's
+          # secrets. actions/checkout refuses a fork's head there, but the default
+          # branch, which is what this job checks out, gets past it.
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request_target ] && [ "${HEAD_REPO:-}" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::this job does not run for a fork's pull request under pull_request_target."
+            exit 1
+          fi
           claude=0
           reason=""
 
@@ -360,6 +376,15 @@ jobs:
           #    older commits it is still writing, and pipefail read a FOUND
           #    trailer as none (the race of topcoder1/dotclaude#458).
           if [ "$claude" -eq 0 ]; then
+            # The checkout has every branch. A fork's head is on none of them,
+            # nor is a head that a force-push has replaced since this event.
+            if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+              for attempt in 1 2 3; do
+                git fetch --quiet --no-tags --no-recurse-submodules origin "$HEAD_SHA" && break
+                [ "$attempt" -lt 3 ] || exit 1
+                sleep 5
+              done
+            fi
             if bodies=$(git log --format=%B "$BASE_SHA..$HEAD_SHA") && grep -qiE '^Co-Authored-By:\s*Claude' <<<"$bodies"; then
               claude=1
               reason="trailer"
@@ -1422,7 +1447,9 @@ jobs:
             echo "body_sha=$body_sha"
           } >> "$GITHUB_OUTPUT"
           if [ "$refuse" -eq 1 ]; then
-            echo "::notice::Auto-merge withheld: $reason. Manual merge remains available."
+            # The reason quotes the PR's body, where a carriage return would
+            # end the line and let the runner read a workflow command after it.
+            echo "::notice::Auto-merge withheld: ${reason//$'\r'/ }. Manual merge remains available."
           else
             echo "PR body closing keywords cleared."
           fi
@@ -1978,7 +2005,12 @@ jobs:
               echo "$delim"
             } >> "$GITHUB_OUTPUT"
             echo "Risk-tier match — auto-merge blocked:"
-            printf '%s' "$matched"
+            # The runner obeys a workflow command in any line a step prints, and
+            # a file name can hold one, so every line gets something of ours in
+            # front and the older form, two hashes and a bracket, loses its
+            # bracket. Pinned by selftest/test_merge_lanes_log_commands.py.
+            printf '%s' "$matched" \
+              | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
           else
             echo "risky=0" >> "$GITHUB_OUTPUT"
             echo "No risk-tier paths matched."
@@ -2829,7 +2861,12 @@ jobs:
           report=$("$work/unaddressed-findings.sh" "${GITHUB_REPOSITORY}" "$PR" 2>&1)
           rc=$?
           set -e
-          printf '%s\n' "$report"
+          # The report quotes review comments, file paths and PR titles, and the
+          # runner obeys a workflow command in any line a step prints. So every
+          # line gets something of ours in front, and the older form, two hashes
+          # and a bracket, loses its bracket.
+          printf '%s\n' "$report" \
+            | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
 
           if [ "$rc" -eq 0 ]; then
             { echo "clear=1"; echo "reason=quiet+clean"; } >> "$GITHUB_OUTPUT"

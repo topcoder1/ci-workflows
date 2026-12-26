@@ -173,6 +173,14 @@ jobs:
       # Needed to call `gh api .../pulls/N/files` for the changed-files set.
       pull-requests: read
     steps:
+      # Before the checkout, away from the PR's files: this action prints what
+      # npm and yarn say after reading .npmrc and .yarnrc in the workspace, and
+      # the runner obeys workflow commands in an action's log, which no step can
+      # filter. Pinned by selftest/test_merge_lanes_log_commands.py.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+
       - name: Checkout PR head
         uses: actions/checkout@v7
         with:
@@ -188,10 +196,6 @@ jobs:
           # for its one invocation via an inline http.extraheader instead.
           persist-credentials: false
           fetch-depth: 0
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "20"
 
       # Decide the prettier config from the BASE branch alone. Never load a
       # config or plugin the PR head can influence. See the "Untrusted-head
@@ -524,9 +528,14 @@ jobs:
           for f in "${TARGETS[@]}"; do
             if [ -L "$f" ]; then SYMLINKS+=("$f"); else KEPT+=("$f"); fi
           done
+          # The runner obeys a workflow command in any line a step prints, and a
+          # file name can hold one, so names reach the log through this: every
+          # line gets something of ours in front, and the older form, two hashes
+          # and a bracket, loses its bracket.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
           if [ "${#SYMLINKS[@]}" -gt 0 ]; then
             echo "Skipping ${#SYMLINKS[@]} symlink(s) (prettier rejects explicit symlink targets):"
-            printf '  %s\n' "${SYMLINKS[@]}"
+            printf '%s\n' "${SYMLINKS[@]}" | quoted
           fi
           # Guarded assignment: expanding an EMPTY array under `set -u`
           # is an unbound-variable error on bash <4.4 (macOS ships 3.2 —
@@ -540,7 +549,7 @@ jobs:
           fi
 
           echo "Mode: files (${#TARGETS[@]} target(s) after glob ∩ changed-files):"
-          printf '  %s\n' "${TARGETS[@]}"
+          printf '%s\n' "${TARGETS[@]}" | quoted
           {
             echo "mode=files"
             echo "files<<__EOF__"
@@ -560,6 +569,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Prettier names each file and quotes what it can't parse, and the
+          # runner obeys a workflow command in any line a step prints. So all of
+          # it goes through this: every line gets something of ours in front, and
+          # the older form, two hashes and a bracket, loses its bracket. pipefail
+          # keeps Prettier's exit status.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
           PRETTIER="${PRETTIER_BIN:?prettier binary not resolved}"
           # Always --config a base-resolved file (the resolve step guarantees
           # one — the base config, or an empty {}). --config suppresses
@@ -581,7 +596,7 @@ jobs:
               ;;
             glob)
               echo "Writing glob: $GLOB"
-              "$PRETTIER" "${CFG[@]}" --write -- "$GLOB"
+              "$PRETTIER" "${CFG[@]}" --write -- "$GLOB" 2>&1 | quoted
               ;;
             files)
               # bash-3.2-safe read loop (no mapfile) so the selftest exercises
@@ -591,8 +606,8 @@ jobs:
                 [ -n "$f" ] && cleaned+=("$f")
               done <<< "$FILES"
               echo "Writing ${#cleaned[@]} PR-changed file(s):"
-              printf '  %s\n' ${cleaned[@]+"${cleaned[@]}"}
-              "$PRETTIER" "${CFG[@]}" --write -- ${cleaned[@]+"${cleaned[@]}"}
+              printf '%s\n' ${cleaned[@]+"${cleaned[@]}"} | quoted
+              "$PRETTIER" "${CFG[@]}" --write -- ${cleaned[@]+"${cleaned[@]}"} 2>&1 | quoted
               ;;
             *)
               echo "::error::Unknown prettier target mode: '$MODE'"
@@ -617,6 +632,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # git prints the names of the files it touches and quotes the PR's
+          # .gitattributes, and the runner obeys a workflow command in any line a
+          # step prints. So every git call in this step is this function: each
+          # line gets something of ours in front, and the older form, two hashes
+          # and a bracket, loses its bracket. pipefail keeps git's exit status.
+          git() { command git "$@" 2>&1 | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
           # Never ship prettier writes under .github/workflows/: pushes
           # touching workflow files need a workflow-scoped token, and
           # automerge_pat deliberately lacks that scope (fleet policy) —

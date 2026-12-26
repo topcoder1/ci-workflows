@@ -165,6 +165,19 @@ def check_dir(workflows_dir: Path, reusables: frozenset[str]) -> list[str]:
     return violations
 
 
+def annotation(text: str) -> str:
+    """`text` as one annotation's data, by GitHub's own escapes. The runner ends a
+    line at a carriage return or a line feed and obeys a workflow command in the
+    next, and a file name or a job id can hold both.
+
+    The command's older form, two hashes and a bracket, loses its bracket. The
+    runner tries that form when it can't read the line as an annotation, and it
+    compares text by culture: a combining accent at the start of a file name hides
+    the pair of colons before it."""
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return text.replace("##" + "[", "#?[")
+
+
 def first_symlink(path: Path) -> Path | None:
     """The shortest prefix of `path`, as given, that is a symlink, or None.
 
@@ -216,7 +229,8 @@ def main(argv: list[str] | None = None) -> int:
     violations = check_dir(args.workflows_dir, reusables)
 
     for v in violations:
-        print(f"::error file=.github/workflows/{v.split(':')[0]}::{v}")
+        finding = annotation(v)
+        print(f"::error file=.github/workflows/{finding.split(':')[0]}::{finding}")
     if violations:
         print(
             f"\n{len(violations)} workflow(s) gate on `{DRAFT_GATE_EXPR}` without listening "
