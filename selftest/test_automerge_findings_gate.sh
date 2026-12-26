@@ -40,7 +40,8 @@
 #       behind those same prefixes (the anchor's whole job)
 #   V8. neither the normalizer nor the marker backtracks catastrophically —
 #       400-char runs of `>` `#` `*` `-` `|` `_` `` ` `` `1.` must not abort
-#       the regex engine (an abort reads as CLEAN and ARMS auto-merge)
+#       the regex engine (an abort is an error no commit clears; before V34 it
+#       read as CLEAN and ARMED auto-merge)
 #   V9. SUPERSET INVARIANT, differential: every shape the ORIGINAL marker
 #       matched must still match, over the cross product of block prefix ×
 #       marker spelling × path wrapping × with/without `:LINE` (2688 shapes).
@@ -516,10 +517,10 @@ fi
 # whose body also repeats — is the classic `(a+)+`: a run of N markers has
 # 2^(N-1) partitions and Oniguruma walks them all. With `>+`/`#{1,6}` in place,
 # 20 `>` then `regression: none` aborts jq with "Regex failure:
-# retry-limit-in-match over". The detector sends jq's stderr to /dev/null, so
-# that abort empties the finding list and the gate reads CLEAN — it would arm
-# auto-merge on hostile input. jq is driven directly here because at detector
-# level the abort and a genuine pass are the same rc and the same output.
+# retry-limit-in-match over". Before V34 that abort emptied the finding list and
+# the gate read CLEAN — it would have armed auto-merge on hostile input. Now the
+# detector ends in an error, which no commit clears. jq is driven directly here
+# so that a failure names the pattern.
 # ---------------------------------------------------------------------------
 mk_issue() {  # $1 = body, $2 = login (default claude[bot])
   jq -n --arg b "$1" --arg u "${2:-claude[bot]}" \
@@ -592,11 +593,10 @@ else
 
 # V8. Nothing in the pipeline may backtrack catastrophically. An Oniguruma
 # retry-limit abort exits jq non-zero with an empty result, and the detector
-# sends jq's stderr to /dev/null — so the finding list comes back empty, the
-# gate reads CLEAN and ARMS AUTO-MERGE on hostile input. jq is driven directly
-# here because at detector level the abort and a genuine pass are the same rc
-# and the same output. Runs like these are ordinary in bot comments: quoted
-# replies nest, and a pasted conflict marker is seven `>`.
+# then ends in an error that holds the PR until the comment is gone (before V34
+# it read CLEAN and ARMED AUTO-MERGE). jq is driven directly here so that a
+# failure names the pattern. Runs like these are ordinary in bot comments:
+# quoted replies nest, and a pasted conflict marker is seven `>`.
 #
 # The property being pinned is that every repetition consumes a FIXED number of
 # characters per iteration. _BLOCK_PREFIX is stronger still — `^`-anchored with
@@ -979,9 +979,8 @@ fi
 
 # V13b. The override marker carries its own prefix loop now, so it needs its own
 # backtracking guard — the V8 loop above drives the NORMALIZED pipeline and
-# would not see this expression at all. Same stakes: a retry-limit abort exits
-# jq non-zero with an empty result, stderr goes to /dev/null, and the gate reads
-# CLEAN and ARMS on hostile input.
+# would not see this expression at all. Same stakes: a retry-limit abort is an
+# error that no commit clears.
 #
 # The property: each alternative in `([[:space:]]*(>|[-*+]|[0-9]+[.)]|#))*`
 # either consumes exactly one character or is a digit run TERMINATED by `[.)]`,
@@ -1770,8 +1769,8 @@ else
 fi
 
 # V31. The new patterns stay linear. jq's regex engine gives up on a pattern that
-# backtracks too far, its error goes to /dev/null, and an empty list reads as clean:
-# a finding under hostile text must still count (see V8).
+# backtracks too far, and the check then judges nothing: a finding under hostile
+# text must still count (see V8).
 for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%020000d' 0)" \
   "regression$(printf '%*s' 20000 '' | tr ' ' '*')" "verdict:$(printf '%*s' 20000 '')" "$(printf 'verdict: regression %.0s' {1..2000})"; do
   expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
