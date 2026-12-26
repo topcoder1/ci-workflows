@@ -817,12 +817,25 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
   const said = (beside) => `The retry is new.\n\n${TEST_REQUESTS[0]}\n${beside}\n\nVERDICT: REGRESSION`;
   for (const beside of [
     'I found one regression: the retry loop never stops.',
+    'I found one **regression**: the retry loop never stops.',
+    'Flagged 2 confirmed issues.',
     '- **P1** The retry loop never stops.',
+    '__P1__ The retry loop never stops.',
     '- Close the file on the error path — src/b.py:3-4',
-    '  * Close the file on the error path — src/b.py:3-4',
+    '- The retry loop never stops.',
+    '  * The retry loop never stops.',
+    '\t+\tThe retry loop never stops.',
+    '1. The retry loop never stops.',
+    '  12) The retry loop never stops.',
+    '- [P3] Rename the helper',
+    '- [P1]\n  Cover the rollback with a test — src/c.py:4',
     'The file opened at src/b.py:3 is never closed.',
+    'x:12 never closes the file.',
     '- [P3] One regression: the retry loop never stops — src/a.py:3',
+    '- [P3] VERDICT: REGRESSION — src/a.py:3',
     '**Verdict:** regression, the retry loop never stops',
+    '**Verdict**: regression, the retry loop never stops',
+    'Verdict:\nregression, the retry loop never stops',
   ]) {
     const parsed = parseCodexItems(said(beside));
     assert.equal(codexBlocking(parsed), 1, beside);
@@ -835,8 +848,22 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     '- [P3] Rename the helper — src/u.py:1',
     '  The loop at src/retry.py:14 runs three times.',
     'The retry looks right, but it has no regression test.',
+    '**Verdict**: **regression**',
   ]) {
     assert.equal(codexBlocking(parseCodexItems(said(beside))), 0, beside);
+  }
+});
+
+test("a review's own verdict clears nothing beside a test request", () => {
+  for (const verdict of ['VERDICT: CLEAN', '']) {
+    const said = (beside) => `${TEST_REQUESTS[0]}\n${beside}\n\n${verdict}`.trim();
+    assert.equal(codexBlocking(parseCodexItems(said('The retry is new.'))), 0, verdict);
+    const review = said('- The retry loop never stops.');
+    const parsed = parseCodexItems(review);
+    assert.equal(codexBlocking(parsed), 1, verdict);
+    // the finding is the review, with no verdict it did not give
+    const held = codexFindings(parsed, 'codex:902.1', B, review).filter((f) => f.blocking);
+    assert.deepEqual(held.map((f) => [f.id, f.text]), [['codex:902.1:v', review]], verdict);
   }
 });
 

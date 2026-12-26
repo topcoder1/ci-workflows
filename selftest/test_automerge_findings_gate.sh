@@ -1548,7 +1548,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# V28-V31. A Codex comment that only asks for tests is advice.
+# V28-V34. A Codex comment that only asks for tests is advice.
 #
 # The review gate reads a [P0]-[P2] item whose title asks for tests as advisory
 # (review-gate-core.mjs, isTestRequest). This check holds the merge in every
@@ -1700,6 +1700,7 @@ VERDICT: REGRESSION"
   fi
 done <<'BESIDE'
 1|I found one regression: the retry loop never stops when the server answers 429.
+1|I found one **regression**: the retry loop never stops when the server answers 429.
 1|One regression: src/b.py:3 - the retry never stops
 1|Two problems; regression: src/b.py:3 - drops the auth header
 1|regression: the retry loop never stops when the server answers 429
@@ -1708,27 +1709,62 @@ done <<'BESIDE'
 1|Verdict:\nregression: src/b.py:3 - drops the auth header
 1|VERDICT: REGRESSION - the retry loop never stops
 1|**Verdict:** regression, the retry loop never stops
+1|**Verdict**: regression, the retry loop never stops
+1|Verdict:\nregression, the retry loop never stops
+1|Flagged 2 confirmed issues.
+1|__P1__ The retry loop never stops when the server answers 429.
 1|- **P1** The retry loop never stops when the server answers 429.
 1|- **P1** Close the file on the error path — src/b.py:3-4
 1|1. [P1] Close the file on the error path — src/b.py:3-4
 1|[P1] Close the file on the error path — src/b.py:3-4
 1|+ [P2] Close the file on the error path — src/b.py:3-4
 1|- Close the file on the error path — src/b.py:3-4
-1|  - Close the file on the error path — `src/b.py:3`
-1|2) Close the file on the error path — src/b.py:3
+1|- Close the file on the error path\n  src/b.py:3-4
+1|- The retry loop never stops when the server answers 429.
+1|  * The retry loop never stops when the server answers 429.
+1|\t+\tThe retry loop never stops when the server answers 429.
+1|1. The retry loop never stops when the server answers 429.
+1|  12) The retry loop never stops when the server answers 429.
+1|- [P3] Rename the helper
+1|- [P1]\n  Cover the rollback with a test — src/c.py:4
 1|The file opened at src/b.py:3 is never closed.
+1|x:12 never closes the file.
 1|- [P3] regression: src/a.py:3 - drops the header — src/a.py:3
+1|- [P3] VERDICT: REGRESSION — src/a.py:3
 1|- [P2] Add a test — src/a.py:1\rregression: src/b.py:3 - drops the auth header — src/b.py:3
 1|  No test reaches it.\r- Close the file on the error path — src/b.py:3
 0|- [P1] Cover the rollback with a test — src/c.py:4
+0|-[P1] Cover the rollback with a test — src/c.py:4
 0|- [P3] Rename the helper — src/u.py:1
 0|  The loop at src/retry.py:14 runs three times.
 0|The retry looks right, but it has no regression test.
 0|No issues found on the other axes.
 0|**verdict: regression**.
+0|**Verdict**: **regression**
 BESIDE
 if [ "$v32_fail" -eq 0 ]; then
   echo "✓ V32 this check and the review gate read what stands beside a test request alike"
+else
+  failed=1
+fi
+
+# V33. The verdict a review gives itself changes neither: a clean one, or none, clears
+# nothing that stands beside a test request.
+v33_fail=0
+for verdict in 'VERDICT: CLEAN' ''; do
+  for beside in '0|The retry is new.' '1|- The retry loop never stops when the server answers 429.'; do
+    both_read "$ASK
+${beside#*|}
+
+$verdict"
+    if [ "$got" != "${beside%%|*}" ] || [ "$gate" != "${beside%%|*}" ]; then
+      echo "✗ V33 [$beside] under [$verdict]: this check says $got, the review gate $gate"
+      v33_fail=1
+    fi
+  done
+done
+if [ "$v33_fail" -eq 0 ]; then
+  echo "✓ V33 a review's own verdict clears nothing beside a test request"
 else
   failed=1
 fi
@@ -1741,6 +1777,8 @@ for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(p
   expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
 - [P1] Close the file — src/a.py:1")" "$ACTIONS"
 done
+expect_rc 1 "V31 a defect after an item with 20000 blanks before its title" "$(codex_says "- [P2]$(printf '%*s' 20000 '')x
+- [P1] Close the file — src/a.py:1")" "$ACTIONS"
 for tail in "<sub>Model: $(printf '</sub> %.0s' {1..5000})x" "<sub>Model: x</sub>$(printf '%*s' 20000 '')x" \
   "$(printf '<sub>Model: x</sub>\n%.0s' {1..3000})x" "<sub>Model: x</sub>
 $(printf '<!-- review-gate -->\n%.0s' {1..3000})x" \
@@ -1752,6 +1790,18 @@ $ASK
 
 $tail" "$ACTIONS"
 done
+# And if jq does give up, the check says so: silence would read as clean.
+jq -n '[{created_at:"2026-01-01T01:00:00Z",user:{login:"claude[bot]"},body:"**P1** Close the file"},
+  {created_at:"2026-01-01T01:00:00Z",user:{login:"claude[bot]"},body:5}]' > "$FX/issue.json"
+set +e
+bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+set -e
+if [ "$got" -eq 2 ]; then
+  echo "✓ V34 comments jq cannot judge are an error, never clean"
+else
+  echo "✗ V34 comments jq cannot judge: expected exit 2, got $got"
+  failed=1
+fi
 
 echo
 if [ "$failed" -ne 0 ]; then

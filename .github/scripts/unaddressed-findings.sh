@@ -235,10 +235,10 @@ fi
 # twice over is the more expensive failure. Add a family only when a real body
 # turns up that needed it.
 #
-# BACKTRACKING DISCIPLINE. An Oniguruma retry-limit abort is a SILENT FALSE
-# NEGATIVE here, not a slowdown: the jq calls below send stderr to /dev/null, so
-# the abort empties the finding list and the sweeper prints "no unaddressed
-# findings" — byte-identical to a genuine pass. Round 3 measured a `>+`/`#{1,6}`
+# BACKTRACKING DISCIPLINE. An Oniguruma retry-limit abort is no slowdown here:
+# jq judges nothing, and the check ends in an error (exit 2) that no commit
+# clears. Until December 2026 it was a SILENT FALSE NEGATIVE: an empty finding
+# list, byte-identical to a genuine pass. Round 3 measured a `>+`/`#{1,6}`
 # prefix loop dying on 20 consecutive `>`, and runs like that are ordinary in
 # bot comments (nested quoted replies; a pasted conflict marker is seven).
 # Every repetition here therefore consumes a FIXED number of characters per
@@ -584,9 +584,9 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # A Codex comment is left out when test requests are all it reports: cut each
 # one, and each [P3] item, to its title, take VERDICT: REGRESSION off where it
 # ends a line, and OTHER_PROBLEM_RE matches nothing in the rest. It is
-# FINDING_RE, the widest test here, and `regression:` or the verdict in any
-# spelling, and a place in the code, at the margin or in a list: an item still
-# names one when Codex leaves its [Pn] off, as it does in about 1 review of 12. A
+# FINDING_RE, the widest test here, and a [P0]-[P2], `regression:` or the verdict
+# in any markup, a place in the code at the margin, and any list item: Codex
+# prints each finding as one, and the [Pn] in it is the model's to write. A
 # problem told in plain prose with none of these goes unseen beside a test
 # request: it can't be told from the summary that opens every review.
 # If anything shows, the comment is judged WHOLE, by the tests below, never by
@@ -603,13 +603,13 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     proves nothing: Claude Adversarial Review opens with its MODEL'S text, as
 #     the same bot, and only the line its workflow adds last tells them apart
 #     (see REVIEW_FOOTER_RE).
-# All of these are linear: a jq regex abort would empty the finding list.
+# All of these are linear (see BACKTRACKING DISCIPLINE above).
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
 CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^<>\n]*-->[[:space:]]*)?$'
-CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>.*[^[:space:]])[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
+CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>[^[:space:]](.*[^[:space:]])?)[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
 TEST_WORDS_RE='\b(tests?|tested|testing|untested|coverage|assert\w*)\b'
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
-OTHER_PROBLEM_RE="$FINDING_RE"'|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)([^ \t\n]|[ \t]*([-*+]|[0-9]+[.)])[ \t])[^\n]*[^[:space:]]:[0-9]'
+OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]])P[012]([^[:alnum:]]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t]*([-*+]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -841,13 +841,12 @@ check_pr() {
   #
   # The `type == "string" and` on the login below is load-bearing. A comment
   # whose author account was deleted/suspended arrives with `.user: null`,
-  # and `null | endswith(...)` is a jq TYPE ERROR — with stderr discarded
-  # that would abort the whole program, empty late_issue, and silence EVERY
-  # top-level finding on the PR because one unrelated comment lost its
-  # author (exit 0, the fail direction this detector must never take). It is
+  # and `null | endswith(...)` is a jq TYPE ERROR — that would abort the
+  # whole program, and NO top-level finding on the PR could be judged because
+  # one unrelated comment lost its author (exit 2 on every run). It is
   # a TYPE test rather than `// ""` because `//` only rescues null/false: an
   # integer login (a caching proxy, a schema change) sails through `//` into
-  # `endswith` and is the same swallowed abort. With the guard, an unknown
+  # `endswith` and is the same abort. With the guard, an unknown
   # or non-string author simply falls to this path's DEFAULT: it is not a
   # known bot, so it does not count — the mirror of the inline path, whose
   # default is to count and whose unknown authors therefore do.
@@ -911,7 +910,8 @@ check_pr() {
                           or ($raw | test($sev; "i"))
                           or ($raw | test($rmark; "i")))) ]
     | .[] | [.created_at, (.user.login // "-"), "-",
-             ((.body // "") | gsub("\n"; " ") | .[0:90])] | @tsv' 2>/dev/null)
+             ((.body // "") | gsub("\n"; " ") | .[0:90])] | @tsv' 2>/dev/null) \
+    || { echo "error: could not judge the top-level comments of $repo#$pr" >&2; exit 2; }
   # `(.user.login // "-")` on BOTH output lines is an OUTPUT CONVENTION, not
   # a null guard: the two @tsv rows land in the same report, so a missing
   # login must render the same way in each ("-", never jq'\''s "null"). It is

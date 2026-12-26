@@ -100,23 +100,25 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // word edges are spelled out here, as Unicode defines `\w` (UTS #18, annex C).
 const EDGE = '[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}]';
 const TEST_WORDS = new RegExp(`(?<!${EDGE})(?:tests?|tested|testing|untested|coverage|assert${EDGE}*)(?!${EDGE})`, 'iu');
-// A sign of another problem: a priority, `regression:`, the verdict, or a place in the code,
-// which an item still names when Codex leaves its [Pn] off, as it does in about 1 review of
-// 12. A place counts at the margin or in a list, not in an item's indented explanation. In a
-// title, which can hold a second item, a sign means the item is no test request; in what a
-// review says besides its test requests, that VERDICT: REGRESSION is not theirs alone. A
-// problem told in plain prose with none of these can't be told from the summary that opens
-// every review, and goes unseen beside a test request.
+// A sign of another problem: a priority, `flagged N issues`, `regression:`, the verdict, a list
+// item, or a place in the code at the margin. Codex prints each finding as a list item, and the
+// [Pn] in it is the model's to write, so an item without one counts too. In a title, which can
+// hold a second item, a sign means the item is no test request; in what a review says besides
+// its test requests, that they are not all it reports. A problem told in plain prose with none
+// of these can't be told from the summary that opens every review, and goes unseen beside a
+// test request.
 const OTHER_PROBLEM = new RegExp(
   [
-    `(?<!${EDGE})P[012](?!${EDGE})`,
+    '(?<![\\p{L}\\p{M}\\p{Nd}])P[012](?![\\p{L}\\p{M}\\p{Nd}])',
+    'flagged \\d+[^.!?\\n]{0,60}? issue',
     'regression[\\s*_`]*:',
     'verdict[\\s*_`]*:[\\s*_`]*regression',
-    '^(?:[^ \\t\\n]|[ \\t]*(?:[-*+]|\\d+[.)])[ \\t]).*\\S:\\d',
+    '^[ \\t]*(?:[-*+]|\\d+[.)])[ \\t]',
+    '^(?![ \\t]).*\\S:\\d',
   ].join('|'),
   'imu'
 );
-const VERDICT_ENDS_LINE = /verdict[ \t*_`]*:[ \t*_`]*regression[ \t*_`.]*$/gim;
+const VERDICT_ENDS_LINE = /verdict[ \t*_`]*:[ \t*_`]*regression[ \t*_`.]*$/i;
 // An item's explanation (`detail`), as Codex prints a finding (codex-rs review_format.rs):
 // the bullet `- <title> — <place>`, then each line of the finding's body two blanks in. The
 // lines after the item's text that sit indented under its bullet, and the blank lines among
@@ -187,10 +189,11 @@ const VERDICT_REGRESSION = /verdict:\s*regression/i;
 const PLACE = /^[^\s`]+:\d+(?:-\d+)?$/;
 
 // Codex's output read into items ([P0]-[P3]), regression findings and the verdict.
-// `verdict_regression` is true when `VERDICT: REGRESSION` appears, its backticks, asterisks
-// and underscores read as blanks as the trailer check reads them, and nothing listed accounts
-// for it: no [P0]-[P2] item or regression finding, or test requests alone in a review that
-// shows OTHER_PROBLEM; `verdict_line` is the line holding the verdict, as written (''
+// `verdict_regression` is true when the review reports a problem that nothing listed accounts
+// for: it lists no regression finding and no [P0]-[P2] item but test requests, and it says
+// `VERDICT: REGRESSION`, its backticks, asterisks and underscores read as blanks as the trailer
+// check reads them; or, where it holds a test request, shows OTHER_PROBLEM besides, whatever
+// its verdict. `verdict_line` is the line holding that verdict, as written (''
 // when there is none). The lane prints its review twice over, so a repeated item or
 // regression finding counts once. An item is named by its text line (`raw`); its
 // explanation (`detail`) rides along and never changes which item it is.
@@ -219,26 +222,28 @@ export function parseCodexItems(text) {
   }
   // one blank for each mark, so the match's place is the same in the body
   const verdict = body.replace(/[`*_]/g, ' ').match(VERDICT_REGRESSION);
-  const others = items.filter((item) => item.prio <= 2 && !isTestRequest(item.prio, item.raw));
   const asks = items.some((item) => isTestRequest(item.prio, item.raw));
-  const listed = others.length > 0 || regression.length > 0 || (asks && !OTHER_PROBLEM.test(besides(body)));
+  const listed = regression.length > 0 || items.some((item) => item.prio <= 2 && !isTestRequest(item.prio, item.raw));
   return {
     items,
     regression,
-    verdict_regression: verdict !== null && !listed,
+    verdict_regression: !listed && (asks ? OTHER_PROBLEM.test(besides(body)) : verdict !== null),
     verdict_line: verdict ? lineAround(body, verdict.index, verdict[0].length) : '',
   };
 }
 
 // What a review says besides its test requests: the review with each of them, and each [P3]
-// item, cut to its title, and without VERDICT: REGRESSION where that ends a line.
+// item, cut to its title, and without VERDICT: REGRESSION where that ends a line. An item with
+// no place, or its text on a line of its own, is no line Codex prints, and stays whole.
 function besides(body) {
-  return body
-    .replace(CODEX_ITEM, (all, _indent, prio, same, under, next) => {
-      const raw = (same || under || next || '').trim();
-      return prio === '3' || isTestRequest(Number(prio), raw) ? (raw.match(LOCATION)?.[1] ?? raw) : all;
-    })
-    .replace(VERDICT_ENDS_LINE, '');
+  const lines = body.split('\n').map((line) => {
+    const tag = line.match(ITEM_START)?.[0] ?? '';
+    const raw = line.slice(tag.length).trim();
+    const prio = Number(tag.at(-2));
+    const advice = prio === 3 || isTestRequest(prio, raw);
+    return (advice && raw.match(LOCATION)?.[1]) || line.replace(VERDICT_ENDS_LINE, '');
+  });
+  return lines.join('\n');
 }
 
 // The explanation of the item `m` matched in `body` (see ITEM_START above). It takes the lines
@@ -368,9 +373,8 @@ export function codexFindings(parsed, prefix, firstHead, review = '') {
   const findings = parsed.items.map((item, i) => make(`${prefix}:${i}`, item.prio, item.where, item.raw, item.detail));
   parsed.regression.forEach((line, i) => findings.push(make(`${prefix}:r${i}`, null, regressionWhere(line), line)));
   if (parsed.verdict_regression) {
-    const verdictLine = parsed.verdict_line || 'VERDICT: REGRESSION';
     const reasoning = String(review ?? '').replace(/\r\n?/g, '\n').trim();
-    findings.push(make(`${prefix}:v`, null, '', reasoning ? `${verdictLine}\n\n${reasoning}` : verdictLine));
+    findings.push(make(`${prefix}:v`, null, '', [parsed.verdict_line, reasoning].filter(Boolean).join('\n\n')));
   }
   return findings;
 }
