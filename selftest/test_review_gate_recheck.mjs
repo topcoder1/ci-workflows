@@ -507,7 +507,7 @@ test("Claude: the Messages API with the lane's key, a pinned version, structured
   assert.equal(request.timeout, 240_000, 'every call has a deadline');
 });
 
-test("Codex: the Responses API with a strict JSON schema, the lane's low effort, no tools and nothing stored", async () => {
+test("Codex: the Responses API with a strict JSON schema, the lane's medium effort, no tools and nothing stored", async () => {
   const id = FINDING_ID.codex;
   const r = await recheck({
     lane: 'codex',
@@ -524,7 +524,7 @@ test("Codex: the Responses API with a strict JSON schema, the lane's low effort,
   // No max_output_tokens: a response cut short is `incomplete`, which would spend a re-check.
   assert.deepEqual(Object.keys(request.body).sort(), ['input', 'instructions', 'model', 'reasoning', 'store', 'text']);
   assert.equal(request.body.model, 'gpt-5.6-sol');
-  assert.deepEqual(request.body.reasoning, { effort: 'low' });
+  assert.deepEqual(request.body.reasoning, { effort: 'medium' });
   assert.equal(request.body.store, false);
   assert.deepEqual(request.body.text, {
     format: { type: 'json_schema', name: 'recheck', strict: true, schema: SCHEMA(id) },
@@ -541,10 +541,12 @@ test("Codex: the Responses API with a strict JSON schema, the lane's low effort,
 
 test("each re-check runs its lane's model as the lane runs it: Codex at the lane's effort, Claude at the model's own", async () => {
   // The Codex lane passes `-c model_reasoning_effort=<x>` to the Codex CLI.
-  const efforts = new Set(
-    [...readFileSync(CODEX_LANE, 'utf8').matchAll(/model_reasoning_effort=(\w+)/g)].map((m) => m[1])
-  );
-  assert.deepEqual([...efforts], ['low'], 'the Codex lane runs at low effort, and at one effort only');
+  const lane = readFileSync(CODEX_LANE, 'utf8');
+  const efforts = new Set([...lane.matchAll(/model_reasoning_effort=(\w+)/g)].map((m) => m[1]));
+  assert.deepEqual([...efforts], ['medium'], 'the Codex lane runs at medium effort, and at one effort only');
+  // what the lane tells a reader: its step summary, then its comment's last visible line
+  const said = [...lane.matchAll(/(?:Reasoning effort|reasoning): \\`(\w+)\\`/g)].map((m) => m[1]);
+  assert.deepEqual(said, ['medium', 'medium']);
   const codex = await recheck({ lane: 'codex', answers: [fixed('codex'), fixed('codex')] });
   assert.deepEqual(codex.requests[0].body.reasoning, { effort: [...efforts][0] });
   // The Claude lane sets no effort and no thinking, so the re-check sets neither. The lane's

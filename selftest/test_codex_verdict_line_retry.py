@@ -258,8 +258,8 @@ def test_the_step_runs_after_the_review_only_with_a_gate_mode():
 def test_a_review_the_gate_reads_blocking_findings_in_gets_regression_unasked(
     tmp_path,
 ):
-    # [P1] and [P2] items: the gate holds on them whatever the last line says,
-    # so the line is REGRESSION, and Codex's answer (CLEAN here) is never asked.
+    # [P1] and [P2] items: Codex reported them whatever the last line says, so
+    # the line is REGRESSION, and Codex's answer (CLEAN here) is never asked.
     r = Run(tmp_path, FINDINGS, "VERDICT: CLEAN")
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
@@ -267,7 +267,7 @@ def test_a_review_the_gate_reads_blocking_findings_in_gets_regression_unasked(
     assert r.asked() is None
     assert r.verdict() == FINDINGS_VERDICT + "\nVERDICT: REGRESSION\n"
     assert reading(r.out / "codex.verdict.full") == ("regression", "regression", "true")
-    assert "(the comment job: clean; the gate: 2 blocking finding(s))" in done.stdout
+    assert "(the comment job: clean; the gate: 2 finding(s))" in done.stdout
     assert r.summary.read_text() == (
         "- Verdict line: added without asking, as the review already reads as a "
         "regression: `VERDICT: REGRESSION`\n"
@@ -306,7 +306,7 @@ def test_a_review_the_gate_reads_nothing_blocking_in_is_asked_about(tmp_path):
         "-c",
         f"model={PINNED_MODEL}",
         "-c",
-        "model_reasoning_effort=low",
+        "model_reasoning_effort=medium",
         "-c",
         "sandbox_mode=read-only",
         SESSION,
@@ -549,6 +549,23 @@ def test_a_review_only_the_comment_job_reads_as_a_regression_gets_no_clean_line(
     assert r.asked() is None
     assert r.verdict() == review + "\n\nVERDICT: REGRESSION\n"
     assert reading(r.out / "codex.verdict.full") == ("regression", "regression", "true")
+
+
+def test_a_review_of_test_requests_alone_gets_the_regression_line_without_asking(
+    tmp_path,
+):
+    # The gate holds nothing for them, but Codex did report them: a CLEAN line would
+    # contradict the review, and asking would be a paid call for an answer already known.
+    review = (
+        "The retry loop is new.\n\nReview comment:\n\n"
+        "- [P2] Add a test for the retry loop — ./app.py:3-9\n  Nothing exercises it."
+    )
+    assert gate_blocking(review) == 0
+    r = Run(tmp_path, review, "VERDICT: CLEAN")
+    done = r.steps()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert r.asked() is None
+    assert r.verdict() == review + "\n\nVERDICT: REGRESSION\n"
 
 
 @pytest.mark.parametrize(

@@ -8,9 +8,9 @@
 // readLedger, merges ledgers from earlier heads with mergeLedgers, and stamps
 // `updated_at` before writing (decide leaves it as given).
 //
-// What blocks: Codex [P0]-[P2] items, Codex `regression:` findings, a Codex
-// `VERDICT: REGRESSION` with nothing else blocking, and every Claude finding. [P3] never
-// blocks; the summary lists it. An earlier blocking finding is re-checked once per new
+// What blocks: Codex [P0]-[P2] items but test requests (isTestRequest), Codex `regression:`
+// findings, a Codex `VERDICT: REGRESSION` with none of those items or findings under it, and
+// every Claude finding. [P3] and a test request never block; the summary lists them. An earlier blocking finding is re-checked once per new
 // head (never at the head that raised it) and closes only when both re-check runs say
 // `fixed` or `obsolete`.
 //
@@ -86,6 +86,20 @@ const EMPTY_BUCKET =
   /^(?:none|nothing|n\/a|not applicable|no (?:findings|issues)|(?:0|zero) (?:findings?|issues?))(?: (?:found|identified|noted|reported|flagged|remain|to report|to flag))?[.!]?$/i;
 // Codex's review format ends an item's title with its place: `<title> — <path>:<lines>`.
 const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
+// A test request: a [P0]-[P2] item whose title is about tests, by these words alone. It is
+// advice: posted and listed, never blocking. Measured in December 2026 on saved reviews of 34
+// changes with a known bug and 40 clean ones, two runs each, at medium effort: test requests
+// alone held most of the clean runs that were held, and letting them through took held clean
+// runs from 40 of 80 to 7, for 1 of the 18 runs that caught a bug. Asking for the same in the
+// prompt lost most of the catches, so the prompt still asks for missing tests and the rule is
+// applied afterwards. Only the title counts, never its place (a defect in a test file is a
+// defect) or its explanation, and an item with no place the gate can read still blocks. So
+// does one whose title names another priority: two items on one line are read as one item. A
+// `regression:` line is no item and always blocks. unaddressed-findings.sh reads the same
+// titles the same way (its V30 in selftest/test_automerge_findings_gate.sh holds the two
+// together).
+const TEST_WORDS = /\b(?:tests?|tested|testing|untested|coverage|assert\w*)\b/i;
+const ANOTHER_PRIORITY = /\bP[012]\b/;
 // An item's explanation (`detail`), as Codex prints a finding (codex-rs review_format.rs):
 // the bullet `- <title> — <place>`, then each line of the finding's body two blanks in. The
 // lines after the item's text that sit indented under its bullet, and the blank lines among
@@ -290,13 +304,25 @@ function lineAround(body, start, length) {
   return body.slice(body.lastIndexOf('\n', start) + 1, end < 0 ? body.length : end).trim();
 }
 
-// How many blocking findings a parsed Codex output holds.
-export function codexBlocking(parsed) {
+// Whether an item of priority `prio` and text line `raw` is a test request (TEST_WORDS above).
+function isTestRequest(prio, raw) {
+  const at = raw.match(LOCATION);
+  return prio <= 2 && at !== null && TEST_WORDS.test(at[1]) && !ANOTHER_PRIORITY.test(at[1]);
+}
+
+// How many problems a parsed Codex output reports: its [P0]-[P2] items, test requests among
+// them, its regression findings, and a lone VERDICT: REGRESSION.
+export function codexReported(parsed) {
   const items = parsed.items.filter((item) => item.prio <= 2).length;
   return items + parsed.regression.length + (parsed.verdict_regression ? 1 : 0);
 }
 
-// One open finding per item (id `<prefix>:<index>`; [P3] non-blocking), then one per
+// How many of them block.
+export function codexBlocking(parsed) {
+  return codexReported(parsed) - parsed.items.filter((item) => isTestRequest(item.prio, item.raw)).length;
+}
+
+// One open finding per item (id `<prefix>:<index>`; [P3] and test requests non-blocking), then one per
 // regression finding (`<prefix>:r<index>`, its place the path it opens with), then one
 // for a lone VERDICT: REGRESSION (`<prefix>:v`). The prefix is
 // `codex:<run id>.<run attempt>` or `codex:c<comment id>`.
@@ -318,13 +344,14 @@ export function codexFindings(parsed, prefix, firstHead, review = '') {
   return findings;
 }
 
-// A new open finding. Every Claude finding blocks; a Codex one blocks unless it is [P3].
+// A new open finding. Every Claude finding blocks; a Codex one blocks unless it is [P3] or a
+// test request.
 function newFinding({ id, lane, prio, where, text, detail, first_head }) {
   return {
     id,
     lane,
     prio: prio ?? null,
-    blocking: lane === 'claude' || prio == null || prio <= 2,
+    blocking: lane === 'claude' || prio == null || (prio <= 2 && !isTestRequest(prio, String(text ?? ''))),
     where: where ?? '',
     text: typeof text === 'string' ? clip(text, TEXT_LIMIT) : (text ?? ''),
     detail: detail ?? '',
@@ -1030,7 +1057,7 @@ export function escapeSummary(text) {
 }
 
 // The title, the reviews record in words, then a table of findings: blocking ones still
-// open first, then advisory [P3] items, then closed ones with their commit and evidence;
+// open first, then advisory ones ([P3], test requests), then closed ones with their commit and evidence;
 // last, the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
 // summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut

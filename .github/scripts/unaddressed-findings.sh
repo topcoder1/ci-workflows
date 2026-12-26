@@ -573,6 +573,30 @@ SEVERITY_RE="(\bP[012]:${_NOT_EMPTY}|(^|\n)[[:space:]]*([-*+][[:space:]]*)?(\[P[
 GATE_NOTICE_RE='^<!-- claude-author-automerge:(body-gate|classifier-blocked|findings-gate|risk-tier):v2 -->(\r?\n|$)'
 REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 
+# A TEST REQUEST is advice, not a finding: a [P0]-[P2] item of a Codex review
+# whose TITLE is about tests, by the words of TEST_WORDS_RE. At medium effort,
+# measured in December 2026 on saved reviews of 74 merged changes, test
+# requests alone held most of the clean changes that were held; letting them
+# through cost 1 of the 18 runs that caught a known bug. The review gate reads
+# the same titles the same way (ci-workflows review-gate-core.mjs,
+# isTestRequest, which says more; its selftest runs both on one corpus).
+#
+# In a Codex comment (github-actions[bot], first line `### Codex review`) that
+# holds one, each such item loses its [Pn] tag, and VERDICT: REGRESSION is
+# dropped: it is those items' verdict, and any other finding is still judged by
+# its own marker. The tests below then read what is left, so another item, a
+# `regression:` line, or a severity named anywhere else still counts. What
+# stays a finding, because this LEAVES THINGS OUT and so must be narrow:
+#   * an item whose place alone is about tests (`— tests/test_app.py:12`): a
+#     defect in a test file is a defect. TEST_ITEM_RE splits the title from its
+#     place, and an item with no place it can read, or its title on a line of
+#     its own, keeps its tag;
+#   * a test request in any other comment, whoever wrote it.
+# Both patterns are linear: a jq regex abort would empty the finding list.
+CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
+TEST_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P[012]\](?<title>.*[^[:space:]])[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
+TEST_WORDS_RE='\b(tests?|tested|testing|untested|coverage|assert\w*)\b'
+
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
 # merges main into every open PR on each push to main, and those merge commits
@@ -848,15 +872,24 @@ check_pr() {
                  --arg find "$FINDING_RE" --arg clean "$CLEAN_RE" \
                  --arg sev "$SEVERITY_RE" --arg rmark "$_REGRESSION_MARKER_RAW" \
                  --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
-                 --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" '
+                 --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" \
+                 --arg codex "$CODEX_REVIEW_RE" --arg titem "$TEST_ITEM_RE" --arg twords "$TEST_WORDS_RE" '
+    def test_request: any(capture($titem); .title | test($twords; "i"));
+    def judged_body: (.body // "") as $raw
+      | if .user.login == "github-actions[bot]" and ($raw | test($codex))
+          and any($raw | split("\n")[]; test_request)
+        then $raw | split("\n")
+          | map(if test_request then sub("\\[P[012]\\]"; "[test request]") else . end)
+          | join("\n") | gsub("verdict:[[:space:]]*regression"; ""; "i")
+        else $raw end;
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
           | select((.user.login == "github-actions[bot]"
                     and ((.body // "") | test($notice))
                     and ((.body // "") | test($footer) | not)) | not)
-          | select(((.body // "") | canon) as $body
-                   | ((.body // "")) as $raw
+          | select(judged_body as $raw
+                   | ($raw | canon) as $body
                    | ($body | test($find; "i"))
                      and ((($raw | test($clean; "i")) | not)
                           or ($raw | test($sev; "i"))

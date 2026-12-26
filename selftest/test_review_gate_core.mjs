@@ -11,6 +11,7 @@ import {
   applyRecheck,
   codexBlocking,
   codexFindings,
+  codexReported,
   cutDetail,
   decide,
   escapeSummary,
@@ -251,7 +252,7 @@ test('a review the lane printed twice gives each item and regression finding onc
     '',
     'Review comment:',
     '',
-    '- [P2] Add a test for the empty input — src/a.py:5-6',
+    '- [P2] Add a guard for the empty input — src/a.py:5-6',
     '  Nothing exercises the new branch.',
     'regression: src/a.py:5 - the empty input is not covered',
   ].join('\n');
@@ -260,9 +261,9 @@ test('a review the lane printed twice gives each item and regression finding onc
     items: [
       {
         prio: 2,
-        title: 'Add a test for the empty input',
+        title: 'Add a guard for the empty input',
         where: 'src/a.py:5-6',
-        raw: 'Add a test for the empty input — src/a.py:5-6',
+        raw: 'Add a guard for the empty input — src/a.py:5-6',
         detail: 'Nothing exercises the new branch.',
       },
     ],
@@ -709,7 +710,7 @@ test('VERDICT: REGRESSION counts alone only when nothing else blocks', () => {
   const withP3 = parseCodexItems('- [P3] Rename the flag — src/f.py:1-1\nVERDICT: REGRESSION');
   assert.equal(withP3.verdict_regression, true);
   assert.equal(codexBlocking(withP3), 1);
-  const withP2 = parseCodexItems('- [P2] Test the new branch — src/f.py:2-2\nVERDICT: REGRESSION');
+  const withP2 = parseCodexItems('- [P2] Guard the new branch — src/f.py:2-2\nVERDICT: REGRESSION');
   assert.equal(withP2.verdict_regression, false);
   assert.equal(codexBlocking(withP2), 1);
   const withLine = parseCodexItems('regression: src/f.py:3 - drops the flag\nVERDICT: REGRESSION');
@@ -727,13 +728,103 @@ test('a marked-up VERDICT: REGRESSION is the verdict, its line kept as written; 
     assert.deepEqual(parsed, { items: [], regression: [], verdict_regression: true, verdict_line: line }, line);
     assert.equal(codexBlocking(parsed), 1, line);
     // counted once beside another blocking item, as the plain form is
-    const withP2 = parseCodexItems(`- [P2] Test the new branch — src/f.py:2-2\n${line}`);
+    const withP2 = parseCodexItems(`- [P2] Guard the new branch — src/f.py:2-2\n${line}`);
     assert.equal(withP2.verdict_regression, false, line);
     assert.equal(codexBlocking(withP2), 1, line);
   }
   const clean = parseCodexItems('The cache key is per tenant now.\n**VERDICT:** CLEAN');
   assert.deepEqual(clean, { items: [], regression: [], verdict_regression: false, verdict_line: '' });
   assert.equal(codexBlocking(clean), 0);
+});
+
+// ---------------------------------------------------------------- test requests
+
+// Written out, never built from the rule's own words: a rule that narrowed or widened would
+// otherwise take its test with it.
+const TEST_REQUESTS = [
+  '- [P2] Add a test for the retry path — src/retry.py:12-20',
+  '- [P1] Tests never reach the new branch — src/a.py:3',
+  '- [P0] Cover the untested rollback — ./src/b.py:4-9',
+  '- [P2] The error path is not tested — `src/c.py:8`',
+  '- [P2] Keep testing the old flag — src/d.py:1-1',
+  '- [P2] Restore coverage of the fallback — src/e.py:5-6',
+  '- [P2] Assert the post-state of the cache — src/f.py:7',
+  '- [P2] Missing assertion on the counter – src/g.py:7-8',
+  '* [P2] ADD A TEST — src/h.py:1',
+];
+const NOT_TEST_REQUESTS = [
+  // only the place is about tests: a defect in a test file is still a defect
+  '- [P2] Close the temporary file — tests/test_app.py:12-20',
+  '- [P2] Stop leaking the token — test/coverage/assert.py:3',
+  // a word that only holds one
+  '- [P2] Use the latest contest entry — src/a.py:1',
+  '- [P2] Rename test_mode before it ships — src/a.py:1',
+  '- [P2] Check the attestation signature — src/a.py:1',
+  // no place the gate can read, so the title can't be told from a path
+  '- [P2] Add a test for the retry path',
+  '- [P2] Close the file — tests/my app.py:3',
+  // two items on one line are read as one, so the second must not go with the first
+  '- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2',
+  // the explanation is not the title
+  '- [P2] Validate the signature first — src/a.py:1-2\n  No test covers this, so add one.',
+];
+
+test('a Codex item whose title asks for tests is advisory, whatever its priority; its record keeps the priority', () => {
+  for (const line of TEST_REQUESTS) {
+    const parsed = parseCodexItems(line);
+    assert.equal(parsed.items.length, 1, line);
+    assert.equal(codexBlocking(parsed), 0, line);
+    assert.equal(codexReported(parsed), 1, line);
+    const [f] = codexFindings(parsed, 'codex:902.1', B, line);
+    assert.equal(f.blocking, false, line);
+    assert.equal(f.prio, Number(line.match(/\[P(\d)\]/)[1]), line);
+  }
+});
+
+test('any other [P0]-[P2] item still blocks', () => {
+  for (const line of NOT_TEST_REQUESTS) {
+    const parsed = parseCodexItems(line);
+    assert.equal(codexBlocking(parsed), 1, line);
+    assert.equal(codexReported(parsed), 1, line);
+    assert.equal(codexFindings(parsed, 'codex:902.1', B, line)[0].blocking, true, line);
+  }
+});
+
+test('a test request hides nothing beside it: another item, a regression line', () => {
+  const ask = TEST_REQUESTS[0];
+  const item = parseCodexItems(`${ask}\n- [P2] Close the file — src/a.py:1\n\nVERDICT: REGRESSION`);
+  assert.equal(codexBlocking(item), 1);
+  assert.deepEqual(codexFindings(item, 'codex:902.1', B).map((f) => f.blocking), [false, true]);
+  const line = parseCodexItems(`${ask}\nregression: src/a.py:3 - no test exercises the new error path\n\nVERDICT: REGRESSION`);
+  assert.equal(codexBlocking(line), 1);
+  assert.deepEqual(codexFindings(line, 'codex:902.1', B).map((f) => f.blocking), [false, true]);
+});
+
+test('VERDICT: REGRESSION over test requests alone is theirs, and blocks nothing; over a [P3] or nothing it blocks', () => {
+  const asks = parseCodexItems(`${TEST_REQUESTS[0]}\n${TEST_REQUESTS[1]}\n\nVERDICT: REGRESSION`);
+  assert.equal(asks.verdict_regression, false);
+  assert.equal(codexBlocking(asks), 0);
+  assert.equal(codexReported(asks), 2);
+  const p3 = parseCodexItems('- [P3] Add a test for the retry path — src/retry.py:12\n\nVERDICT: REGRESSION');
+  assert.equal(p3.verdict_regression, true);
+  assert.equal(codexBlocking(p3), 1);
+  assert.equal(codexReported(p3), 1);
+});
+
+test('decide passes a pull request whose only Codex findings are test requests, and lists them as advisory', () => {
+  const review = `${TEST_REQUESTS[0]}\n  No test reaches the last retry.\n\nVERDICT: REGRESSION`;
+  const lanes = { claude: claudeReviewed(), codex: codexReviewed(review) };
+  // from the lane's result, and from the comment it posted: decide records both
+  for (const posted of [[], codexFindings(parseCodexItems(review), 'codex:902.1', B, review)]) {
+    const out = decide(input({ lanes, posted }));
+    assert.equal(out.conclusion, 'success', out.title);
+    assert.deepEqual(out.due, { claude: [], codex: [] });
+    assert.equal(out.ledger.findings.length, 1);
+    assert.equal(out.ledger.findings[0].blocking, false);
+    assert.match(out.summary, /\| advisory \| Codex \| P2 \| src\/retry\.py:12-20 \|/);
+  }
+  const real = review.replace('Add a test for the retry path', 'Stop the retry loop');
+  assert.equal(decide(input({ lanes: { ...lanes, codex: codexReviewed(real) } })).conclusion, 'failure');
 });
 
 // ---------------------------------------------------------------- codexFindings
@@ -893,7 +984,7 @@ test("decide keeps a finding's detail in the ledger and in its due entry; one po
   const { detail, ...bare } = finding({ id: 'claude:301' });
   assert.equal(detail, '');
   const posted = [bare, codexFinding({ id: 'codex:c55:0', first_head: null, detail: 'The loop retries every status.' })];
-  const review = '- [P2] Add a test for the empty input — src/a.py:5-6\n  Nothing exercises the new branch.\nVERDICT: REGRESSION';
+  const review = '- [P2] Add a guard for the empty input — src/a.py:5-6\n  Nothing exercises the new branch.\nVERDICT: REGRESSION';
   const out = decide(input({ posted, lanes: { claude: claudeReviewed(), codex: codexReviewed(review, 903) } }));
   assert.deepEqual(
     out.ledger.findings.map((f) => [f.id, f.detail]),
@@ -951,7 +1042,7 @@ test("a recorded finding's explanation is refreshed only from an item with its o
   // whole explanation again and comes back without the flag.
   const items = [
     ['[P1] Stop retrying on a 4xx reply — src/app.py:40-42', 'The loop retries every status, so a rejected request goes out five times.'],
-    ['[P2] Add a test for the empty input — src/a.py:5-6', 'Nothing exercises the new branch, so a break there goes unseen.'],
+    ['[P2] Add a guard for the empty input — src/a.py:5-6', 'Nothing exercises the new branch, so a break there goes unseen.'],
     ['[P2] Close the file on the error path — src/io.py:9', 'The handle leaks when the parse fails, one for each bad upload.'],
   ];
   const review = (order) => [...order.map((i) => `- ${items[i][0]}\n  ${items[i][1]}`), 'VERDICT: REGRESSION'].join('\n');
@@ -1929,7 +2020,7 @@ test('decide adds posted findings, then the current Codex verdict, keeping recor
     finding({ id: 'claude:202', first_head: B, text: 'Second finding.' }),
   ];
   const verdictText = [
-    '- [P2] Add a test for the empty input — src/a.py:5-6',
+    '- [P2] Add a guard for the empty input — src/a.py:5-6',
     '- [P3] Rename the helper — src/u.py:1-1',
     'regression: src/b.py:2 - drops the header',
     'VERDICT: REGRESSION',
@@ -1952,7 +2043,7 @@ test('decide adds posted findings, then the current Codex verdict, keeping recor
         id: 'codex:903.1:0',
         prio: 2,
         where: 'src/a.py:5-6',
-        text: 'Add a test for the empty input — src/a.py:5-6',
+        text: 'Add a guard for the empty input — src/a.py:5-6',
         first_head: B,
       }),
       codexFinding({

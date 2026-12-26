@@ -1547,6 +1547,95 @@ else
   failed=1
 fi
 
+# ---------------------------------------------------------------------------
+# V28-V31. A Codex comment that only asks for tests is advice.
+#
+# The review gate reads a [P0]-[P2] item whose title asks for tests as advisory
+# (review-gate-core.mjs, isTestRequest). This check holds the merge in every
+# repo where that gate only reports, so the two must agree: V30 runs both on
+# one corpus. The corpus is written out here, never built from either rule.
+# ---------------------------------------------------------------------------
+ACTIONS='github-actions[bot]'
+FOOT='<sub>Model: `gpt-5.6-sol` · CLI: `codex-cli 0.158.0` · reasoning: `medium`</sub>
+<!-- review-gate run=902 attempt=1 head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->'
+codex_says() { printf '### Codex review\n\n%s\n\n%s' "$1" "$FOOT"; }
+ASK='- [P2] Add a test for the retry path — ./src/retry.py:12-20
+  No test reaches the last retry.'
+
+expect_rc 0 "V28a one test request, the lane's REGRESSION line" "$(codex_says "$ASK
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 0 "V28b two, a [P1] among them" "$(codex_says "$ASK
+- [P1] Assert the post-state of the cache — ./src/cache.py:7
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 0 "V28c the comment with CRLF line ends" "$(codex_says "$ASK
+
+VERDICT: REGRESSION" | sed $'s/$/\r/')" "$ACTIONS"
+expect_rc 1 "V29a a defect beside a test request" "$(codex_says "$ASK
+- [P2] Close the file — ./src/a.py:1
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 1 "V29b a regression: line beside one" "$(codex_says "regression: ./src/a.py:3 - no test exercises the new error path
+$ASK")" "$ACTIONS"
+expect_rc 1 "V29c a defect in a test file" "$(codex_says "- [P2] Close the temporary file — ./tests/test_app.py:12-20")" "$ACTIONS"
+expect_rc 1 "V29d a severity named in a test request's explanation" "$(codex_says "$ASK
+  This hides a P1 token leak.")" "$ACTIONS"
+expect_rc 1 "V29e the REGRESSION verdict with no item" "$(codex_says "The cache key ignores the tenant.
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 1 "V29f the same words from another bot" "$(codex_says "$ASK")" "claude[bot]"
+expect_rc 1 "V29g the same words under another header" "### Another review
+
+$ASK" "$ACTIONS"
+
+# V30. The gate and this check read each title alike.
+v30_fail=0
+while IFS='|' read -r blocks item; do
+  [ -n "$item" ] || continue
+  mk_issue "$(codex_says "$item")" "$ACTIONS"
+  set +e
+  bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+  set -e
+  gate=$(node --input-type=module -e '
+    const core = await import(process.argv[1]);
+    process.stdout.write(String(core.codexBlocking(core.parseCodexItems(process.argv[2]))));
+  ' "file://$PWD/.github/scripts/review-gate-core.mjs" "$item" < /dev/null)
+  if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
+    echo "✗ V30 [$item]: expected $blocks, this check says $got, the review gate $gate"
+    v30_fail=1
+  fi
+done <<'ITEMS'
+0|- [P1] Tests never reach the new branch — src/a.py:3
+0|- [P0] Cover the untested rollback — ./src/b.py:4-9
+0|- [P2] The error path is not tested — `src/c.py:8`
+0|- [P2] Keep testing the old flag — src/d.py:1-1
+0|- [P2] Restore coverage of the fallback — src/e.py:5-6
+0|- [P2] Missing assertion on the counter – src/g.py:7-8
+0|* [P2] ADD A TEST — src/h.py:1
+0|  - [P2] Test the fallback - src/i.py:1
+1|- [P2] Stop leaking the token — test/coverage/assert.py:3
+1|- [P2] Use the latest contest entry — src/a.py:1
+1|- [P2] Rename test_mode before it ships — src/a.py:1
+1|- [P2] Check the attestation signature — src/a.py:1
+1|- [P2] Add a test for the retry path
+1|- [P2] Close the file — tests/my app.py:3
+1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
+ITEMS
+if [ "$v30_fail" -eq 0 ]; then
+  echo "✓ V30 this check and the review gate read the same titles as test requests"
+else
+  failed=1
+fi
+
+# V31. The new patterns stay linear. jq's regex engine gives up on a pattern that
+# backtracks too far, its error goes to /dev/null, and an empty list reads as clean:
+# a finding under hostile text must still count (see V8).
+for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%020000d' 0)"; do
+  expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
+- [P1] Close the file — src/a.py:1")" "$ACTIONS"
+done
+
 echo
 if [ "$failed" -ne 0 ]; then
   echo "FAILED — see ✗ lines above"
