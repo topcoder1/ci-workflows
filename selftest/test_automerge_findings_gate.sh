@@ -1552,8 +1552,8 @@ fi
 #
 # The review gate reads a [P0]-[P2] item whose title asks for tests as advisory
 # (review-gate-core.mjs, isTestRequest). This check holds the merge in every
-# repo where that gate only reports, so the two must agree: V30 runs both on
-# one corpus. The corpus is written out here, never built from either rule.
+# repo where that gate only reports, so the two must agree: V30 and V32 run both
+# on one corpus. The corpus is written out here, never built from either rule.
 # ---------------------------------------------------------------------------
 ACTIONS='github-actions[bot]'
 FOOT='<sub>Model: `gpt-5.6-sol` · CLI: `codex-cli 0.158.0` · reasoning: `medium`</sub>
@@ -1599,7 +1599,12 @@ VERDICT: REGRESSION")" "$ACTIONS"
 expect_rc 1 "V29f the same words from another bot" "$(codex_says "$ASK")" "claude[bot]"
 expect_rc 1 "V29g the same words under another header" "### Another review
 
-$ASK" "$ACTIONS"
+$ASK
+
+$FOOT" "$ACTIONS"
+expect_rc 1 "V29l a [P3] about tests under the REGRESSION verdict" "$(codex_says "- [P3] Add a test for the retry path — ./src/retry.py:12
+
+VERDICT: REGRESSION")" "$ACTIONS"
 
 # A clean phrase cancels a severity named mid-line or in prose, so what is left beside a
 # test request must not be judged with the item's own tag already taken off.
@@ -1626,18 +1631,24 @@ expect_rc 1 "V29k the same, with a copy of Codex's footer above its own" "$(code
 
 $ADV" "$ACTIONS"
 
-# V30. The gate and this check read each title alike.
-v30_fail=0
-while IFS='|' read -r blocks item; do
-  [ -n "$item" ] || continue
-  mk_issue "$(codex_says "$item")" "$ACTIONS"
+# both_read <a Codex review>: this check's exit code in $got, how many findings the
+# review gate blocks on in $gate.
+both_read() {
+  mk_issue "$(codex_says "$1")" "$ACTIONS"
   set +e
   bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
   set -e
   gate=$(node --input-type=module -e '
     const core = await import(process.argv[1]);
     process.stdout.write(String(core.codexBlocking(core.parseCodexItems(process.argv[2]))));
-  ' "file://$PWD/.github/scripts/review-gate-core.mjs" "$item" < /dev/null)
+  ' "file://$PWD/.github/scripts/review-gate-core.mjs" "$1" < /dev/null)
+}
+
+# V30. The gate and this check read each title alike.
+v30_fail=0
+while IFS='|' read -r blocks item; do
+  [ -n "$item" ] || continue
+  both_read "$item"
   if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
     echo "✗ V30 [$item]: expected $blocks, this check says $got, the review gate $gate"
     v30_fail=1
@@ -1651,6 +1662,7 @@ done <<'ITEMS'
 0|- [P2] Missing assertion on the counter – src/g.py:7-8
 0|* [P2] ADD A TEST — src/h.py:1
 0|  - [P2] Test the fallback - src/i.py:1
+0|+ [P2] Add a test — src/j.py:1
 1|- [P2] Stop leaking the token — test/coverage/assert.py:3
 1|- [P2] Use the latest contest entry — src/a.py:1
 1|- [P2] Rename test_mode before it ships — src/a.py:1
@@ -1661,6 +1673,10 @@ done <<'ITEMS'
 1|- [P2] Add a test for the retry path
 1|- [P2] Close the file — tests/my app.py:3
 1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
+1|- [P2] Add a test for the retry path — src/a.py:1 - [p1] Close the file — src/b.py:2
+1|- [P2] Close the file — tests/test_a.py:3-9 - [P3] Rename the helper — src/u.py:1
+1|- [P2] Close the file — tests/a.py:3 — src/b.py:3
+1|- [P2] regression: src/a.py:3 - no test covers it — src/a.py:3
 ITEMS
 if [ "$v30_fail" -eq 0 ]; then
   echo "✓ V30 this check and the review gate read the same titles as test requests"
@@ -1668,16 +1684,67 @@ else
   failed=1
 fi
 
+# V32. They read what stands beside a test request alike too: each holds on any sign
+# of another problem, however Codex wrote it, as each did before test requests became
+# advice. Every line goes between a test request and VERDICT: REGRESSION.
+v32_fail=0
+while IFS='|' read -r blocks beside; do
+  [ -n "$beside" ] || continue
+  both_read "$ASK
+$(printf '%b' "$beside")
+
+VERDICT: REGRESSION"
+  if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
+    echo "✗ V32 [$beside]: expected $blocks, this check says $got, the review gate $gate"
+    v32_fail=1
+  fi
+done <<'BESIDE'
+1|I found one regression: the retry loop never stops when the server answers 429.
+1|One regression: src/b.py:3 - the retry never stops
+1|Two problems; regression: src/b.py:3 - drops the auth header
+1|regression: the retry loop never stops when the server answers 429
+1|regression: `fetchAll()` now returns None on a timeout
+1|> **Regression:** drops the auth header
+1|Verdict:\nregression: src/b.py:3 - drops the auth header
+1|VERDICT: REGRESSION - the retry loop never stops
+1|**Verdict:** regression, the retry loop never stops
+1|- **P1** The retry loop never stops when the server answers 429.
+1|- **P1** Close the file on the error path — src/b.py:3-4
+1|1. [P1] Close the file on the error path — src/b.py:3-4
+1|[P1] Close the file on the error path — src/b.py:3-4
+1|+ [P2] Close the file on the error path — src/b.py:3-4
+1|- Close the file on the error path — src/b.py:3-4
+1|  - Close the file on the error path — `src/b.py:3`
+1|2) Close the file on the error path — src/b.py:3
+1|The file opened at src/b.py:3 is never closed.
+1|- [P3] regression: src/a.py:3 - drops the header — src/a.py:3
+1|- [P2] Add a test — src/a.py:1\rregression: src/b.py:3 - drops the auth header — src/b.py:3
+1|  No test reaches it.\r- Close the file on the error path — src/b.py:3
+0|- [P1] Cover the rollback with a test — src/c.py:4
+0|- [P3] Rename the helper — src/u.py:1
+0|  The loop at src/retry.py:14 runs three times.
+0|The retry looks right, but it has no regression test.
+0|No issues found on the other axes.
+0|**verdict: regression**.
+BESIDE
+if [ "$v32_fail" -eq 0 ]; then
+  echo "✓ V32 this check and the review gate read what stands beside a test request alike"
+else
+  failed=1
+fi
+
 # V31. The new patterns stay linear. jq's regex engine gives up on a pattern that
 # backtracks too far, its error goes to /dev/null, and an empty list reads as clean:
 # a finding under hostile text must still count (see V8).
-for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%020000d' 0)"; do
+for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%020000d' 0)" \
+  "regression$(printf '%*s' 20000 '' | tr ' ' '*')" "verdict:$(printf '%*s' 20000 '')" "$(printf 'verdict: regression %.0s' {1..2000})"; do
   expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
 - [P1] Close the file — src/a.py:1")" "$ACTIONS"
 done
 for tail in "<sub>Model: $(printf '</sub> %.0s' {1..5000})x" "<sub>Model: x</sub>$(printf '%*s' 20000 '')x" \
   "$(printf '<sub>Model: x</sub>\n%.0s' {1..3000})x" "<sub>Model: x</sub>
-$(printf '<!-- review-gate -->\n%.0s' {1..3000})x"; do
+$(printf '<!-- review-gate -->\n%.0s' {1..3000})x" \
+  "<sub>Model: $(printf '</sub><!-- review-gate %.0s' {1..1000})$(printf '%*s' 20000 '' | tr ' ' '-')"; do
   expect_rc 1 "V31 a defect above a hostile footer of ${#tail} characters" "### Codex review
 
 $ASK

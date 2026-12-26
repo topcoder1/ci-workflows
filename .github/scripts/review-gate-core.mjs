@@ -8,11 +8,11 @@
 // readLedger, merges ledgers from earlier heads with mergeLedgers, and stamps
 // `updated_at` before writing (decide leaves it as given).
 //
-// What blocks: Codex [P0]-[P2] items but test requests (isTestRequest), Codex `regression:`
-// findings, a Codex `VERDICT: REGRESSION` with none of those items or findings under it, and
-// every Claude finding. [P3] and a test request never block; the summary lists them. An earlier blocking finding is re-checked once per new
-// head (never at the head that raised it) and closes only when both re-check runs say
-// `fixed` or `obsolete`.
+// What blocks: Codex [P0]-[P2] items other than test requests (isTestRequest), Codex
+// `regression:` findings, a Codex `VERDICT: REGRESSION` that nothing it lists accounts for
+// (parseCodexItems), and every Claude finding. [P3] items and test requests never block; the
+// summary lists them. An earlier blocking finding is re-checked once per new head (never at
+// the head that raised it) and closes only when both re-check runs say `fixed` or `obsolete`.
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
@@ -93,15 +93,30 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // runs from 40 of 80 to 7, for 1 of the 18 runs that caught a bug. Asking for the same in the
 // prompt lost most of the catches, so the prompt still asks for missing tests and the rule is
 // applied afterwards. Only the title counts, never its place (a defect in a test file is a
-// defect) or its explanation, and an item with no place the gate can read still blocks. So
-// does one whose title names another priority: two items on one line are read as one item. A
-// `regression:` line is no item and always blocks. unaddressed-findings.sh reads the same
-// titles the same way (its V30 in selftest/test_automerge_findings_gate.sh holds the two
+// defect) or its explanation, and an item with no place the gate can read still blocks. A
+// `regression:` line is no item and always blocks. unaddressed-findings.sh reads all of this
+// the same way (V30 and V32 in selftest/test_automerge_findings_gate.sh hold the two
 // together). jq's `\b` knows every script's letters where JavaScript's knows ASCII's, so the
 // word edges are spelled out here, as Unicode defines `\w` (UTS #18, annex C).
 const EDGE = '[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}]';
 const TEST_WORDS = new RegExp(`(?<!${EDGE})(?:tests?|tested|testing|untested|coverage|assert${EDGE}*)(?!${EDGE})`, 'iu');
-const ANOTHER_PRIORITY = new RegExp(`(?<!${EDGE})P[012](?!${EDGE})`, 'u');
+// A sign of another problem: a priority, `regression:`, the verdict, or a place in the code,
+// which an item still names when Codex leaves its [Pn] off, as it does in about 1 review of
+// 12. A place counts at the margin or in a list, not in an item's indented explanation. In a
+// title, which can hold a second item, a sign means the item is no test request; in what a
+// review says besides its test requests, that VERDICT: REGRESSION is not theirs alone. A
+// problem told in plain prose with none of these can't be told from the summary that opens
+// every review, and goes unseen beside a test request.
+const OTHER_PROBLEM = new RegExp(
+  [
+    `(?<!${EDGE})P[012](?!${EDGE})`,
+    'regression[\\s*_`]*:',
+    'verdict[\\s*_`]*:[\\s*_`]*regression',
+    '^(?:[^ \\t\\n]|[ \\t]*(?:[-*+]|\\d+[.)])[ \\t]).*\\S:\\d',
+  ].join('|'),
+  'imu'
+);
+const VERDICT_ENDS_LINE = /verdict[ \t*_`]*:[ \t*_`]*regression[ \t*_`.]*$/gim;
 // An item's explanation (`detail`), as Codex prints a finding (codex-rs review_format.rs):
 // the bullet `- <title> — <place>`, then each line of the finding's body two blanks in. The
 // lines after the item's text that sit indented under its bullet, and the blank lines among
@@ -173,8 +188,9 @@ const PLACE = /^[^\s`]+:\d+(?:-\d+)?$/;
 
 // Codex's output read into items ([P0]-[P3]), regression findings and the verdict.
 // `verdict_regression` is true when `VERDICT: REGRESSION` appears, its backticks, asterisks
-// and underscores read as blanks as the trailer check reads them, and no [P0]-[P2] item or
-// regression finding does; `verdict_line` is the line holding the verdict, as written (''
+// and underscores read as blanks as the trailer check reads them, and nothing listed accounts
+// for it: no [P0]-[P2] item or regression finding, or test requests alone in a review that
+// shows OTHER_PROBLEM; `verdict_line` is the line holding the verdict, as written (''
 // when there is none). The lane prints its review twice over, so a repeated item or
 // regression finding counts once. An item is named by its text line (`raw`); its
 // explanation (`detail`) rides along and never changes which item it is.
@@ -203,13 +219,26 @@ export function parseCodexItems(text) {
   }
   // one blank for each mark, so the match's place is the same in the body
   const verdict = body.replace(/[`*_]/g, ' ').match(VERDICT_REGRESSION);
-  const blocks = items.some((item) => item.prio <= 2) || regression.length > 0;
+  const others = items.filter((item) => item.prio <= 2 && !isTestRequest(item.prio, item.raw));
+  const asks = items.some((item) => isTestRequest(item.prio, item.raw));
+  const listed = others.length > 0 || regression.length > 0 || (asks && !OTHER_PROBLEM.test(besides(body)));
   return {
     items,
     regression,
-    verdict_regression: verdict !== null && !blocks,
+    verdict_regression: verdict !== null && !listed,
     verdict_line: verdict ? lineAround(body, verdict.index, verdict[0].length) : '',
   };
+}
+
+// What a review says besides its test requests: the review with each of them, and each [P3]
+// item, cut to its title, and without VERDICT: REGRESSION where that ends a line.
+function besides(body) {
+  return body
+    .replace(CODEX_ITEM, (all, _indent, prio, same, under, next) => {
+      const raw = (same || under || next || '').trim();
+      return prio === '3' || isTestRequest(Number(prio), raw) ? (raw.match(LOCATION)?.[1] ?? raw) : all;
+    })
+    .replace(VERDICT_ENDS_LINE, '');
 }
 
 // The explanation of the item `m` matched in `body` (see ITEM_START above). It takes the lines
@@ -309,7 +338,7 @@ function lineAround(body, start, length) {
 // Whether an item of priority `prio` and text line `raw` is a test request (TEST_WORDS above).
 function isTestRequest(prio, raw) {
   const at = raw.match(LOCATION);
-  return prio <= 2 && at !== null && TEST_WORDS.test(at[1]) && !ANOTHER_PRIORITY.test(at[1]);
+  return prio <= 2 && at !== null && TEST_WORDS.test(at[1]) && !OTHER_PROBLEM.test(at[1]);
 }
 
 // How many problems a parsed Codex output reports: its [P0]-[P2] items, test requests among

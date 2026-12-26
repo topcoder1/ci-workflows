@@ -765,6 +765,8 @@ const NOT_TEST_REQUESTS = [
   '- [P2] Close the file — tests/my app.py:3',
   // two items on one line are read as one, so the second must not go with the first
   '- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2',
+  '- [P2] Add a test for the retry path, [p1] close the file — src/b.py:2',
+  '- [P2] Close the file — tests/a.py:3 — src/b.py:3',
   // the explanation is not the title
   '- [P2] Validate the signature first — src/a.py:1-2\n  No test covers this, so add one.',
 ];
@@ -809,6 +811,33 @@ test('VERDICT: REGRESSION over test requests alone is theirs, and blocks nothing
   assert.equal(p3.verdict_regression, true);
   assert.equal(codexBlocking(p3), 1);
   assert.equal(codexReported(p3), 1);
+});
+
+test('VERDICT: REGRESSION over test requests blocks when the review shows any other problem', () => {
+  const said = (beside) => `The retry is new.\n\n${TEST_REQUESTS[0]}\n${beside}\n\nVERDICT: REGRESSION`;
+  for (const beside of [
+    'I found one regression: the retry loop never stops.',
+    '- **P1** The retry loop never stops.',
+    '- Close the file on the error path — src/b.py:3-4',
+    '  * Close the file on the error path — src/b.py:3-4',
+    'The file opened at src/b.py:3 is never closed.',
+    '- [P3] One regression: the retry loop never stops — src/a.py:3',
+    '**Verdict:** regression, the retry loop never stops',
+  ]) {
+    const parsed = parseCodexItems(said(beside));
+    assert.equal(codexBlocking(parsed), 1, beside);
+    // the finding carries the whole review, as a lone verdict's does
+    const held = codexFindings(parsed, 'codex:902.1', B, said(beside)).filter((f) => f.blocking);
+    assert.deepEqual(held.map((f) => f.id), ['codex:902.1:v'], beside);
+    assert.ok(held[0].text.includes(beside), beside);
+  }
+  for (const beside of [
+    '- [P3] Rename the helper — src/u.py:1',
+    '  The loop at src/retry.py:14 runs three times.',
+    'The retry looks right, but it has no regression test.',
+  ]) {
+    assert.equal(codexBlocking(parseCodexItems(said(beside))), 0, beside);
+  }
 });
 
 test('decide passes a pull request whose only Codex findings are test requests, and lists them as advisory', () => {

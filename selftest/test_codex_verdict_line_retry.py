@@ -551,13 +551,21 @@ def test_a_review_only_the_comment_job_reads_as_a_regression_gets_no_clean_line(
     assert reading(r.out / "codex.verdict.full") == ("regression", "regression", "true")
 
 
-def test_a_review_of_test_requests_alone_gets_the_regression_line_without_asking(
-    tmp_path,
+@pytest.mark.parametrize(
+    "summary, blocks",
+    [
+        ("The retry loop is new.", 0),
+        # Only the verdict holds a problem told like this, and it still does.
+        ("I found one regression: the retry loop never stops.", 1),
+    ],
+)
+def test_a_review_of_test_requests_gets_the_regression_line_without_asking(
+    tmp_path, summary, blocks
 ):
     # The gate holds nothing for them, but Codex did report them: a CLEAN line would
     # contradict the review, and asking would be a paid call for an answer already known.
     review = (
-        "The retry loop is new.\n\nReview comment:\n\n"
+        f"{summary}\n\nReview comment:\n\n"
         "- [P2] Add a test for the retry loop — ./app.py:3-9\n  Nothing exercises it."
     )
     assert gate_blocking(review) == 0
@@ -566,6 +574,7 @@ def test_a_review_of_test_requests_alone_gets_the_regression_line_without_asking
     assert done.returncode == 0, done.stdout + done.stderr
     assert r.asked() is None
     assert r.verdict() == review + "\n\nVERDICT: REGRESSION\n"
+    assert gate_blocking(r.verdict()) == blocks
 
 
 @pytest.mark.parametrize(

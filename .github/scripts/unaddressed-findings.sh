@@ -581,16 +581,20 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # the same titles the same way (ci-workflows review-gate-core.mjs,
 # isTestRequest, which says more; its selftest runs both on one corpus).
 #
-# A Codex comment is left out when test requests are all it reports: take each
-# one's [Pn] tag off, and VERDICT: REGRESSION, which is their verdict, and
-# FINDING_RE, the widest test here, matches nothing in the rest. If it matches
-# anything there (another item, a `regression:` line, a severity named in a
-# title or in prose), the comment is judged WHOLE, by the tests below, never by
+# A Codex comment is left out when test requests are all it reports: cut each
+# one, and each [P3] item, to its title, take VERDICT: REGRESSION off where it
+# ends a line, and OTHER_PROBLEM_RE matches nothing in the rest. It is
+# FINDING_RE, the widest test here, and `regression:` or the verdict in any
+# spelling, and a place in the code, at the margin or in a list: an item still
+# names one when Codex leaves its [Pn] off, as it does in about 1 review of 12. A
+# problem told in plain prose with none of these goes unseen beside a test
+# request: it can't be told from the summary that opens every review.
+# If anything shows, the comment is judged WHOLE, by the tests below, never by
 # what was left of it: a clean phrase about another axis cancels a mid-line
 # [P1], so with the item's own tag gone a real finding on its line would pass.
 # What stays a finding, because this LEAVES THINGS OUT and so must be narrow:
 #   * an item whose place alone is about tests (`— tests/test_app.py:12`): a
-#     defect in a test file is a defect. TEST_ITEM_RE splits the title from its
+#     defect in a test file is a defect. CODEX_ITEM_RE splits the title from its
 #     place, and an item with no place it can read, or its title on a line of
 #     its own, keeps its tag;
 #   * a test request in any other comment, whoever wrote it. Codex's has
@@ -601,9 +605,11 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     (see REVIEW_FOOTER_RE).
 # All of these are linear: a jq regex abort would empty the finding list.
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
-CODEX_FOOTER_RE='(^|\n)<sub>Model: [^\n]*</sub>[[:space:]]*(<!-- review-gate [^\n]*-->[[:space:]]*)?$'
-TEST_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P[012]\](?<title>.*[^[:space:]])[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
+CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^<>\n]*-->[[:space:]]*)?$'
+CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>.*[^[:space:]])[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
 TEST_WORDS_RE='\b(tests?|tested|testing|untested|coverage|assert\w*)\b'
+VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
+OTHER_PROBLEM_RE="$FINDING_RE"'|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)([^ \t\n]|[ \t]*([-*+]|[0-9]+[.)])[ \t])[^\n]*[^[:space:]]:[0-9]'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -882,16 +888,16 @@ check_pr() {
                  --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
                  --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" \
                  --arg codex "$CODEX_REVIEW_RE" --arg cfoot "$CODEX_FOOTER_RE" \
-                 --arg titem "$TEST_ITEM_RE" --arg twords "$TEST_WORDS_RE" '
+                 --arg item "$CODEX_ITEM_RE" --arg twords "$TEST_WORDS_RE" \
+                 --arg vend "$VERDICT_ENDS_LINE_RE" --arg other "$OTHER_PROBLEM_RE" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
-    def test_request: any(capture($titem); .title | test($twords; "i"));
+    def item: capture($item) | .asks = (.prio != "3" and (.title | test($twords; "i")));
     def only_test_requests: .user.login == "github-actions[bot]"
-      and ((.body // "")
-           | test($codex) and test($cfoot) and any(split("\n")[]; test_request)
+      and ((.body // "") | split("\r") | join("\n")
+           | test($codex) and test($cfoot) and any(split("\n")[] | item; .asks)
              and (split("\n")
-                  | map(if test_request then sub("\\[P[012]\\]"; "") else . end)
-                  | join("\n") | gsub("verdict:[[:space:]]*regression"; ""; "i")
-                  | canon | test($find; "i") | not));
+                  | map((item | select(.asks or .prio == "3") | .title) // sub($vend; ""; "i"))
+                  | join("\n") | test($other; "i") | not));
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
           | select((.user.login == "github-actions[bot]"
