@@ -282,10 +282,16 @@ jobs:
         # with `run_shellcheck: true`. Use string comparison via format()
         # to dodge GHA's loose-numeric-coercion equality gotcha.
         run: |
+          # It quotes the workflow files it reads, and the runner obeys a workflow
+          # command in any line a step prints. So its output goes through this:
+          # every line gets something of ours in front, and the older form, two
+          # hashes and a bracket, loses its bracket. `shell: bash` below sets
+          # pipefail, which keeps its exit status.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
           if [ "${{ format('{0}', inputs.run_shellcheck) }}" = "true" ]; then
-            ${{ steps.get_actionlint.outputs.executable }} -color
+            ${{ steps.get_actionlint.outputs.executable }} -color 2>&1 | quoted
           else
-            ${{ steps.get_actionlint.outputs.executable }} -color -shellcheck=
+            ${{ steps.get_actionlint.outputs.executable }} -color -shellcheck= 2>&1 | quoted
           fi
         shell: bash
 
@@ -385,7 +391,17 @@ jobs:
               exit 1
             fi
           fi
-          python3 "$checker" .github/workflows
+
+          # Its findings are annotations on stdout, and it escapes the names in
+          # them. A traceback on stderr can quote a file name or a YAML value as
+          # it is, and the runner obeys a workflow command in any line a step
+          # prints, so stderr goes through the filter: every line gets something
+          # of ours in front, and the older form, two hashes and a bracket, loses
+          # its bracket. pipefail keeps the checker's exit status.
+          {
+            python3 "$checker" .github/workflows 2>&1 >&3 \
+              | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
+          } 3>&1
         shell: bash
 
   prettier:
@@ -409,6 +425,14 @@ jobs:
       # would go red on pre-existing drift in files the PR never touched).
       pull-requests: read
     steps:
+      # Before the checkout, away from the PR's files: this action prints what
+      # npm and yarn say after reading .npmrc and .yarnrc in the workspace, and
+      # the runner obeys workflow commands in an action's log, which no step can
+      # filter. Pinned by selftest/test_merge_lanes_log_commands.py.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+
       - uses: actions/checkout@v7
         with:
           # SECURITY: on a pull_request event the checked-out tree (the merge
@@ -421,10 +445,6 @@ jobs:
           # influence, mirroring prettier-autofix.yml.
           persist-credentials: false
           fetch-depth: 0
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "20"
 
       # Base-only prettier config + an off-checkout prettier CLI. These two
       # steps are BYTE-IDENTICAL to prettier-autofix.yml's (the write lane), so
@@ -777,6 +797,12 @@ jobs:
             exit 0
           fi
 
+          # The runner obeys a workflow command in any line a step prints, and a
+          # file name can hold one, so names reach the log through this: every
+          # line gets something of ours in front, and the older form, two hashes
+          # and a bracket, loses its bracket.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
+
           # Prettier hard-errors on explicitly specified symlinks
           # ("Explicitly specified pattern '<path>' is a symbolic link") —
           # some repos track symlinked files by convention (dotclaude's
@@ -791,7 +817,7 @@ jobs:
           done
           if [ "${#SYMLINKS[@]}" -gt 0 ]; then
             echo "Skipping ${#SYMLINKS[@]} symlink(s) (prettier rejects explicit symlink targets):"
-            printf '  %s\n' "${SYMLINKS[@]}"
+            printf '%s\n' "${SYMLINKS[@]}" | quoted
           fi
           # Guarded assignment: expanding an EMPTY array under `set -u`
           # is an unbound-variable error on bash <4.4 (macOS ships 3.2 —
@@ -805,7 +831,7 @@ jobs:
           fi
 
           echo "Mode: files (${#TARGETS[@]} target(s) after glob ∩ changed-files):"
-          printf '  %s\n' "${TARGETS[@]}"
+          printf '%s\n' "${TARGETS[@]}" | quoted
           {
             echo "mode=files"
             echo "files<<__EOF__"
@@ -826,6 +852,12 @@ jobs:
           PRETTIER_BIN: ${{ steps.ptool.outputs.prettier_bin }}
         run: |
           set -euo pipefail
+          # Prettier names each file and quotes what it can't parse, and the
+          # runner obeys a workflow command in any line a step prints. So all of
+          # it goes through this: every line gets something of ours in front, and
+          # the older form, two hashes and a bracket, loses its bracket. pipefail
+          # keeps Prettier's exit status.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
           PRETTIER="${PRETTIER_BIN:?prettier binary not resolved}"
           # Always --config a base-resolved file (the resolve step guarantees
           # one — the base config, or an empty {}). --config suppresses
@@ -847,7 +879,7 @@ jobs:
               ;;
             glob)
               echo "Checking glob: $GLOB"
-              "$PRETTIER" "${CFG[@]}" --check -- "$GLOB"
+              "$PRETTIER" "${CFG[@]}" --check -- "$GLOB" 2>&1 | quoted
               ;;
             files)
               # bash-3.2-safe read loop (no mapfile) so the selftest exercises
@@ -858,8 +890,8 @@ jobs:
                 [ -n "$f" ] && cleaned+=("$f")
               done <<< "$FILES"
               echo "Checking ${#cleaned[@]} PR-changed file(s):"
-              printf '  %s\n' ${cleaned[@]+"${cleaned[@]}"}
-              "$PRETTIER" "${CFG[@]}" --check -- ${cleaned[@]+"${cleaned[@]}"}
+              printf '%s\n' ${cleaned[@]+"${cleaned[@]}"} | quoted
+              "$PRETTIER" "${CFG[@]}" --check -- ${cleaned[@]+"${cleaned[@]}"} 2>&1 | quoted
               ;;
             *)
               echo "::error::Unknown prettier target mode: '$MODE'"
@@ -937,8 +969,14 @@ jobs:
           mapfile -t UNIQUE < <(printf '%s\n' "${ALL[@]}" | sort -u)
 
           echo "Checking ${#UNIQUE[@]} script(s) at severity=${SEVERITY}:"
-          printf '  %s\n' "${UNIQUE[@]}"
-          shellcheck -S "$SEVERITY" "${UNIQUE[@]}"
+          # shellcheck prints the lines it complains about, and the runner obeys a
+          # workflow command in any line a step prints. So the names and its
+          # output go through this: every line gets something of ours in front,
+          # and the older form, two hashes and a bracket, loses its bracket.
+          # pipefail keeps its exit status.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
+          printf '%s\n' "${UNIQUE[@]}" | quoted
+          shellcheck -S "$SEVERITY" "${UNIQUE[@]}" 2>&1 | quoted
         shell: bash
 
   ruff:
@@ -1075,17 +1113,24 @@ jobs:
           # could execute code on the runner or fake a pass. This job must
           # never execute checkout content, the same property the prettier
           # job keeps with --ignore-scripts. (Codex review rounds 1-2.)
+
+          # ruff prints the lines it complains about, and the runner obeys a
+          # workflow command in any line a step prints. So its output goes through
+          # this: every line gets something of ours in front, and the older form,
+          # two hashes and a bracket, loses its bracket. pipefail keeps its exit
+          # status.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
           RC=0
           if [ "$RUN_CHECK" = "true" ]; then
             echo "ruff check (v${RUFF_VERSION}): ${DIRS[*]}"
-            pipx run --spec "ruff==${RUFF_VERSION}" ruff check "${DIRS[@]}" || RC=1
+            pipx run --spec "ruff==${RUFF_VERSION}" ruff check "${DIRS[@]}" 2>&1 | quoted || RC=1
           fi
           # Run BOTH before exiting. Short-circuiting on the first failure
           # would hide the formatter's findings behind a lint failure (or the
           # reverse), so one red gate would take two fix cycles to clear.
           if [ "$RUN_FORMAT" = "true" ]; then
             echo "ruff format --check (v${RUFF_VERSION}): ${DIRS[*]}"
-            pipx run --spec "ruff==${RUFF_VERSION}" ruff format --check "${DIRS[@]}" || RC=1
+            pipx run --spec "ruff==${RUFF_VERSION}" ruff format --check "${DIRS[@]}" 2>&1 | quoted || RC=1
           fi
           exit "$RC"
         shell: bash

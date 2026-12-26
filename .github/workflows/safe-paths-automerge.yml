@@ -343,6 +343,15 @@ jobs:
           fi
           [ "$list_rc" -eq 0 ] || exit "$list_rc"
 
+          # The runner obeys a workflow command in any line a step prints, and a
+          # file name can hold one. The lists of names below reach the log only
+          # through this: each line gets something of ours in front, so none
+          # starts with a command, and the runner's older form, two hashes and a
+          # bracket, which it obeys anywhere in a line, loses its bracket. Print
+          # them with printf '%s', never %b, which would turn a name's backslash
+          # bytes into lines. Pinned by selftest/test_merge_lanes_log_commands.py.
+          quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
+
           override_hits=""
           while IFS= read -r f; do
             [ -z "$f" ] && continue
@@ -361,12 +370,7 @@ jobs:
             echo "reason=unsafe-override" >> "$GITHUB_OUTPUT"
             echo "Not safe — diff touches a built-in unsafe-override path."
             echo "Override hits:"
-            # Render with printf '%s', never %b. These lists are built from
-            # PR-controlled file names and go to the step log — which the
-            # runner scans for ::workflow commands:: — so %b-expanding a name's
-            # backslash bytes into standalone lines is an injection surface.
-            # (Same reasoning as the risk step in claude-author-automerge.yml.)
-            printf '%s' "$override_hits"
+            printf '%s' "$override_hits" | quoted
             exit 0
           fi
 
@@ -702,7 +706,7 @@ jobs:
             # alone. Keep the human-readable list on the step log only.
             echo "Not all safe — deferring to other automerge workflows."
             echo "Unsafe files:"
-            printf '%s' "$unsafe_files"
+            printf '%s' "$unsafe_files" | quoted
 
             # STANDING-ARM CHECK (2026-09-29). This workflow never ARMS a diff
             # like this one, but it may have armed the PR already: it arms a
@@ -782,7 +786,7 @@ jobs:
                 echo "::warning::An auto-merge arm is standing and this diff touches risk-tier paths — revoking it. Apply '$bypass_label' to release."
               fi
               echo "Risk-tier hits:"
-              printf '%s' "$annotated"
+              printf '%s' "$annotated" | quoted
             fi
           else
             # TIER 2 — RISK-TIER HOLD, where this workflow would arm. Placing
@@ -814,13 +818,13 @@ jobs:
             if [ -n "$risk_hits" ]; then
               if [ "$risk_released" = "1" ]; then
                 echo "::notice::Risk-tier paths present but '$bypass_label' is applied — hold released."
-                printf '%s' "$annotated"
+                printf '%s' "$annotated" | quoted
               else
                 echo "all_safe=0" >> "$GITHUB_OUTPUT"
                 echo "reason=risk-tier-hold" >> "$GITHUB_OUTPUT"
                 echo "::warning::Diff is docs/tests-only but touches risk-tier paths — holding for a human. Apply '$bypass_label' to release."
                 echo "Risk-tier hits:"
-                printf '%s' "$annotated"
+                printf '%s' "$annotated" | quoted
                 exit 0
               fi
             fi
@@ -854,7 +858,7 @@ jobs:
             if [ -n "$unsafe_sources" ]; then
               echo "renames_safe=0" >> "$GITHUB_OUTPUT"
               echo "Not arming — a renamed file's old path is outside the safe paths:"
-              printf '%s' "$unsafe_sources"
+              printf '%s' "$unsafe_sources" | quoted
             else
               echo "renames_safe=1" >> "$GITHUB_OUTPUT"
             fi
@@ -1104,7 +1108,7 @@ jobs:
           cls_err=$(mktemp)
           if ! class=$(cd "$work/repo" && printf '%s\n' "$changed" | node "$work/classify.mjs" 2>"$cls_err"); then
             hold "classifier-error" \
-              "classify.mjs failed against .github/risk-paths.yml@${rules_ref} — refusing to arm auto-merge (fail closed). Output: $(tr '\n' ' ' < "$cls_err")"
+              "classify.mjs failed against .github/risk-paths.yml@${rules_ref} — refusing to arm auto-merge (fail closed). Output: $(tr '\r\n' '  ' < "$cls_err")"
           fi
           rm -f "$cls_err"
           class=$(printf '%s' "$class" | tr -d '[:space:]')
