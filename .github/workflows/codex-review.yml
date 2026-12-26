@@ -36,6 +36,9 @@ on:
           the trailer: the model frequently omits it, and requiring it
           reddened a clean PR the first time this ran for real.
 
+          A request for a test counts here as before, though the review gate
+          and the merge check take it as advice (December 2026).
+
           Opting in also withdraws the auto-merge bypass on a bad review:
           claude-author-automerge.yml's Option B treats a SUCCESS conclusion
           on `codex_check_name` as a substitute for the risk-tier manual-merge
@@ -1292,10 +1295,17 @@ jobs:
           # comment at the top).
           # -c model="$CODEX_MODEL": pinned at the job level; see the env
           # comment on jobs.codex-review for why the model must not float.
-          # -c model_reasoning_effort=low: diff review is shallow analysis
-          # work — medium/high reasoning roughly doubles cost per call without
-          # measurable change in regression-finding rate on the 3-axis prompt
-          # above. Keep the door open to bumping back up if FN rate climbs.
+          # -c model_reasoning_effort=medium: measured in December 2026 on
+          # this prompt and model, over 34 merged changes with a known bug
+          # and 40 clean ones, two runs each. Low caught a known bug in 5 of
+          # 68 runs, medium in 18, high in 14. Medium costs about twice as
+          # much a review as low and takes about 40 seconds, against 20. It
+          # also asks for more tests, which held clean changes: 40 of 80
+          # runs, against low's 27. So test requests no longer hold a merge
+          # (isTestRequest in review-gate-core.mjs, and
+          # unaddressed-findings.sh): that leaves 17 catches and 7 held.
+          # Lower one without the other and medium holds more merges than
+          # low did. review-gate-recheck.mjs runs at the same effort.
           #
           # The redactors: everything Codex prints is the model's text or a
           # command's output read from the diff. Codex's stderr, its running
@@ -1324,7 +1334,7 @@ jobs:
           codex \
             --dangerously-bypass-approvals-and-sandbox \
             -c model="$CODEX_MODEL" \
-            -c model_reasoning_effort=low \
+            -c model_reasoning_effort=medium \
             review "$PROMPT" 2>&1 >/tmp/codex.answer \
             | python3 "${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor/redact_secrets.py" \
             | tee /tmp/codex.out \
@@ -1400,7 +1410,7 @@ jobs:
             echo "### Codex review provenance"
             echo "- CLI: \`${codex_version:-unknown}\`"
             echo "- Model: \`${model}\`"
-            echo "- Reasoning effort: \`low\`"
+            echo "- Reasoning effort: \`medium\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
           # Enforce the pin. A CLI that ignored or renamed `-c model=` would
@@ -1516,20 +1526,22 @@ jobs:
           # A review either one already reads as a regression ([P0]-[P2] items,
           # `regression:` lines, VERDICT: REGRESSION anywhere, as each reads them) gets the
           # REGRESSION line without asking: a CLEAN line would contradict it, and where only
-          # the comment job read it so, would let the gate pass it. Codex is asked only
-          # about a review both read as clean, where its answer decides.
-          blocking_js='import { readFileSync } from "node:fs";
+          # the comment job read it so, would let the gate pass it. Test requests count here,
+          # though the gate holds nothing for them: Codex reported them, so its answer is
+          # known. Codex is asked only about a review both read as clean, where its answer
+          # decides.
+          reported_js='import { readFileSync } from "node:fs";
           import { pathToFileURL } from "node:url";
           const core = await import(pathToFileURL(process.argv[1]).href);
-          process.stdout.write(String(core.codexBlocking(core.parseCodexItems(readFileSync(process.argv[2], "utf8")))));'
-          if ! blocking=$(node --input-type=module -e "$blocking_js" "${CODEX_SCRIPTS:?}/review-gate-core.mjs" "$full" < /dev/null) \
-              || ! [[ $blocking =~ ^[0-9]+$ ]]; then
+          process.stdout.write(String(core.codexReported(core.parseCodexItems(readFileSync(process.argv[2], "utf8")))));'
+          if ! reported=$(node --input-type=module -e "$reported_js" "${CODEX_SCRIPTS:?}/review-gate-core.mjs" "$full" < /dev/null) \
+              || ! [[ $reported =~ ^[0-9]+$ ]]; then
             echo "::warning::review gate: could not read Codex's review as the gate reads it, so the gate reads this run as a lane error."
             exit 0
           fi
-          if [ "$state" = regression ] || [ "$blocking" -gt 0 ]; then
+          if [ "$state" = regression ] || [ "$reported" -gt 0 ]; then
             add_line REGRESSION || exit 0
-            echo "::notice::review gate: Codex's answer did not end in its VERDICT: line, and it already reads as a regression (the comment job: ${state}; the gate: ${blocking} blocking finding(s)), so VERDICT: REGRESSION is now its last line, added without asking."
+            echo "::notice::review gate: Codex's answer did not end in its VERDICT: line, and it already reads as a regression (the comment job: ${state}; the gate: ${reported} finding(s)), so VERDICT: REGRESSION is now its last line, added without asking."
             echo "- Verdict line: added without asking, as the review already reads as a regression: \`VERDICT: REGRESSION\`" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -1561,7 +1573,7 @@ jobs:
           # the way; stdout, the answer alone, to a file.
           if ! codex exec resume \
               -c model="$CODEX_MODEL" \
-              -c model_reasoning_effort=low \
+              -c model_reasoning_effort=medium \
               -c sandbox_mode=read-only \
               "$session" "$prompt" 2>&1 >/tmp/codex.retry.answer < /dev/null \
               | python3 "${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor/redact_secrets.py" \
@@ -1897,7 +1909,7 @@ jobs:
               echo "_The verdict outgrew the ${cap}-byte comment cap; $(( $(wc -c < /tmp/codex.verdict.elided) )) byte(s) were cut at a line boundary and are preserved in this workflow run's log._"
             fi
             echo
-            echo "<sub>Model: \`$(cat /tmp/codex.model 2>/dev/null || echo unknown)\` · CLI: \`$(cat /tmp/codex.cliversion 2>/dev/null || echo unknown)\` · reasoning: \`low\`</sub>"
+            echo "<sub>Model: \`$(cat /tmp/codex.model 2>/dev/null || echo unknown)\` · CLI: \`$(cat /tmp/codex.cliversion 2>/dev/null || echo unknown)\` · reasoning: \`medium\`</sub>"
             # The review gate's marker, the comment's last line: review-gate.mjs
             # names this review's findings after the run and attempt, and reads
             # the head they were found on, from it. Only with a mode, and only

@@ -40,7 +40,8 @@
 #       behind those same prefixes (the anchor's whole job)
 #   V8. neither the normalizer nor the marker backtracks catastrophically —
 #       400-char runs of `>` `#` `*` `-` `|` `_` `` ` `` `1.` must not abort
-#       the regex engine (an abort reads as CLEAN and ARMS auto-merge)
+#       the regex engine (an abort is an error until a newer commit; before V34
+#       it read as CLEAN and ARMED auto-merge)
 #   V9. SUPERSET INVARIANT, differential: every shape the ORIGINAL marker
 #       matched must still match, over the cross product of block prefix ×
 #       marker spelling × path wrapping × with/without `:LINE` (2688 shapes).
@@ -516,10 +517,10 @@ fi
 # whose body also repeats — is the classic `(a+)+`: a run of N markers has
 # 2^(N-1) partitions and Oniguruma walks them all. With `>+`/`#{1,6}` in place,
 # 20 `>` then `regression: none` aborts jq with "Regex failure:
-# retry-limit-in-match over". The detector sends jq's stderr to /dev/null, so
-# that abort empties the finding list and the gate reads CLEAN — it would arm
-# auto-merge on hostile input. jq is driven directly here because at detector
-# level the abort and a genuine pass are the same rc and the same output.
+# retry-limit-in-match over". Before V34 that abort emptied the finding list and
+# the gate read CLEAN — it would have armed auto-merge on hostile input. Now the
+# detector ends in an error until a newer commit. jq is driven directly here so
+# that a failure names the pattern.
 # ---------------------------------------------------------------------------
 mk_issue() {  # $1 = body, $2 = login (default claude[bot])
   jq -n --arg b "$1" --arg u "${2:-claude[bot]}" \
@@ -592,11 +593,10 @@ else
 
 # V8. Nothing in the pipeline may backtrack catastrophically. An Oniguruma
 # retry-limit abort exits jq non-zero with an empty result, and the detector
-# sends jq's stderr to /dev/null — so the finding list comes back empty, the
-# gate reads CLEAN and ARMS AUTO-MERGE on hostile input. jq is driven directly
-# here because at detector level the abort and a genuine pass are the same rc
-# and the same output. Runs like these are ordinary in bot comments: quoted
-# replies nest, and a pasted conflict marker is seven `>`.
+# then ends in an error that holds the PR until a newer commit (before V34
+# it read CLEAN and ARMED AUTO-MERGE). jq is driven directly here so that a
+# failure names the pattern. Runs like these are ordinary in bot comments:
+# quoted replies nest, and a pasted conflict marker is seven `>`.
 #
 # The property being pinned is that every repetition consumes a FIXED number of
 # characters per iteration. _BLOCK_PREFIX is stronger still — `^`-anchored with
@@ -979,9 +979,8 @@ fi
 
 # V13b. The override marker carries its own prefix loop now, so it needs its own
 # backtracking guard — the V8 loop above drives the NORMALIZED pipeline and
-# would not see this expression at all. Same stakes: a retry-limit abort exits
-# jq non-zero with an empty result, stderr goes to /dev/null, and the gate reads
-# CLEAN and ARMS on hostile input.
+# would not see this expression at all. Same stakes: a retry-limit abort is an
+# error until a newer commit.
 #
 # The property: each alternative in `([[:space:]]*(>|[-*+]|[0-9]+[.)]|#))*`
 # either consumes exactly one character or is a digit run TERMINATED by `[.)]`,
@@ -1544,6 +1543,312 @@ fi
 if [ "$v27_fail" -eq 0 ]; then
   echo "✓ V27 an older version's notice (no :v2) counts, LF and CRLF, every name; this workflow writes no such marker"
 else
+  failed=1
+fi
+
+# ---------------------------------------------------------------------------
+# V28-V34. A Codex comment that only asks for tests is advice.
+#
+# The review gate reads a [P0]-[P2] item whose title asks for tests as advisory
+# (review-gate-core.mjs, isTestRequest). This check holds the merge in every
+# repo where that gate only reports, so the two must agree: V30 and V32 run both
+# on one corpus. The corpus is written out here, never built from either rule.
+# ---------------------------------------------------------------------------
+ACTIONS='github-actions[bot]'
+FOOT='<sub>Model: `gpt-5.6-sol` · CLI: `codex-cli 0.158.0` · reasoning: `medium`</sub>
+<!-- review-gate run=902 attempt=1 head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->'
+codex_says() { printf '### Codex review\n\n%s\n\n%s' "$1" "$FOOT"; }
+ASK='- [P2] Add a test for the retry path — ./src/retry.py:12-20
+  No test reaches the last retry.'
+
+expect_rc 0 "V28a one test request, the lane's REGRESSION line" "$(codex_says "$ASK
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 0 "V28b two, a [P1] among them" "$(codex_says "$ASK
+- [P1] Assert the post-state of the cache — ./src/cache.py:7
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 0 "V28c the comment with CRLF line ends" "$(codex_says "$ASK
+
+VERDICT: REGRESSION" | sed $'s/$/\r/')" "$ACTIONS"
+expect_rc 0 "V28d a clean phrase beside a test request" "$(codex_says "No issues found on the other axes.
+
+$ASK
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 0 "V28e the footer alone, from a caller without the review gate" "### Codex review
+
+$ASK
+
+VERDICT: REGRESSION
+
+${FOOT%%$'\n'*}" "$ACTIONS"
+expect_rc 1 "V29a a defect beside a test request" "$(codex_says "$ASK
+- [P2] Close the file — ./src/a.py:1
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 1 "V29b a regression: line beside one" "$(codex_says "regression: ./src/a.py:3 - no test exercises the new error path
+$ASK")" "$ACTIONS"
+expect_rc 1 "V29c a defect in a test file" "$(codex_says "- [P2] Close the temporary file — ./tests/test_app.py:12-20")" "$ACTIONS"
+expect_rc 1 "V29d a severity named in a test request's explanation" "$(codex_says "$ASK
+  This hides a P1 token leak.")" "$ACTIONS"
+expect_rc 1 "V29e the REGRESSION verdict with no item" "$(codex_says "The cache key ignores the tenant.
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 1 "V29f the same words from another bot" "$(codex_says "$ASK")" "claude[bot]"
+expect_rc 1 "V29g the same words under another header" "### Another review
+
+$ASK
+
+$FOOT" "$ACTIONS"
+expect_rc 1 "V29l a [P3] about tests under the REGRESSION verdict" "$(codex_says "- [P3] Add a test for the retry path — ./src/retry.py:12
+
+VERDICT: REGRESSION")" "$ACTIONS"
+
+# A clean phrase cancels a severity named mid-line or in prose, so what is left beside a
+# test request must not be judged with the item's own tag already taken off.
+expect_rc 1 "V29h a [P1] on a test request's line, under a clean phrase" "$(codex_says "No issues found on the other axes.
+
+- [P2] Add a test for the retry path — ./src/a.py:1 - [P1] Close the file — ./src/b.py:2
+
+VERDICT: REGRESSION")" "$ACTIONS"
+expect_rc 1 "V29i a severity in its explanation, under a clean phrase" "$(codex_says "No issues found on the other axes.
+
+$ASK
+  This hides a P1 token leak.
+
+VERDICT: REGRESSION")" "$ACTIONS"
+# Claude Adversarial Review posts its model's text first, as the same bot: only the line
+# its workflow adds last tells the two apart.
+ADV='<sub>Claude Adversarial Review · [workflow run](https://github.com/o/r/actions/runs/1)</sub>'
+expect_rc 1 "V29j another lane's answer under Codex's header" "### Codex review
+
+$ASK
+
+$ADV" "$ACTIONS"
+expect_rc 1 "V29k the same, with a copy of Codex's footer above its own" "$(codex_says "$ASK")
+
+$ADV" "$ACTIONS"
+expect_rc 1 "V29m Codex's header below another text" "The retry loop never stops.
+
+$(codex_says "$ASK")" "$ACTIONS"
+expect_rc 1 "V29n more words in Codex's header" "### Codex review of the retry loop
+
+$ASK
+
+$FOOT" "$ACTIONS"
+expect_rc 1 "V29o a second marker below Codex's footer" "$(codex_says "$ASK")
+${FOOT#*$'\n'}" "$ACTIONS"
+
+# both_read <a Codex review>: this check's exit code in $got, how many findings the
+# review gate blocks on in $gate.
+both_read() {
+  mk_issue "$(codex_says "$1")" "$ACTIONS"
+  set +e
+  bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+  set -e
+  gate=$(node --input-type=module -e '
+    const core = await import(process.argv[1]);
+    process.stdout.write(String(core.codexBlocking(core.parseCodexItems(process.argv[2]))));
+  ' "file://$PWD/.github/scripts/review-gate-core.mjs" "$1" < /dev/null)
+}
+
+# V30. The gate and this check read each title alike.
+v30_fail=0
+while IFS='|' read -r blocks item; do
+  [ -n "$item" ] || continue
+  both_read "$item"
+  if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
+    echo "✗ V30 [$item]: expected $blocks, this check says $got, the review gate $gate"
+    v30_fail=1
+  fi
+done <<'ITEMS'
+0|- [P1] Tests never reach the new branch — src/a.py:3
+0|- [P0] Cover the untested rollback — ./src/b.py:4-9
+0|- [P2] The error path is not tested — `src/c.py:8`
+0|- [P2] Keep testing the old flag — src/d.py:1-1
+0|- [P2] Restore coverage of the fallback — src/e.py:5-6
+0|- [P2] Missing assertion on the counter – src/g.py:7-8
+0|* [P2] ADD A TEST — src/h.py:1
+0|  - [P2] Test the fallback - src/i.py:1
+0|+ [P2] Add a test — src/j.py:1
+0|- [P2] Add a test for p1_count — src/k.py:1
+1|- [P2] Stop leaking the token — test/coverage/assert.py:3
+1|- [P2] Use the latest contest entry — src/a.py:1
+1|- [P2] Rename test_mode before it ships — src/a.py:1
+1|- [P2] Check the attestation signature — src/a.py:1
+1|- [P2] Fix the тестtest defect — src/a.py:1
+1|- [P2] Fix the testтест defect — src/a.py:1
+0|- [P2] Проверка: add a test — src/a.py:1
+1|- [P2] Add a test for the retry path
+1|- [P2] Close the file — tests/my app.py:3
+1|- [P2] Add a test for the retry path — src/a.py:3 and stop the loop
+1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
+1|- [P2] Add a test for the retry path — src/a.py:1 - [p1] Close the file — src/b.py:2
+1|- [P2] Close the file — tests/test_a.py:3-9 - [P3] Rename the helper — src/u.py:1
+1|- [P2] Close the file — tests/a.py:3 — src/b.py:3
+1|- [P2] regression: src/a.py:3 - no test covers it — src/a.py:3
+ITEMS
+if [ "$v30_fail" -eq 0 ]; then
+  echo "✓ V30 this check and the review gate read the same titles as test requests"
+else
+  failed=1
+fi
+
+# V32. They read what stands beside a test request alike too: each holds on any sign
+# of another problem, however Codex wrote it, as each did before test requests became
+# advice. Every line goes between a test request and VERDICT: REGRESSION.
+v32_fail=0
+while IFS='|' read -r blocks beside; do
+  [ -n "$beside" ] || continue
+  both_read "$ASK
+$(printf '%b' "$beside")
+
+VERDICT: REGRESSION"
+  if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
+    echo "✗ V32 [$beside]: expected $blocks, this check says $got, the review gate $gate"
+    v32_fail=1
+  fi
+done <<'BESIDE'
+1|I found one regression: the retry loop never stops when the server answers 429.
+1|I found one **regression**: the retry loop never stops when the server answers 429.
+1|One regression: src/b.py:3 - the retry never stops
+1|One regression\n: the retry loop never stops when the server answers 429.
+1|Two problems; regression: src/b.py:3 - drops the auth header
+1|regression: the retry loop never stops when the server answers 429
+1|regression: `fetchAll()` now returns None on a timeout
+1|> **Regression:** drops the auth header
+1|Verdict:\nregression: src/b.py:3 - drops the auth header
+1|VERDICT: REGRESSION - the retry loop never stops
+1|**Verdict:** regression, the retry loop never stops
+1|**Verdict**: regression, the retry loop never stops
+1|Verdict:\nregression, the retry loop never stops
+1|Flagged 2 confirmed issues.
+1|P0: the retry loop never stops when the server answers 429.
+1|__P0__ The retry loop never stops when the server answers 429.
+1|__P1__ The retry loop never stops when the server answers 429.
+1|_P2_ The retry loop never stops when the server answers 429.
+1|Two P1s: the retry loop never stops when the server answers 429.
+1|P1-high: the retry loop never stops when the server answers 429.
+1|P1\xef\xb8\x8f\xe2\x83\xa3 The retry loop never stops when the server answers 429.
+1|- **P1** The retry loop never stops when the server answers 429.
+1|- **P1** Close the file on the error path — src/b.py:3-4
+1|1. [P1] Close the file on the error path — src/b.py:3-4
+1|[P1] Close the file on the error path — src/b.py:3-4
+1|+ [P2] Close the file on the error path — src/b.py:3-4
+1|- Close the file on the error path — src/b.py:3-4
+1|- Close the file on the error path\n  src/b.py:3-4
+1|- The retry loop never stops when the server answers 429.
+1|  * The retry loop never stops when the server answers 429.
+1|\t+\tThe retry loop never stops when the server answers 429.
+1|1. The retry loop never stops when the server answers 429.
+1|  12) The retry loop never stops when the server answers 429.
+1|• The retry loop never stops when the server answers 429.
+1|> - The retry loop never stops when the server answers 429.
+1|- [P3] Rename the helper
+1|- [P1]\n  Cover the rollback with a test — src/c.py:4
+1|The file opened at src/b.py:3 is never closed.
+1|x:12 never closes the file.
+1|- [P3] regression: src/a.py:3 - drops the header — src/a.py:3
+1|- [P3] VERDICT: REGRESSION — src/a.py:3
+1|- [P2] Add a test — src/a.py:1\rregression: src/b.py:3 - drops the auth header — src/b.py:3
+1|  No test reaches it.\r- Close the file on the error path — src/b.py:3
+0|- [P1] Cover the rollback with a test — src/c.py:4
+0|-[P1] Cover the rollback with a test — src/c.py:4
+0|- [P3] Rename the helper — src/u.py:1
+0|  The loop at src/retry.py:14 runs three times.
+0|  Nothing reads p1_count, max_p2, p2sh or STAGE_P0_END.
+0|> The retry loop is new.
+0|The retry looks right, but it has no regression test.
+0|No issues found on the other axes.
+0|**verdict: regression**.
+0|**Verdict**: **regression**
+BESIDE
+if [ "$v32_fail" -eq 0 ]; then
+  echo "✓ V32 this check and the review gate read what stands beside a test request alike"
+else
+  failed=1
+fi
+
+# V33. The verdict a review gives itself changes neither: a clean one, or none, clears
+# nothing that stands beside a test request.
+v33_fail=0
+for verdict in 'VERDICT: CLEAN' ''; do
+  for beside in '0|The retry is new.' '1|- The retry loop never stops when the server answers 429.'; do
+    both_read "$ASK
+${beside#*|}
+
+$verdict"
+    if [ "$got" != "${beside%%|*}" ] || [ "$gate" != "${beside%%|*}" ]; then
+      echo "✗ V33 [$beside] under [$verdict]: this check says $got, the review gate $gate"
+      v33_fail=1
+    fi
+  done
+done
+if [ "$v33_fail" -eq 0 ]; then
+  echo "✓ V33 a review's own verdict clears nothing beside a test request"
+else
+  failed=1
+fi
+
+# V31. The new patterns stay linear. jq's regex engine gives up on a pattern that
+# backtracks too far, and the check then judges nothing: a finding under hostile
+# text must still count (see V8).
+for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%020000d' 0)" \
+  "regression$(printf '%*s' 20000 '' | tr ' ' '*')" "verdict:$(printf '%*s' 20000 '')" "$(printf 'verdict: regression %.0s' {1..2000})"; do
+  expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
+- [P1] Close the file — src/a.py:1")" "$ACTIONS"
+done
+expect_rc 1 "V31 a defect after an item with 20000 blanks before its title" "$(codex_says "- [P2]$(printf '%*s' 20000 '')x
+- [P1] Close the file — src/a.py:1")" "$ACTIONS"
+for tail in "<sub>Model: $(printf '</sub> %.0s' {1..5000})x" "<sub>Model: x</sub>$(printf '%*s' 20000 '')x" \
+  "$(printf '<sub>Model: x</sub>\n%.0s' {1..3000})x" "<sub>Model: x</sub>
+$(printf '<!-- review-gate -->\n%.0s' {1..3000})x" \
+  "<sub>Model: $(printf '</sub><!-- review-gate %.0s' {1..1000})$(printf '%*s' 20000 '' | tr ' ' '-')"; do
+  expect_rc 1 "V31 a defect above a hostile footer of ${#tail} characters" "### Codex review
+
+$ASK
+- [P1] Close the file — src/a.py:1
+
+$tail" "$ACTIONS"
+done
+# And if jq does give up, the check says so: silence would read as clean. An older pattern, the
+# `regression:` marker's, still gives up on a line like this one, with a finding below it.
+mk_issue "No issues found on the other axes.
+$(printf '%*s' 6000 '' | tr ' ' '*')$(printf '**regression:**%.0s' {1..200})
+regression: src/a.py:3 - the retry loop never stops" "$ACTIONS"
+set +e
+bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+set -e
+if [ "$got" -ne 0 ]; then
+  echo "✓ V34 a finding below a line that stops jq is never clean"
+else
+  echo "✗ V34 a finding below a line that stops jq reads as clean"
+  failed=1
+fi
+# The same for a comment no pattern can read.
+jq -n '[{created_at:"2026-01-01T01:00:00Z",user:{login:"claude[bot]"},body:"**P1** Close the file"},
+  {created_at:"2026-01-01T01:00:00Z",user:{login:"claude[bot]"},body:5}]' > "$FX/issue.json"
+set +e
+bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+set -e
+if [ "$got" -eq 2 ]; then
+  echo "✓ V34 comments jq cannot judge are an error, never clean"
+else
+  echo "✗ V34 comments jq cannot judge: expected exit 2, got $got"
+  failed=1
+fi
+# Until a newer commit: it leaves the comment behind, as it does any finding.
+cp "$FX/meta.json" "$T/meta.was"
+echo '{"merged_at": null, "last_commit": "2026-01-01T02:00:00Z"}' > "$FX/meta.json"
+set +e
+bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+set -e
+cp "$T/meta.was" "$FX/meta.json"
+if [ "$got" -eq 0 ]; then
+  echo "✓ V34 a newer commit clears that error"
+else
+  echo "✗ V34 the same comments before a newer commit: expected exit 0, got $got"
   failed=1
 fi
 
