@@ -150,6 +150,15 @@ jobs:
       review_gate_mode: ${{ steps.gate_mode.outputs.mode }}
       skip_kind: ${{ steps.gate.outputs.skip_kind }}
     steps:
+      # Before the checkout: among the PR's files it would print what npm and
+      # yarn say after reading the PR's .npmrc and .yarnrc, and the runner
+      # obeys a workflow command in that text. Pinned by
+      # selftest/test_review_lanes_log_commands.py.
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
       - name: Checkout (full history for diff against base)
         uses: actions/checkout@v7
         with:
@@ -160,11 +169,6 @@ jobs:
           # this passes its token to that git command alone: see "Fetch the
           # base branch for the review".
           persist-credentials: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
 
       # Cost gate: skip the (paid) Codex run on PRs unlikely to surface
       # regressions — small diffs and docs/test-only diffs. `always_review:`
@@ -485,7 +489,14 @@ jobs:
           # too. A committed file whose line endings its text or eol
           # attribute would change can read as modified here too; the error
           # says how to renormalize it.
-          git ls-files -z --others --modified > "$dir/not-committed"
+          #
+          # git warns of an attribute it will not use by quoting the PR's
+          # .gitattributes, here and at update-index below. `quoted` prints that
+          # with the runner's workflow-command prefixes broken, as this
+          # workflow's other steps print text that is not theirs; pipefail
+          # still stops the step when git fails.
+          quoted() { tr '\r' '\n' | sed -e 's/##\[/#?[/g' -e 's/^/    | /' >&2; }
+          git ls-files -z --others --modified 2>&1 > "$dir/not-committed" | quoted
           select_names "$protected" < "$dir/not-committed" > "$dir/drift"
           if [ -s "$dir/drift" ]; then
             echo "::error::files under Codex's project paths differ from the PR's commit before Codex runs. Failing closed. A project file with unnormalized line endings reads as modified after checkout; git add --renormalize on that file in the PR fixes it."
@@ -528,7 +539,7 @@ jobs:
           # disk.
           git ls-files -z > "$dir/index"
           select_names "$protected"'|(^|/)AGENTS(\.override)?\.md/' < "$dir/index" > "$dir/index-protected"
-          git update-index -z --skip-worktree --stdin < "$dir/index-protected"
+          git update-index -z --skip-worktree --stdin < "$dir/index-protected" 2>&1 | quoted
           # Tells the review step to say so in its prompt.
           : > "$RUNNER_TEMP/codex-base-project-config"
           count=$(tr -dc '\000' < "$dir/list" | wc -c | tr -d ' ')
@@ -674,7 +685,9 @@ jobs:
           fi
           while IFS= read -r name; do
             git config --local "submodule.${name}.ignore" none
-            echo "submodule.${name}.ignore=none"
+            # Shown with the legacy `##[` broken: the runner obeys a workflow
+            # command in it anywhere in a line, and the name is the PR's.
+            echo "submodule.${name//\#\#\[/#?[}.ignore=none"
           done < "$tmp/gitmodules-ignore-names.sorted"
 
       # SECRET REDACTION. The verdict is the model's text, and a PR that adds
@@ -1186,10 +1199,14 @@ jobs:
           credential=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           echo "::add-mask::${credential}"
           # Make sure the base ref is fetched so Codex can diff against it.
+          # git quotes a submodule name it will not use from the PR's
+          # .gitmodules, so its messages are printed with the runner's
+          # workflow-command prefixes broken; pipefail keeps its exit status.
           GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL:?}/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${credential}" \
-            git fetch origin "$BASE_REF" --depth=50
+            git fetch origin "$BASE_REF" --depth=50 2>&1 \
+            | tr '\r' '\n' | sed -e 's/##\[/#?[/g' -e 's/^/    | /'
 
       - name: Run Codex adversarial review
         if: steps.gate.outputs.should_run == 'true'
@@ -1292,13 +1309,26 @@ jobs:
           # marker, so the verdict classifies as it did. pipefail fails the
           # step when the stream's redactor fails, set -e when the answer's
           # does, and nothing is posted.
+          #
+          # The runner obeys a workflow command in any line of this log, and
+          # the transcript quotes the diff. On 2026-12-24 a PR whose test held
+          # the legacy masking command had every "0" masked, so the runner
+          # withheld the outputs that carry the verdict and the review was
+          # lost. So the log gets the transcript with both prefixes broken, as
+          # the comment job prints a verdict: `| ` keeps `::` off the start of
+          # every line, one a carriage return begins included, and `##[`,
+          # which the runner reads anywhere in a line, becomes `#?[`.
+          # /tmp/codex.out keeps the transcript as printed, since the banner is
+          # read from it. sed -u keeps the log live. Pinned by
+          # selftest/test_review_lanes_log_commands.py.
           codex \
             --dangerously-bypass-approvals-and-sandbox \
             -c model="$CODEX_MODEL" \
             -c model_reasoning_effort=low \
             review "$PROMPT" 2>&1 >/tmp/codex.answer \
             | python3 "${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor/redact_secrets.py" \
-            | tee /tmp/codex.out
+            | tee /tmp/codex.out \
+            | LC_ALL=C sed -u -e $'s/\r$//' -e $'s/\r/\\\n    | /g' -e 's/##\[/#?[/g' -e 's/^/    | /'
 
           # The verdict is Codex's stdout and nothing else. Codex shows its
           # whole run on stderr, its answer under a `codex` heading included.
@@ -1527,14 +1557,16 @@ jobs:
           REVIEW INCOMPLETE
           Reply REVIEW INCOMPLETE if the review above did not read the whole change, for example because a diff, file or command it needed failed or was cut short. Otherwise reply VERDICT: REGRESSION if it reports any regression or other problem not marked [P3], and VERDICT: CLEAN if it reports none, or only [P3] items."
           # As in the review step: stderr, the running transcript, through the
-          # redactor into this log; stdout, the answer alone, to a file.
+          # redactor into this log, its workflow-command prefixes broken on
+          # the way; stdout, the answer alone, to a file.
           if ! codex exec resume \
               -c model="$CODEX_MODEL" \
               -c model_reasoning_effort=low \
               -c sandbox_mode=read-only \
               "$session" "$prompt" 2>&1 >/tmp/codex.retry.answer < /dev/null \
               | python3 "${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor/redact_secrets.py" \
-              | tee /tmp/codex.retry.out; then
+              | tee /tmp/codex.retry.out \
+              | LC_ALL=C sed -u -e $'s/\r$//' -e $'s/\r/\\\n    | /g' -e 's/##\[/#?[/g' -e 's/^/    | /'; then
             echo "::warning::review gate: asking Codex again for its VERDICT: line failed, so the gate reads this run as a lane error."
             exit 0
           fi

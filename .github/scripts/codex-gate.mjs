@@ -131,7 +131,10 @@ if (rulesFile) {
   else if (Array.isArray(rules?.data?.always_review)) alwaysReview = rules.data.always_review;
 } else if (existsSync('.github/risk-paths.yml')) {
   try {
-    const rules = parse(readFileSync('.github/risk-paths.yml', 'utf8')) || {};
+    // logLevel 'error': yaml would print its warnings, which quote the PR's
+    // file, and the runner obeys a workflow command in a log line. Errors
+    // still throw ('silent' would drop them).
+    const rules = parse(readFileSync('.github/risk-paths.yml', 'utf8'), { logLevel: 'error' }) || {};
     if (Array.isArray(rules.always_review)) alwaysReview = rules.always_review;
   } catch {
     // Tolerate parse errors — gate stays permissive (no always_review match).
@@ -225,4 +228,6 @@ if (process.env.GITHUB_STEP_SUMMARY) {
     `### Codex cost gate\n\n- Decision: \`${shouldRun ? 'RUN' : 'SKIP'}\`\n- Reason: ${reason}\n- Files: ${files.length}\n- Lines changed: ${lines}\n`
   );
 }
-console.log(`Gate: should_run=${shouldRun}; ${reason}`);
+// The reason can name changed paths, and the runner obeys a legacy `##[name]`
+// command anywhere in a log line, so that prefix is broken.
+console.log(`Gate: should_run=${shouldRun}; ${reason.replace(/##\[/g, '#?[')}`);

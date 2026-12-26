@@ -34,6 +34,7 @@ Pinned here:
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -295,12 +296,15 @@ def run_post_step(
     runner_temp.mkdir(exist_ok=True)
     # The step redacts through the redactor an earlier step installs.
     install_redactor(runner_temp)
+    # Where the action leaves its transcript, when it leaves one.
+    if execution_file and execution_file.exists():
+        shutil.copyfile(execution_file, runner_temp / "claude-execution-output.json")
     values = {
         "github.token": "stub-token",
         "github.repository": "o/r",
         "github.event.pull_request.number": "478",
         "github.event.pull_request.head.sha": HEAD_SHA,
-        "steps.claude.outputs.execution_file": str(execution_file),
+        "runner.temp": str(runner_temp),
         "steps.claude.outcome": outcome,
         "github.server_url": "https://github.example",
         "github.run_id": "1",
@@ -599,7 +603,7 @@ def test_the_post_step_follows_the_model_step_and_reads_its_transcript(workflow)
     assert len(models) == 1, f"{workflow}: expected one model step"
     assert steps[models[0]].get("id") == "claude", (
         f"{workflow}: the model step needs `id: claude`; the posting step reads "
-        "steps.claude.outputs.execution_file"
+        "steps.claude.outcome"
     )
     post = post_step(workflow)
     assert steps.index(post) > models[0], f"{workflow}: the posting step runs first"
@@ -607,7 +611,7 @@ def test_the_post_step_follows_the_model_step_and_reads_its_transcript(workflow)
     for want in ("!cancelled()", "steps.claude.outcome != 'skipped'"):
         assert want in condition, f"{workflow}: posting step `if:` lacks {want!r}"
     env = post.get("env") or {}
-    assert env.get("EXECUTION_FILE") == "${{ steps.claude.outputs.execution_file }}"
+    assert env.get("EXECUTION_FILE") == "${{ runner.temp }}/claude-execution-output.json"
     run = shipped_post_run(workflow)
     assert "--body-file" in run
     assert not re.search(r"\bgh\s+(?:pr|issue)\s+comment\b[^\n]*\s(?:--body|-b)\s", run), (

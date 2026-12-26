@@ -220,7 +220,9 @@ jobs:
           fi
           while IFS= read -r name; do
             git config --local "submodule.${name}.ignore" none
-            echo "submodule.${name}.ignore=none"
+            # Shown with the legacy `##[` broken: the runner obeys a workflow
+            # command in it anywhere in a line, and the name is the PR's.
+            echo "submodule.${name//\#\#\[/#?[}.ignore=none"
           done < "$tmp/gitmodules-ignore-names.sorted"
 
       # SECRET REDACTION. The verdict is the model's text, and a PR that adds
@@ -828,7 +830,11 @@ jobs:
         if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
         env:
           PR: ${{ github.event.pull_request.number }}
-          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          # The transcript at the action's own path, never the one its
+          # `execution_file` output names: a line of the PR's package.json that
+          # Bun prints in the action's log can set that output (see the
+          # review-ran check in claude-review.yml).
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
           CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
         run: |
           set -euo pipefail

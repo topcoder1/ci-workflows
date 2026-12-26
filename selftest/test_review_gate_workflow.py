@@ -1333,25 +1333,23 @@ def upload_settings(lane_name):
 def test_the_claude_lane_publishes_last_and_only_with_a_mode():
     steps = lane(CLAUDE_LANE)["jobs"]["review"]["steps"]
     names = [s.get("name") for s in steps]
-    assert names[-5:] == [
+    assert names[-4:] == [
         "Check what the review posted for credentials",
         MODE_STEP,
-        NODE_STEP,
         RESULT_STEP,
         UPLOAD_STEP,
     ]
-    mode, node, result, upload = steps[-4:]
+    mode, result, upload = steps[-3:]
     assert mode["id"] == "gate_mode" and mode["if"] == "${{ always() }}"
-    for s in (node, result, upload):
+    for s in (result, upload):
         assert s["if"] == CLAUDE_GATE_ON, s["name"]
-    for s in steps[-4:]:
+    for s in steps[-3:]:
         assert s["continue-on-error"] is True, s["name"]
-    assert node["uses"] == "actions/setup-node@v7" and node["with"] == {"node-version": "22"}
     assert result["id"] == "gate_result"
     assert upload["uses"] == "actions/upload-artifact@v7"
     assert upload["with"] == upload_settings("claude")
     # The review itself runs as it did: no step before these reads the mode.
-    for s in steps[:-4]:
+    for s in steps[:-3]:
         assert "gate_mode" not in json.dumps(s), s.get("name")
     assert result["env"] == {
         "JOB_STATUS": "${{ job.status }}",
@@ -1359,7 +1357,7 @@ def test_the_claude_lane_publishes_last_and_only_with_a_mode():
         "REVIEW_OUTCOME": "${{ steps.claude.outcome }}",
         "REVIEWED": "${{ steps.ran.outputs.reviewed }}",
         "SUMMARY_FILE": "${{ steps.summary.outputs.file }}",
-        "EXECUTION_FILE": "${{ steps.claude.outputs.execution_file }}",
+        "EXECUTION_FILE": "${{ runner.temp }}/claude-execution-output.json",
         "REPO": "${{ github.repository }}",
         "PR": "${{ github.event.pull_request.number }}",
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
@@ -1476,13 +1474,12 @@ def test_each_new_step_is_hardened(name, job, step_name):
 # so a slow GitHub read can't take the job's: 2 minutes for a step that reads GitHub with three
 # tries (at most 75 s of waits between them, 15 s for each read that fails twice), 1 for setting
 # up Node, writing the result from files at hand and uploading it, and 5 for asking Codex once more for
-# its verdict line (a few seconds and one model call). The Claude job's four take at most its 40 minutes less its
+# its verdict line (a few seconds and one model call). The Claude job's three take at most its 40 minutes less its
 # review step's 30 and 5 for the steps before the review; the Codex jobs have GitHub's 360-minute default. A step that runs out of time
 # fails, and continue-on-error lets the job go on: GitHub's runner marks a timed-out step failed
 # before it applies continue-on-error (actions/runner, StepsRunner.cs).
 STEP_TIMEOUTS = {
     (CLAUDE_LANE, "review", MODE_STEP): 2,
-    (CLAUDE_LANE, "review", NODE_STEP): 1,
     (CLAUDE_LANE, "review", RESULT_STEP): 1,
     (CLAUDE_LANE, "review", UPLOAD_STEP): 1,
     (CODEX_LANE, "codex-review", MODE_STEP): 2,
@@ -1515,7 +1512,7 @@ def test_the_claude_jobs_review_gate_steps_fit_in_what_its_review_step_leaves():
     job = lane(CLAUDE_LANE)["jobs"]["review"]
     review = next(s for s in job["steps"] if s.get("id") == "claude")
     assert (job["timeout-minutes"], review["timeout-minutes"]) == (40, 30)
-    limits = [lane_step(job, n)["timeout-minutes"] for n in (MODE_STEP, NODE_STEP, RESULT_STEP, UPLOAD_STEP)]
+    limits = [lane_step(job, n)["timeout-minutes"] for n in (MODE_STEP, RESULT_STEP, UPLOAD_STEP)]
     before_review = 5  # checkout, diff, install, caller check, redactor, start mark
     assert sum(limits) + before_review <= job["timeout-minutes"] - review["timeout-minutes"]
 

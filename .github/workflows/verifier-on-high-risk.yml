@@ -177,7 +177,10 @@ jobs:
           while IFS= read -r -d '' p; do
             [[ -z "$p" ]] && continue
             if [[ ! "$p" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-              echo "Rejecting unsafe path bytes: $(printf '%q' "$p")" >&2
+              # %q writes a name with a control character as $'...', its
+              # brackets as they are, and the runner obeys a legacy `##[`
+              # command anywhere in a line, so that prefix is broken.
+              echo "Rejecting unsafe path bytes: $(printf '%q' "$p" | sed 's/##\[/#?[/g')" >&2
               exit 1
             fi
             printf '%s\n' "$p" >> "$SCRATCH/changed-paths.txt"
@@ -287,7 +290,7 @@ jobs:
           exec 3< "${VERIFIER_SCRATCH:?}/matches.txt"
           while IFS=$'\t' read -r -u 3 path _; do
             if [[ ! "$path" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-              echo "Rejecting unsafe matched path: $(printf '%q' "$path")" >&2
+              echo "Rejecting unsafe matched path: $(printf '%q' "$path" | sed 's/##\[/#?[/g')" >&2
               exit 1
             fi
             numstat="$(GIT_LITERAL_PATHSPECS=1 git diff --ignore-submodules=none --no-renames --diff-filter=da --numstat "origin/${BASE_REF}...HEAD" -- "$path")"
@@ -522,7 +525,9 @@ jobs:
           fi
           while IFS= read -r name; do
             git config --local "submodule.${name}.ignore" none
-            echo "submodule.${name}.ignore=none"
+            # Shown with the legacy `##[` broken: the runner obeys a workflow
+            # command in it anywhere in a line, and the name is the PR's.
+            echo "submodule.${name//\#\#\[/#?[}.ignore=none"
           done < "$tmp/gitmodules-ignore-names.sorted"
 
       - name: Run verifier (claude-code-action)
@@ -632,7 +637,9 @@ jobs:
         id: materialize
         working-directory: ${{ env.VERIFIER_SCRATCH }}
         env:
+          VERIFIER_OUTCOME: ${{ steps.verifier.outcome }}
           STRUCTURED_OUTPUT: ${{ steps.verifier.outputs.structured_output }}
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
         run: |
           set -euo pipefail
           mkdir -p evidence
@@ -642,8 +649,13 @@ jobs:
           # classify. Empty/missing fields produce a verdict token that
           # is intentionally neither PASS nor FAIL, so the verifier
           # step downgrades to failure with a precise reason.
-          if [[ -z "${STRUCTURED_OUTPUT}" ]]; then
-            echo "structured_output is empty — verifier action likely crashed or model did not return JSON" >&2
+          #
+          # The output counts only after a step that succeeded and left the
+          # action's transcript: a line of the PR's package.json that Bun
+          # prints in the action's log can set it (see the review-ran check in
+          # claude-review.yml), and only a finished session replaces that.
+          if [[ "${VERIFIER_OUTCOME}" != success || -z "${STRUCTURED_OUTPUT}" || ! -s "${EXECUTION_FILE}" ]]; then
+            echo "structured_output is empty, or the action failed or left no transcript — verifier action likely crashed or model did not return JSON" >&2
             echo "verifier-error: structured_output empty (action did not produce JSON; see action step log)" > evidence/transcript.md
             printf 'MISSING' > evidence/verdict.txt
             exit 0
@@ -755,7 +767,7 @@ jobs:
           else
             echo "transcript_ok=no" >> "$GITHUB_OUTPUT"
             echo "verdict=invalid-verdict-payload" >> "$GITHUB_OUTPUT"
-            echo "evidence/verdict.txt payload not PASS or FAIL — got: $(printf '%q' "$payload")" >&2
+            echo "evidence/verdict.txt payload not PASS or FAIL — got: $(printf '%q' "$payload" | sed 's/##\[/#?[/g')" >&2
           fi
 
       - name: Redact secrets in evidence (pre-publish, fail-closed)

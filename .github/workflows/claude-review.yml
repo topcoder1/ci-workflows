@@ -1121,6 +1121,9 @@ jobs:
         #     step. Every lane fails closed either way, though none of their
         #     messages names a fork as the cause. Then move the pin in
         #     selftest/test_claude_review_ran_check.sh;
+        #   - the transcript's path, claude-execution-output.json in RUNNER_TEMP
+        #     (base-action/src/execution-file.ts): the lanes read it there and
+        #     believe no output without it, so a new path turns them all red;
         #   - where the buffered inline comments are posted: since v1.0.290 at
         #     the end of this step's own run (src/entrypoints/run.ts), after
         #     the session, so before the lost-findings guard; a cancel or
@@ -1363,9 +1366,20 @@ jobs:
       # the `execution_file` output. A run that reviewed sets `conclusion` to
       # success or failure, and a run that errors fails the step. So success
       # with no conclusion means NOTHING WAS REVIEWED, and a required check
-      # must not go green on that: this step fails the job (fail closed). With
-      # the caller check in place it fires only on a skip nobody expected,
-      # which is exactly when a human has to look.
+      # must not go green on that: this step fails the job (fail closed).
+      #
+      # Nor on a conclusion with no transcript. The runner also takes a step's
+      # outputs from commands in its log, and Bun, which runs the action among
+      # the PR's files, itself prints a line of the PR's package.json it can't
+      # use. The action escapes only what it prints through `console`, so that
+      # line gets past it, and on a run that ends early the PR would have set
+      # both outputs. The transcript is a file only the action writes, so every
+      # step below reads it at its own path, never at the one the
+      # `execution_file` output names.
+      #
+      # With the caller check in place this fires on a fork's PR, which the
+      # action always skips, and on a skip nobody expected: both are when a
+      # human has to look.
       #
       # Decision first, reporting second, as in the bot-skip step:
       # `reviewed=false` is written before any API call, and the exit 1 stands
@@ -1386,6 +1400,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CONCLUSION: ${{ steps.claude.outputs.conclusion }}
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
           CALLER_CHANGED: ${{ steps.caller.outputs.changed }}
           CALLER_CAUSE: ${{ steps.caller.outputs.cause }}
           CALLER_PATH: ${{ steps.caller.outputs.path }}
@@ -1394,8 +1409,10 @@ jobs:
           set -uo pipefail
           case "${CONCLUSION:-}" in
             success|failure)
-              echo "reviewed=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              if [ -s "${EXECUTION_FILE:-}" ]; then
+                echo "reviewed=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               ;;
           esac
           echo "reviewed=false" >> "$GITHUB_OUTPUT"
@@ -1433,7 +1450,7 @@ jobs:
             echo "$marker"
             echo "### ⚠️ Not reviewed: \`review / Claude Review\` did not review this PR"
             echo
-            echo "claude-code-action ended its step without running a review (it set no \`conclusion\`), so this check fails on purpose: a required review must not pass when nothing was reviewed. No file in this PR was reviewed."
+            echo "claude-code-action ended its step without running a review (it set no \`conclusion\`, or left no transcript), so this check fails on purpose: a required review must not pass when nothing was reviewed. No file in this PR was reviewed."
             echo
             echo "${cause} The action still did not review, and why is not known: see the run log."
             echo
@@ -1519,7 +1536,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -1657,7 +1674,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           STARTED_AT: ${{ steps.clock.outputs.started_at }}
-          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
           SUMMARY_FILE: ${{ steps.summary.outputs.file }}
           # Who posts the review's inline comments: github-actions[bot] when
           # the caller check gave the review the job token, the Claude App's
@@ -2093,10 +2110,10 @@ jobs:
       # whose reads try three times (at most 75 s of waits between tries:
       # 15 s for each of its three script fetches, for the base branch's
       # rules file and, with none there, for the default branch's),
-      # and 1 for each of the others. That is 5 in all; with the review
-      # step's 30 and 5 for the steps before the review, the job's 40. The
-      # job's own limit can end these steps only when the steps before them
-      # took more than 35 minutes.
+      # and 1 for each of the others. That is 4 in all; with the review
+      # step's 30 and 5 for the steps before the review, 39 of the job's 40.
+      # The job's own limit can end these steps only when the steps before
+      # them took more than 36 minutes.
       # Pinned by selftest/test_review_gate_workflow.py (with the job's
       # permissions, which these steps leave as they were) and
       # selftest/test_fetched_gate_scripts.py.
@@ -2166,14 +2183,11 @@ jobs:
             *) off "review-gate-lane.mjs printed no mode" ;;
           esac
 
-      - name: Setup Node for the review gate
-        if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-
+      # It runs the lane script on the runner's own Node, as the step above
+      # does. No actions/setup-node here: among the PR's files it prints what
+      # npm and yarn say after reading the PR's .npmrc and .yarnrc, and the
+      # runner obeys a workflow command in that text. Pinned by
+      # selftest/test_review_lanes_log_commands.py.
       - name: Write the review gate's lane result
         id: gate_result
         if: ${{ always() && steps.gate_mode.outputs.mode != '' }}
@@ -2185,7 +2199,7 @@ jobs:
           REVIEW_OUTCOME: ${{ steps.claude.outcome }}
           REVIEWED: ${{ steps.ran.outputs.reviewed }}
           SUMMARY_FILE: ${{ steps.summary.outputs.file }}
-          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          EXECUTION_FILE: ${{ runner.temp }}/claude-execution-output.json
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

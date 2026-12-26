@@ -1,7 +1,7 @@
 name: PR Risk Classifier (reusable)
 
-# Reads .github/risk-paths.yml from the caller repo's checkout, classifies
-# the PR's changed files, and exposes the highest-priority class as both a
+# Reads .github/risk-paths.yml from the caller repo (over the API, with no
+# checkout), classifies the PR's changed files, and exposes the highest-priority class as both a
 # PR label and a job output for downstream workflows to gate on.
 #
 # Priority (high → low):
@@ -45,16 +45,16 @@ jobs:
     outputs:
       class: ${{ steps.compute.outputs.class }}
     steps:
-      - name: Checkout caller repo
-        uses: actions/checkout@v7
-
-      - name: Verify risk-paths.yml exists
-        run: |
-          if [ ! -f .github/risk-paths.yml ]; then
-            echo "::error::.github/risk-paths.yml is missing — every repo using pr-classify.yml MUST have one. See: https://github.com/topcoder1/ci-workflows/blob/main/README.md#pr-classifier"
-            exit 1
-          fi
-
+      # No checkout, on purpose. An action's log can't be filtered, and two of
+      # them print the PR's text: actions/checkout passes on git's warnings,
+      # which quote the PR's .gitattributes and .gitmodules, and
+      # actions/setup-node, among the PR's files, prints what npm and yarn say
+      # after reading its .npmrc and .yarnrc. The runner obeys a workflow
+      # command in that text. One that masks `sensitive` or `standard` makes it
+      # withhold this job's risk_class, and the caller's reviews that run only
+      # on that class are then skipped, with nothing red. The one file this job
+      # needs is read over the API below. Pinned by
+      # selftest/test_review_lanes_log_commands.py.
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
@@ -66,10 +66,9 @@ jobs:
         run: |
           set -euo pipefail
           retry() { local i out; for i in 1 2 3; do if out=$("$@"); then printf '%s' "$out"; return 0; fi; [ "$i" -lt 3 ] && sleep $((i * 5)); done; return 1; }
-          # The caller checked out THEIR repo. We need our classify.mjs script,
+          # This runs for the CALLER's repo. We need our classify.mjs script,
           # which lives in topcoder1/ci-workflows. Pull it via the GitHub API
-          # into a directory made for this run under RUNNER_TEMP, never into
-          # the caller's checkout, where the PR decides what each path holds.
+          # into a directory made for this run under RUNNER_TEMP.
           #
           # classifier-deps.mjs is the committed, version-pinned bundle of the
           # only two third-party packages classify.mjs uses (yaml, minimatch).
@@ -123,6 +122,14 @@ jobs:
             fi
           done
           echo "CLASSIFY_SCRIPTS=$dir" >> "$GITHUB_ENV"
+
+          # The caller's rules, at the commit a checkout would take.
+          mkdir -p .github
+          retry take_whole "repos/${GITHUB_REPOSITORY}/contents/.github/risk-paths.yml?ref=${GITHUB_SHA:?}" .github/risk-paths.yml || true
+          if [ ! -f .github/risk-paths.yml ]; then
+            echo "::error::.github/risk-paths.yml is missing, is over the 1 MB GitHub's API returns whole, or could not be read in 3 tries — every repo using pr-classify.yml MUST have one. See: https://github.com/topcoder1/ci-workflows/blob/main/README.md#pr-classifier"
+            exit 1
+          fi
 
       - name: Compute highest-priority class
         id: compute
@@ -180,13 +187,21 @@ jobs:
           echo "class=$class" >> "$GITHUB_OUTPUT"
           echo "Computed risk class: $class"
           echo "Classified paths (changed files, then any rename sources):"
-          # shellcheck disable=SC2001 # multiline indent — sed is clearer than ${var//.../...}
-          echo "$changed" | sed 's/^/  /'
+          # The names are the PR's, and the runner obeys a workflow command it
+          # reads in a log line: `::` at the start of one, leading spaces
+          # ignored, or the legacy `##[` anywhere in one. A name that masked
+          # `sensitive` would have the runner withhold this job's risk_class,
+          # and a caller that reviews only on that class would skip the review.
+          # So each line gets `| ` in front and `##[` becomes `#?[`. Pinned by
+          # selftest/test_review_lanes_log_commands.py.
+          printf '%s\n' "$changed" | sed -e 's/##\[/#?[/g' -e 's/^/    | /'
 
       - name: Set risk label on PR
         if: ${{ !inputs.skip_label }}
         env:
           GH_TOKEN: ${{ github.token }}
+          # With no checkout, gh has no git remote to take the repository from.
+          GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CLASS: ${{ steps.compute.outputs.class }}
         run: |
@@ -212,6 +227,7 @@ jobs:
         if: ${{ !inputs.skip_label && steps.compute.outputs.class == 'blocked' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
