@@ -285,8 +285,8 @@ jobs:
           # It quotes the workflow files it reads, and the runner obeys a workflow
           # command in any line a step prints. So its output goes through this:
           # every line gets something of ours in front, and the older form, two
-          # hashes and a bracket, loses its bracket. `shell: bash` below sets
-          # pipefail, which keeps its exit status.
+          # hashes and a bracket, loses its bracket. pipefail keeps its exit status.
+          set -o pipefail
           quoted() { tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'; }
           if [ "${{ format('{0}', inputs.run_shellcheck) }}" = "true" ]; then
             ${{ steps.get_actionlint.outputs.executable }} -color 2>&1 | quoted

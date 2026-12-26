@@ -353,8 +353,16 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OVERRIDE_LABEL: ${{ inputs.override_label }}
           LABELS_JSON: ${{ toJson(github.event.pull_request.labels) }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
+          # Under pull_request_target a fork's PR would run with this job's
+          # secrets. actions/checkout refuses a fork's head there, but the default
+          # branch, which is what this job checks out, gets past it.
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request_target ] && [ "${HEAD_REPO:-}" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::this job does not run for a fork's pull request under pull_request_target."
+            exit 1
+          fi
           claude=0
           reason=""
 

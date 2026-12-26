@@ -212,11 +212,19 @@ jobs:
 
           # Lessons changed. Now check whether a regression test was added or
           # modified under $REGRESSION_DIR.
-          CHANGED_TEST_FILES=$(git diff --name-only --diff-filter=AM "$BASE_SHA..$HEAD_SHA" -- "$REGRESSION_DIR/" || true)
+          # Only the names are kept. Looking for renames, git reads the PR's
+          # .gitattributes and warns about it on stderr, quoting it, so stderr is
+          # filtered as in the step above.
+          CHANGED_TEST_FILES=$(
+            {
+              git diff --name-only --diff-filter=AM "$BASE_SHA..$HEAD_SHA" -- "$REGRESSION_DIR/" 2>&1 >&3 \
+                | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /' >&2
+            } 3>&1 || true
+          )
 
           if [[ -n "$CHANGED_TEST_FILES" ]]; then
             echo "PASS: lessons changed in [${LESSONS_CHANGED_IN[*]}], and PR adds/modifies regression test(s):"
-            # Filtered as git's messages are in the step above.
+            # File names, filtered too.
             printf '%s\n' "$CHANGED_TEST_FILES" \
               | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
             exit 0

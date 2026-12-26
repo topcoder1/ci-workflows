@@ -27,6 +27,7 @@ import yaml
 from selftest import test_safe_paths_standing_arm_revoke as safe_paths
 from selftest.test_review_lanes_log_commands import (
     EXPRESSION,
+    HASHES,
     HAS_MAPFILE,
     HOSTILE_LINES,
     MARK,
@@ -227,6 +228,8 @@ esac
 # lint.yml and prettier-autofix.yml.
 
 NAMES = [f"{MASK}.md", f"docs/{OLD_MASK}.md"]
+GATES = ("safe-paths-automerge.yml", "claude-author-automerge.yml")
+CHECKS = ("regression-convention.yml", "coverage-floor.yml", "openapi-types-drift.yml")
 PRETTIER = {
     "lint.yml": ("prettier", "prettier --check"),
     "prettier-autofix.yml": ("autofix", "prettier --write"),
@@ -392,17 +395,22 @@ def convention(name, **changes):
         git(tmp_path, "init", "-q", "--bare", str(origin))
         git(lane.cwd, "init", "-q", "-b", "main")
         lane.file("NOTES.md", LESSONS)
+        lane.file("tests/regression/old.py", "one\ntwo\nthree\n")
         git(lane.cwd, "add", "-A")
         git(lane.cwd, "commit", "-qm", "base")
         base = git(lane.cwd, "rev-parse", "HEAD").strip()
         git(lane.cwd, "remote", "add", "origin", str(origin))
         git(lane.cwd, "push", "-q", "origin", "main")
         for path, text in changes["files"].items():
-            lane.file(path, text)
+            if text is None:
+                (lane.cwd / path).unlink()
+            else:
+                lane.file(path, text)
         git(lane.cwd, "add", "-A")
         git(lane.cwd, "commit", "-qm", "head")
-        # A pull request can commit this; `git add` in the fixture need not.
+        # A pull request can commit these; `git add` in the fixture need not.
         lane.file(".gitmodules", f'[submodule "../{OLD_MASK}"]\n\tpath = one\n')
+        lane.file(".gitattributes", HOSTILE_ATTRIBUTES)
         values = {
             "inputs.lessons_files || ''": "NOTES.md",
             "inputs.lessons_section_header || '## Lessons'": "## Lessons",
@@ -420,11 +428,52 @@ PAIRED = {
     "NOTES.md": f"{LESSONS}- **A rule.** Test: x\n",
     f"tests/regression/{OLD_MASK}.py": "x\n",
 }
+# git reads the attributes only to compare a renamed file that also changed.
+RENAMED = {
+    "NOTES.md": f"{LESSONS}- **A rule.** Test: x\n",
+    "tests/regression/old.py": None,
+    "tests/regression/new.py": "one\ntwo\nthree\nfour\n",
+}
 LONG_BULLET = {"NOTES.md": f"{LESSONS}- **A rule**\r{MASK} Test: x\n"}
 
 
 # ---------------------------------------------------------------------------
+# coverage-floor.yml, where a caller that passes a measurement in runs none of
+# the pull request's code.
+
+
+def floor_file(tmp_path, edit):
+    lane = Lane(tmp_path, edit)
+    dated = {"current": 90, "target": 95, "last_bumped": f"2026-01-01\nx={OLD_MASK}"}
+    lane.file(".coverage-floor", json.dumps(dated))
+    values = {
+        "inputs.working_directory || '.'": ".",
+        "inputs.floor_file || '.coverage-floor'": ".coverage-floor",
+    }
+    result = lane.run(
+        "coverage-floor.yml", "measure", "Read .coverage-floor", values=values
+    )
+    assert "current=90" in lane.output.read_text().splitlines()
+    return result
+
+
+# ---------------------------------------------------------------------------
 # openapi-types-drift.yml.
+
+
+def run_revision(lane, source):
+    values = {
+        "inputs.contracts_rev_source": source,
+        "inputs.contracts_rev_file": ".contracts-rev",
+        "inputs.contracts_repo": "o/contracts",
+        "inputs.contracts_package_name": "",
+    }
+    return lane.run(
+        "openapi-types-drift.yml",
+        "drift_check",
+        "Resolve contracts revision",
+        values=values,
+    )
 
 
 def contracts_revision(source, path, text):
@@ -433,20 +482,10 @@ def contracts_revision(source, path, text):
     def case(tmp_path, edit):
         lane = Lane(tmp_path, edit)
         lane.file(f"consumer/{path}", text)
-        values = {
-            "inputs.contracts_rev_source": source,
-            "inputs.contracts_rev_file": ".contracts-rev",
-            "inputs.contracts_repo": "o/contracts",
-            "inputs.contracts_package_name": "",
-        }
-        result = lane.run(
-            "openapi-types-drift.yml",
-            "drift_check",
-            "Resolve contracts revision",
-            values=values,
-        )
-        output = lane.output.read_text().splitlines()
-        assert [line.split("=")[0] for line in output] == ["rev", "rev_display"]
+        result = run_revision(lane, source)
+        if edit is as_shipped:
+            output = lane.output.read_text().splitlines()
+            assert [line.split("=")[0] for line in output] == ["rev", "rev_display"]
         return result
 
     return case
@@ -567,6 +606,11 @@ CASES = {
         convention("Resolve base + head refs", files=PAIRED),
         ([], 0, 1),
     ),
+    "regression: git's warnings on a rename": (
+        convention("Check lessons-vs-regression-tests contract", files=RENAMED),
+        (["error"] * 5, 1, 2),
+    ),
+    "coverage: the floor file's values": (floor_file, ([], 0, 1)),
     "openapi: the types diff": (types_drift, (["error"], 0, len(HOSTILE_LINES))),
 }
 NEEDS_MAPFILE = ("Prettier's targets", "symlinks", "lint: shellcheck")
@@ -708,12 +752,7 @@ def test_a_line_break_in_an_annotation_would_be_obeyed(name, tmp_path):
         assert guarded in script
         return script.replace(guarded, before)
 
-    try:
-        _, log = case(tmp_path, with_the_line_break)
-    except AssertionError as error:
-        # A line break in a revision also writes outputs of its own.
-        assert "rev_display" in str(error)
-        return
+    _, log = case(tmp_path, with_the_line_break)
     assert "add-mask" in names(log)
 
 
@@ -744,7 +783,40 @@ def test_the_draft_gate_checkers_annotations_hold_the_whole_finding(tmp_path):
         data.replace("%0D", "\r").replace("%0A", "\n")
         for _, data in obeyed(proc.stdout)
     ]
-    assert all(f"job `x\r{MASK}\n{OLD_MASK}` gates on" in text for text in texts)
+    broken = OLD_MASK.replace(HASHES, "#?[")
+    assert all(f"job `x\r{MASK}\n{broken}` gates on" in text for text in texts)
+    # The runner tries the older form on a line it can't read as an annotation,
+    # and a combining accent at the start of a name makes ours such a line.
+    assert HASHES.encode() not in proc.stdout
+
+
+def test_jqs_own_error_never_quotes_the_file(tmp_path):
+    """jq says what it can't add up, in full when it is short."""
+    lane = Lane(tmp_path, as_shipped)
+    command_text = legacy("notice", "x")
+    lane.file(
+        "consumer/package.json",
+        json.dumps({"dependencies": command_text, "devDependencies": {"a": "1"}}),
+    )
+    status, log = run_revision(lane, "package-json")
+    assert (status, names(log)) == (1, ["error"])
+    assert lane.output.read_text() == ""
+
+
+@pytest.mark.parametrize("workflow", sorted({*PRETTIER, *GATES, *CHECKS}))
+def test_a_filtered_step_keeps_the_exit_status_it_filters(workflow):
+    """The runner's default shell sets no pipefail; run_step here always does."""
+    document = yaml.safe_load((WORKFLOWS / workflow).read_text())
+    scripts = [
+        step["run"]
+        for job in document["jobs"].values()
+        for step in job["steps"]
+        if FILTER in step.get("run", "")
+    ]
+    assert scripts
+    for script in scripts:
+        before = script[: script.index(FILTER)]
+        assert "set -euo pipefail\n" in before or "set -o pipefail\n" in before
 
 
 # ---------------------------------------------------------------------------
@@ -767,6 +839,71 @@ def test_the_automerge_gate_never_has_the_prs_files():
         "fetch-depth": 0,
         "ref": "${{ github.event.repository.default_branch }}",
     }
+
+
+@pytest.mark.parametrize(
+    "event, repository, status",
+    [
+        ("pull_request_target", "fork/r", 1),
+        ("pull_request_target", "o/r", 0),
+        ("pull_request", "fork/r", 0),
+    ],
+)
+def test_a_forks_pull_request_never_runs_beside_the_secrets(
+    event, repository, status, tmp_path
+):
+    """actions/checkout refused the fork's head under pull_request_target. The
+    default branch gets past it, so the next step has to refuse."""
+    lane = Lane(tmp_path, as_shipped)
+    values = {
+        "github.event.pull_request.head.ref": "claude/x",
+        "github.event.pull_request.head.repo.full_name": repository,
+        "inputs.override_label": "claude-authored",
+        "toJson(github.event.pull_request.labels)": "[]",
+    }
+    result, _ = lane.run(
+        AUTOMERGE,
+        "automerge",
+        "Detect Claude authorship",
+        values=values,
+        GITHUB_EVENT_NAME=event,
+    )
+    assert result == status
+    output = lane.output.read_text()
+    assert ("claude_authored=1" in output.splitlines()) == (status == 0)
+
+
+@pytest.mark.parametrize(
+    "source, path, text, rev",
+    [
+        ("go-mod", "go.mod", "\tcontracts v1.2.3{}\n", ""),
+        ("package-json", "package.json", "1.2.3{}", ""),
+        ("package-json", "package.json", "v1.2.3{}", ""),
+        ("package-json", "package.json", "o/contracts#v1.2{}", ""),
+        ("go-mod", "go.mod", "\tcontracts v1.2.3-rc.1\n", "v1.2.3-rc.1"),
+        (
+            "go-mod",
+            "go.mod",
+            "\tcontracts v2.0.0+incompatible\n",
+            "v2.0.0+incompatible",
+        ),
+        ("package-json", "package.json", "1.2.3-beta.4", "v1.2.3-beta.4"),
+        ("package-json", "package.json", "v1.2.3", "v1.2.3"),
+        ("package-json", "package.json", "o/contracts#v1.2", "v1.2"),
+        ("package-json", "package.json", f"o/contracts#{'a' * 40}", "a" * 40),
+    ],
+)
+def test_checkout_is_given_a_version_and_nothing_else(
+    source, path, text, rev, tmp_path
+):
+    """actions/checkout prints the ref it is given, and git repeats it."""
+    lane = Lane(tmp_path, as_shipped)
+    text = text.format(legacy("notice", "x"))
+    lane.file(f"consumer/{path}", package(text) if path == "package.json" else text)
+    status, log = run_revision(lane, source)
+    assert status == 0
+    assert lane.output.read_text().splitlines()[0] == f"rev={rev}"
+    assert set(names(log)) <= {"warning"}
 
 
 def test_the_docs_automerge_checks_nothing_out():

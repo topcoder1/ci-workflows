@@ -213,7 +213,11 @@ jobs:
                   # contracts_rev_source=contracts-rev with a full 40-char SHA.
                   echo "::warning::go.mod contains pseudo-version '$version_token'. Pseudo-versions are not git tags and cannot be resolved by actions/checkout. Falling back to contracts default branch. Switch to contracts_rev_source=contracts-rev for a precise pin."
                   rev=""
-                elif echo "$version_token" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+                # A version to its end: actions/checkout prints the ref it is given,
+                # into a log no step can filter, and the runner obeys a workflow
+                # command there. (A package.json spec can't pass one on: only what
+                # follows its last # becomes a ref.)
+                elif echo "$version_token" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z._+-]*$'; then
                   rev="$version_token"
                 else
                   rev=""
@@ -247,9 +251,13 @@ jobs:
               # On one line, as every real spec is: the warnings below quote it,
               # and the runner would read a workflow command after a line break,
               # and $GITHUB_OUTPUT another output.
-              raw_rev=$(jq -r --arg pkg "$pkg_name" \
+              # jq's own errors quote the file too, so ours stands in for them.
+              if ! raw_rev=$(jq -r --arg pkg "$pkg_name" \
                 '(.dependencies // {}) + (.devDependencies // {}) | .[$pkg] // ""' \
-                "$pkgjson" | tr -d '\r\n')
+                "$pkgjson" 2>/dev/null | tr -d '\r\n'); then
+                echo "::error::jq could not read the dependencies in package.json."
+                exit 1
+              fi
               if [ -z "$raw_rev" ]; then
                 echo "::warning::Package '$pkg_name' not found in package.json deps — falling back to default branch. If the npm package name differs from the repo basename, set the contracts_package_name input."
                 echo "rev=" >> "$GITHUB_OUTPUT"

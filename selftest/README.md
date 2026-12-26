@@ -1013,15 +1013,16 @@ arbitrary helper scripts; that's a different kind of repo.
 - `test_merge_lanes_log_commands.py` — the same rule for the workflows that
   are not review workflows: no text from a pull request runs as a workflow
   command in `safe-paths-automerge.yml`, `claude-author-automerge.yml`,
-  `lint.yml`, `prettier-autofix.yml`, `regression-convention.yml` or
-  `openapi-types-drift.yml`. On 2026-12-25 a file name holding a command was
+  `lint.yml`, `prettier-autofix.yml`, `regression-convention.yml`,
+  `openapi-types-drift.yml` or the step of `coverage-floor.yml` that reads the
+  floor file. On 2026-12-25 a file name holding a command was
   obeyed in both automerge gates. It could not arm a merge, since each gate
   writes its decision to `$GITHUB_OUTPUT`, which the runner applies after the
   log, but it could mask text, fail the step or set an output the step leaves
   unset. Runs each step as shipped on hostile text: changed names on every
   path of both gates that prints them, the findings report, what Prettier,
   actionlint, shellcheck and ruff print, git's own messages in the auto-fix
-  push and the convention check's fetch, and the types diff. The steps' own
+  push and in the convention check, the floor file's values and the types diff. The steps' own
   annotations and exit statuses must be unchanged. An annotation that quotes
   the PR (a closing keyword, a lessons bullet, a contracts revision, the
   classifier's error, a draft-gate finding) must hold all it quotes, so a line
@@ -1029,13 +1030,16 @@ arbitrary helper scripts; that's a different kind of repo.
   taken out, and each annotation with the line break left in, are obeyed.
   Actions' logs can't be filtered, so pins keep actions away from the PR's
   files: `claude-author-automerge.yml` checks out the default branch and reads
-  the PR's commits by SHA (a head no branch has is fetched, and a failed fetch
-  fails the step, never reads as "not Claude's"), `safe-paths-automerge.yml`
-  checks nothing out, and the two Prettier jobs set up Node before their
-  checkout. Left as they are, because only the PR author's own check can turn
-  red: `actions/checkout`'s log in the lanes that need the PR's tree, and the
-  lanes that run the PR's own code in the job (`tests-runner.yml`,
-  `coverage-floor.yml`, `tty-tests.yml`), which can print any command anyway.
+  the PR's commits by SHA (a head no branch has is fetched, and a fetch that
+  fails three times fails the step, never reads as "not Claude's"; a fork's PR
+  under `pull_request_target`, which the old checkout refused, is refused by
+  that step), `safe-paths-automerge.yml` checks nothing out, the two Prettier
+  jobs set up Node before their checkout, and the types check hands
+  `actions/checkout` a version or a SHA and nothing else. Left as they are,
+  because only the PR author's own check can turn red: `actions/checkout`'s log
+  in the lanes that need the PR's tree, and the steps that run the PR's own code
+  (`tests-runner.yml`, `tty-tests.yml` and the rest of `coverage-floor.yml`),
+  which can print any command anyway.
 - `test_review_lanes_base_attributes.py` — every review lane whose model
   runs git in the PR checkout (the verifier, the adversarial pass, Codex)
   must give that model `GIT_ATTR_SOURCE=<base sha>`, so `.gitattributes`

@@ -382,7 +382,13 @@ jobs:
             echo "last_bumped=$LAST_BUMPED"
             echo "mode=$MODE"
           } >> "$GITHUB_OUTPUT"
-          echo ".coverage-floor: current=$CURRENT target=$TARGET last_bumped=$LAST_BUMPED mode=$MODE"
+          # The values are the PR's, and the runner obeys a workflow command in any
+          # line a step prints. A caller that passes a measurement in runs none of
+          # the PR's code here, so this is where its text would get in. Every line
+          # gets something of ours in front, and the older form, two hashes and a
+          # bracket, loses its bracket.
+          echo ".coverage-floor: current=$CURRENT target=$TARGET last_bumped=$LAST_BUMPED mode=$MODE" \
+            | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
 
       - &detect
         name: Detect language
