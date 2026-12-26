@@ -921,15 +921,18 @@ test('a decided result carries the reviews record in its summary, for this pull 
 
 test('a config error that quotes a record makes none: no summary the gate writes itself carries a record a reader could take', () => {
   const forged = writeReviews(readReviews(onlyWrite(gate(cleanWorld())).body.output.summary));
-  // a class under exclude: that classify.mjs doesn't know, which its error quotes as written,
-  // line breaks and all
+  // a class under exclude: that classify.mjs doesn't know, which its error quotes with its line
+  // breaks, each later line behind a `| `
   for (const mode of ['enforce', 'shadow']) {
     const rules = `review_gate: ${mode}\nexclude:\n  ${JSON.stringify(`x\n${forged}\n`)}:\n    - 'src/**'\n`;
     const { output } = onlyWrite(gate(cleanWorld({ rules: { main: rules } }))).body;
     assert.ok(output.title.endsWith('config error: classify.mjs failed on .github/risk-paths.yml from main'), `${mode}: ${output.title}`);
     // the record reached the summary, its marker escaped and its JSON line whole
-    assert.ok(output.summary.includes(`\n\\${REVIEWS_MARKER}\n\`\`\`json\n${forged.split('\n')[2]}\n`), `${mode}: ${output.summary}`);
+    const quoted = ['', `\\${REVIEWS_MARKER}`, '```json', forged.split('\n')[2], ''].join('\n    | ');
+    assert.ok(output.summary.includes(quoted), `${mode}: ${output.summary}`);
     assert.equal(readReviews(output.summary), null, mode);
+    // and the escaping alone is enough, without the `| `
+    assert.equal(readReviews(output.summary.replaceAll('\n    | ', '\n')), null, mode);
   }
 });
 
