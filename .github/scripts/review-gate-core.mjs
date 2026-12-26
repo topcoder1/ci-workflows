@@ -109,7 +109,7 @@ const TEST_WORDS = new RegExp(`(?<!${EDGE})(?:tests?|tested|testing|untested|cov
 // summary that opens every review, and goes unseen beside a test request.
 const OTHER_PROBLEM = new RegExp(
   [
-    '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]_*(?![\\p{Alphabetic}\\p{Nd}_])',
+    '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]s?_*(?![\\p{Alphabetic}\\p{Nd}_])',
     'flagged \\d+[^.!?\\n]{0,60}? issue',
     'regression[\\s*_`]*:',
     'verdict[\\s*_`]*:[\\s*_`]*regression',

@@ -611,7 +611,7 @@ CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^
 CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>[^[:space:]](.*[^[:space:]])?)[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
 TEST_WORDS_RE='\b(tests?|tested|testing|untested|coverage|assert\w*)\b'
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
-OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]_*([^[:alnum:]_]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t>]*([-*+•]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
+OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t>]*([-*+•]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`

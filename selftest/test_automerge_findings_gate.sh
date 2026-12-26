@@ -1728,6 +1728,8 @@ done <<'BESIDE'
 1|__P0__ The retry loop never stops when the server answers 429.
 1|__P1__ The retry loop never stops when the server answers 429.
 1|_P2_ The retry loop never stops when the server answers 429.
+1|Two P1s: the retry loop never stops when the server answers 429.
+1|P1-high: the retry loop never stops when the server answers 429.
 1|P1\xef\xb8\x8f\xe2\x83\xa3 The retry loop never stops when the server answers 429.
 1|- **P1** The retry loop never stops when the server answers 429.
 1|- **P1** Close the file on the error path — src/b.py:3-4
@@ -1755,7 +1757,7 @@ done <<'BESIDE'
 0|-[P1] Cover the rollback with a test — src/c.py:4
 0|- [P3] Rename the helper — src/u.py:1
 0|  The loop at src/retry.py:14 runs three times.
-0|  Nothing reads p1_count, max_p2 or STAGE_P0_END.
+0|  Nothing reads p1_count, max_p2, p2sh or STAGE_P0_END.
 0|> The retry loop is new.
 0|The retry looks right, but it has no regression test.
 0|No issues found on the other axes.

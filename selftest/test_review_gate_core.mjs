@@ -825,6 +825,8 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     '__P0__ The retry loop never stops.',
     '__P1__ The retry loop never stops.',
     '_P2_ The retry loop never stops.',
+    'Two P1s: the retry loop never stops.',
+    'P1-high: the retry loop never stops.',
     'P1\uFE0F\u20E3 The retry loop never stops.',
     '- Close the file on the error path — src/b.py:3-4',
     '- The retry loop never stops.',
@@ -854,7 +856,7 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
   for (const beside of [
     '- [P3] Rename the helper — src/u.py:1',
     '  The loop at src/retry.py:14 runs three times.',
-    '  Nothing reads p1_count, max_p2 or STAGE_P0_END.',
+    '  Nothing reads p1_count, max_p2, p2sh or STAGE_P0_END.',
     '> The retry loop is new.',
     'The retry looks right, but it has no regression test.',
     '**Verdict**: **regression**',
