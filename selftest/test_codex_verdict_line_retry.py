@@ -555,7 +555,7 @@ def test_a_review_only_the_comment_job_reads_as_a_regression_gets_no_clean_line(
     "summary, blocks",
     [
         ("The retry loop is new.", 0),
-        # Only the verdict holds a problem told like this, and it still does.
+        # The gate holds a problem told like this, with the verdict or without it.
         ("I found one regression: the retry loop never stops.", 1),
     ],
 )
@@ -568,7 +568,7 @@ def test_a_review_of_test_requests_gets_the_regression_line_without_asking(
         f"{summary}\n\nReview comment:\n\n"
         "- [P2] Add a test for the retry loop — ./app.py:3-9\n  Nothing exercises it."
     )
-    assert gate_blocking(review) == 0
+    assert gate_blocking(review) == blocks
     r = Run(tmp_path, review, "VERDICT: CLEAN")
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
