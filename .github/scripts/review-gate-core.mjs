@@ -100,20 +100,20 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // word edges are spelled out here, as Unicode defines `\w` (UTS #18, annex C).
 const EDGE = '[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}]';
 const TEST_WORDS = new RegExp(`(?<!${EDGE})(?:tests?|tested|testing|untested|coverage|assert${EDGE}*)(?!${EDGE})`, 'iu');
-// A sign of another problem: a priority, `flagged N issues`, `regression:`, the verdict, a list
-// item, or a place in the code at the margin. Codex prints each finding as a list item, and the
-// [Pn] in it is the model's to write, so an item without one counts too. In a title, which can
-// hold a second item, a sign means the item is no test request; in what a review says besides
-// its test requests, that they are not all it reports. A problem told in plain prose with none
-// of these can't be told from the summary that opens every review, and goes unseen beside a
-// test request.
+// A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N
+// issues`, `regression:`, the verdict, a list item, quoted or not, or a place in the code at the
+// margin. Codex prints each finding as a list item, and the [Pn] in it is the model's to write,
+// so an item without one counts too. In a title, which can hold a second item, a sign means the
+// item is no test request; in what a review says besides its test requests, that they are not
+// all it reports. A problem told in plain prose with none of these can't be told from the
+// summary that opens every review, and goes unseen beside a test request.
 const OTHER_PROBLEM = new RegExp(
   [
-    '(?<![\\p{L}\\p{M}\\p{Nd}])P[012](?![\\p{L}\\p{M}\\p{Nd}])',
+    '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]_*(?![\\p{Alphabetic}\\p{Nd}_])',
     'flagged \\d+[^.!?\\n]{0,60}? issue',
     'regression[\\s*_`]*:',
     'verdict[\\s*_`]*:[\\s*_`]*regression',
-    '^[ \\t]*(?:[-*+]|\\d+[.)])[ \\t]',
+    '^[ \\t>]*(?:[-*+•]|\\d+[.)])[ \\t]',
     '^(?![ \\t]).*\\S:\\d',
   ].join('|'),
   'imu'
@@ -190,13 +190,13 @@ const PLACE = /^[^\s`]+:\d+(?:-\d+)?$/;
 
 // Codex's output read into items ([P0]-[P3]), regression findings and the verdict.
 // `verdict_regression` is true when the review reports a problem that nothing listed accounts
-// for: it lists no regression finding and no [P0]-[P2] item but test requests, and it says
-// `VERDICT: REGRESSION`, its backticks, asterisks and underscores read as blanks as the trailer
-// check reads them; or, where it holds a test request, shows OTHER_PROBLEM besides, whatever
-// its verdict. `verdict_line` is the line holding that verdict, as written (''
-// when there is none). The lane prints its review twice over, so a repeated item or
-// regression finding counts once. An item is named by its text line (`raw`); its
-// explanation (`detail`) rides along and never changes which item it is.
+// for. That needs a review that lists no regression finding and no [P0]-[P2] item but test
+// requests. Without a test request it must say `VERDICT: REGRESSION`, its backticks, asterisks
+// and underscores read as blanks, as the trailer check reads them; with one it must show
+// OTHER_PROBLEM besides, whatever its verdict. `verdict_line` is the line holding that verdict,
+// as written ('' when there is none). The lane prints its review twice over, so a repeated item
+// or regression finding counts once. An item is named by its text line (`raw`); its explanation
+// (`detail`) rides along and never changes which item it is.
 export function parseCodexItems(text) {
   const body = String(text ?? '').replace(/\r\n?/g, '\n');
   const items = [];

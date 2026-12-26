@@ -40,8 +40,8 @@
 #       behind those same prefixes (the anchor's whole job)
 #   V8. neither the normalizer nor the marker backtracks catastrophically —
 #       400-char runs of `>` `#` `*` `-` `|` `_` `` ` `` `1.` must not abort
-#       the regex engine (an abort is an error no commit clears; before V34 it
-#       read as CLEAN and ARMED auto-merge)
+#       the regex engine (an abort is an error until a newer commit; before V34
+#       it read as CLEAN and ARMED auto-merge)
 #   V9. SUPERSET INVARIANT, differential: every shape the ORIGINAL marker
 #       matched must still match, over the cross product of block prefix ×
 #       marker spelling × path wrapping × with/without `:LINE` (2688 shapes).
@@ -519,8 +519,8 @@ fi
 # 20 `>` then `regression: none` aborts jq with "Regex failure:
 # retry-limit-in-match over". Before V34 that abort emptied the finding list and
 # the gate read CLEAN — it would have armed auto-merge on hostile input. Now the
-# detector ends in an error, which no commit clears. jq is driven directly here
-# so that a failure names the pattern.
+# detector ends in an error until a newer commit. jq is driven directly here so
+# that a failure names the pattern.
 # ---------------------------------------------------------------------------
 mk_issue() {  # $1 = body, $2 = login (default claude[bot])
   jq -n --arg b "$1" --arg u "${2:-claude[bot]}" \
@@ -593,7 +593,7 @@ else
 
 # V8. Nothing in the pipeline may backtrack catastrophically. An Oniguruma
 # retry-limit abort exits jq non-zero with an empty result, and the detector
-# then ends in an error that holds the PR until the comment is gone (before V34
+# then ends in an error that holds the PR until a newer commit (before V34
 # it read CLEAN and ARMED AUTO-MERGE). jq is driven directly here so that a
 # failure names the pattern. Runs like these are ordinary in bot comments:
 # quoted replies nest, and a pasted conflict marker is seven `>`.
@@ -980,7 +980,7 @@ fi
 # V13b. The override marker carries its own prefix loop now, so it needs its own
 # backtracking guard — the V8 loop above drives the NORMALIZED pipeline and
 # would not see this expression at all. Same stakes: a retry-limit abort is an
-# error that no commit clears.
+# error until a newer commit.
 #
 # The property: each alternative in `([[:space:]]*(>|[-*+]|[0-9]+[.)]|#))*`
 # either consumes exactly one character or is a digit run TERMINATED by `[.)]`,
@@ -1629,6 +1629,16 @@ $ADV" "$ACTIONS"
 expect_rc 1 "V29k the same, with a copy of Codex's footer above its own" "$(codex_says "$ASK")
 
 $ADV" "$ACTIONS"
+expect_rc 1 "V29m Codex's header below another text" "The retry loop never stops.
+
+$(codex_says "$ASK")" "$ACTIONS"
+expect_rc 1 "V29n more words in Codex's header" "### Codex review of the retry loop
+
+$ASK
+
+$FOOT" "$ACTIONS"
+expect_rc 1 "V29o a second marker below Codex's footer" "$(codex_says "$ASK")
+${FOOT#*$'\n'}" "$ACTIONS"
 
 # both_read <a Codex review>: this check's exit code in $got, how many findings the
 # review gate blocks on in $gate.
@@ -1662,6 +1672,7 @@ done <<'ITEMS'
 0|* [P2] ADD A TEST — src/h.py:1
 0|  - [P2] Test the fallback - src/i.py:1
 0|+ [P2] Add a test — src/j.py:1
+0|- [P2] Add a test for p1_count — src/k.py:1
 1|- [P2] Stop leaking the token — test/coverage/assert.py:3
 1|- [P2] Use the latest contest entry — src/a.py:1
 1|- [P2] Rename test_mode before it ships — src/a.py:1
@@ -1671,6 +1682,7 @@ done <<'ITEMS'
 0|- [P2] Проверка: add a test — src/a.py:1
 1|- [P2] Add a test for the retry path
 1|- [P2] Close the file — tests/my app.py:3
+1|- [P2] Add a test for the retry path — src/a.py:3 and stop the loop
 1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
 1|- [P2] Add a test for the retry path — src/a.py:1 - [p1] Close the file — src/b.py:2
 1|- [P2] Close the file — tests/test_a.py:3-9 - [P3] Rename the helper — src/u.py:1
@@ -1701,6 +1713,7 @@ done <<'BESIDE'
 1|I found one regression: the retry loop never stops when the server answers 429.
 1|I found one **regression**: the retry loop never stops when the server answers 429.
 1|One regression: src/b.py:3 - the retry never stops
+1|One regression\n: the retry loop never stops when the server answers 429.
 1|Two problems; regression: src/b.py:3 - drops the auth header
 1|regression: the retry loop never stops when the server answers 429
 1|regression: `fetchAll()` now returns None on a timeout
@@ -1711,7 +1724,11 @@ done <<'BESIDE'
 1|**Verdict**: regression, the retry loop never stops
 1|Verdict:\nregression, the retry loop never stops
 1|Flagged 2 confirmed issues.
+1|P0: the retry loop never stops when the server answers 429.
+1|__P0__ The retry loop never stops when the server answers 429.
 1|__P1__ The retry loop never stops when the server answers 429.
+1|_P2_ The retry loop never stops when the server answers 429.
+1|P1\xef\xb8\x8f\xe2\x83\xa3 The retry loop never stops when the server answers 429.
 1|- **P1** The retry loop never stops when the server answers 429.
 1|- **P1** Close the file on the error path — src/b.py:3-4
 1|1. [P1] Close the file on the error path — src/b.py:3-4
@@ -1724,6 +1741,8 @@ done <<'BESIDE'
 1|\t+\tThe retry loop never stops when the server answers 429.
 1|1. The retry loop never stops when the server answers 429.
 1|  12) The retry loop never stops when the server answers 429.
+1|• The retry loop never stops when the server answers 429.
+1|> - The retry loop never stops when the server answers 429.
 1|- [P3] Rename the helper
 1|- [P1]\n  Cover the rollback with a test — src/c.py:4
 1|The file opened at src/b.py:3 is never closed.
@@ -1736,6 +1755,8 @@ done <<'BESIDE'
 0|-[P1] Cover the rollback with a test — src/c.py:4
 0|- [P3] Rename the helper — src/u.py:1
 0|  The loop at src/retry.py:14 runs three times.
+0|  Nothing reads p1_count, max_p2 or STAGE_P0_END.
+0|> The retry loop is new.
 0|The retry looks right, but it has no regression test.
 0|No issues found on the other axes.
 0|**verdict: regression**.
@@ -1789,7 +1810,21 @@ $ASK
 
 $tail" "$ACTIONS"
 done
-# And if jq does give up, the check says so: silence would read as clean.
+# And if jq does give up, the check says so: silence would read as clean. An older pattern, the
+# `regression:` marker's, still gives up on a line like this one, with a finding below it.
+mk_issue "No issues found on the other axes.
+$(printf '%*s' 6000 '' | tr ' ' '*')$(printf '**regression:**%.0s' {1..200})
+regression: src/a.py:3 - the retry loop never stops" "$ACTIONS"
+set +e
+bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+set -e
+if [ "$got" -ne 0 ]; then
+  echo "✓ V34 a finding below a line that stops jq is never clean"
+else
+  echo "✗ V34 a finding below a line that stops jq reads as clean"
+  failed=1
+fi
+# The same for a comment no pattern can read.
 jq -n '[{created_at:"2026-01-01T01:00:00Z",user:{login:"claude[bot]"},body:"**P1** Close the file"},
   {created_at:"2026-01-01T01:00:00Z",user:{login:"claude[bot]"},body:5}]' > "$FX/issue.json"
 set +e
@@ -1799,6 +1834,19 @@ if [ "$got" -eq 2 ]; then
   echo "✓ V34 comments jq cannot judge are an error, never clean"
 else
   echo "✗ V34 comments jq cannot judge: expected exit 2, got $got"
+  failed=1
+fi
+# Until a newer commit: it leaves the comment behind, as it does any finding.
+cp "$FX/meta.json" "$T/meta.was"
+echo '{"merged_at": null, "last_commit": "2026-01-01T02:00:00Z"}' > "$FX/meta.json"
+set +e
+bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+set -e
+cp "$T/meta.was" "$FX/meta.json"
+if [ "$got" -eq 0 ]; then
+  echo "✓ V34 a newer commit clears that error"
+else
+  echo "✗ V34 the same comments before a newer commit: expected exit 0, got $got"
   failed=1
 fi
 

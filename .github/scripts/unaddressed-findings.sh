@@ -236,8 +236,9 @@ fi
 # turns up that needed it.
 #
 # BACKTRACKING DISCIPLINE. An Oniguruma retry-limit abort is no slowdown here:
-# jq judges nothing, and the check ends in an error (exit 2) that no commit
-# clears. Until December 2026 it was a SILENT FALSE NEGATIVE: an empty finding
+# jq judges nothing, and the check ends in an error (exit 2) until a newer
+# commit, or a later findings-disposition note on a merged PR, leaves the comment
+# behind. Until December 2026 it was a SILENT FALSE NEGATIVE: an empty finding
 # list, byte-identical to a genuine pass. Round 3 measured a `>+`/`#{1,6}`
 # prefix loop dying on 20 consecutive `>`, and runs like that are ordinary in
 # bot comments (nested quoted replies; a pasted conflict marker is seven).
@@ -585,10 +586,11 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # one, and each [P3] item, to its title, take VERDICT: REGRESSION off where it
 # ends a line, and OTHER_PROBLEM_RE matches nothing in the rest. It is
 # FINDING_RE, the widest test here, and a [P0]-[P2], `regression:` or the verdict
-# in any markup, a place in the code at the margin, and any list item: Codex
-# prints each finding as one, and the [Pn] in it is the model's to write. A
-# problem told in plain prose with none of these goes unseen beside a test
-# request: it can't be told from the summary that opens every review.
+# in any markup (a name like `p1_count` is no [P1]), a place in the code at the
+# margin, and any list item, quoted or not: Codex prints each finding as one,
+# and the [Pn] in it is the model's to write. A problem told in plain prose with
+# none of these goes unseen beside a test request: it can't be told from the
+# summary that opens every review.
 # If anything shows, the comment is judged WHOLE, by the tests below, never by
 # what was left of it: a clean phrase about another axis cancels a mid-line
 # [P1], so with the item's own tag gone a real finding on its line would pass.
@@ -609,7 +611,7 @@ CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^
 CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>[^[:space:]](.*[^[:space:]])?)[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
 TEST_WORDS_RE='\b(tests?|tested|testing|untested|coverage|assert\w*)\b'
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
-OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]])P[012]([^[:alnum:]]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t]*([-*+]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
+OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]_*([^[:alnum:]_]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t>]*([-*+•]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -843,7 +845,7 @@ check_pr() {
   # whose author account was deleted/suspended arrives with `.user: null`,
   # and `null | endswith(...)` is a jq TYPE ERROR — that would abort the
   # whole program, and NO top-level finding on the PR could be judged because
-  # one unrelated comment lost its author (exit 2 on every run). It is
+  # one unrelated comment lost its author (exit 2 until a newer commit). It is
   # a TYPE test rather than `// ""` because `//` only rescues null/false: an
   # integer login (a caching proxy, a schema change) sails through `//` into
   # `endswith` and is the same abort. With the guard, an unknown
