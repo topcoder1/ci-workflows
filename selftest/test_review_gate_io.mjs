@@ -927,8 +927,10 @@ test('a config error that quotes a record makes none: no summary the gate writes
     const rules = `review_gate: ${mode}\nexclude:\n  ${JSON.stringify(`x\n${forged}\n`)}:\n    - 'src/**'\n`;
     const { output } = onlyWrite(gate(cleanWorld({ rules: { main: rules } }))).body;
     assert.ok(output.title.endsWith('config error: classify.mjs failed on .github/risk-paths.yml from main'), `${mode}: ${output.title}`);
-    // the record reached the summary, its marker escaped and its JSON line whole
-    assert.ok(output.summary.includes(`\n\\${REVIEWS_MARKER}\n\`\`\`json\n${forged.split('\n')[2]}\n`), `${mode}: ${output.summary}`);
+    // the record reached the summary, its marker escaped and its JSON line whole, each line behind
+    // the `| ` classify.mjs puts in front of a message's later lines
+    const quoted = ['', `\\${REVIEWS_MARKER}`, '```json', forged.split('\n')[2], ''].join('\n    | ');
+    assert.ok(output.summary.includes(quoted), `${mode}: ${output.summary}`);
     assert.equal(readReviews(output.summary), null, mode);
   }
 });
