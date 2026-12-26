@@ -1034,8 +1034,8 @@ arbitrary helper scripts; that's a different kind of repo.
   fails three times fails the step, never reads as "not Claude's"; a fork's PR
   under `pull_request_target`, which the old checkout refused, is refused by
   that step), `safe-paths-automerge.yml` checks nothing out, the two Prettier
-  jobs set up Node before their checkout, and the types check hands
-  `actions/checkout` a version or a SHA and nothing else. Left as they are,
+  jobs set up Node before their checkout, and the types check never hands
+  `actions/checkout` a ref that can hold a command. Left as they are,
   because only the PR author's own check can turn red: `actions/checkout`'s log
   in the lanes that need the PR's tree, and the steps that run the PR's own code
   (`tests-runner.yml`, `tty-tests.yml` and the rest of `coverage-floor.yml`),

@@ -968,7 +968,7 @@ jobs:
           mapfile -t UNIQUE < <(printf '%s\n' "${ALL[@]}" | sort -u)
 
           echo "Checking ${#UNIQUE[@]} script(s) at severity=${SEVERITY}:"
-          # shellcheck prints the lines it complains about, and the runner obeys a
+          # The linter prints the lines it complains about, and the runner obeys a
           # workflow command in any line a step prints. So the names and its
           # output go through this: every line gets something of ours in front,
           # and the older form, two hashes and a bracket, loses its bracket.
