@@ -92,37 +92,53 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // and `for`, `of`, `to`, `that`, `asserting`, `pinning`, `covering` or nothing after that.
 // None of the two words is `and`, `with`, `plus`, `&` or `+` or holds a comma: `Add validation
 // and tests` asks for a fix too. Codex's requests are that short, so a longer title, or one
-// worded any other way, is a finding. A title can still open with Test or Assert and report a
-// defect (`Test credentials are accepted in production`), so a [P0] or [P1] blocks whatever
-// its title says. A test request is advice: posted and listed, never blocking. Measured in
-// December 2026 on saved reviews of 34 changes with a known bug and 40 clean ones, two runs
-// each, at medium effort: test requests alone held most of the clean runs that were held, and
-// letting them through took held clean runs from 40 of 80 to 8, for 1 of the 18 runs that
-// caught a bug. Asking for the same in the prompt lost most of the catches, so the prompt
-// still asks for missing tests and the rule is applied afterwards. Only the title counts,
-// never its place (a defect in a test file is a defect) or its explanation, and an item with
-// no place the gate can read still blocks. A `regression:` line is no item and always blocks.
+// worded any other way, is a finding. After Test or Assert, a verb such as `are`, `can` or
+// `never` with at most three words between makes it a statement, so a finding (`Test credentials
+// are accepted in production`, `Test never runs in CI`), unless `the`, `that`, `when` or the like
+// is one of them: `Test that expired tokens are refused` asks. This is a guess from a few words.
+// A statement still passes for a request with another verb (`Test accounts bypass MFA`), with
+// the verb further on or a comma after it, or with one of those words before it (`Test credentials
+// for the admin are accepted`), so a [P0] or [P1] blocks whatever its title says; and a request worded like a
+// statement (`Test expired tokens are refused`) blocks. A test request is advice: posted and
+// listed, never blocking. Measured in December 2026 on saved reviews of 34 changes with a
+// known bug and 40 clean ones, two runs each, at medium effort: test requests alone held most
+// of the clean runs that were held, and letting them through took held clean runs from 40 of
+// 80 to 8, for 1 of the 18 runs that caught a bug. Asking for the same in the prompt lost most
+// of the catches, so the prompt still asks for missing tests and the rule is applied
+// afterwards. Only the title counts, never its place (a defect in a test file is a defect) or
+// its explanation, and an item with no place the gate can read still blocks. A `regression:`
+// line is no item and always blocks.
 // unaddressed-findings.sh reads all of this the same way (V30 and V32 in
 // selftest/test_automerge_findings_gate.sh hold the two together).
 const TEST_REQUEST =
-  /^(?:(?:test|assert)[ \t]|add[ \t](?:(?:an?|the)[ \t])?(?:(?!(?:and|with|plus|&|\+)[ \t])[^ \t,]+[ \t]){0,2}(?:tests?|coverage)(?:[ \t](?:for|of|to|that|asserting|pinning|covering)[ \t]|[ \t]*$))/iu;
+  /^(?:(?:test|assert)[ \t](?!(?:(?!(?:an?|the|that|when|where|whether|if|how|what|which)[ \t])[^ \t]+[ \t]){0,3}(?:(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(?:n?[^a-z \t]t)?|cannot|won[^a-z \t]t|never|still|not)[ \t])|add[ \t](?:(?:an?|the)[ \t])?(?:(?!(?:and|with|plus|&|\+)[ \t])[^ \t,]+[ \t]){0,2}(?:tests?|coverage)(?:[ \t](?:for|of|to|that|asserting|pinning|covering)[ \t]|[ \t]*$))/iu;
 // A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N
 // issues`, `regression:`, the verdict, a list item, quoted or not, or a place in the code at the
 // margin. Codex prints each finding as a list item, and the [Pn] in it is the model's to write,
-// so an item without one counts too. In a title, which can hold a second item, a sign means the
-// item is no test request; in what a review says besides its test requests, that they are not
-// all it reports. A problem told in plain prose with none of these can't be told from the
-// summary that opens every review, and goes unseen beside a test request.
+// so an item without one counts too. In what a review says besides its test requests, a sign
+// means that they are not all it reports. A problem told in plain prose with none of these can't
+// be told from the summary that opens every review, and goes unseen beside a test request.
+const SIGNS = [
+  '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]s?_*(?![\\p{Alphabetic}\\p{Nd}_])',
+  'flagged \\d+[^.!?\\n]{0,60}? issue',
+  'regression[\\s*_`]*:',
+  'verdict[\\s*_`]*:[\\s*_`]*regression',
+];
 const OTHER_PROBLEM = new RegExp(
-  [
-    '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]s?_*(?![\\p{Alphabetic}\\p{Nd}_])',
-    'flagged \\d+[^.!?\\n]{0,60}? issue',
-    'regression[\\s*_`]*:',
-    'verdict[\\s*_`]*:[\\s*_`]*regression',
-    '^[ \\t>]*(?:[-*+•]|\\d+[.)])[ \\t]',
-    '^(?![ \\t]).*\\S:\\d',
-  ].join('|'),
+  [...SIGNS, '^[ \\t>]*(?:[-*+•]|\\d+[.)])[ \\t]', '^(?![ \\t]).*\\S:\\d'].join('|'),
   'imu'
+);
+// A title can hold a second item, so one with a sign of its own is no test request. There a
+// place is a name and a line (`src/a.py:3`, `Makefile:3`), but a time or a version is none
+// (`the 10:30 run`, `python:3.12`), and a bare name that ends in a digit is missed (`utf8:3`).
+const TITLE_PROBLEM = new RegExp(
+  [
+    ...SIGNS,
+    '[—–-]\\s+`?[^\\s`]+:\\d',
+    '(?:\\.[a-z][a-z0-9_]{0,9}|/[^\\s:]{1,80}):\\d',
+    '[^\\s\\d]:\\d+(?!\\.?\\d)',
+  ].join('|'),
+  'iu'
 );
 const VERDICT_ENDS_LINE = /verdict[ \t*_`]*:[ \t*_`]*regression[ \t*_`.]*$/i;
 // An item's explanation (`detail`), as Codex prints a finding (codex-rs review_format.rs):
@@ -238,16 +254,16 @@ export function parseCodexItems(text) {
   };
 }
 
-// What a review says besides its test requests: the review with each of them, and each [P3]
-// item, cut to its title, and without VERDICT: REGRESSION where that ends a line. An item with
+// What a review says besides its test requests: the review without their lines, each [P3] item
+// cut to its title, and without VERDICT: REGRESSION where that ends a line. An item with
 // no place, or its text on a line of its own, is no line Codex prints, and stays whole.
 function besides(body) {
   const lines = body.split('\n').map((line) => {
     const tag = line.match(ITEM_START)?.[0] ?? '';
     const raw = line.slice(tag.length).trim();
     const prio = Number(tag.at(-2));
-    const advice = prio === 3 || isTestRequest(prio, raw);
-    return (advice && raw.match(LOCATION)?.[1]) || line.replace(VERDICT_ENDS_LINE, '');
+    if (isTestRequest(prio, raw)) return '';
+    return (prio === 3 && raw.match(LOCATION)?.[1]) || line.replace(VERDICT_ENDS_LINE, '');
   });
   return lines.join('\n');
 }
@@ -349,7 +365,7 @@ function lineAround(body, start, length) {
 // Whether an item of priority `prio` and text line `raw` is a test request (TEST_REQUEST above).
 function isTestRequest(prio, raw) {
   const at = raw.match(LOCATION);
-  return prio === 2 && at !== null && TEST_REQUEST.test(at[1]) && !OTHER_PROBLEM.test(at[1]);
+  return prio === 2 && at !== null && TEST_REQUEST.test(at[1]) && !TITLE_PROBLEM.test(at[1]);
 }
 
 // How many problems a parsed Codex output reports: its [P0]-[P2] items, test requests among
