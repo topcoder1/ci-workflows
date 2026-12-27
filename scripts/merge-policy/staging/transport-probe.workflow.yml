@@ -11,15 +11,18 @@ permissions:
 
 jobs:
   transport-probe:
+    # Pinned by repository ID and owner ID: a rename changes neither, and a
+    # transfer changes the owner. The workflow ref is built from the running
+    # repository's own name.
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      github.repository == 'topcoder1/techrecon-merge-policy-staging' &&
       github.repository_id == '1364800834' &&
+      github.repository_owner_id == '11801312' &&
       github.run_attempt == '1' &&
       github.ref == 'refs/tags/merge-policy-transport-probe-v1' &&
       github.ref_protected == true &&
       github.sha == github.workflow_sha &&
-      github.workflow_ref == 'topcoder1/techrecon-merge-policy-staging/.github/workflows/merge-policy-selftest.yml@refs/tags/merge-policy-transport-probe-v1'
+      github.workflow_ref == format('{0}/.github/workflows/merge-policy-selftest.yml@refs/tags/merge-policy-transport-probe-v1', github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

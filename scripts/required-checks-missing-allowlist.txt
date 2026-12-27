@@ -9,4 +9,8 @@
 # repo that has required checks again, or no longer runs the fleet's CI, is a
 # STALE ALLOWLIST ENTRY, which fails the weekly run until its line is deleted.
 #
+# This file is public, so it can't list a private repo
+# (selftest/test_no_private_repo_names.py refuses one). A private repo that
+# needs an entry needs a list kept in a secret first, passed as --allowlist.
+#
 # Empty on 2026-12-01: every repo the weekly audit covers has required checks.

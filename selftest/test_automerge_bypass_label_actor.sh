@@ -1226,7 +1226,7 @@ reset_case
 STUB_LABELS="$L"
 approval "$(other auto_merge_enabled 09:05:00 "$PERSON")" "$(other auto_merge_disabled 09:30:00 "$PERSON")" > "$T/timeline.json"
 run_step arm.sh
-expect_arm "a person turned auto-merge off during the wait ⇒ not armed (#405)" refused "turned auto-merge off"
+expect_arm "a person turned auto-merge off during the wait ⇒ not armed (2026-07-02)" refused "turned auto-merge off"
 
 reset_case
 STUB_LABELS="$L"

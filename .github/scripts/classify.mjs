@@ -29,7 +29,7 @@ import { readFileSync } from 'node:fs';
 // script (see scripts/build-classifier-deps.sh). This replaced an
 // `npm install --no-save yaml@2 minimatch@10` that ran inside the CALLER's
 // checkout, where a root package.json dragged that repo's entire dependency tree
-// into every classify run: ~1000 packages instead of 4 in wxa-jake-ai, whose
+// into every classify run: ~1000 packages instead of 4 in one fleet repo, whose
 // tail latency (32s / 7m03s / 5m20s across three consecutive runs) blew the
 // auto-merge gate's poll budget and wedged PRs. The classifier is a fail-closed
 // gate in 45 repos, so npm in its critical path was a fleet-wide wedge vector;
@@ -225,9 +225,9 @@ if (yamlWarnings.length > 0) {
 // Fleet audit before adding this guard and the three after it (the key
 // allowlist, the wrapped-pattern guard, and the '/' and './' checks in the
 // entry pass), 2026-09-23, exit-code-gated over all 148 repos the token can
-// see, with the controls named on the warning guard above (plus
-// whois-api-llc/dnssniper-prod-, recorded as an empty repository, not a
-// non-carrier), and re-run on the final guard after ci-workflows#231 landed:
+// see, with the controls named on the warning guard above (plus one
+// empty fleet repository, recorded as empty rather than as a non-carrier),
+// and re-run on the final guard after ci-workflows#231 landed:
 // 46 carriers (45 live, 1 archived) and 290 rules files — every default branch
 // plus the head, test-merge and non-default base of all 198 open PRs. Each is
 // a plain mapping using only the nine allowed keys, with no directive, merge
@@ -238,8 +238,7 @@ if (yamlWarnings.length > 0) {
 // distinct file changed no verdict. In the
 // same pass a synthetic file of each shape flipped from 0 to 1, and a clean
 // one holding all nine keys stayed at 0. The three always_review users
-// (topcoder1/ipgeo_core, whois-api-llc/techrecon, whois-api-llc/wxa_webcat)
-// all run pr-classify.yml, so these guards reach them: codex-gate.mjs still
+// (fleet repos in both orgs) all run pr-classify.yml, so these guards reach them: codex-gate.mjs still
 // tolerates every one of these shapes on its own.
 if (rules === null || rules === undefined) {
 	fail(
@@ -267,8 +266,9 @@ if (typeof rules !== 'object' || Object.getPrototypeOf(rules) !== Object.prototy
 // STRICT by choice (2026-09-23). The alternative, rejecting only keys within
 // two edits of a known one, lets 'SENSITIVE:' (nine edits away) and
 // 'blocked_paths:' (six) through. It holds the eight keys this script reads
-// plus sensitive_deploy_gated, a mapping that dotclaude's /babysit-prs tooling
-// reads (bb-pr-deploy-gated-derive.mjs) and this script ignores, and
+// plus sensitive_deploy_gated, a mapping that the /babysit-prs tooling of the
+// fleet's private Claude configuration repository reads
+// (bb-pr-deploy-gated-derive.mjs) and this script ignores, and
 // review_gate, a 'shadow' or 'enforce' string that the review gate reads and
 // this script only validates. The cost is
 // coupling, taken on purpose: a tool that starts reading a NEW key from this
@@ -322,8 +322,7 @@ if (Object.hasOwn(rules, 'review_gate') && !['shadow', 'enforce'].includes(rules
 // below): of 140 repos across topcoder1 + whois-api-llc, 45 carry a
 // risk-paths.yml — matching the count cited in the negation guard below — and
 // 95 carry none at all. Every class value in all 45 is a real list; zero
-// scalars. Eight (whois-api-qa, app-factory, wxa-graph, usdev, netsniper,
-// domains_collector, dnssniper, ProfessionalServices) have an EMPTY
+// scalars. Eight (seven private fleet repos and one public one) have an EMPTY
 // `sensitive:` key — null, not a scalar — which stays legal here exactly as
 // `rules[cls] || []` already treated it. All 45 run through this script and
 // exit 0, so the guard breaks no consumer.
@@ -339,9 +338,9 @@ if (Object.hasOwn(rules, 'review_gate') && !['shadow', 'enforce'].includes(rules
 //
 // Pick that control by RE-MEASURING it, never by trusting a name written
 // here: a control is only a control while it stays a non-carrier, and this
-// comment first named topcoder1/dotclaude — an active fleet repo, which is
-// exactly the kind that acquires a rules file, and did (dotclaude#336,
-// 2026-09-17). Prefer a repo outside the automerge fleet entirely;
+// comment first named the fleet's private Claude configuration repository —
+// an active fleet repo, which is exactly the kind that acquires a rules file,
+// and did (one of its pull requests, 2026-09-17). Prefer a repo outside the automerge fleet entirely;
 // whois-api-llc/whoisxmlapi-samples is the current pick, a published samples
 // repo with no .github/workflows at all, so no installer can give it one.
 // Verify before relying on it — 404 + exit 1 is the non-carrier signal,
@@ -636,8 +635,8 @@ for (const cls of [...PATTERN_CLASSES, 'always_review']) {
 // bracket — a SvelteKit-style 'src/routes/[id]/+page.ts' entry silently
 // matches nothing, and GitHub CODEOWNERS drops bracket lines entirely, so
 // the gate the author thinks exists doesn't. That exact failure shipped
-// once: wxa-jake-ai's stream gate was a no-op for six weeks
-// (wxa-jake-ai#783). ALL brackets are banned, including intentional
+// once: a fleet repo's stream gate was a no-op for six weeks. ALL brackets
+// are banned, including intentional
 // character classes like '*.[jt]s': '[id]' is syntactically a valid char
 // class too, so no check can tell intent apart, and a heuristic that
 // guesses wrong recreates the silent dead gate. Enumerate instead
@@ -664,7 +663,7 @@ for (const cls of [...PATTERN_CLASSES, 'always_review']) {
 					`and mirror the same fix in .github/CODEOWNERS (GitHub ignores bracket lines there). ` +
 					`If you meant a real character class like '*.[jt]s', enumerate it instead ` +
 					`('*.js' + '*.ts') — brackets are banned outright because intent is ambiguous. ` +
-					`Context: wxa-jake-ai#783.`
+					`Context: a fleet repo's bracketed gate once matched nothing for six weeks.`
 			);
 		}
 	}
@@ -694,9 +693,9 @@ for (const cls of [...PATTERN_CLASSES, 'always_review']) {
 // file a future PR adds. A '!(…)' extglob is the same complement scoped to one
 // segment ('**/!(*.md)' is every non-markdown file in the repo). Paths come back
 // OUT of a class through exclude:, which subtracts only what it names. Found by
-// an independent code review during topcoder1/webcrawl#579 (2026-09-22), and
+// an independent code review during a fleet pull request (2026-09-22), and
 // verified against the vendored bundle: minimatch(
-// 'src/webcrawl/aws_pipeline/crawl_lock.py', '!no_such_file', {dot: true,
+// 'src/fleet_app/aws_pipeline/crawl_lock.py', '!no_such_file', {dot: true,
 // matchBase: false}) is true. Fleet audit before extending the ban, same day,
 // exit-code-gated over all 148 repos the token can see (controls:
 // whois-api-llc/whoisxmlapi-samples a 404 non-carrier, topcoder1/ci-workflows a
@@ -723,14 +722,13 @@ for (const cls of [...PATTERN_CLASSES, 'always_review']) {
 // check can tell it from an accident, and the fleet uses none. Its rewrite is
 // 'src/**', which over-forces in the safe direction, not a list of
 // subdirectories, which leaves each new one to the cost gate. An independent
-// review on whois-api-llc/wxa_webcat#1612 (2026-09-23) measured
+// review on a fleet pull request (2026-09-23) measured
 // '!scripts/la1_deploy_ssh_setup.sh' passing this script with exit 0 and that
 // path's small diffs skipping Codex. Fleet audit before extending the ban,
 // same day, exit-code-gated with the same controls:
 // 142 non-archived repos, 45 carriers, and 247 rules files (every default
 // branch plus the head, test-merge and non-default base of all 176 open PRs).
-// Three carry always_review (topcoder1/ipgeo_core, whois-api-llc/techrecon,
-// whois-api-llc/wxa_webcat), none negates an entry, and all 247 exit 0 with
+// Three carry always_review (fleet repos in both orgs), none negates an entry, and all 247 exit 0 with
 // this guard.
 //
 // Every guard site — all three here and the exclude: guard below — tests a
@@ -763,7 +761,8 @@ for (const cls of [...PATTERN_CLASSES, 'always_review']) {
 							`catches real-world case variants, and negation inverts that: folding case ` +
 							`REMOVES gating instead of adding it (minimatch('FOO','!foo') is true, but ` +
 							`false with nocase). Express the rule positively — list the paths you want ` +
-							`gated rather than the ones you don't. Context: wxa-jake-ai#877.`
+							`gated rather than the ones you don't. Context: a fleet repo's 'docs/SECRETS.md' ` +
+							`once missed a lowercase '**/secrets*' and classified risk:trivial.`
 					: cls === 'always_review'
 						? `${RULES_PATH}: pattern '${p}' (under '${cls}:') uses glob negation — ` +
 								`codex-gate.mjs forces a Codex review whenever ANY changed file matches ANY ` +
@@ -822,14 +821,14 @@ for (const cls of Object.keys(excludeRules)) {
 	// and safe-paths-automerge.yml refuse to arm it, and no bypass label or
 	// Codex-success bypass releases it. Both lanes refuse sensitive the same
 	// way, but sensitive has one sanctioned exception — a repo's declared
-	// sensitive_deploy_gated subset, which dotclaude's /babysit-prs loop may
-	// merge while the deploy hold is on (commands/babysit-prs.md,
+	// sensitive_deploy_gated subset, which the /babysit-prs loop of the fleet's
+	// private Claude configuration repository may merge while the deploy hold is on (commands/babysit-prs.md,
 	// operator-authorised 2026-09-10; ci-workflows#191 proposes the same for
 	// claude-author-automerge.yml); blocked has none. dependabot-auto-merge.yml
 	// does not read this verdict at all: it arms Dependabot patch and minor
 	// bumps outside the github_actions ecosystem (minor unless the caller sets
 	// allow_minor: false), so a Dependabot Dockerfile bump can merge with no
-	// human (whois-api-llc/techrecon#952, a minor golang bump, risk:blocked,
+	// human (a fleet pull request, a minor golang bump, risk:blocked,
 	// 2026-08-28).
 	//
 	// A typical blocked: list carries the secrets family ('**/.env*',
@@ -850,15 +849,15 @@ for (const cls of Object.keys(excludeRules)) {
 	// ci-workflows#21 (2026-05-02); it labels risk:blocked and posts a sticky
 	// manual-merge comment, and the check stays green. The second half holds
 	// only for the lanes that read this verdict (see dependabot above). The
-	// claim surfaced while choosing a tier in wxa_webcat#1607, whose final
+	// claim surfaced while choosing a tier in a fleet pull request, whose final
 	// reasoning rests on precedent and Codex routing instead.
 	//
 	// Choosing between blocked and sensitive for a path? Beyond the above, the
 	// difference is set by each caller — above all its pr-codex-review.yml,
 	// which decides whether a blocked PR gets a Codex review at all and is not
 	// uniform: a 2026-09-22 sweep of both orgs found 42 of 44 callers whose
-	// review job admits blocked, while this repo's own caller and wxa_webcat's
-	// admit only sensitive and standard. Read the caller's job `if:` and its
+	// review job admits blocked, while this repo's own caller and one other fleet
+	// repo's admit only sensitive and standard. Read the caller's job `if:` and its
 	// `paths-ignore` (which can skip workflow and Dockerfile PRs entirely)
 	// before choosing a tier for its review coverage.
 	if (cls === 'blocked') {
@@ -947,10 +946,10 @@ if (changedFiles.length === 0) {
 //
 // Why fold at all: minimatch defaults to case-SENSITIVE, so a lowercase
 // pattern silently misses real-world case variants. '**/secrets*' matched
-// 'docs/secrets.md' but NOT 'docs/SECRETS.md', so wxa-jake-ai's production
+// 'docs/secrets.md' but NOT 'docs/SECRETS.md', so a fleet repo's production
 // secrets ROTATION RUNBOOK fell through to 'docs/**' and classified
-// risk:trivial — auto-merge-eligible (wxa-jake-ai#875 had to be held as a
-// draft to dodge it; fixed repo-side in wxa-jake-ai#877). The same latent gap
+// risk:trivial — auto-merge-eligible (its pull request had to be held as a
+// draft to dodge it; a later one fixed it repo-side). The same latent gap
 // exists for 'Dockerfile' (a committed 'dockerfile'/'DOCKERFILE') and the
 // '.env' family, in every repo in the fleet.
 //
@@ -974,8 +973,8 @@ if (changedFiles.length === 0) {
 //
 // Fleet audit before shipping, 2026-07-14 — every blob in all 45 repos
 // carrying a risk-paths.yml (18,604 files) classified twice, fold off vs on:
-// ZERO downgrades, exactly 2 upgrades, both real secrets docs (wxa-jake-ai
-// 'docs/SECRETS.md', inbox_superpilot 'docs/SECRETS_ROTATION.md'). Both are
+// ZERO downgrades, exactly 2 upgrades, both real secrets docs (one repo's
+// 'docs/SECRETS.md', another's 'docs/SECRETS_ROTATION.md'). Both are
 // blocked:-class hits, so both still land under this narrower fold.
 //
 // NOTE: this does NOT fix .github/CODEOWNERS, which GitHub matches itself and

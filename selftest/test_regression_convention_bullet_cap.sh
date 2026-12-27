@@ -3,7 +3,7 @@
 # regression-convention.yml — the gate that stops a lessons section from
 # growing back after a compression.
 #
-# Why the gate exists (topcoder1/dotclaude, measured from git history): a
+# Why the gate exists (the fleet's private Claude configuration repository, measured from git history): a
 # hand-run compression cut CLAUDE.md 71,436B -> 40,951B in 2026-07, taking its
 # `## Lessons` section from 20,217B to 6,200B. Two months later that section
 # was 8,013B — back up 29%, ~900B/month — while `## Process notes` held flat
@@ -22,7 +22,7 @@
 #                                                    only control for those)
 #   * added bullet under the cap                  -> PASS
 #   * empty lessons_files                         -> PASS (opt-in by config)
-#   * unchanged over-cap bullet FIRST in a        -> PASS (topcoder1/dotclaude#458:
+#   * unchanged over-cap bullet FIRST in a        -> PASS (2026-10-08 incident:
 #     256 KiB section                                a membership test that loses
 #                                                    a pipe race reads every line
 #                                                    as new; see the case below)
@@ -124,7 +124,8 @@ run_case "empty lessons_files skips"                              0 "$SMALL_CITE
 # ---------------------------------------------------------------------------
 # A large section must not turn an unchanged bullet into an edited one.
 #
-# INCIDENT (topcoder1/dotclaude#458, run 37744099588, 2026-10-08): this check
+# INCIDENT (the fleet's private Claude configuration repository, run 37744099588,
+# 2026-10-08): this check
 # — REQUIRED on the fleet's rulesets — failed on a bullet the PR never
 # touched, and the log said "printf: write error: Broken pipe". The step
 # tested membership with `printf '%s\n' "$BASE_SECTION" | grep -Fxq` under

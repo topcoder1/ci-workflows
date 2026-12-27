@@ -2,8 +2,9 @@
 # execution packet. This does not publish acceptance or configure an App.
 # Future path: .github/workflows/merge-policy-review-dispatch.yml in the
 # repository whose pull requests it reviews (the producer must run in the
-# repository whose objects it measures). The repository literals below are the
-# staging repository's; a techrecon packet edits them, nothing else.
+# repository whose objects it measures). The repository ID and owner ID below
+# are the staging repository's; a packet for another repository edits those
+# two, nothing else.
 name: Merge policy review dispatch
 
 on:
@@ -42,15 +43,18 @@ concurrency:
 
 jobs:
   review-dispatch:
+    # Pinned by repository ID and owner ID: a rename changes neither, and a
+    # transfer changes the owner. The workflow ref is built from the running
+    # repository's own name.
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      github.repository == 'topcoder1/techrecon-merge-policy-staging' &&
       github.repository_id == '1364800834' &&
+      github.repository_owner_id == '11801312' &&
       github.run_attempt == '1' &&
       github.ref == 'refs/tags/merge-policy-review-v5' &&
       github.ref_protected == true &&
       github.sha == github.workflow_sha &&
-      github.workflow_ref == 'topcoder1/techrecon-merge-policy-staging/.github/workflows/merge-policy-review-dispatch.yml@refs/tags/merge-policy-review-v5'
+      github.workflow_ref == format('{0}/.github/workflows/merge-policy-review-dispatch.yml@refs/tags/merge-policy-review-v5', github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

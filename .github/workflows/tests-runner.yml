@@ -94,7 +94,7 @@ on:
         type: number
         default: 180
       use_pat_for_git_deps:
-        description: "Materialize the git-deps credential (GIT_DEPS_PAT, falling back to AUTOMERGE_PAT) on pull_request runs so `uv sync` can clone private/cross-org git-URL dependencies. Default false: PR runs execute PR-controlled code during dependency install, so a readable credential there is exfiltratable (caught 2026-07-16 via wxa-secrets#28 codex review). Set true ONLY on repos that genuinely have git-URL deps (e.g. wxa_sanctions -> wxa-secrets). Only a push to the default branch (already-reviewed code) materializes the credential without this input; schedule / workflow_dispatch / branch-push runs need it too. NOTE the honest boundary: the real fleet protection is the DEFAULT of forwarding nothing — non-opted-in repos never expose the credential on a PR. Opting in accepts a residual install-phase window: PR-controlled code that `uv sync` runs (package build hooks, or whatever a poisoned lockfile pulls in) executes while the credential is present and CAN read it; only the post-install test phase is protected by the pre-test scrub (exception: a caller `test_command` runs install and tests as one command before the scrub, so the credential is present during those tests too). This input is also NOT a defense against actors with push access — they can edit the caller or add a workflow and read any repo-visible secret (GitHub's same-repo pull_request baseline; fork PRs get no secrets). Allowlist gating + preferring the least-privilege GIT_DEPS_PAT bound the blast radius."
+        description: "Materialize the git-deps credential (GIT_DEPS_PAT, falling back to AUTOMERGE_PAT) on pull_request runs so `uv sync` can clone private/cross-org git-URL dependencies. Default false: PR runs execute PR-controlled code during dependency install, so a readable credential there is exfiltratable (caught 2026-07-16 via a fleet pull request's codex review). Set true ONLY on repos that genuinely have git-URL deps (e.g. a fleet repo that depends on a private library repo). Only a push to the default branch (already-reviewed code) materializes the credential without this input; schedule / workflow_dispatch / branch-push runs need it too. NOTE the honest boundary: the real fleet protection is the DEFAULT of forwarding nothing — non-opted-in repos never expose the credential on a PR. Opting in accepts a residual install-phase window: PR-controlled code that `uv sync` runs (package build hooks, or whatever a poisoned lockfile pulls in) executes while the credential is present and CAN read it; only the post-install test phase is protected by the pre-test scrub (exception: a caller `test_command` runs install and tests as one command before the scrub, so the credential is present during those tests too). This input is also NOT a defense against actors with push access — they can edit the caller or add a workflow and read any repo-visible secret (GitHub's same-repo pull_request baseline; fork PRs get no secrets). Allowlist gating + preferring the least-privilege GIT_DEPS_PAT bound the blast radius."
         required: false
         type: boolean
         default: false
@@ -120,7 +120,7 @@ on:
         default: "pyyaml==6.0.3"
     secrets:
       GIT_DEPS_PAT:
-        description: "Preferred, least-privilege git-deps credential: a fine-grained READ-ONLY PAT scoped to just the dependency repos (e.g. whois-api-llc/wxa-secrets, topcoder1/webcrawl). When forwarded, it is used for the insteadOf rewrite INSTEAD of AUTOMERGE_PAT, so theft during the residual dependency-resolution window yields read access to those few repos — not the fleet-wide automerge credential. Same materialization rules as AUTOMERGE_PAT (push:main whenever forwarded; pull_request only with use_pat_for_git_deps: true)."
+        description: "Preferred, least-privilege git-deps credential: a fine-grained READ-ONLY PAT scoped to just the dependency repos (e.g. whois-api-llc/example-lib, topcoder1/example-dep). When forwarded, it is used for the insteadOf rewrite INSTEAD of AUTOMERGE_PAT, so theft during the residual dependency-resolution window yields read access to those few repos — not the fleet-wide automerge credential. Same materialization rules as AUTOMERGE_PAT (push:main whenever forwarded; pull_request only with use_pat_for_git_deps: true)."
         required: false
       AUTOMERGE_PAT:
         description: "Fallback git-deps credential (cross-org `repo` scope, deployed fleet-wide). Used for git-URL dependency clones during install only when GIT_DEPS_PAT is not forwarded. Forward it ONLY when the repo has private/cross-org git-URL deps, and pair it with `use_pat_for_git_deps: true` so pull_request runs can use it (push:main runs use it whenever forwarded). Repos without git-URL deps must not forward this secret. Prefer provisioning GIT_DEPS_PAT instead. Absence falls back to GITHUB_TOKEN with a warning."
@@ -178,7 +178,7 @@ jobs:
             LANG="python"
           # Auto-detection enumerates ALL signals (not first-match) so we can
           # fail loudly on multi-language repos rather than silently picking
-          # the wrong one (see techrecon: go.mod root + web/package.json).
+          # the wrong one (as in one fleet repo: go.mod root + web/package.json).
           elif [[ "$INPUT_LANGUAGE" == "auto" ]]; then
             found=()
             { [[ -f pyproject.toml ]] || [[ -f requirements.txt ]]; } && found+=("python")
@@ -299,13 +299,13 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Configure scoped git credential for cross-org clones
         # `uv sync` invokes `git clone` for git-URL dependencies (e.g.
-        # `webcrawl @ git+https://github.com/topcoder1/webcrawl.git`). The
+        # `example-dep @ git+https://github.com/topcoder1/example-dep.git`). The
         # checkout step authenticated git with `github.token`, which is
         # scoped to the calling repo only — cross-org (and same-org private)
         # clones 404 without a real credential. Mirrors coverage-floor.yml's
         # same step.
         #
-        # SECURITY MODEL (2026-07-16, wxa-secrets#28 codex review): this job
+        # SECURITY MODEL (2026-07-16, a fleet pull request's codex review): this job
         # executes PR-controlled code on pull_request events (uv sync build
         # hooks, pytest), so the PAT is handled as follows:
         #   - Never written to global git config (the previous global
@@ -343,10 +343,10 @@ jobs:
         # whois-api-llc, so the PAT never applies to clones of third-party
         # orgs.
         #
-        # Burn 2026-05-13 -> 2026-07-06: wxa_sanctions' tests/coverage-floor
+        # Burn 2026-05-13 -> 2026-07-06: a fleet repo's tests/coverage-floor
         # lanes were red since install because github.token is repo-scoped,
-        # so even a same-org private git dep (whois-api-llc/wxa_sanctions ->
-        # whois-api-llc/wxa-secrets) 404s without this rewrite.
+        # so even a same-org private git dep (one whois-api-llc repo on
+        # another) 404s without this rewrite.
         env:
           # Allowlist, not denylist (codex round-2 P1): auto-trust ONLY a
           # push to the default branch — schedule / workflow_dispatch /
@@ -402,7 +402,7 @@ jobs:
             # extras blocks get picked up alongside [dependency-groups].
             uv sync --all-extras
             # Some repos have pyproject.toml as config-only with deps in
-            # requirements.txt (inbox_superpilot/backend pattern). Install
+            # requirements.txt (one fleet repo's backend/ does this). Install
             # those on top so the test invocation below finds them.
             [[ -f requirements.txt ]]     && uv pip install -r requirements.txt
             [[ -f requirements-dev.txt ]] && uv pip install -r requirements-dev.txt
@@ -464,7 +464,7 @@ jobs:
             # exports GOTOOLCHAIN=local, so `go` runs whatever was installed
             # and skips the toolchain line: installing the `go` line's
             # version ran coverage-floor.yml's copy of this on go1.26.1 under
-            # techrecon's go1.26.10 pin (techrecon#1213, 2026-10-23). Install
+            # a fleet Go service's go1.26.10 pin (a fleet pull request, 2026-10-23). Install
             # the newer of the two, as Go ignores a pin below the `go` line.
             # A toolchain line this cannot install from fails the job instead
             # of testing on the floor unseen.

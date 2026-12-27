@@ -4,9 +4,9 @@
 postgres:16 and redis:7 from Docker Hub on every run, although
 services_postgres / services_redis gated only what the tests saw (the
 DATABASE_URL / REDIS_URL exports). Docker Hub's unauthenticated pull limit
-then failed the job before it measured anything (topcoder1/dotclaude#485's
+then failed the job before it measured anything (a fleet pull request's
 coverage-floor runs, among others), and many callers require this check.
-Only inbox_superpilot opts in; every other caller pulled two images it never
+Only one fleet caller opts in; every other caller pulled two images it never
 used.
 
 GitHub skips a service whose image is an empty string, so each image is gated
@@ -47,7 +47,7 @@ def _images(caller):
 @pytest.mark.parametrize(
     "caller, expected",
     [
-        # A caller that sets neither input (all but inbox_superpilot) pulls nothing.
+        # A caller that sets neither input (all but one) pulls nothing.
         ({}, {"postgres": "", "redis": ""}),
         # An image alone does not start its service.
         (
@@ -56,7 +56,7 @@ def _images(caller):
         ),
         ({"services_postgres": True}, {"postgres": PG, "redis": ""}),
         ({"services_redis": True}, {"postgres": "", "redis": REDIS}),
-        # inbox_superpilot's caller (an image with a '/' is pulled as given).
+        # That one caller's inputs (an image with a '/' is pulled as given).
         (
             {
                 "services_postgres": True,

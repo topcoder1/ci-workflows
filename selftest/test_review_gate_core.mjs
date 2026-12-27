@@ -501,7 +501,7 @@ test("an item's explanation leaves its finding as it was: id, text, place and th
   );
 });
 
-// The regression rule's corpus, shared with the dotclaude merge guard: every line the
+// The regression rule's corpus, shared with the merge guard in the fleet's private Claude configuration repository: every line the
 // regression rule lists, with its count, then the lines the guard's own corpus adds, which
 // must read the same here.
 const COUNTED = [

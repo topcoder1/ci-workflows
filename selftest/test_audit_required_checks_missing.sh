@@ -418,7 +418,7 @@ fake_repo topcoder1/baddate '[]' ci.yml baddate.yml
 printf -- '- uses: topcoder1/ci-workflows/.github/workflows/lint.yml@main\n' \
   > "$T/gh/topcoder1/brokenyaml/workflows/list.yml"
 # No .github/workflows, and a root listing that proves nothing: each canary
-# must stay out of the output, which reaches a public issue.
+# must stay out of the output, which is treated as public.
 for r in oddroot emptyroot blankroot; do
   fake_repo "topcoder1/$r" '[]'
   rmdir "$T/gh/topcoder1/$r/workflows"

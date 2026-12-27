@@ -3,17 +3,17 @@
 # claude-author-automerge.yml — the step that makes a deliberate
 # non-arm legible at the surface operators actually probe.
 #
-# Incident context (whois-api-llc/wxa-graph#476 + #478, 2026-08-28):
+# Incident context (two fleet pull requests, 2026-08-28):
 # two Claude-authored PRs ended CLEAN, all checks green,
-# autoMergeRequest=null. #476 was withheld by the unaddressed-findings
-# gate (a Codex finding postdated the last commit); #478 was blocked by
+# autoMergeRequest=null. The first was withheld by the unaddressed-findings
+# gate (a Codex finding postdated the last commit); the second was blocked by
 # the risk-tier regex ((^|/)main\.go$) with the Codex bypass
 # deliberately unreachable (review_standard boundary). Both decisions
 # were correct — but both runs were GREEN and the reasons lived only in
 # sticky comments and log ::notices, so the operator diagnosed the
 # known cancel-in-progress wedge, burned a label-refire on the PR where
-# it could not help (#476), and never tried it on the PR where it would
-# have (#478). The decision-label step publishes exactly one
+# it could not help (the first), and never tried it on the PR where it would
+# have (the second). The decision-label step publishes exactly one
 # `automerge:*` label naming the standing decision, so
 # "autoMergeRequest=null + automerge:* label" reads as a deliberate
 # abstention and "…with NO automerge:* label" keeps meaning wedge.
@@ -105,8 +105,8 @@
 #     auto-bypasses … on its next run" recovery: a completing check
 #     fires no run, bot label writes fire nothing, and repos routing
 #     standard-tier PRs to `review_standard / Codex Review` exclude the
-#     bypass BY DESIGN (wxa-graph pr-codex-review.yml's documented
-#     security boundary). The comment must say what actually re-fires
+#     bypass BY DESIGN (the caller's pr-codex-review.yml documents
+#     it as a security boundary). The comment must say what actually re-fires
 #     the workflow.
 #   * the decision-label run block is `${{ }}`-free (extraction-safe
 #     and injection-safe), its label read paginates, and the step sits
@@ -159,7 +159,7 @@ else
 fi
 
 if grep -q 'auto-bypasses' "$WF"; then
-  echo "✗ risk-tier comment still promises the workflow 'auto-bypasses … on its next run' — there is no next run: checks completing fire no pull_request event and bot label writes fire nothing (wxa-graph#478)"
+  echo "✗ risk-tier comment still promises the workflow 'auto-bypasses … on its next run' — there is no next run: checks completing fire no pull_request event and bot label writes fire nothing (the 2026-08-28 incident)"
   failed=1
 else
   echo "✓ dead-end 'auto-bypasses on its next run' promise is gone"

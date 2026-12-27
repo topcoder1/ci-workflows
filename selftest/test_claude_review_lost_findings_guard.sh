@@ -2,7 +2,7 @@
 # Behavioral test for claude-review.yml's lost-findings guard, plus the
 # tool-surface pin (`--disallowedTools`) that removes the cause.
 #
-# INCIDENT (whois-api-llc/wxa-graph#403, run 31925279662, 2026-08-16). The
+# INCIDENT (a fleet pull request, run 31925279662, 2026-08-16). The
 # `review / Claude Review` lane — a REQUIRED context fleet-wide — ran 52 min,
 # posted the summary "Flagged 6 issues inline — most critical: ...", created
 # ZERO inline review comments, and concluded SUCCESS. The run log held only
@@ -359,7 +359,7 @@ transcript_subagent_report() {  # [summary]
     {type: "result", subtype: "success", is_error: false, num_turns: 3,
      result: $s,
      permission_denials: [
-       {tool_name: "Bash", tool_use_id: "b1", tool_input: {command: "gh api repos/whois-api-llc/wxa-graph/pulls/403/comments -f body=..."}}
+       {tool_name: "Bash", tool_use_id: "b1", tool_input: {command: "gh api repos/whois-api-llc/example-repo/pulls/403/comments -f body=..."}}
      ]}
   ]'
 }
@@ -390,7 +390,7 @@ run_guard() {
   set +e
   GH_LOG="$T/gh.log" GH_POSTED="$T/summary_posted.md" \
     PATH="$T/bin:$PATH" GH_TOKEN="stub" \
-    REPO="whois-api-llc/wxa-graph" PR="403" RUN_URL="https://example.test/run/1" \
+    REPO="whois-api-llc/example-repo" PR="403" RUN_URL="https://example.test/run/1" \
     EXECUTION_FILE="${EXECUTION_FILE:-}" RUNNER_TEMP="$T/runner_temp" GITHUB_OUTPUT="$T/summary_output" \
     GH_POST_FAIL="${GH_POST_FAIL:-0}" REAL_GREP="$REAL_GREP" \
     /bin/bash -e -o pipefail "$T/summary.sh" > "$T/summary.$name.txt" 2>&1
@@ -398,7 +398,7 @@ run_guard() {
   summary_file=$(sed -n 's/^file=//p' "$T/summary_output")
   OUT=$(GH_LOG="$T/gh.log" GH_POSTED="$T/posted.md" \
         PATH="$T/bin:$PATH" \
-        REPO="whois-api-llc/wxa-graph" PR="403" STARTED_AT="$SINCE" \
+        REPO="whois-api-llc/example-repo" PR="403" STARTED_AT="$SINCE" \
         REVIEW_BOT="claude[bot]" RUN_URL="https://example.test/run/1" GITHUB_RUN_ID="31925279662" \
         RUNNER_TEMP="$T/runner_temp" \
         MAX_BUDGET_USD="${MAX_BUDGET_USD:-3}" \
@@ -744,7 +744,7 @@ fi
 # --- S17: a substantive final message counts as recovered; a bare restatement does not ------
 # The summary IS the final message, so "more than the summary" means more than
 # its first line, the one-line claim the prompt asks for.
-LONG_FINAL=$(printf 'Flagged 6 issues inline — see comments.\n\nReview of PR 403 - findings:\n1. tests/regression/hc_ping_key_literal_test.go:325 - %s\n2. tests/regression/hc_ping_key_literal_test.go:262 - %s\n3. deploy/systemd/README.md:221 - pre-flight grep rejects a double-quoted key that systemd accepts, so a valid unit file fails the check.\n4. docs/runbooks/netblocks-ingest.md:148 - semicolon between the two pulls masks a failed yesterday-ingest; use && so the daily recipe stops on the first failure.\n5. deploy/systemd/wxa-graph-cluster.service:12 - EnvironmentFile is optional (-) so a missing .env silently starts the unit without the ping key.\n6. scripts/govulncheck-alert.sh:40 - jq filter assumes .Vulns is always an array; null on a clean scan makes the script exit non-zero.\n' "$FINDING1" "$FINDING2")
+LONG_FINAL=$(printf 'Flagged 6 issues inline — see comments.\n\nReview of PR 403 - findings:\n1. tests/regression/hc_ping_key_literal_test.go:325 - %s\n2. tests/regression/hc_ping_key_literal_test.go:262 - %s\n3. deploy/systemd/README.md:221 - pre-flight grep rejects a double-quoted key that systemd accepts, so a valid unit file fails the check.\n4. docs/runbooks/netblocks-ingest.md:148 - semicolon between the two pulls masks a failed yesterday-ingest; use && so the daily recipe stops on the first failure.\n5. deploy/systemd/fleet-cluster.service:12 - EnvironmentFile is optional (-) so a missing .env silently starts the unit without the ping key.\n6. scripts/govulncheck-alert.sh:40 - jq filter assumes .Vulns is always an array; null on a clean scan makes the script exit non-zero.\n' "$FINDING1" "$FINDING2")
 jq -nc --arg r "$LONG_FINAL" '[
   {type: "system", subtype: "init"},
   {type: "result", subtype: "success", result: $r, permission_denials: [{tool_name: "Bash", tool_use_id: "b1", tool_input: {command: "go test ./..."}}]}
@@ -837,7 +837,7 @@ else
 fi
 
 # --- S22/S23: an early-exit reader must not race its writer under pipefail ------------------
-# INCIDENT (topcoder1/dotclaude#458, 2026-10-08): `printf ... | grep -q` under
+# INCIDENT (the fleet's private Claude configuration repository, 2026-10-08): `printf ... | grep -q` under
 # pipefail read a FOUND line as absent — grep -q exits at its first match, the
 # writer's next write() takes EPIPE, and pipefail fails the pipeline. This
 # guard had the same shape twice:

@@ -2,7 +2,7 @@
 # Tests for the risk-tier path regex in claude-author-automerge.yml.
 #
 # The regex list was over-classifying cron-only changes (lesson 2026-05-04
-# after wxa_vpn#250; concrete case: wxa_vpn#439 + #441 in 2026-05-20). This
+# after a fleet pull request; concrete case: two more in 2026-05-20). This
 # script bakes the expected matching behavior into version control so future
 # narrowings or expansions to the regex list cannot silently regress.
 #
@@ -65,7 +65,7 @@ matches() {
   while IFS= read -r pat; do
     pat="${pat#"${pat%%[![:space:]]*}"}"
     [ -z "$pat" ] && continue
-    # Mirror of the runtime .audit evidence-SQL skip (wxa_webcat#978):
+    # Mirror of the runtime .audit evidence-SQL skip (a fleet pull request, 2026-08-26):
     # root .audit/ paths are exempt from the SQL pattern ONLY.
     if [ "$pat" = '.*\.sql$' ] && grep -Eq '^\.audit/' <<<"$f"; then
       continue
@@ -242,7 +242,7 @@ fi
 
 echo ""
 echo "main.go opt-out (risk_main_go=false) — these main.go paths must NOT match:"
-for p in "main.go" "cmd/techrecon-regress/main.go" "cmd/wxa-mcp-server/main.go" "internal/foo/main.go"; do
+for p in "main.go" "cmd/fleet-regress/main.go" "cmd/fleet-server/main.go" "internal/foo/main.go"; do
   if matches_no_maingo "$p"; then
     echo "  ✗ $p (FAILED — should NOT match when risk_main_go=false)"
     failed=$((failed + 1))

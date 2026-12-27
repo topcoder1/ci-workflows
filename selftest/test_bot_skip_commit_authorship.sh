@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Behavioral test for the three "is this really a bot's PR?" gates.
 #
-# INCIDENT (whois-api-llc/wxa-jake-ai#1064, 2026-08-13). A dependabot PR
+# INCIDENT (a fleet pull request, 2026-08-13). A dependabot PR
 # carried two commits:
 #
 #   890ef310  dependabot[bot]  bump prettier-plugin-tailwindcss 0.8.0->0.8.1
@@ -137,7 +137,7 @@ chmod +x "$T/bin/gh"
 
 # Rows are `author|committer|verified`, one per commit.
 # A genuine dependabot commit is author=dependabot[bot], committer=web-flow,
-# verified=true — measured on wxa-jake-ai#1063/#1064 and ci-workflows#136.
+# verified=true — measured on two fleet pull requests and ci-workflows#136.
 rows_genuine=$'dependabot[bot]|web-flow|true'
 rows_renovate=$'renovate[bot]|web-flow|true'
 rows_1064=$'dependabot[bot]|web-flow|true\ntopcoder1|topcoder1|false'
@@ -162,7 +162,7 @@ if [ -s "$T/review.sh" ]; then
   if grep -q 'commits' "$T/review.sh" && grep -q 'NON_BOT' "$T/review.sh"; then
     pass "$REVIEW_WF decides from the PR's commit list, not the opener alone"
   else
-    fail "$REVIEW_WF skip no longer inspects commit authorship — the #1064 regression"
+    fail "$REVIEW_WF skip no longer inspects commit authorship — the 2026-08-13 regression"
   fi
   if grep -q 'committer' "$T/review.sh" && grep -q 'verification' "$T/review.sh"; then
     pass "$REVIEW_WF checks committer and signature, not just author"
@@ -180,7 +180,7 @@ if [ -s "$T/review.sh" ]; then
       PATH="$T/bin:$PATH" \
       GH_ROWS_FILE="$T/rows" GH_LOG="$T/ghlog" GH_API_FAIL="$api_fail" \
       GITHUB_OUTPUT="$T/out" GH_TOKEN=stub PR=1064 ACTOR='dependabot[bot]' \
-      REPO='whois-api-llc/wxa-jake-ai' \
+      REPO='whois-api-llc/example-repo' \
       bash "$T/review.sh"
     ) > "$T/stdout" 2>&1 || rc=$?
 
@@ -202,7 +202,7 @@ if [ -s "$T/review.sh" ]; then
 
   review_case "genuine dependabot bump"          "$rows_genuine"  skip
   review_case "genuine renovate bump"            "$rows_renovate" skip
-  review_case "THE #1064 SHAPE: bot + human"     "$rows_1064"     review
+  review_case "THE 2026-08-13 SHAPE: bot + human"     "$rows_1064"     review
   review_case "human-only commits"               "$rows_human"    review
   review_case "amend-spoof: bot author, human committer" "$rows_amend"   review
   review_case "crafted-unsigned: both spoofed"   "$rows_crafted"  review
@@ -219,7 +219,7 @@ if [ -s "$T/review.sh" ]; then
     PATH="$T/bin:$PATH" \
     GH_ROWS_FILE="$T/rows" GH_LOG="$T/ghlog" GH_API_FAIL=0 \
     GITHUB_OUTPUT="$T/out" GH_TOKEN=stub PR=1064 ACTOR='dependabot[bot]' \
-    REPO='whois-api-llc/wxa-jake-ai' \
+    REPO='whois-api-llc/example-repo' \
     bash "$T/review.sh"
   ) > /dev/null 2>&1 || true
   if grep -q '^gh pr comment' "$T/ghlog"; then
@@ -307,7 +307,7 @@ if [ -s "$T/scan.sh" ]; then
       PATH="$T/bin:$PATH" \
       GH_ROWS_FILE="$T/rows" GH_LOG="$T/ghlog" GH_API_FAIL="$api_fail" \
       GITHUB_OUTPUT="$T/out" GH_TOKEN=stub PR=1064 \
-      REPO='whois-api-llc/wxa-jake-ai' \
+      REPO='whois-api-llc/example-repo' \
       bash "$T/scan.sh"
     ) > "$T/stdout" 2>&1 || rc=$?
 
@@ -330,7 +330,7 @@ if [ -s "$T/scan.sh" ]; then
   }
 
   scan_case "genuine dependabot bump"         "$rows_genuine"  bot-only
-  scan_case "THE #1064 SHAPE: bot + human"    "$rows_1064"     arm-ineligible
+  scan_case "THE 2026-08-13 SHAPE: bot + human"    "$rows_1064"     arm-ineligible
   scan_case "amend-spoof"                     "$rows_amend"    arm-ineligible
   scan_case "crafted-unsigned"                "$rows_crafted"  arm-ineligible
   scan_case "third-party signed bot commit"   "$rows_otherbot" arm-ineligible
@@ -361,7 +361,7 @@ if [ -s "$T/revoke.sh" ]; then
       GH_LOG="$T/ghlog" GH_ARM_FILE="$T/armed" GH_VIEW_FAIL="$view_fail" \
       GH_HEAD="$head" GH_HEAD_FAIL="$head_fail" HEAD_SHA="$EVENT_SHA" \
       GH_TOKEN=stub BOT_TOKEN=stub USING_PAT=1 PR=1064 ACTOR='dependabot[bot]' NON_BOT=1 \
-      REPO='whois-api-llc/wxa-jake-ai' \
+      REPO='whois-api-llc/example-repo' \
       bash "$T/revoke.sh"
     ) > "$T/stdout" 2>&1 || rc=$?
 
@@ -395,7 +395,7 @@ if [ -s "$T/revoke.sh" ]; then
     PATH="$T/bin:$PATH" \
     GH_LOG="$T/ghlog" GH_ARM_FILE="$T/armed" GH_VIEW_FAIL=0 GH_HEAD="$EVENT_SHA" \
     GH_HEAD_FAIL=0 HEAD_SHA="$EVENT_SHA" GH_TOKEN=stub BOT_TOKEN=stub USING_PAT=1 PR=1064 \
-    ACTOR='dependabot[bot]' NON_BOT=1 REPO='whois-api-llc/wxa-jake-ai' \
+    ACTOR='dependabot[bot]' NON_BOT=1 REPO='whois-api-llc/example-repo' \
     bash "$T/revoke.sh"
   ) > /dev/null 2>&1 || true
   if grep -q '^gh pr comment' "$T/ghlog"; then
@@ -417,7 +417,7 @@ if [ -s "$T/regression.sh" ]; then
   if grep -q 'NON_BOT_COMMITS' "$T/regression.sh" && grep -q '%cn' "$T/regression.sh"; then
     pass "$REGRESSION_WF decides from commit author AND committer, not the opener"
   else
-    fail "$REGRESSION_WF skip no longer inspects commit authorship — the #1064 regression"
+    fail "$REGRESSION_WF skip no longer inspects commit authorship — the 2026-08-13 regression"
   fi
 
   # $1 label, $2 who writes the lesson: bot|human|amend, $3 test|notest,

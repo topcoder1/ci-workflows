@@ -3,12 +3,11 @@
 # list — the paths that sit inside an otherwise-safe tree but must never be
 # auto-merged on diff content alone.
 #
-# Incident (whois-api-llc/wxa_vpn#1268, 2026-07-25): a change to
-# docs/legal/acceptable-use-policy.md — customer-facing legal wording that
-# asserted all bulk deliveries are watermarked — matched the built-in
+# Incident (a fleet pull request, 2026-07-25): a change to
+# docs/legal/acceptable-use-policy.md — customer-facing legal wording with a
+# claim that was not true of every delivery — matched the built-in
 # `^docs/.*` safe glob and auto-merged in seconds with no human review. The
-# assertion was false for two formats (.mmdb, .parquet). The `^docs/.*`
-# safety argument is "zero runtime impact, can never break code paths",
+# `^docs/.*` safety argument is "zero runtime impact, can never break code paths",
 # which is true of a runbook and false of a contractual commitment.
 #
 # Note this workflow NEVER consults the risk classifier — it decides on diff

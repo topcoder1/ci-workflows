@@ -3,7 +3,7 @@
 # claude-author-automerge.yml — the step that ABSTAINS from arming when a
 # body says "closes #N <qualifier>".
 #
-# Incident (topcoder1/webcrawl#509, 2026-09-04): a PR body read "closes #509
+# Incident (a fleet issue, 2026-09-04): a PR body read "closes #509
 # follow-up (b)". GitHub's closing-keyword parser reads the keyword and the
 # number and ignores everything after them, so the squash-merge closed #509
 # in full; the lane posted deploy records and a refresh ask to a closed issue

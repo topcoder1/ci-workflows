@@ -131,7 +131,7 @@ See [`callers/pr-review.yml`](https://github.com/topcoder1/ci-workflows/blob/mai
 ## Bootstrap a target repo
 
 ```bash
-~/.claude/templates/ci-workflows/scripts/install-pr-review.sh whois-api-llc/wxa-jake-ai
+~/.claude/templates/ci-workflows/scripts/install-pr-review.sh whois-api-llc/example-repo
 ```
 
 The script reads `ANTHROPIC_API_KEY` from env, falling back to 1Password (`op://Private/ANTHROPIC_PR_REVIEW_KEY/credential`).
@@ -189,7 +189,7 @@ with a stale bundle fails there. Nothing else needs regenerating — editing
 Why it is vendored rather than installed: the classifier used to run
 `npm install --no-save yaml@2 minimatch@10` inside the **caller's** checkout,
 where a root `package.json` made npm install that repo's entire dependency tree
-on every PR — ~1000 packages instead of 4 in `wxa-jake-ai`, with a measured 7m03s
+on every PR — ~1000 packages instead of 4 in one fleet repo, with a measured 7m03s
 worst case that blew the auto-merge gate's poll budget and wedged the PR. The
 classifier is a fail-closed gate in every caller repo, so npm in its critical
 path was a fleet-wide wedge vector; it now depends only on the GitHub API, which

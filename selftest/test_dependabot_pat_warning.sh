@@ -2,8 +2,8 @@
 # Behavioral test for the attribution handling in dependabot-auto-merge.yml's
 # arm step ("Auto-merge patch (and optionally minor) bumps").
 #
-# Incident (2026-09-25): whois-api-llc/wxa_vpn's deploy.yml skipped all 42
-# Dependabot bumps merged 2026-07-23..09-25 (wxa_vpn#2031). Its caller passed
+# Incident (2026-09-25): one fleet repo's deploy.yml skipped all 42
+# Dependabot bumps merged 2026-07-23..09-25. Its caller passed
 # `secrets: inherit`, which delivers nothing to this reusable across
 # accounts. It also triggered on `pull_request`, and a run Dependabot
 # triggers there reads ONLY the repo's Dependabot secret store, so no PAT
@@ -11,7 +11,7 @@
 # attributed the merge to github-actions[bot], and ran no push workflow for
 # it. Nothing said so: automerge_pat is optional and the fallback was silent.
 #
-# The fix the warning names is the caller's (topcoder1/dotclaude#411):
+# The fix the warning names is the caller's (made in the fleet's private Claude configuration repository):
 # trigger on pull_request_target, so the run reads the Actions store, and
 # map automerge_pat explicitly. It must NEVER suggest the Dependabot store.
 # Every Dependabot-triggered job that references a copy there holds it in
@@ -247,7 +247,7 @@ case "$1 $2" in
       actions)        json="{\"state\":\"OPEN\",\"mergedBy\":null,\"autoMergeRequest\":{\"enabledBy\":$act}}" ;;
       user)           json="{\"state\":\"OPEN\",\"mergedBy\":null,\"autoMergeRequest\":{\"enabledBy\":$usr}}" ;;
       other)          json='{"state":"OPEN","mergedBy":null,"autoMergeRequest":{"enabledBy":{"login":"app/some-deploy-app","is_bot":true}}}' ;;
-      # A merged PR keeps the arm that merged it (measured on wxa_vpn#1950).
+      # A merged PR keeps the arm that merged it (measured on a fleet pull request).
       merged-user)    json="{\"state\":\"MERGED\",\"mergedBy\":$usr,\"autoMergeRequest\":{\"enabledBy\":$usr}}" ;;
       merged-actions) json="{\"state\":\"MERGED\",\"mergedBy\":$act,\"autoMergeRequest\":{\"enabledBy\":$act}}" ;;
     esac
@@ -266,11 +266,11 @@ run_case() { # script, initial arm state, then env assignments
   rc=0
   env "$@" PATH="$T/bin:$PATH" GH_LOG="$T/gh.log" ARM_STATE="$T/arm_state" READS_FAIL="$T/reads_fail" \
     HEAD_MOVED="$T/head_moved" REARM_FAILS="$T/rearm_fails" ARM_COUNT="$T/arm_count" \
-    GITHUB_STEP_SUMMARY="$T/summary" GITHUB_REPOSITORY=whois-api-llc/wxa_vpn \
-    PR_URL=https://github.com/whois-api-llc/wxa_vpn/pull/9 HEAD_SHA=abc123 METHOD=squash \
+    GITHUB_STEP_SUMMARY="$T/summary" GITHUB_REPOSITORY=whois-api-llc/example-repo \
+    PR_URL=https://github.com/whois-api-llc/example-repo/pull/9 HEAD_SHA=abc123 METHOD=squash \
     bash "$script" > "$T/out" 2>&1 || rc=$?
 }
-arms() { grep -c '^gh pr merge --auto --squash --match-head-commit abc123 https://github.com/whois-api-llc/wxa_vpn/pull/9$' "$T/gh.log" || true; }
+arms() { grep -c '^gh pr merge --auto --squash --match-head-commit abc123 https://github.com/whois-api-llc/example-repo/pull/9$' "$T/gh.log" || true; }
 disarms() { grep -c '^gh pr merge --disable-auto' "$T/gh.log" || true; }
 user_calls() { grep -c '^gh api user' "$T/gh.log" || true; }
 state() { cat "$T/arm_state"; }

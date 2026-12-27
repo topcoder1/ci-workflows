@@ -1,7 +1,7 @@
 """Guard: no job in this repo's workflows sends a default or bare image name to
 Docker Hub.
 
-2026-10-09: dotclaude#479 (run 37991904725) and #485 failed "coverage-floor /
+2026-10-09: two fleet pull requests (one was run 37991904725) failed "coverage-floor /
 Measure coverage and enforce floor" before the job's first step. `docker pull
 postgres:16` got `toomanyrequests: You have reached your unauthenticated pull
 rate limit` on every try, then `Docker pull failed with exit code 1`. Docker

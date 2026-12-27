@@ -47,7 +47,7 @@ jobs:
   # The event payload's draft flag is a copy, and a push to a draft PR
   # followed seconds later by `gh pr ready` can leave a draft-payload
   # `synchronize` run as the head's newest run: created AFTER the
-  # `ready_for_review` run (whois-api-llc/wxa_vpn#2258, 2026-10-16), or the
+  # `ready_for_review` run (a fleet pull request, 2026-10-16), or the
   # ONLY run on the head when the ready event carried the previous head
   # (seen in that lab, 2026-10-17). The review job used to gate on that
   # copy alone, so the run published `review / Claude Review` = skipped:
@@ -176,7 +176,7 @@ jobs:
       # `/code-review` skill fanned out subagents that --max-turns never
       # bounds ($3-7 per review, ci-workflows#165); 2026-08-16 2.1.233's
       # tool-output offload put a 166 KB `gh pr diff` in a file the allowlist
-      # can't read (wxa_vpn#1564 red on --max-turns). The pin is the
+      # can't read (a fleet pull request went red on --max-turns). The pin is the
       # rollback lever: revert this ONE line and the fleet is back on the
       # last known-good build within one @main resolution.
       #
@@ -231,7 +231,7 @@ jobs:
       # because that context is REQUIRED on the fleet's main rulesets, green
       # is all a merge needs.
       #
-      # Not hypothetical. whois-api-llc/wxa-jake-ai#1064 (2026-08-13):
+      # Not hypothetical. A fleet pull request (2026-08-13):
       #   890ef310  dependabot[bot]  the actual bump
       #   18bd99d0  topcoder1        hand-written, two files under src/routes/**
       # `review / Claude Review` reported SUCCESS at 22:54:25Z->22:54:36Z
@@ -268,7 +268,7 @@ jobs:
           # A commit counts as the bot's own only if ALL THREE hold:
           #
           #   author    is a [bot] account       catches an ordinary human push
-          #                                      (the #1064 shape above)
+          #                                      (as on 2026-08-13)
           #   committer is a bot or web-flow     catches `git commit --amend` and
           #                                      rebase, which PRESERVE the original
           #                                      author and rewrite only the committer
@@ -284,7 +284,7 @@ jobs:
           # web-flow is GitHub's committer identity for commits it creates
           # server-side, which is what a genuine dependabot commit looks like:
           #   author=dependabot[bot] committer=web-flow verified=true reason=valid
-          # Measured on wxa-jake-ai#1063/#1064 and ci-workflows#136. Requiring a
+          # Measured on two fleet pull requests and ci-workflows#136. Requiring a
           # [bot] COMMITTER alone would therefore reject every real bump and
           # send every dependency PR to a full review.
           #
@@ -298,7 +298,7 @@ jobs:
           # sets BOTH author and committer to a bot's noreply address AND signs
           # with their own registered GPG key still reads as bot-authored. That
           # is a deliberate forgery by a person who can already push. This gate
-          # exists to stop ACCIDENTAL inheritance — #1064 was a maintainer
+          # exists to stop ACCIDENTAL inheritance — 2026-08-13 was a maintainer
           # pushing a legitimate prettier fix — and casual spoofing, not to be
           # an authentication boundary against a malicious committer.
           if ! ROWS=$(gh api "repos/${REPO}/pulls/${PR}/commits" --paginate \
@@ -342,7 +342,7 @@ jobs:
           # Decision first, announcement second. The comment is reporting,
           # not the gate: on 2026-08-17 a ~2-minute GitHub comments-API 503
           # window failed this call, which under `set -e` failed the step —
-          # turning the REQUIRED review check red on five wxa-graph PRs whose
+          # turning the REQUIRED review check red on five of a fleet repo's PRs whose
           # decision had already been made (run 32055207194) — AND aborted
           # before the skipped=true write, so downstream steps saw no
           # decision at all. Record the decision, then post; a failed post
@@ -1148,7 +1148,7 @@ jobs:
         #     (selftest/test_unsandboxed_model_credentials.py);
         #   - what a run does for a PR whose author has no write access, or
         #     whose access lookup fails, every `[bot]` author included
-        #     (dependabot, renovate, webcat-agents): since v1.0.290 it denies
+        #     (dependabot, renovate, an agents' App): since v1.0.290 it denies
         #     commands that run checkout code (shells, interpreters, package
         #     managers, build tools, `git config`), turns git hooks off and
         #     restores tool config with the rest of the config
@@ -1179,10 +1179,9 @@ jobs:
           path_to_claude_code_executable: ${{ steps.claude_install.outputs.executable }}
           # Allow bot-initiated PRs (dependabot, renovate). Without this the
           # action rejects all bot actors, turning this required check into a
-          # permanent block on every dep-bump PR. webcat-agents is the GitHub
-          # App whois-api-llc/wxa_webcat's agents act as (that repo's
-          # docs/operations/agent-github-identity.md); the action's match
-          # ignores case and the [bot] suffix.
+          # permanent block on every dep-bump PR. The third name is a
+          # GitHub App that agents act as; the action's match ignores case and
+          # the [bot] suffix.
           allowed_bots: "dependabot,renovate,webcat-agents"
           prompt: |
             REPO: ${{ github.repository }}
@@ -1263,7 +1262,7 @@ jobs:
           # It is also where findings get lost: the subagent hands the
           # findings back as text; whether they reach the PR depends on the
           # parent (or the skill's `--comment` fallback to `gh api`, which the
-          # allowlist denies) re-posting them. wxa-graph#403 run 31925279662:
+          # allowlist denies) re-posting them. A fleet pull request, run 31925279662:
           # summary "Flagged 6 issues inline", 0 inline comments,
           # permission_denials_count: 3, check SUCCESS. Removing Task/Agent/
           # Skill/Workflow from the toolset restores the bounded single-pass
@@ -1585,7 +1584,7 @@ jobs:
       # (`show_full_output: false`), so the run log holds only a
       # `permission_denials_count` and the comment poster's "No buffered inline
       # comments" — nothing that says WHICH tool was denied or WHAT the
-      # findings were (wxa-graph#403, 2026-08-16 04:44Z: "Flagged 6 issues
+      # findings were (a fleet pull request, 2026-08-16 04:44Z: "Flagged 6 issues
       # inline", zero inline comments, SUCCESS; four of the six were
       # unrecoverable).
       #
@@ -1816,7 +1815,7 @@ jobs:
           CLAIMED=0
           # A here-string, never a pipe: grep -q exits at its first match, and
           # under pipefail printf's EPIPE on its next write read a claim as no
-          # claim (the race of topcoder1/dotclaude#458).
+          # claim (a race first seen in the fleet's private Claude configuration repository).
           if grep -qi 'inline' <<<"$SUMMARIES"; then
             # grep status 1 means no claim, not a failed review. Preserve
             # all other errors under the runner's errexit and pipefail.
@@ -1937,7 +1936,7 @@ jobs:
 
           # Partial mismatch with nothing recoverable is a WARNING, never a
           # failure: the model's count is noisy in both directions (the
-          # 03:41Z run on wxa-graph#403 said "Flagged 3" and posted 7), so
+          # 03:41Z run on that pull request said "Flagged 3" and posted 7), so
           # once at least one inline comment landed, claim > posted is far
           # more likely a miscount than a loss. Zero landed is the loss signal.
           if [ "$POSTED" -ge 1 ] && [ "$RECOVERED" -eq 0 ]; then
@@ -1948,7 +1947,7 @@ jobs:
           # Built in a file and capped from it, not piped through `head -c`:
           # head exits at its byte cap, the group's next write takes EPIPE, and
           # errexit + pipefail abort the step before this comment posts (the
-          # race of topcoder1/dotclaude#458; codex-review.yml caps the same way).
+          # race first seen in the fleet's private Claude configuration repository; codex-review.yml caps the same way).
           {
             echo "<!-- claude-review:lost-findings run=${GITHUB_RUN_ID:-?} -->"
             if [ "$POSTED" -eq 0 ]; then

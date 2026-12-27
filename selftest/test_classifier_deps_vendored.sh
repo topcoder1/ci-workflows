@@ -7,12 +7,12 @@
 # `npm install --no-save yaml@2 minimatch@10` inside the CALLER's checkout.
 # When the caller has a root package.json — any JS repo — npm installs that
 # repo's ENTIRE dependency tree, not just the two named packages. In
-# whois-api-llc/wxa-jake-ai (24 deps + 39 devDeps) that turned a 4-package
+# one fleet repo (24 deps + 39 devDeps) that turned a 4-package
 # install into ~1000 packages, and the tail latency scaled with it: three
 # consecutive runs on 2026-09-03 measured 32s, 7m03s and 5m20s in the SAME
 # repo. The 7m03s run blew claude-author-automerge.yml's
 # wait-for-classification budget and wedged the PR
-# (whois-api-llc/wxa-jake-ai#1107).
+# (a fleet pull request, 2026-09-03).
 #
 # The deps are now a committed, version-pinned esbuild bundle
 # (.github/scripts/classifier-deps.mjs) fetched alongside the scripts, so the

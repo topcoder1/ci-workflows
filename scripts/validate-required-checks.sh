@@ -41,9 +41,10 @@
 #      on each of 3 tries) or answered something that is not the JSON it
 #      should be, or the audit's deadline (AUDIT_DEADLINE) passed before the
 #      call could start or while it ran (each gh call is cut at the deadline). stderr names the endpoint, the HTTP status and gh's
-#      message, and never the response: the fleet digest is posted in a
-#      public repo. A 404 is not "no rules": a private repo answers 404 to a
-#      token that cannot see it. The one 404 that is not an error:
+#      message, and never the response: this script treats the fleet digest
+#      as public, though the workflow publishes no repo's name from it. A 404
+#      is not "no rules": a private repo answers 404 to a token that cannot
+#      see it. The one 404 that is not an error:
 #      .github/workflows itself, when the repo's root listing (at the same
 #      branch) is readable and is a listing. The directory is then absent,
 #      and the repo is audited with no workflows of its own.

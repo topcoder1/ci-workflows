@@ -5,8 +5,8 @@
 # `gh pr diff` HTTP-406s once a PR's diff exceeds 20k lines ("Sorry, the
 # diff exceeded the maximum number of lines"), which killed the automerge
 # risk scan, safe-paths classify, pr-classify, and the codex cost gate on
-# large PRs (topcoder1/dotclaude#121, 23k insertions / 161 files; earlier
-# topcoder1/attaxion_dev#71, 261k lines). The paginated files API
+# large PRs (a pull request in the fleet's private Claude configuration repository,
+# 23k insertions / 161 files; earlier a fleet pull request, 261k lines). The paginated files API
 # (`gh api repos/{o}/{r}/pulls/{n}/files --paginate`) lists names at any
 # diff size; past its 3000-file listing cap the gating workflows fail
 # closed instead of silently under-classifying.
@@ -45,7 +45,7 @@ done
 #    (.previous_filename) must feed the classification, or moving a risky
 #    file out of a gated tree reads as no-change. Same fail-open class as
 #    the caller-side changes-classifier holes fixed fleet-wide 2026-08-06
-#    (Codex pre-review of inbox_superpilot's quality-tests classifier).
+#    (Codex pre-review of a fleet repo's quality-tests classifier).
 #    pr-classify and codex-review's cost gate classify the same listing to
 #    decide whether a review runs, so they are held to it too; their
 #    behavior is pinned by test_pr_classify_rename_sources.sh and

@@ -1606,7 +1606,7 @@ test('(o) an artifact from an earlier attempt of the run, or otherwise not this 
 });
 
 test('(o2) a newer run whose every job skipped reviewed nothing: the lane reads its newest run that did not', () => {
-  // whois-api-llc/wxa_ssl#78: taken from draft to ready, it got the ready_for_review run (902,
+  // a fleet pull request taken from draft to ready got the ready_for_review run (902,
   // success) and, in the same second, a run whose payload still read draft (903): every job
   // skipped there, and its id is the higher
   const clean = done('success', 'clean: both reviews cleared bbbbbbb');

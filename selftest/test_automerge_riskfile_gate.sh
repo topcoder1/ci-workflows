@@ -3,7 +3,7 @@
 # claude-author-automerge.yml — the step that decides whether a
 # Claude-authored PR may arm auto-merge.
 #
-# Incident (whois-api-llc/wxa-secrets#27, 2026-07-17T00:40Z): pr-classify
+# Incident (a fleet pull request, 2026-07-17T00:40Z): pr-classify
 # and claude-author-automerge both fired on the same ready_for_review
 # event. The automerge run queried live labels at :43 (none yet) and
 # armed auto-merge at :46; pr-classify applied risk:blocked at :50 — 4s
@@ -20,7 +20,7 @@
 # it against a stubbed `gh` + the REAL classify.mjs, pinning:
 #
 #   1. THE RACE: blocked-path PR with no labels yet ⇒ blocked=1
-#      (source=risk-paths). This is the wxa-secrets#27 shape.
+#      (source=risk-paths). This is the incident's shape.
 #   2. sensitive-path PR, no labels ⇒ blocked=1.
 #   3. clean PR ⇒ blocked=0.
 #   4. label belt-and-suspenders: risk:blocked label + clean files ⇒
@@ -51,7 +51,7 @@
 #  12. FAIL CLOSED on classifier-output enum violation (codex round-2
 #      P2): classify.mjs printing anything outside the documented class
 #      set ⇒ nonzero, never silently benign.
-#  13. RENAME ESCAPE (dotclaude#336, 2026-09-17): a rename reports only
+#  13. RENAME ESCAPE (found in the fleet's private Claude configuration repository, 2026-09-17): a rename reports only
 #      its DESTINATION in `.filename`. Moving a file out of a gated
 #      path — `sensitive:` → `docs/archive/**` — classified `standard`
 #      and armed, and a docs destination was then armed by
@@ -404,11 +404,11 @@ expect_fail_closed() {
   fi
 }
 
-# Fixture rules — the wxa-secrets#27 shape: a repo-specific blocked tree the
+# Fixture rules — the incident's shape: a repo-specific blocked tree the
 # global risk-tier regex does NOT cover, plus a sensitive list.
 cat > "$T/risk-fixture.yml" <<'YAML'
 blocked:
-  - 'src/wxa_secrets/**'
+  - 'src/app_secrets/**'
   - '**/secrets*'
 sensitive:
   - 'src/agent/runtime/**'
@@ -424,7 +424,7 @@ echo "— behavioral cases —"
 # 1. THE RACE: no labels yet, blocked path ⇒ refused via direct read.
 reset_case
 STUB_RISK_FILE="$T/risk-fixture.yml"
-printf '%s\n' "src/wxa_secrets/onepassword.py" "tests/regression/test_op.py" > "$STUB_FILES"
+printf '%s\n' "src/app_secrets/onepassword.py" "tests/regression/test_op.py" > "$STUB_FILES"
 run_gate
 expect_verdict "race case: blocked path + no label yet ⇒ blocked (risk-paths)" 1 "risk:blocked" "risk-paths"
 
@@ -455,7 +455,7 @@ expect_verdict "hand-applied risk:blocked label alone still gates" 1 "risk:block
 #     bash writes the list one line per write(), grep -q exits at its first
 #     match, the next write takes EPIPE, and pipefail read the label as
 #     absent, so the verdict fell through to the file classification the
-#     label exists to override (the race of topcoder1/dotclaude#458; see
+#     label exists to override (a race first seen in the fleet's private Claude configuration repository; see
 #     test_automerge_hold_gate.sh case 2b). The control reverts both checks
 #     to the old pipe and must miss both labels.
 { echo LABEL_SLOT; awk 'BEGIN { for (i = 1; i <= 15000; i++) printf "filler-label-%05d\n", i }'; } > "$T/many-labels.tmpl"
@@ -496,7 +496,7 @@ fi
 reset_case
 CASE_BASE_REF="release/1.2"
 STUB_RISK_FILE="$T/risk-fixture.yml"
-printf '%s\n' "src/wxa_secrets/store.py" > "$STUB_FILES"
+printf '%s\n' "src/app_secrets/store.py" > "$STUB_FILES"
 run_gate
 expect_verdict "rules read pinned to non-default base ref (release/1.2)" 1 "risk:blocked" "risk-paths"
 
@@ -534,7 +534,7 @@ while [ "$i" -lt 3000 ]; do echo "docs/f$i.md"; i=$((i + 1)); done > "$STUB_FILE
 run_gate
 expect_fail_closed "3000+ changed files fails closed" "file listing is truncated"
 
-# 9. nocase parity with classify.mjs (wxa-jake-ai#875 shape): an uppercase
+# 9. nocase parity with classify.mjs (a fleet pull request's shape): an uppercase
 #    variant must still hit a lowercase blocked glob.
 reset_case
 STUB_RISK_FILE="$T/risk-fixture.yml"
@@ -549,7 +549,7 @@ expect_verdict "docs/SECRETS.md hits lowercase '**/secrets*' (classify.mjs nocas
 reset_case
 STUB_LABELS_RC=1
 STUB_RISK_FILE="$T/risk-fixture.yml"
-printf '%s\n' "src/wxa_secrets/store.py" > "$STUB_FILES"
+printf '%s\n' "src/app_secrets/store.py" > "$STUB_FILES"
 run_gate
 expect_fail_closed "unreadable label set (blocked path) fails closed" "could not read PR labels"
 
@@ -566,7 +566,7 @@ expect_fail_closed "unreadable label set (clean files) fails closed — hand-app
 reset_case
 CASE_BASE_REF="release/0.9"
 STUB_RISK_DEFAULT_FILE="$T/risk-fixture.yml"
-printf '%s\n' "src/wxa_secrets/store.py" > "$STUB_FILES"
+printf '%s\n' "src/app_secrets/store.py" > "$STUB_FILES"
 run_gate
 expect_verdict "base 404 ⇒ default branch policy applied (legacy base can't dodge)" 1 "risk:blocked" "risk-paths"
 
@@ -582,7 +582,7 @@ run_gate
 expect_fail_closed "classifier output outside the class enum fails closed" "unexpected class"
 
 # ---------------------------------------------------------------------------
-# 13-15. RENAME ESCAPE (dotclaude#336, 2026-09-17).
+# 13-15. RENAME ESCAPE (found in the fleet's private Claude configuration repository, 2026-09-17).
 #
 # A rename reports ONLY its destination in `.filename`. Moving a gated file
 # to a path that matches nothing classified `standard` — auto-merge armed —
@@ -605,7 +605,7 @@ expect_verdict "rename OUT of a sensitive path still classifies sensitive" 1 "ri
 # 13b. Same shape one tier up — a `blocked:` file moved out.
 reset_case
 STUB_RISK_FILE="$T/risk-fixture.yml"
-STUB_RENAMES="src/wxa_secrets/onepassword.py"
+STUB_RENAMES="src/app_secrets/onepassword.py"
 printf '%s\n' "docs/archive/onepassword.py" > "$STUB_FILES"
 run_gate
 expect_verdict "rename OUT of a blocked path still classifies blocked" 1 "risk:blocked" "risk-paths"

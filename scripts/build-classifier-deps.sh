@@ -9,12 +9,12 @@
 # the CALLER's checkout. When the caller has a root package.json — any JS repo —
 # npm installs that repo's ENTIRE dependency tree, not just the two named
 # packages. Measured 2026-09-03: 37 packages/5.0s with a 3-dep package.json
-# present vs 4 packages/0.13s without. In whois-api-llc/wxa-jake-ai (24 deps +
+# present vs 4 packages/0.13s without. In one fleet repo (24 deps +
 # 39 devDeps) that turned a 4-package install into ~1000 packages of registry
 # round-trips, and multiplied exposure to per-request tail latency by the same
 # factor: three consecutive runs took 32s, 7m03s and 5m20s in the SAME repo.
 # The 7m03s run blew through claude-author-automerge.yml's 5-minute
-# wait-for-classification budget and wedged the PR (whois-api-llc/wxa-jake-ai#1107).
+# wait-for-classification budget and wedged the PR (a fleet pull request, 2026-09-03).
 #
 # Isolating the install directory alone would fix the latency (a cold, isolated,
 # empty-cache install of just these two packages measures 0.76-0.93s). Vendoring

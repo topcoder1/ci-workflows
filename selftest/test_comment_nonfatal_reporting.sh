@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A gate's REPORTING must not be able to fail the gate.
 #
-# INCIDENT (whois-api-llc/wxa-graph #422-#426, 2026-08-17 18:29-18:36Z).
+# INCIDENT (five fleet pull requests, 2026-08-17 18:29-18:36Z).
 # GitHub's comments API served `HTTP 503: No server is currently available
 # to service your request` for about two minutes. Two reusable lanes had
 # already DECIDED — claude-review's bot-skip had computed `total=1
@@ -183,7 +183,7 @@ if [ -s "$T/review.sh" ]; then
       PATH="$T/bin:$PATH" \
       GH_ROWS_FILE="$T/rows" GH_LOG="$T/ghlog" GH_COMMENT_FAIL="$comment_fail" \
       GITHUB_OUTPUT="$T/out" GH_TOKEN=stub PR=422 ACTOR='dependabot[bot]' \
-      REPO='whois-api-llc/wxa-graph' \
+      REPO='whois-api-llc/example-repo' \
       bash "$T/review.sh"
     ) > "$T/stdout" 2>&1 || rc=$?
   }
@@ -249,7 +249,7 @@ if [ -s "$T/revoke.sh" ]; then
       GH_LOG="$T/ghlog" GH_ARM_FILE="$T/armed" GH_HEAD="$EVENT_SHA" HEAD_SHA="$EVENT_SHA" \
       GH_COMMENT_FAIL="$comment_fail" GH_MERGE_FAIL="$merge_fail" \
       GH_TOKEN=stub BOT_TOKEN=stub USING_PAT=1 PR=422 ACTOR='dependabot[bot]' NON_BOT=1 \
-      REPO='whois-api-llc/wxa-graph' \
+      REPO='whois-api-llc/example-repo' \
       bash "$T/revoke.sh"
     ) > "$T/stdout" 2>&1 || rc=$?
   }
@@ -298,7 +298,7 @@ if [ -s "$T/drift_clean.sh" ]; then
       PATH="$T/bin:$PATH" \
       GH_LOG="$T/ghlog" GH_LIST_FAIL="$list_fail" GH_LIST_IDS="$ids" \
       GH_DELETE_FAIL="$delete_fail" \
-      GH_TOKEN=stub PR=422 REPO='whois-api-llc/wxa-graph' \
+      GH_TOKEN=stub PR=422 REPO='whois-api-llc/example-repo' \
       bash "$T/drift_clean.sh"
     ) > "$T/stdout" 2>&1 || rc=$?
   }
@@ -375,7 +375,7 @@ if [ -s "$T/codex_comment.raw" ]; then
 fi
 
 if [ -s "$T/codex_comment.sh" ]; then
-  # Fixture verdicts. The findings one is domain-rank#79's real verdict (the
+  # Fixture verdicts. The findings one is a fleet pull request's real verdict (the
   # incident that motivated the verdict gate); the sentinel is the literal
   # string the review step writes when Codex's stdout comes up empty.
   codex_clean='No regressions found in the requested coverage, state-mutation, or contract-drift axes.
@@ -969,7 +969,7 @@ lane_case() {
   (
     PATH="$T/bin:$PATH" GH_LOG="$T/ghlog" GH_COMMENT_FAIL="$comment_fail" \
     GITHUB_OUTPUT="$T/out" RUNNER_TEMP="$T/runner_temp" GH_TOKEN=stub \
-    REPO='whois-api-llc/wxa-jake-ai' PR=1054 EXECUTION_FILE="$T/transcript.json" \
+    REPO='whois-api-llc/example-repo' PR=1054 EXECUTION_FILE="$T/transcript.json" \
     CLAUDE_OUTCOME="$outcome" RUN_URL='https://example.test/run/1' \
     HEAD_SHA="$LANE_HEAD" GH_HEAD="$LANE_HEAD" \
     bash "$script"

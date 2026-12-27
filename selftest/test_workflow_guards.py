@@ -289,13 +289,13 @@ def test_codex_comment_cap_bounds_and_elided_classification():
 def test_codex_review_covers_every_automergeable_class():
     """Codex must review every risk class that can merge unread.
 
-    2026-07-26 (whois-api-llc/wxa_vpn): pr-codex-review.yml gated on
+    2026-07-26 (a fleet repo): pr-codex-review.yml gated on
     `risk_class == 'sensitive'` alone, but `standard` is BOTH the default
     class for ordinary src/** work AND a class claude-author-automerge.yml
-    will auto-merge. #1270 (+839 lines under src/**) and #1273 (+786) both
+    will auto-merge. Two pull requests (+839 lines under src/**, and +786)
     classified `standard`, passed CI clean, and never saw Codex; a manual
-    run on #1270 afterwards found four P1s, including a forgeable-identity
-    hole that let a customer attribute a leaked artifact to a competitor.
+    run on the first afterwards found four P1s, including an
+    identity-forgery hole.
 
     `blocked` is intentionally NOT required here — it cannot auto-merge, so
     a human is already the gate.
@@ -380,7 +380,7 @@ def test_automerge_job_inherits_the_callers_permissions():
     this replaced listed contents + pull-requests only, so `checks` stayed
     none on every caller and the quiet gate could not wait for the review
     checks (WS2 step 1). Listing checks: read instead would startup_fail the
-    28 of 42 callers that do not grant it (whois-api-llc/wxa-mcp-server#80).
+    28 of 42 callers that do not grant it (seen on a fleet repository's install).
     Inheriting never exceeds the caller's grant, so it cannot fail at start.
     A top-level block would cap the job the same way, so pin both.
     """
@@ -492,7 +492,7 @@ def test_standard_codex_lane_cannot_satisfy_the_automerge_bypass():
 def test_safe_paths_never_automerges_customer_facing_legal():
     """docs/legal/** must be excluded from the docs safe-paths carve-out.
 
-    2026-07-25 (whois-api-llc/wxa_vpn#1268): an Acceptable Use Policy change
+    2026-07-25 (a fleet pull request): an Acceptable Use Policy change
     matched the built-in `^docs/.*` glob and auto-merged unreviewed. This
     workflow decides on diff content alone and never consults the risk
     classifier, so a caller's risk-paths.yml `sensitive:` list cannot close
@@ -552,7 +552,7 @@ def test_safe_paths_never_automerges_customer_facing_legal():
 def test_safe_paths_honors_risk_tier_and_scopes_the_hold():
     """safe-paths must honor risk-tier paths, and only where it may act.
 
-    2026-08-10, topcoder1/inbox_superpilot#215: claude-author-automerge
+    2026-08-10, a fleet pull request: claude-author-automerge
     posted "Auto-merge blocked — risk-tier paths touched. Manual click-merge
     required" for web/tests/e2e/auth/signup.spec.ts, and safe-paths merged
     the PR 12 minutes later. The two never disagreed in a resolvable sense —
@@ -570,7 +570,7 @@ def test_safe_paths_honors_risk_tier_and_scopes_the_hold():
     assert "risk_tier_overrides='" in text, (
         "safe-paths-automerge.yml must carry the risk-tier pattern list — "
         "without it a tests-only auth change auto-merges past the sibling's "
-        "decline (inbox_superpilot#215)"
+        "decline (a fleet pull request, 2026-08-10)"
     )
     assert "steps.classify.outputs.reason == 'risk-tier-hold'" in text, (
         "the revoke must fire on risk-tier-hold too — GitHub preserves an "
@@ -586,7 +586,7 @@ def test_safe_paths_honors_risk_tier_and_scopes_the_hold():
     assert "steps.classify.outputs.reason == 'standing-arm-risk-tier'" in text, (
         "the revoke must fire on standing-arm-risk-tier — an arm placed on a "
         "docs/tests-only revision survives a push that adds an auth file plus "
-        "a src file otherwise (wxa_webcat#1716)"
+        "a src file otherwise (seen on a fleet pull request)"
     )
 
     # STRUCTURAL: tier 2's VERDICTS — the reasons the revoke step acts on —
@@ -618,7 +618,7 @@ def test_safe_paths_honors_risk_tier_and_scopes_the_hold():
 def test_no_global_git_config_writes_in_workflows():
     """No reusable may write to global git config.
 
-    2026-07-16 (wxa-secrets#28 codex review): tests-runner.yml and
+    2026-07-16 (a fleet pull request's codex review): tests-runner.yml and
     coverage-floor.yml wrote AUTOMERGE_PAT into a global insteadOf rewrite
     before running PR-controlled code (uv sync build hooks, pytest) on
     pull_request events — any same-repo PR could read the cross-org PAT
@@ -891,7 +891,7 @@ def test_scoped_git_credential_gated_and_scrubbed(workflow):
 def test_lint_ruff_is_opt_in_and_mirrors_preflight_scope():
     """lint.yml's ruff job must stay opt-in and scope-matched to bb-preflight.
 
-    Motivation (2026-07-31, topcoder1/dotclaude — fixed by its #183):
+    Motivation (2026-07-31, the fleet's private Claude configuration repository — fixed by one of its pull requests):
     bb-preflight.sh runs `ruff check` locally and verdicts NOT READY on any
     violation, but no CI lane ran ruff at all — an F541 merged to main with
     every check green, after which every LOCAL preflight was blocked while
@@ -948,10 +948,10 @@ def test_lint_ruff_is_opt_in_and_mirrors_preflight_scope():
 def test_lint_ruff_version_is_pinned():
     """The ruff job must resolve an EXACT version, never float to latest.
 
-    2026-07-31, measured on the install PR (topcoder1/dotclaude#186): an
+    2026-07-31, measured on the install PR (in the fleet's private Claude configuration repository): an
     unpinned `pipx run ruff` pulled 0.16.1 while the workstation and
     bb-preflight baseline was 0.15.10. 0.16 expanded ruff's DEFAULT rule
-    set, so CI failed dotclaude's tests/ with 25 errors (ISC004, PLW1510,
+    set, so CI failed that repository's tests/ with 25 errors (ISC004, PLW1510,
     FURB167, RUF059, PIE810) that the local gate called clean — the same
     local-vs-CI asymmetry this job exists to close, just inverted. Worse,
     a floating resolve means the next ruff release reddens every consumer
@@ -1474,7 +1474,7 @@ def test_sticky_comment_action_steps_are_nonfatal():
     coverage-floor.yml renders its markdown table after the enforce step has
     already passed or failed. On 2026-08-17 a ~2-minute GitHub comments-API
     503 window failed the sticky-comment action itself, which failed the job
-    and turned the REQUIRED `coverage-floor` check red on wxa-graph PRs that
+    and turned the REQUIRED `coverage-floor` check red on a fleet repo's PRs that
     had measured 83.0% against an 80.2% floor (run 32055207104).
     `continue-on-error: true` keeps a lost comment a step-level annotation
     instead of a gate verdict.
@@ -1540,8 +1540,8 @@ def test_coverage_floor_comment_is_created_only_when_there_is_something_to_act_o
 
     Every new PR comment notifies the PR's watchers, and the table this step
     posted on every passing run was ~55 of the ops inbox's ~236 GitHub emails a week
-    (whois-api-llc/wxa_vpn, docs/superpowers/plans/
-    2026-09-24-maintenance-noise-reduction.md, WS2). So the step CREATES the
+    (a fleet repo's maintenance-noise-reduction plan of 2026-09-24, WS2).
+    So the step CREATES the
     comment only when the job failed, or in seed mode, whose note explains
     the follow-up seed PR. On every other run `only_update` lets it EDIT a
     comment that an earlier failing run left (an edit notifies nobody), so a
@@ -1604,8 +1604,9 @@ def test_coverage_floor_comment_states_its_result():
     was, and the commit says which head it describes. "Coverage Floor" stays
     in that line: both
     unaddressed-findings detectors (.github/scripts/unaddressed-findings.sh
-    and dotclaude's bb-unaddressed-findings.sh) list the phrase in CLEAN_RE,
-    so a coverage table is never read as a review finding.
+    and bb-unaddressed-findings.sh in the fleet's private Claude configuration
+    repository) list the phrase in CLEAN_RE, so a coverage table is never read
+    as a review finding.
     """
     first = _coverage_floor_comment_step()["with"]["message"].splitlines()[0]
     assert first.startswith("**Coverage Floor**"), first
@@ -1616,7 +1617,7 @@ def test_coverage_floor_comment_states_its_result():
 # ── Coverage Floor: a failing test run fails the job ─────────────────────
 #
 # The measure step ran every default test invocation as `<runner> || true`,
-# so a failing suite reported SUCCESS. topcoder1/inbox_superpilot's main run
+# so a failing suite reported SUCCESS. A fleet repo's main run
 # 37390781154 (2026-10-05) printed "45 failed, 7940 passed, 4 errors" inside
 # a green job, and some of that repo's test files run in no other CI lane.
 # The step now records the runner's exit status and still parses the

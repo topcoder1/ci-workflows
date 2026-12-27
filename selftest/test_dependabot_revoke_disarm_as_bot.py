@@ -17,7 +17,7 @@ never had the hold: its revoke already ran as github-actions[bot].
 
 The revoke now disarms the way claude-author's and safe-paths' revokes do: as
 github-actions[bot] (GITHUB_TOKEN can disable an arm the PAT user placed,
-whois-api-llc/wxa_webcat#1715), three verified attempts, and only then as the
+as seen on a fleet pull request), three verified attempts, and only then as the
 PAT user, so it stays fail-closed.
 
 Each case runs the SHIPPED jobs for one event the way Actions does:

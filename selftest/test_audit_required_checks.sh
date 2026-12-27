@@ -38,9 +38,10 @@
 #      too
 #   c  a required check with no PR producer => exit 1 with its ✗ line, and
 #      the fleet wrapper files it under FINDING and exits 1
-#   d  Attaxion repos are skipped by name, as in dotclaude's fleet red-workflow
-#      digest: ^(asm-|attaxion) against the lowercased repo name, owner
-#      excluded. They are never validated, and are named on stderr and in the
+#   d  Attaxion repos are skipped by name, as in the fleet red-workflow digest
+#      of the fleet's private Claude configuration repository:
+#      ^(asm-|attaxion) against the lowercased repo name, owner excluded. They
+#      are never validated, and are named on stderr and in the
 #      digest; look-alikes are still audited; skipping every repo exits 2
 #   e  an uncaught Python exception exits 4, an unexpected command failure
 #      exits 4, and a value flag given no value exits 2: none exits 1
@@ -51,8 +52,8 @@
 #   g  against stub validators: exits 4 and 7 are ERRORs worded "validator
 #      crashed" and "unexpected exit code"; exit 1 is a FINDING only with the
 #      `==> FAIL` verdict, so an unbound variable or a SyntaxError (both exit
-#      1) is an ERROR; and malformed answers reach the digest, a PUBLIC issue,
-#      as API errors carrying none of their bytes
+#      1) is an ERROR; and malformed answers reach the digest, which the
+#      validator treats as public, as API errors carrying none of their bytes
 #   h  the rules call reads every page (2026-10-17): a required_status_checks
 #      rule as rule 31 (past the 30 an unpaginated call read) or rule 101
 #      (past a page of 100) is validated, in both forms gh --paginate prints;
@@ -212,7 +213,7 @@ show() { cat -- "$@" 2>/dev/null || true; }
 # so the validator's retries cost no time here.
 #
 # It reads an endpoint the way gh 2.97.0 and GitHub did, measured 2026-10-16
-# on topcoder1/dotclaude and against a local server, and 2026-10-17 on this
+# on a private fleet repository and against a local server, and 2026-10-17 on this
 # repo. gh first fills the placeholders {owner}, {repo} and {branch}, and
 # :owner, :repo and :branch where no letter, digit or `_` follows, from the
 # checkout it runs in: in this repo's worktree `contents/{repo}.yml` and
@@ -595,8 +596,9 @@ echo "rules/branches/main 404" > "$T/gh/topcoder1/gone/fail"
 fake_repo topcoder1/offline "$(rules_json test)" ci.yml
 echo "rules/branches/main none" > "$T/gh/topcoder1/offline/fail"
 fake_repo topcoder1/norules '[]' ci.yml
-# Each malformed answer carries a canary: the digest is a PUBLIC issue, so an
-# error must name the endpoint and the status, never echo the response.
+# Each malformed answer carries a canary: the validator treats the digest as
+# public, so an error must name the endpoint and the status, never echo the
+# response.
 fake_repo topcoder1/oddrules '{"message":"not a list","leak":"PRIVATE-BODY-CANARY-rules"}' ci.yml
 fake_repo topcoder1/oddrules2 '["PRIVATE-BODY-CANARY-rules2"]' ci.yml
 # The validator reads the audited repo's contents at the branch (?ref=main);
@@ -866,12 +868,12 @@ STUB
 chmod +x "$T/stubbin/validate-required-checks.sh"
 DRC=0
 PATH="$T/stubbin:$PATH" STUB_LOG="$T/stub.log" bash "$FLEET" \
-  --repos "topcoder1/clean-a topcoder1/attaxion_dev topcoder1/Attaxion-Portal whois-api-llc/asm-infra-v2 topcoder1/my-attaxion-tool topcoder1/asmx" \
+  --repos "topcoder1/clean-a topcoder1/attaxion_made_up topcoder1/Attaxion-Portal whois-api-llc/asm-made-up topcoder1/my-attaxion-tool topcoder1/asmx" \
   --out "$T/digest-d.md" > /dev/null 2> "$T/d.err" < /dev/null || DRC=$?
 expected_audited=$'topcoder1/clean-a\ntopcoder1/my-attaxion-tool\ntopcoder1/asmx'
-skip_line="Skipped by name (^(asm-|attaxion)): topcoder1/attaxion_dev, topcoder1/Attaxion-Portal, whois-api-llc/asm-infra-v2."
+skip_line="Skipped by name (^(asm-|attaxion)): topcoder1/attaxion_made_up, topcoder1/Attaxion-Portal, whois-api-llc/asm-made-up."
 if [[ $DRC -eq 0 && "$(cat "$T/stub.log")" == "$expected_audited" ]]; then
-  pass "d: attaxion_dev, Attaxion-Portal and asm-infra-v2 are never validated; look-alikes are"
+  pass "d: attaxion_made_up, Attaxion-Portal and asm-made-up are never validated; look-alikes are"
 else
   fail "d: expected exactly clean-a, my-attaxion-tool, asmx validated (exit $DRC)"
   show "$T/stub.log" "$T/d.err"
@@ -886,7 +888,7 @@ else
 fi
 DRC=0
 PATH="$T/stubbin:$PATH" STUB_LOG="$T/stub-all.log" bash "$FLEET" \
-  --repos "topcoder1/attaxion_dev whois-api-llc/asm-infra-v2" \
+  --repos "topcoder1/attaxion_made_up whois-api-llc/asm-made-up" \
   > /dev/null 2> "$T/d.err" < /dev/null || DRC=$?
 if [[ $DRC -eq 2 && ! -e "$T/stub-all.log" ]] && has "$T/d.err" "no repo left to audit"; then
   pass "d: a list that is all Attaxion exits 2, never 'All 0 repos clean'"
@@ -1004,7 +1006,7 @@ fi
 #    MISSING, is test_audit_required_checks_missing.sh's); an exit 1 is a
 #    FINDING only with the validator's `==> FAIL` verdict (bash exits 1 on an
 #    unbound variable under set -u, Python on a SyntaxError); and no byte of
-#    a malformed answer reaches the digest, which is posted in a public repo.
+#    a malformed answer reaches the digest, which is treated as public.
 # ---------------------------------------------------------------------------
 mkdir -p "$T/stubbin2"
 cat > "$T/stubbin2/validate-required-checks.sh" <<'STUB'
@@ -1274,7 +1276,8 @@ fi
 #    number for one, read as a phantom named `null` or `5`; a check that is
 #    not an object crashed the filter, exit 4; and a context that was an
 #    object was printed, the answer's own bytes, into the public digest.
-#    dotclaude's copy has required this shape since topcoder1/dotclaude#521.
+#    The copy in the fleet's private Claude configuration repository has
+#    required this shape since one of its earlier pull requests.
 # ---------------------------------------------------------------------------
 # Each answer is clean-a's with one defect, every ruleset_source in it a
 # canary, which an edit can also use as $c. A jq error inside fake_repo's
@@ -3027,7 +3030,8 @@ fi
 # ---------------------------------------------------------------------------
 # m1. The workflows listing's `type`: the Contents API follows an in-repository
 # symlink, GitHub runs none. Only `type: file` is credited; a listing with no
-# type fails closed. (The dotclaude copy of the rule gives the same verdicts.)
+# type fails closed. (The copy of the rule in the fleet's private Claude
+# configuration repository gives the same verdicts.)
 listing_with() { # owner/repo, type of review-gate.yml ("-": no type key) -> that repo's listing.json
   local d="$T/gh/$1"
   (cd "$d/workflows" && ls -A) | jq -R . | jq -s --arg t "$2" \
@@ -3494,7 +3498,7 @@ fi
 printf 'PREVIOUS DIGEST\n' > "$T/keep.md"
 cp "$T/keep.md" "$T/keep.orig"
 FRC=0
-PATH="$T/stub9:$PATH" bash "$FLEET" --repos "topcoder1/attaxion_dev asm-x/asm-y" --out "$T/keep.md" > /dev/null 2> "$T/f.err" < /dev/null || FRC=$?
+PATH="$T/stub9:$PATH" bash "$FLEET" --repos "topcoder1/attaxion_made_up asm-x/asm-y" --out "$T/keep.md" > /dev/null 2> "$T/f.err" < /dev/null || FRC=$?
 if [[ $FRC -eq 2 ]] && cmp -s "$T/keep.md" "$T/keep.orig"; then
   pass "m8b: a run with only excluded repos exits 2 and leaves an existing --out byte for byte"
 else

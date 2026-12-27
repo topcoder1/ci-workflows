@@ -8,8 +8,9 @@ The future entrypoint is `.github/scripts/merge-policy-review-execution-probe.mj
 
 | Field                      | Fixed value                                                                     |
 | -------------------------- | ------------------------------------------------------------------------------- |
-| Repository                 | `topcoder1/techrecon-merge-policy-staging`                                      |
+| Repository                 | The private staging repository with the ID below                                |
 | Repository ID              | `1364800834`                                                                    |
+| Owner ID                   | `11801312`                                                                      |
 | Historical PR reference    | `1`                                                                             |
 | Base                       | `8d46f6dd7c02287d3fd0a66e797554651dde6ba0`                                      |
 | Head                       | `3bae7ba0a625e0199c4203bcca9f4f1bfe009a09`                                      |

@@ -12,7 +12,7 @@
 # It was inert for auto-merge — the central risk-tier regex in
 # claude-author-automerge.yml is ANDed with this verdict and stayed broad
 # (pinned by risk_patterns_corpus.txt). But in repos whose .github/CODEOWNERS
-# mirrors blocked:, the same names went unowned. whois-api-llc/wxa-secrets is
+# mirrors blocked:, the same names went unowned. One whois-api-llc repo is
 # the credentials store and gates on a REQUIRED codeowner-gate; ten names were
 # unowned there, so a PR adding .env.prod cleared it with no code-owner
 # approval.

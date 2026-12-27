@@ -5,7 +5,8 @@
 # the fleet on release day. It does not make any repo's rule set EXPLICIT:
 # a repo with no `select` still inherits ruff's built-in defaults, so the
 # deliberate pin bump re-scopes what that repo enforces, and the new findings
-# land on whoever opens the next unrelated PR there. dotclaude#186 is the
+# land on whoever opens the next unrelated PR there. A pull request in
+# the fleet's private Claude configuration repository is the
 # shape of that — an unchanged tests/ tree went from clean to 25 errors
 # (ISC004 x12, PLW1510 x8, FURB167 x3, RUF059, PIE810) purely because 0.16
 # widened the defaults. The pin defers that hazard to bump time; this warning

@@ -11,7 +11,7 @@
 # edited its caller (.github/workflows/pr-review.yml) therefore concluded
 # `success` in about 30 seconds with nothing reviewed, the rest of its diff
 # included, and a ruleset that requires the check accepted that green.
-# Fleet evidence: topcoder1/dotclaude#519.
+# Fleet evidence: a pull request in the fleet's private Claude configuration repository.
 #
 # THREE PROPERTIES, pinned by extracting the workflow's SHIPPED bash and
 # running it against a stubbed `gh` (the caller check also against a real git

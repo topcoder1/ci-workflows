@@ -3,7 +3,7 @@
 # lint.yml / prettier-autofix.yml, and prettier-autofix.yml's
 # workflow-file commit guard.
 #
-# Incident (whois-api-llc/wxa-secrets#27, run 29542573990): a transient
+# Incident (a fleet pull request, run 29542573990): a transient
 # GitHub API error (HTML error body made gh's --jq die with "invalid
 # character '<' looking for beginning of value") failed the changed-file
 # listing on a Python-only PR. The failure branch fell OPEN to full-glob
@@ -144,7 +144,7 @@ printf 'x = 1\n' > "$tree/app.py"
 printf 'k: v\n' > "$tree/config.yml"
 printf '# hi\n' > "$tree/README.md"
 
-# 3a. Listing failure (the wxa-secrets#27 shape) → skip, not full-glob.
+# 3a. Listing failure (the incident's shape) → skip, not full-glob.
 printf '#!/bin/sh\necho "gh: HTTP 502 from api.github.com" >&2\nexit 1\n' > "$stub/gh"
 chmod +x "$stub/gh"
 out="$T/out.failure"

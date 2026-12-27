@@ -4,7 +4,8 @@
 #
 # Lesson 2026-07-15/2026-07-16: this omission has now been made TWICE fleet-wide
 # (`reopened` dropped first, then `ready_for_review` dropped directly below the comment
-# warning about `reopened`), and both central fixes (ci-workflows#115, dotclaude#156) were
+# warning about `reopened`), and both central fixes (ci-workflows#115 and one in
+# the fleet's private Claude configuration repository) were
 # non-retroactive -- a sweep the next day still found 21 installed repos vulnerable. The
 # rule is pinned to the runtime here so the next omission is caught centrally.
 #

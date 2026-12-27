@@ -73,7 +73,8 @@ const REVIEW_STATUSES = ['reviewed', 'skipped', 'error', 'pending'];
 const REVIEW_REASON = /^[A-Za-z0-9_][\w .:/-]{0,99}$/;
 const SHA = /^[0-9a-f]{40}$/;
 
-// A Codex item as the dotclaude merge guard reads one (hooks/guard_merge_findings.py,
+// A Codex item as the merge guard in the fleet's private Claude configuration repository
+// reads one (hooks/guard_merge_findings.py,
 // _CODEX_ITEM), widened to [P0]-[P3]: a `-`, `*` or `+` bullet holding `[Pn]`, with its
 // text on the same line, on a line indented under the bullet (past blank lines), or on
 // the very next line unindented, unless that line starts another item or a heading.
@@ -117,8 +118,8 @@ const SCRIPT_SAYS_NONE = /^(none|nothing|n\/a|na|no)\b/;
 // (review-gate-recheck.mjs) refuses a due file holding a longer one.
 export const DETAIL_LIMIT = 2000;
 
-// The regression rule, one rule with the dotclaude merge guard, which reads findings
-// through dotclaude's detector (bb-unaddressed-findings.sh); both repos pin the same
+// The regression rule, one rule with that merge guard, which reads findings
+// through that repository's detector (bb-unaddressed-findings.sh); both repos pin the same
 // corpus. Per line: strip the leading block markers as the detector's _BLOCK_PREFIX
 // does, then split on `;`. In each part: trim the leading whitespace, strip the block
 // markers again (a `;` part may open with a bullet), and rewrite the marker as the

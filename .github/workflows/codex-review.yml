@@ -196,7 +196,7 @@ jobs:
           # `npm install --no-save yaml@2 minimatch@10` that ran in the CALLER's
           # checkout, where a root package.json made npm install that repo's
           # whole dependency tree on every PR — ~1000 packages instead of 4 in
-          # wxa-jake-ai, with a measured 7m03s worst case. codex-verdict.mjs
+          # one fleet repo, with a measured 7m03s worst case. codex-verdict.mjs
           # imports only node:fs and needs nothing.
           # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
           # base64 and a string `content` that decodes to exactly `size` bytes, a whole
@@ -350,7 +350,7 @@ jobs:
         run: |
           set -euo pipefail
           # Changed-file names via the paginated files API — `gh pr diff`
-          # HTTP-406s on diffs >20k lines (dotclaude#121), which are
+          # HTTP-406s on diffs >20k lines (fixed 2026-07-02), which are
           # exactly the oversized PRs the size gate must still classify.
           #
           # The names reach codex-gate.mjs one per line, and git allows a
@@ -556,7 +556,7 @@ jobs:
           # packuments with max-age=300), and npm skips an optional dependency
           # it cannot resolve without a word: "added 1 package", exit 0, then
           # the next `codex` call dies on "Missing optional dependency". That
-          # lost attaxion_dev#374's review on 2026-09-22 (PT): this step ran
+          # lost a fleet pull request's review on 2026-09-22 (PT): this step ran
           # 257 s after 0.156.1's linux-x64 binary was published.
           #
           # So `codex --version` decides success, never npm's exit code. It

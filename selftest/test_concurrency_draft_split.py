@@ -4,14 +4,14 @@ A job gated on `github.event.pull_request.draft == false` makes every
 draft-payload run a no-op, but in a group it shares with live runs of the same
 PR that no-op run can still cancel the live run, or replace it while it waits,
 and then skip. The callers split their groups by the payload's draft flag
-after that race hit attaxion_dev#303 (ci-workflows#110 and #116 did the same
+after that race hit a fleet pull request (ci-workflows#110 and #116 did the same
 for the review lanes). safe-paths-automerge.yml then declared its own unsplit
 group, which put both runs back into one queue one level down. On 2026-10-16
 a push to a draft PR and `gh pr ready` about a second later delivered the
 draft-payload `synchronize` AFTER `ready_for_review`: the ready run was
 cancelled ("higher priority waiting request for safe-paths-automerge-<N>"),
 the synchronize run skipped, and neither run armed auto-merge
-(whois-api-llc/wxa_vpn#2258).
+(on a fleet pull request).
 
 Three layers:
 
@@ -64,7 +64,8 @@ EXPECTED_GROUPS = {
 
 # The group the callers of each pinned reusable declare for themselves. For
 # safe-paths, every fleet caller (41 of 41, read 2026-10-16) declares this one,
-# from dotclaude's templates/ci-workflows/callers/safe-paths-automerge.yml.
+# from templates/ci-workflows/callers/safe-paths-automerge.yml in
+# the fleet's private Claude configuration repository.
 # Concurrency groups are repo-scoped and their names case-insensitive, so a
 # reusable group that renders the same, ignoring case, would make the run
 # contend for the group its own caller run holds.

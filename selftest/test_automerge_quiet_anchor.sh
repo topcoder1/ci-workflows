@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Behavioral test for the REVIEW-TRIGGER anchor in claude-author-automerge.yml's
-# quiet-period gate (wxa_vpn#1392, incident PR wxa_vpn#1512).
+# quiet-period gate (incident: a fleet pull request, 2026-08-14).
 #
 # THE DEFECT. The quiet gate holds the arm until the review conversation has
 # been silent for findings_quiet_minutes, then runs the unaddressed-findings
@@ -16,27 +16,27 @@
 # longer a PR sits in draft, the more thoroughly the gate is satisfied that
 # nobody is talking, at the exact moment three review lanes start talking.
 #
-# MEASURED, wxa_vpn#1512 (2026-08-14). The PR was drafted at 03:21 and readied
+# MEASURED, a fleet pull request (2026-08-14). The PR was drafted at 03:21 and readied
 # at 05:38:04Z — 2h09m later. The step logged:
 #
 #   Quiet: newest commit/review activity is 7757s old (>= 1200s).
-#   whois-api-llc/wxa_vpn#1512 — no unaddressed findings (last commit 03:20:37Z)
+#   whois-api-llc/<repo>#<pr> — no unaddressed findings (last commit 03:20:37Z)
 #   Enabling auto-merge (squash)                                  [05:38:26Z]
 #
 # It never slept. The detector's "clean" was accurate and useless: it read a
 # conversation the reviews had not joined yet. Codex posted VERDICT: REGRESSION
 # at 05:39:01Z — 35 seconds after the arm — and the PR merged at 05:42:51Z
-# carrying it. The regression shipped and needed follow-up PR #1518 to fix.
-# #1518 then cleared the same way at 3074s; its review came back clean, so that
-# one was a near miss rather than a hit.
+# carrying it. The regression shipped and needed a follow-up PR to fix.
+# The follow-up then cleared the same way at 3074s; its review came back clean,
+# so that one was a near miss rather than a hit.
 #
 # WHY A LONGER WINDOW IS NOT THE FIX: no window helps when the clock starts
 # pre-expired. 7757s already exceeded a 20-minute window by 6.5x, and would
 # exceed any window an operator would accept. The anchor has to include the
 # moment the current round of review was TRIGGERED.
 #
-# WHY THIS IS NOT NEW POLICY: the push path already waits. wxa_vpn#1513, the
-# same day, slept 1162s then 441s and merged clean. This only stops the ready
+# WHY THIS IS NOT NEW POLICY: the push path already waits. The repo's next
+# pull request, the same day, slept 1162s then 441s and merged clean. This only stops the ready
 # path from skipping a wait the push path has always taken — which is why A2
 # and A4 below matter as much as A1: over-gating is how these controls get
 # switched off, and a gate that could be held shut by its own re-runs would be.
@@ -62,8 +62,8 @@
 #   A7. THE `opened` DOOR (review round 2): a recently-CREATED PR with old
 #       commits and no ready event sleeps the remainder — `opened` is in
 #       the same review-lane `types:` list, so a branch whose commits idled
-#       before the PR was opened non-draft is #1512 through a different
-#       door; c5 (creation time, from the event payload) anchors it
+#       before the PR was opened non-draft is the 2026-08-14 PR through a
+#       different door; c5 (creation time, from the event payload) anchors it
 #   A8. over-correction guard for c5: an aged-out creation time does not
 #       hold the gate shut (same point-in-time rule as A2)
 #   S3. structural: PR_CREATED_AT is bound from the event payload in the
@@ -248,7 +248,7 @@ if [ "$RC" -eq 0 ] && grep -q '^clear=1$' "$CASE/output" && grep -q '^1000$' "$C
   echo "✓ A1 a recent ready_for_review anchors the clock: slept the 1000s remainder before consulting the detector"
 else
   echo "✗ A1 ready_for_review did not anchor the quiet clock — rc=$RC sleeps=[$(tr '\n' ' ' < "$CASE/sleep.log")] output=[$(tr '\n' ' ' < "$CASE/output")]"
-  echo "     this is wxa_vpn#1512: the gate arms in the same instant the review lanes are triggered"
+  echo "     this is the 2026-08-14 incident: the gate arms in the same instant the review lanes are triggered"
   failed=1
 fi
 
@@ -344,7 +344,7 @@ fi
 # idle since T0; the PR is CREATED non-draft at T1 = now-200s; no ready or
 # reopen event exists because the PR was never a draft. `opened` fires the
 # review lanes and this gate in the same instant — without c5 the gate reads
-# only pre-aged anchors and arms immediately, #1512 through a different door.
+# only pre-aged anchors and arms immediately, the 2026-08-14 PR through a different door.
 # With c5 the creation time IS the anchor: sleep the 1000s remainder.
 # ---------------------------------------------------------------------------
 new_case

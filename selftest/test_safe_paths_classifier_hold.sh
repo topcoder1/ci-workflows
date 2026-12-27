@@ -7,12 +7,12 @@
 # `blocked:` in its OWN policy was armed here regardless — and the sibling
 # gate declining to arm it changes nothing, because a decline is an
 # ABSTENTION, not a veto: this workflow is the only one that arms a
-# docs/tests diff (inbox_superpilot#215, 2026-08-10). The fleet had been
+# docs/tests diff (a fleet pull request, 2026-08-10). The fleet had been
 # patching this one pattern at a time — docs/legal, docs/decisions,
 # docs/marketing, docs/pricing, docs/product-page all entered the CENTRAL
 # lists because some repo's own `sensitive:` entry could not reach here.
 #
-# The rename half (dotclaude#336, 2026-09-17): a rename reports only its
+# The rename half (found in the fleet's private Claude configuration repository, 2026-09-17): a rename reports only its
 # DESTINATION in `.filename`, so a gated file moved to `docs/archive/x.md`
 # is judged solely on its new, safe-by-glob path — and this is the workflow
 # that would arm it.

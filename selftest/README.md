@@ -26,7 +26,7 @@ arbitrary helper scripts; that's a different kind of repo.
 - `test_automerge_body_gate.sh` — the PR-body closing-keyword gate in
   `claude-author-automerge.yml`. `closes #N <qualifier>` closes N in FULL on
   merge (GitHub reads the keyword and the number, nothing after them);
-  topcoder1/webcrawl#509 was closed that way on 2026-09-04 by "closes #509
+  a fleet issue was closed that way on 2026-09-04 by "closes #<that issue>
   follow-up (b)". The gate abstains (declines to arm, revokes a stale arm,
   leaves a sticky comment, publishes `automerge:refused-body`) when a
   closing reference is followed by a qualifier; bare references and lists
@@ -39,7 +39,7 @@ arbitrary helper scripts; that's a different kind of repo.
   stands down on any change. It read through `gh api --jq`, and gh's JSON
   sanitizer rewrites control characters into caret notation, and with them
   the literal `\u0000` a description quotes (read back as `\^@`, gh 2.89).
-  The gate hashed the event payload's exact text, so topcoder1/ipgeo_core#387
+  The gate hashed the event payload's exact text, so a fleet pull request
   stood down as "changed" on 2026-11-22 with nobody editing it. Runs the
   shipped gate and arm steps against a local API server, handing any `.body`
   read through gh to the real gh CLI. Pins: an unchanged body arms whatever
@@ -53,7 +53,7 @@ arbitrary helper scripts; that's a different kind of repo.
 - `test_classify_nocase.sh` — `classify.mjs` case-folds pattern matching for
   `blocked`/`sensitive` **only**. minimatch defaults to case-sensitive, so a
   lowercase `**/secrets*` missed `docs/SECRETS.md` and a production secrets
-  rotation runbook classified `risk:trivial` (wxa-jake-ai#875 / #877). Pins
+  rotation runbook classified `risk:trivial` (two fleet pull requests). Pins
   the fix _and_ the asymmetry that makes it safe — folding may only ever add
   gating, never remove it — so folding the safe/trivial classes is rejected:
   it would demote an unmatched path from the strict `standard` fallback into
@@ -101,7 +101,7 @@ arbitrary helper scripts; that's a different kind of repo.
   a message. An unknown top-level key (`sensitve:`, `SENSITIVE:`,
   `blocked_paths:`) is a gate that does not exist: keys are held to a strict
   allowlist of the nine the fleet uses (the eight `classify.mjs` reads, plus
-  `sensitive_deploy_gated`, which dotclaude's `/babysit-prs` tooling reads). An
+  `sensitive_deploy_gated`, which the `/babysit-prs` tooling in the fleet's private Claude configuration repository reads). An
   entry that ends with `/` (`infra/`, a CODEOWNERS habit) or starts with `./`
   or `/` matches no changed path, in any brace alternative too. A pattern
   wrapped over lines (`- cmd/**` with `internal/**` indented on the next line,
@@ -119,7 +119,7 @@ arbitrary helper scripts; that's a different kind of repo.
   version-pinned esbuild bundle (`.github/scripts/classifier-deps.mjs`) instead
   of a run-time `npm install`. The install used to run inside the caller's
   checkout, where a root `package.json` pulled that repo's whole dependency tree
-  into every classify run (~1000 packages instead of 4 in wxa-jake-ai; 32s /
+  into every classify run (~1000 packages instead of 4 in one fleet repo; 32s /
   7m03s / 5m20s across three consecutive runs, the slowest of which wedged a PR
   by blowing the auto-merge gate's poll budget). Pins that the bundle is not
   stale, that every consumer workflow fetches it, and that no run-time
@@ -131,14 +131,14 @@ arbitrary helper scripts; that's a different kind of repo.
   caller repos.
 - `test_codex_verdict_gate.sh` — `codex-verdict.mjs` classification and its
   opt-in enforcement. Codex's verdict used to be a comment only: the job
-  exited 0 whatever it said, so domain-rank#74 and #79 (both 2026-07-27) each
+  exited 0 whatever it said, so two fleet pull requests (both 2026-07-27) each
   merged with a reported missing-test regression unaddressed. Replays both
   verdicts verbatim. Pins the two properties that keep the gate safe for the
   other 26 consumers — enforcement happens only on the literal
   `FAIL_ON_REGRESSION=true`, and under enforcement it fails on evidence of a
   finding (a `regression:` line or a `VERDICT: REGRESSION` trailer) plus on no
   output at all. Requiring the trailer was tried and failed the first real PR
-  it ran on (domain-rank#82): the model ignores the instruction and a clean
+  it ran on (in the repo of those two): the model ignores the instruction and a clean
   review went red. Requiring a recognizable CLEAN phrase failed the same way.
   The accepted cost — asserted explicitly — is that a finding phrased outside
   both forms is missed. A finding it prints reaches the log with the
@@ -150,7 +150,7 @@ arbitrary helper scripts; that's a different kind of repo.
   it would silently stop every caller's `always_review` from forcing a read.
   Each run case has a control that differs only in the match and must skip.
   The first selftest to execute `codex-gate.mjs` at all (gap raised on
-  whois-api-llc/wxa_webcat#1612).
+  a fleet pull request).
 - `test_pr_classify_rename_sources.sh` / `test_codex_review_rename_sources.sh`
   — the files API lists a rename under its new path only, with the old one
   in `.previous_filename`. `pr-classify.yml`'s compute step and
@@ -215,7 +215,7 @@ arbitrary helper scripts; that's a different kind of repo.
   the default branch (`ref_name: ~DEFAULT_BRANCH`), so a feature-branch base
   has no required checks and `--auto` merges on the spot; every other
   protection in that lane is latency-shaped and assumes a wait to lose.
-  wxa-jake-ai#1027 merged into another open PR's head 68s after opening and
+  A fleet pull request merged into another open PR's head 68s after opening and
   grew that PR's reviewed diff from 6 files to 8. Pins: default base is free
   (no API calls), another open PR's head refuses unconditionally, other
   non-default bases need the opt-in label, and every unreadable input
@@ -228,7 +228,7 @@ arbitrary helper scripts; that's a different kind of repo.
   (`GET /user` answers `type: User`). GitHub deletes a merged head branch
   (`delete_branch_on_merge`) only for a USER-attributed merge; after a
   GITHUB_TOKEN arm the merge is github-actions[bot]'s, the branch survives,
-  and a later push to it never reaches main (wxa-graph#553). Measured
+  and a later push to it never reaches main (seen on a fleet pull request). Measured
   2026-09-18: 0/97 bot-attributed fleet merges auto-deleted vs 1746/1746
   user-attributed; a scratch-repo repeat matched (4/4 vs 5/5). Runs both
   extracted arm steps against a stub that models the PR's arm state
@@ -400,7 +400,7 @@ arbitrary helper scripts; that's a different kind of repo.
   without the PAT, since Dependabot deletes its own branch and refusing would
   stall every unprovisioned caller, but never silently. A GITHUB_TOKEN arm
   makes the merge github-actions[bot]'s, and GitHub runs no push workflow for
-  it: whois-api-llc/wxa_vpn's deploy.yml skipped 42 Dependabot bumps
+  it: one fleet repo's deploy.yml skipped 42 Dependabot bumps
   (2026-07-23..09-25). Runs the extracted arm step against a stub `gh` that
   models arm state (re-arming keeps the original enabler) and answers
   through the SHIPPED `--jq` filter; a misspelled enabler path is a negative
@@ -505,11 +505,11 @@ arbitrary helper scripts; that's a different kind of repo.
   missing its value never exit 1; the fleet wrapper files exits 4 and 7 as
   ERRORs worded "validator crashed" / "unexpected exit code", and an exit 1
   as a FINDING only beside the `==> FAIL` verdict (an unbound variable or a
-  SyntaxError also exits 1); Attaxion repos are skipped by dotclaude's
-  `^(asm-|attaxion)` rule and named in the log and digest; the workflow's
+  SyntaxError also exits 1); Attaxion repos are skipped by the
+  `^(asm-|attaxion)` rule of the fleet's private Claude configuration repository, and named on stderr and in the digest; the workflow's
   digest step opens the issue for a finding and not for a clean run. The
-  digest is a PUBLIC issue, so every malformed answer carries a canary that
-  must reach neither the validator's output nor the digest, and no gh call
+  validator treats the digest as public, so every malformed answer carries a canary that
+  must reach neither its output nor the digest, and no gh call
   may use `--jq` (gh's own filter error quotes the response; the shim
   reproduces that). Negative controls run the old fetches verbatim against
   the same answers: jq exit 5, a silent "no branch rules found" exit 0, an
@@ -534,7 +534,7 @@ arbitrary helper scripts; that's a different kind of repo.
   a `context` that was an object was printed, the answer's own bytes, into
   the public digest. Every rule now needs a string `type`, and
   every `required_status_checks` rule a list of objects with a non-empty
-  string `context`, as dotclaude's copy has required since its #521; any
+  string `context`, as the copy in the fleet's private Claude configuration repository has required since one of its earlier pull requests; any
   other answer exits 3 naming the endpoint and none of the answer, and the
   fleet files it as an ERROR. The review gate (2026-12-05; reworked
   2026-12-10): where the audited branch's `.github/risk-paths.yml`, or the
@@ -665,14 +665,14 @@ arbitrary helper scripts; that's a different kind of repo.
   pass — adopting the cap must not tax a repo's existing backlog. Also pins
   that it stays opt-in (`default: 0`), since a default-on cap would fail PRs
   fleet-wide the day it lands, and that an untouched bullet still reads as
-  untouched in a 256 KiB section: topcoder1/dotclaude#458 failed on one
+  untouched in a 256 KiB section: a pull request in the fleet's private Claude configuration repository failed on one
   because `printf | grep -q` under pipefail lost a pipe race. A control
   rebuilds the step with that pipe and must fail on the same fixture.
 - `test_prettier_scope_failsafe.sh` — a failed changed-file listing must
   SKIP the prettier run (mode=none), never fall open to the full-tree
   glob; and prettier-autofix must revert writes under
   `.github/workflows/` before committing (automerge_pat has no workflow
-  scope, so such pushes are always rejected — wxa-secrets#27). Extracts
+  scope, so such pushes are always rejected, as on a fleet pull request). Extracts
   and executes the shipped bash; drift-checks the listing block between
   the two workflows.
 - `test_prettier_untrusted_head_config.sh` — prettier-autofix.yml checks out
@@ -716,7 +716,7 @@ arbitrary helper scripts; that's a different kind of repo.
   repo's rule set explicit. A repo with no `select` still inherits ruff's
   built-in defaults, so the deliberate pin bump re-scopes what it enforces
   and the new findings land on whoever opens the next unrelated PR there
-  (dotclaude#186 is that shape: unchanged tree, clean → 25 errors, purely
+  (a pull request in the fleet's private Claude configuration repository is that shape: unchanged tree, clean → 25 errors, purely
   because 0.16 widened the defaults). Extracts and executes the shipped
   detection bash. Pins that the warning fires only when nothing is declared,
   that it reads **only** `[tool.ruff*]` tables — a `select` under another
@@ -725,7 +725,7 @@ arbitrary helper scripts; that's a different kind of repo.
   version pin itself is covered by `test_lint_ruff_version_is_pinned`.
 - `test_claude_review_lost_findings_guard.sh` — `claude-review.yml` must
   keep the reviewer single-pass and must not let findings vanish. On
-  wxa-graph#403 (run 31925279662, 2026-08-16) the lane ran 52 min, posted
+  a fleet pull request (run 31925279662, 2026-08-16) the lane ran 52 min, posted
   "Flagged 6 issues inline", created zero inline comments and concluded
   SUCCESS; the log named no denied tool and four findings were lost. Cause:
   since the action's 1.0.190 bump (Claude Code 2.1.227) the reviewer's first
@@ -811,7 +811,7 @@ arbitrary helper scripts; that's a different kind of repo.
   controls: floating to `@latest`, the version check dropped, a mismatch
   retried). The version decides which project files Codex reads, and the
   base-config step covers the paths that version reads.
-  Background: on 2026-09-22 (PT) attaxion_dev#374's Codex job installed
+  Background: on 2026-09-22 (PT) a fleet pull request's Codex job installed
   0.156.1 257 s after its linux-x64 binary was published, from a packument
   that did not list it yet; npm skipped the optional dependency silently
   ("added 1 package") and the next step died on
@@ -978,7 +978,7 @@ arbitrary helper scripts; that's a different kind of repo.
   obeys a command in any line a step prints: `::` at a line start (leading
   whitespace ignored, and a carriage return starts a line too), or the legacy
   `##[` anywhere in a line. On 2026-12-24 a test in
-  whois-api-llc/wxa_vpn#3215 held the legacy masking command, Codex printed
+  a fleet pull request held the legacy masking command, Codex printed
   the diff, the runner masked every "0" and withheld the verdict's outputs,
   and the review was lost. The test models the runner's reading (from
   actions/runner's `ActionCommand.cs`), runs each step or script as shipped
@@ -1048,8 +1048,8 @@ arbitrary helper scripts; that's a different kind of repo.
   cover every slot kind (literal, string-form service, pass-through,
   container string and mapping, `docker://` step), a re-cased input name,
   and a clean set.
-  Background: on 2026-10-09 dotclaude#479 (run 37991904725) and #485 failed
-  before their first step on `docker pull postgres:16` -> `toomanyrequests`:
+  Background: on 2026-10-09 two fleet pull requests (one was run 37991904725)
+  failed before their first step on `docker pull postgres:16` -> `toomanyrequests`:
   Docker Hub rate-limits anonymous pulls per IP, and GitHub-hosted runners
   share egress IPs.
 - `test_workflow_run_length.py` — no run step in `.github/workflows/` that
@@ -1079,7 +1079,7 @@ arbitrary helper scripts; that's a different kind of repo.
   group must split by the payload's draft flag. Behind a `draft == false`
   gate a draft-payload run is a no-op, but in a group it shares with live
   runs it can cancel the ready run, or replace it while it waits, and then
-  skip. whois-api-llc/wxa_vpn#2258 (2026-10-16) was never armed that way:
+  skip. A fleet pull request (2026-10-16) was never armed that way:
   `safe-paths-automerge.yml` declared its own unsplit group under callers
   that split theirs. Pins that reusable's group as a hardcoded string, with
   `cancel-in-progress: true` (live runs still supersede each other). Renders
@@ -1100,7 +1100,7 @@ arbitrary helper scripts; that's a different kind of repo.
   the callers' own.
 - `test_coverage_floor_main_alert.py` — `coverage-floor.yml`'s opt-in
   alert (`alert_on_main_below_floor`) for a `main` below its coverage
-  floor. Background: on 2026-12-02 topcoder1/dotclaude's `main` measured
+  floor. Background: on 2026-12-02 the `main` of the fleet's private Claude configuration repository measured
   85.3%, then 85.4%, against an 86.0% floor for about six hours. Push runs
   on `main` only logged the comparison, so nobody was told while four PRs
   merged red. Pins:
@@ -1157,7 +1157,7 @@ arbitrary helper scripts; that's a different kind of repo.
   "Read coverage from pre-measured artifact", in the job holding
   `contents: write` and `pull-requests: write`. GitHub writes a `${{ }}`
   value into the script's text before bash reads it, and
-  whois-api-llc/wxa_vpn passes a name its pull-request job sets after
+  one fleet caller passes a name its pull-request job sets after
   running the pull request's code, so an artifact named `x$(cmd)` ran cmd.
   The artifact was also unpacked into the checkout, where a `.git/config`
   it carried would run on the next git command. Pins:

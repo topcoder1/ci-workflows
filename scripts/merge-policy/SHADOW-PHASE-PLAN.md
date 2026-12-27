@@ -6,7 +6,7 @@
 
 **Basis.** On 2026-09-17 the owner approved continuing the pilot toward a real trust boundary under three constraints: the smallest boundary that is real; shadow first, with enforcement a separate later decision on its own evidence; and explicit kill criteria stated up front. Every PR to this repository is manual click-merge, so the owner's clicks are budgeted like any other resource.
 
-**Evidence basis.** The v2 execution probe (techrecon `docs/audits/merge-policy-review-execution-v2-2026-09-17/OUTCOME.md`, run 35180767886) established that the data-only producer completes a structured review on a GitHub-hosted runner from a protected immutable tag with exact digests, and nothing more: not current-PR review, not identity or execution authentication, not intake or publication, not merge enforcement. All `file:line` references below are to this repository at `0a20fd7` (main on 2026-09-17) and were checked against the code, not the docs.
+**Evidence basis.** The v2 execution probe (in the target repository, a private Go service repository: `docs/audits/merge-policy-review-execution-v2-2026-09-17/OUTCOME.md`, run 35180767886) established that the data-only producer completes a structured review on a GitHub-hosted runner from a protected immutable tag with exact digests, and nothing more: not current-PR review, not identity or execution authentication, not intake or publication, not merge enforcement. All `file:line` references below are to this repository at `0a20fd7` (main on 2026-09-17) and were checked against the code, not the docs.
 
 ## 1. Shipped state
 
@@ -36,11 +36,11 @@ Doc claims that did not survive the check: `TRUSTED-INTAKE.md:80` says the contr
 
 **Untrusted:** PR authors, PR content, PR comments, model output (carried as bounded text), any provenance field inside an artifact, and env-observed runtime claims (re-authenticated through the API).
 
-**Explicitly not covered in this phase:** check publication and required checks (the App stays idle; every result carries `enforcementPublished: false`); dispositions (intake accepts none, `TRUSTED-INTAKE.md:70`); hosted-runner and pinned-action supply chain beyond SHA pins; a compromised owner token; who can dispatch (anyone with Actions:write on the private producer repo, which is the owner); the 2 s reader deadline and the terminal `failed` hold (accepted as operational limits and counted as interventions); the exposure boundary of a repo-wide `MERGE_POLICY_REVIEW_API_KEY` (mitigated by the private, owner-only staging repo; see owner decision 4 before techrecon).
+**Explicitly not covered in this phase:** check publication and required checks (the App stays idle; every result carries `enforcementPublished: false`); dispositions (intake accepts none, `TRUSTED-INTAKE.md:70`); hosted-runner and pinned-action supply chain beyond SHA pins; a compromised owner token; who can dispatch (anyone with Actions:write on the private producer repo, which is the owner); the 2 s reader deadline and the terminal `failed` hold (accepted as operational limits and counted as interventions); the exposure boundary of a repo-wide `MERGE_POLICY_REVIEW_API_KEY` (mitigated by the private, owner-only staging repo; see owner decision 4 before starting on the target repository).
 
 ## 3. Shadow mode
 
-**Stage A: the staging repo (`topcoder1/techrecon-merge-policy-staging`).** Prove the mechanics on 5 to 8 owner-authored PRs, including one deliberately failing cycle. **Stage B: techrecon**, gated on Stage A. The human-outcome comparison on real PRs. Stage B needs its own producer tag in techrecon, because the producer must run in the repository whose objects it measures (`merge-policy-github-artifact.mjs:165-171` binds the run to the producer repository ID).
+**Stage A: the staging repo (private, owner-only).** Prove the mechanics on 5 to 8 owner-authored PRs, including one deliberately failing cycle. **Stage B: the target repository**, gated on Stage A. The human-outcome comparison on real PRs. Stage B needs its own producer tag in the target repository, because the producer must run in the repository whose objects it measures (`merge-policy-github-artifact.mjs:165-171` binds the run to the producer repository ID).
 
 **One shadow cycle, one command, run under the owner's `gh` identity** (by the owner, or by a Claude session on the owner's machine on the owner's say-so per batch; the credential, and so the boundary, is the same):
 
@@ -55,9 +55,9 @@ Doc claims that did not survive the check: `TRUSTED-INTAKE.md:80` says the contr
 
 **Human comparison:** a weekly 30-minute triage. A session may pre-fill the outcome (readable from GitHub) and propose a label with its reason for each P0-P2 finding; the owner confirms or overrides. Then `summarize` on the log produces the Section 4 metrics. Because findings persist until disposed (`merge-policy-core.mjs:433-458`; `README.md:45`) and no dispositions are recorded in shadow, a hold caused only by a finding the re-review no longer reports is categorized `needs_disposition`, not disagreement.
 
-**Sample and duration:** Stage A: 5 to 8 PRs over 1 to 2 weeks. Stage B: at least 20 techrecon PRs and 30 reviews, or 4 weeks, whichever comes later, capped by Section 4. Fewer than 20 PRs cannot separate a 50% from a 75% precision rate; more does not change the decision.
+**Sample and duration:** Stage A: 5 to 8 PRs over 1 to 2 weeks. Stage B: at least 20 target-repository PRs and 30 reviews, or 4 weeks, whichever comes later, capped by Section 4. Fewer than 20 PRs cannot separate a 50% from a 75% precision rate; more does not change the decision.
 
-**Where the evidence lives:** ledger and lock in the control repo (the existing design); the shadow JSONL and triage in techrecon `docs/audits/merge-policy-shadow-<start-date>/`, matching the v2 OUTCOME convention.
+**Where the evidence lives:** ledger and lock in the control repo (the existing design); the shadow JSONL and triage in the target repository's `docs/audits/merge-policy-shadow-<start-date>/`, matching the v2 OUTCOME convention.
 
 ## 4. Kill and success criteria
 
@@ -93,7 +93,7 @@ All PRs here are manual click-merge; both ci-workflows PRs touch only inactive s
 
 **Owner actions after PR-A and PR-B (not PRs; each needs explicit sign-off, recorded in the audit directory):** the staging candidate commit with the six-file copy procedure of the v2 OUTCOME; tag `merge-policy-review-v3` plus rulesets (owner decision 3); control-repo `policies/...` and `producers/...` for staging (`README.md:24`, `:30-43`) with control `main` protected; the secret placement (owner decision 4). Then Stage A.
 
-**PR-C (techrecon, Stage B only): register the producer workflow.** Adds the guarded workflow file on techrecon `main` so the workflow ID exists for dispatch; the job condition makes it a no-op on every ref except the future tag. Then the same tag, ruleset and secret packet in techrecon. Risk: touches techrecon workflows and a secret. **Owner sign-off in the PR for the environment-scoped secret.** Evidence PRs in techrecon use that repo's existing audit lane.
+**PR-C (the target repository, Stage B only): register the producer workflow.** Adds the guarded workflow file on the target repository's `main` so the workflow ID exists for dispatch; the job condition makes it a no-op on every ref except the future tag. Then the same tag, ruleset and secret packet in the target repository. Risk: touches the target repository's workflows and a secret. **Owner sign-off in the PR for the environment-scoped secret.** Evidence PRs in the target repository use that repo's existing audit lane.
 
 Total owner click-merges: 2 (Stage A) + 1 (Stage B), 2 in reserve.
 
@@ -101,19 +101,19 @@ Total owner click-merges: 2 (Stage A) + 1 (Stage B), 2 in reserve.
 
 Each with a recommendation; the default applies if this document merges without a change.
 
-1. **Include Stage B (techrecon) in this phase?** Recommend yes, gated on Stage A passing 5 cycles with no intervention. Without it the agreement evidence is weak. Default: yes.
+1. **Include Stage B (the target repository) in this phase?** Recommend yes, gated on Stage A passing 5 cycles with no intervention. Without it the agreement evidence is weak. Default: yes.
 2. **Reviewability of PRs behind `main`.** Recommend: preflight refuses (`STALE_BASE`, no paid work) and the rate feeds K2; do not change the engine's live-base binding now. Default: refuse.
 3. **Tag protections.** Per-tag rulesets (three per tag, as v1 and v2) or one pattern-based set for `merge-policy-review-*`. Recommend pattern-based, created once, so each reviewer revision costs one tag push. Default: pattern-based.
-4. **Secret placement.** Staging: keep the repo secret (private, owner-only). Techrecon: an environment restricted to the tag pattern holding a dedicated low-limit key, never `ANTHROPIC_API_KEY`. Default: as recommended; Stage B is blocked otherwise.
+4. **Secret placement.** Staging: keep the repo secret (private, owner-only). Target repository: an environment restricted to the tag pattern holding a dedicated low-limit key, never `ANTHROPIC_API_KEY`. Default: as recommended; Stage B is blocked otherwise.
 5. **Lane actor ID (`publisherActorId`).** Must differ from every PR author (`merge-policy-intake.mjs:366-369`). Recommend the staging App's bot user ID (the future publisher), even though the App is idle. Default: the App bot ID; fallback a synthetic ID as in `README.md:36-45`.
 6. **Who disposes findings.** With the owner as PR author, the owner cannot dispose (`merge-policy-core.mjs:352-353`); on a one-person repository no independent disposer exists. Recommend: no dispositions in shadow; decide before enforcement whether a second principal or a re-review-based closure is acceptable. Default: defer, as a success-criteria gate.
 7. **Reconciling `failed` holds and retained locks.** Recommend manual control-repo commits for this phase, counted as interventions (K3); add a `reconcile-intake` command only if K3 trends toward the limit. Default: manual.
-8. **Where the shadow log lives.** Recommend techrecon `docs/audits/merge-policy-shadow-<date>/`. Default: as recommended.
+8. **Where the shadow log lives.** Recommend the target repository's `docs/audits/merge-policy-shadow-<date>/`. Default: as recommended.
 9. **Budget numbers** (N = 20 PRs, D = 2026-10-31, M = 5 merges, the cost thresholds). Defaults as in Section 4.
 
 ## 7. Open risks
 
-- The live-base binding plus ancestor-only measurement may make most techrecon PRs unreviewable or force repeated reviews; K2 measures this, and the fix (merge-base binding) would be an engine change outside this phase.
+- The live-base binding plus ancestor-only measurement may make most target-repository PRs unreviewable or force repeated reviews; K2 measures this, and the fix (merge-base binding) would be an engine change outside this phase.
 - A 2 s reader deadline against real GitHub latency may produce chronic `failed` holds; the adapter's prefetch design mitigates it, and K3 catches the residue.
 - Findings never close without a disposition, so shadow verdicts will show more holds than a human would; the `needs_disposition` category keeps the comparison honest, but the enforcement design depends on decision 6.
 - The dispatch inputs are trusted because only the owner can dispatch a private repository's workflow; any broadening of Actions:write on the producer repo silently widens the boundary.
@@ -134,7 +134,7 @@ Each with a recommendation; the default applies if this document merges without 
 | 09-22 | The intake's 2 s read deadline against a 1.2 to 1.8 s live recheck (`adapter_timeout`) | #225         |
 | 09-22 | A transient network error on a post-write read retained an operation lock              | #225         |
 
-What the phase measures is not yet contradicted. Both receipts for the seeded defect reported it (one was admitted), as did all 16 local replays, and the clean PR passed both of its reviews; K1 needs 20 findings. The fixture defect broke only the self-tests, never a cycle. Reviews cost $0.008 to $0.043 each, against K2's $0.75 mean. K4 recorded no events. The first cycle's `invalid_target` was a setup step, not a defect; the runbook's step 6 now covers it. The run's log, dispatch records, packet record and triage go to techrecon `docs/audits/merge-policy-shadow-20260919/` (decision 8).
+What the phase measures is not yet contradicted. Both receipts for the seeded defect reported it (one was admitted), as did all 16 local replays, and the clean PR passed both of its reviews; K1 needs 20 findings. The fixture defect broke only the self-tests, never a cycle. Reviews cost $0.008 to $0.043 each, against K2's $0.75 mean. K4 recorded no events. The first cycle's `invalid_target` was a setup step, not a defect; the runbook's step 6 now covers it. The run's log, dispatch records, packet record and triage go to the target repository's `docs/audits/merge-policy-shadow-20260919/` (decision 8).
 
 **Decision.** Run 1 is parked at its first triage. Stage A restarts once #225 has merged and both open holds are reconciled by manual control-repo commits (decision 7):
 

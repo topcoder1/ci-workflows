@@ -161,7 +161,7 @@ else:
 
 # The action installs its own CLI unless the verified path is passed explicitly.
 # Pre-install verification alone passed this test while the live action replaced
-# 2.1.233 with 2.1.232 (TechRecon #1005, run 34323700381).
+# 2.1.233 with 2.1.232 (a fleet pull request, run 34323700381).
 if install is not None and review is not None:
     install_id = install.get("id")
     expected_path = "${{ steps." + str(install_id) + ".outputs.executable }}"

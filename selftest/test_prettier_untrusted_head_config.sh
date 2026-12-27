@@ -279,7 +279,8 @@ $block" >"$T/r.log" 2>&1
   #      'plugins'` under pipefail lost a race when the body took more than
   #      one write(): grep -q exits at its first match, printf's next write
   #      takes EPIPE, and pipefail made "declares plugins" read as "does not"
-  #      — the race of topcoder1/dotclaude#458, failing OPEN here. ~280 KB with
+  #      — a race first seen in the fleet's private Claude configuration repository,
+  #      failing OPEN here. ~280 KB with
   #      `plugins` on line 2 makes it deterministic (measurements in
   #      test_regression_convention_bullet_cap.sh); the control rebuilds the
   #      resolver with the old pipe and must let the plugins through, or the

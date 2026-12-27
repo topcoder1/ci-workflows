@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# VENDORED TWIN — the canonical operator-CLI copy lives in topcoder1/dotclaude
-# at templates/ci-workflows/scripts/bb-unaddressed-findings.sh. THIS copy is
+# VENDORED TWIN — the canonical operator-CLI copy lives in the fleet's private
+# Claude configuration repository at
+# templates/ci-workflows/scripts/bb-unaddressed-findings.sh. THIS copy is
 # what claude-author-automerge.yml's quiet+findings gate fetches at runtime
 # from this repo's default branch (the same fetch pattern as
-# .github/scripts/classify.mjs). Keep the two byte-identical below this header
-# block when either changes: the operator sweep and the automerge gate must
-# flag the same findings, or a PR the sweep flags will have already armed.
+# .github/scripts/classify.mjs). Keep the CODE of the two the same when either
+# changes: the operator sweep and the automerge gate must flag the same
+# findings, or a PR the sweep flags will have already armed. Never copy
+# comments or examples from there: that copy names private repositories, and
+# this repository is public.
 #
 # bb-unaddressed-findings: detect review findings that landed AFTER the last
 # commit — i.e. nothing was pushed in response to them.
 #
 # Why: review bots post findings continuously, but a PR can be merged seconds
-# later. Two defects reached main this way (techrecon#655, ipgeo_core#168 —
+# later. Two defects reached main this way (two fleet pull requests —
 # inline findings 41s and 22s before a human click-merge) and both stayed live
 # for days. Required-check machinery cannot catch this: the fleet rulesets run
 # `required_approving_review_count: 0` and the review bot only has
@@ -83,12 +86,12 @@ fi
 # comments, passes included, so it cannot discriminate within the population it
 # matches — it made every clean review a finding that CLEAN_RE then had to
 # rescue BY NAME, and a free-form model verdict cannot be enumerated (measured
-# 2026-07-31: wxa_vpn #1366/#1360/#1358 were still falsely flagged a day after
+# 2026-07-31: three fleet pull requests were still falsely flagged a day after
 # CLEAN_RE was widened, each a pass phrased in prose no marker knew). Removing
 # the non-signal deletes the rescue problem rather than lengthening the list.
 #
 # Codex's finding forms are therefore named explicitly, because its mandated
-# regression shape carries no P-token at all (wxa-mcp-server #374/#369/#384) and
+# regression shape carries no P-token at all (seen on three fleet pull requests) and
 # would otherwise have gone silent along with the header.
 #
 # P0 is in the range because it was previously detected only INCIDENTALLY, by
@@ -112,8 +115,8 @@ fi
 #   round 1  `regression: \S+:[0-9]+`. Permissive about WRAPPING (its `\S+`
 #            reached a path inside bold, a markdown link, quotes or parens) but
 #            it demanded a `:LINE` suffix and could not skip a leading backtick.
-#            Missed wxa-jake-ai#1054 — see the burn note below.
-#   round 2  Path SHAPE + LABEL POSITION. Fixed #1054, and silently dropped the
+#            Missed the finding quoted at FINDING_RE's note below.
+#   round 2  Path SHAPE + LABEL POSITION. Fixed that miss, and silently dropped the
 #            numbered, paren-numbered, heading and blockquote prefixes.
 #   round 3  Widened the prefix alphabet to a repeated single-character class.
 #            Fixed those four, and STILL matched less than round 1 on: every
@@ -247,7 +250,7 @@ fi
 # it always succeeds and the engine never has a failing continuation to retry
 # against — it cannot backtrack at all, structurally rather than by tuning.
 #
-# THE BURN. whois-api-llc/wxa-jake-ai#1054: claude[bot] posted, 3m41s after the
+# THE BURN. A fleet pull request: claude[bot] posted, 3m41s after the
 # last commit and 1m23s before the merge:
 #
 #   regression: `tests/ci/prod-model-health-author-scope.test.ts` — no test pins
@@ -257,8 +260,8 @@ fi
 # matched nothing, the comment never reached CLEAN_RE, and the PR merged with
 # the finding live. Both deviations are ordinary: findings routinely name a
 # whole file rather than a line in one, and both bots write paths in code spans.
-# #1067 is the second live instance — the marker on its own line beneath a bold
-# header.
+# A later pull request in the same repo is the second live instance — the
+# marker on its own line beneath a bold header.
 #
 # Shared with SEVERITY_RE below so the admission gate and the clean-marker
 # override can never disagree about what a regression line looks like.
@@ -313,7 +316,7 @@ _REGRESSION_MARKER='(^|\n)regression: (?!n/a\b)(?=[^[:space:]]*(/|\.[A-Za-z])|[A
 # --------------------------------------------------------------------------
 # The flagged-count clause: `[Ff]lagged N <words> issue`, gap SENTENCE-BOUNDED.
 #
-# THE BURN. whois-api-llc/wxa_webcat#927, 2026-08-16: claude[bot]'s inline
+# THE BURN. A fleet pull request, 2026-08-16: claude[bot]'s inline
 # posting failed wholesale — all four of its inline comments predate the last
 # commit — so the round's findings existed ONLY in the top-level summary
 # posted 26 minutes after it: "Flagged 4 confirmed issues inline: (1) ...".
@@ -383,7 +386,7 @@ FINDING_RE="([Ff]lagged [0-9]+[^.!?\n]{0,60}? issue|\bP[012]\b|VERDICT: REGRESSI
 # signal reads, and the routing note in the jq select has one fewer exception in
 # it. FINDING_RE keeps reading the NORMALIZED body: that is the admission gate,
 # where widening is safe, and it is where round 5's two genuine wins live
-# (wxa-jake-ai#1054 and #1067, both still flagged).
+# (the two pull requests of FINDING_RE's note above, both still flagged).
 #
 # BACKTRACKING: its prefix loop is `([[:space:]]*(>|[-*+]|[0-9]+[.)]|#))*`. Each
 # alternative either consumes exactly one character or is a digit run TERMINATED
@@ -394,7 +397,7 @@ FINDING_RE="([Ff]lagged [0-9]+[^.!?\n]{0,60}? issue|\bP[012]\b|VERDICT: REGRESSI
 #
 # shellcheck disable=SC2016  # a regex, not a shell expansion: the backticks are
 # the OPTIONAL code-span character round 3 stepped over in front of a path
-# (`regression: `main.go``, the #1054 shape) and a member of the negated class
+# (`regression: `main.go``, the first miss's shape) and a member of the negated class
 # that keeps the lookahead off it. Silenced on this line only, like the
 # _MARKER_CANON directive above, rather than by a repo-wide setting.
 _REGRESSION_MARKER_RAW='(^|\n)([[:space:]]*(>|[-*+]|[0-9]+[.)]|#))*[[:space:]]*\**regression:\**[[:space:]]*`?(?!n/a\b)(?=[^[:space:]`]*(/|\.[A-Za-z])|[A-Za-z_][A-Za-z0-9_.@+-]*:[0-9])[A-Za-z0-9_./@+-]+(:[0-9]+)?'
@@ -408,9 +411,9 @@ _REGRESSION_MARKER_RAW='(^|\n)([[:space:]]*(>|[-*+]|[0-9]+[.)]|#))*[[:space:]]*\
 # A clean verdict landing after the last commit is the DESIRED end state of the
 # iterate-until-clean protocol, not a reason to withhold a merge; a sweeper that
 # cries wolf gets ignored, which costs exactly as much as not having one.
-# Measured 2026-07-30 on wxa_vpn: 6 of the last 15 merged PRs were flagged, 4 of
-# them falsely (#1364/#1341/#1343 clean verdicts plus a pr-classify comment);
-# wxa-mcp-server#376 was the same shape.
+# Measured 2026-07-30 on one fleet repo: 6 of the last 15 merged PRs were flagged,
+# 4 of them falsely (3 clean verdicts plus a pr-classify comment); a pull
+# request in another fleet repo was the same shape.
 #
 # Matched CASE-INSENSITIVELY (see the `test(...; "i")` calls below). These are
 # model-generated prose, not literals a workflow prints: README.md documents the
@@ -474,7 +477,7 @@ CLEAN_RE='(No issues found|Skipped:|Bugbot is not enab|Coverage Floor|claude-aut
 #     character, not an alphanumeric: titles are routinely Markdown
 #     ("- [P1] **Authentication bypass**", "P2: `handler` accepts ...").
 #   * codex's own regression markers, which carry NO P-token at all
-#     (wxa-mcp-server#374, #369 are `regression: <file:line>` bodies). Without
+#     (two fleet pull requests carry `regression: <file:line>` bodies). Without
 #     them a scoped "No regressions found on axis A" would suppress a real
 #     regression line on axis B. Shape only — the line number is optional and
 #     the path may be backticked; see _REGRESSION_MARKER above for why.
@@ -496,7 +499,7 @@ CLEAN_RE='(No issues found|Skipped:|Bugbot is not enab|Coverage Floor|claude-aut
 # assume claude[bot] findings always arrive as inline comments (which never see
 # CLEAN_RE or the severity override; their only filter is the human-reply
 # exclusion in check_pr). On
-# wxa-jake-ai#1054 claude[bot] posted its finding TOP-LEVEL, as a `regression:`
+# the first missed pull request claude[bot] posted its finding TOP-LEVEL, as a `regression:`
 # line, with zero inline comments on the PR. The top-level path is load-bearing
 # for both bots. A live instance of the residual gap: the codex comment on that
 # same PR ("No regression found. Missing coverage: no test pins the new cron
@@ -523,10 +526,10 @@ SEVERITY_RE="(\bP[012]:${_NOT_EMPTY}|(^|\n)[[:space:]]*([-*+][[:space:]]*)?(\[P[
 # PR's own file names (a `P1-notes.md` line reads as a P-label) and its
 # body-gate notice quotes the PR body's closing line, so those can trip it too.
 #
-# THE BURN. topcoder1/dotclaude#1021, 2026-12-11: the author's fix commit was
-# committed at 10:14:11Z and then sat in pre-push checks; the gate, still
-# running on the OLD head, posted its findings notice at 10:14:53Z, and the
-# push landed after that. Every real finding now predated the fix commit and
+# THE BURN. A pull request in the fleet's private Claude configuration
+# repository, 2026-12-11: the author's fix commit was committed at 10:14:11Z
+# and then sat in pre-push checks; the gate, still running on the OLD head,
+# posted its findings notice at 10:14:53Z, and the push landed after that. Every real finding now predated the fix commit and
 # the notice did not, so the gate's run on the fix head flagged nothing but
 # its own notice and declined to arm. A comment edit fires no workflow run, so
 # the PR stayed unarmed until an empty commit forced a fresh one.
@@ -578,14 +581,14 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # merges main into every open PR on each push to main, and those merge commits
 # post-date any outstanding finding, silently resetting this comparison.
 #
-# 2026-08-06, techrecon#826: a real inline finding at 02:16:05Z (an operator-facing
+# 2026-08-06, a fleet pull request: a real inline finding at 02:16:05Z (an operator-facing
 # log.Fatalf citing a reason its own adjacent comment says is obsolete) was followed
 # by FOUR `Merge branch 'main' into ...` commits and nothing else. This script
 # reported "no unaddressed findings", and the PR merged at 03:34:17Z with the
 # message still wrong on main. Excluding those merges is the fix: a base merge
 # introduces no authored change, so it cannot address a review finding.
 #
-# 2026-08-16, wxa_vpn#1529: the exclusion as first written was "parents >= 2",
+# 2026-08-16, a fleet pull request: the exclusion as first written was "parents >= 2",
 # and that over-reaches. Two Codex P2s at 23:43:53Z were answered by 2cfeb271 —
 # a 2-parent commit the author wrote by hand ("merge origin/main; reduce to the
 # two setup guards main still lacks") that ALSO added the two requested tests.
@@ -622,8 +625,9 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # Second, subject-independent gate (fleet "two gates" rule): every merge GitHub
 # itself commits — auto-update-branch, "Update branch", "Resolve conflicts", the
 # merge queue — carries committer `noreply@github.com` (login web-flow; verified
-# on techrecon#826). Such a merge is a base merge whatever its subject says, so
-# a GitHub subject reword cannot resurrect #826 through the subject gate alone.
+# on the 2026-08-06 pull request). Such a merge is a base merge whatever its
+# subject says, so a GitHub subject reword cannot resurrect the 2026-08-06 miss
+# through the subject gate alone.
 # `// ""` on the email is safe here: an absent email simply fails to match
 # GitHub's, and the subject gate still decides.
 #
@@ -697,8 +701,8 @@ check_pr() {
   # A merged PR can never receive this detector's one clear-signal (an authored
   # commit newer than the finding), so before this block every post-merge
   # finding re-flagged on every sweep until ~25 newer-CREATED merges pushed the
-  # PR out of the scan window: wxa_vpn#1587 accumulated 6-hourly reports for
-  # two days after every finding on wxa_vpn#1629/#1630 was fixed or adjudicated
+  # PR out of the scan window: a fleet pull request accumulated 6-hourly reports
+  # for two days after every finding on two others was fixed or adjudicated
   # (2026-08-24..26). The sweep's own issue text has always asked the operator
   # to "record why the finding does not apply" — this gives that record a
   # spelling the detector reads.
@@ -711,7 +715,7 @@ check_pr() {
   #   * MERGED PRs only. On an OPEN PR — the automerge gate's entire domain —
   #     behavior is byte-identical with or without a marker: pre-merge, the
   #     answer to a finding remains a commit (or the human's click past the
-  #     gate's decline), per the 2026-08-09 Option-1 deferral on wxa_vpn#1392.
+  #     gate's decline), per the 2026-08-09 Option-1 deferral on a fleet pull request.
   #   * The author must be a string login NOT ending `[bot]`: a bot cannot
   #     disposition its own finding, and a null/non-string author is nobody's
   #     decision (same type-guard as late_issue below, same reason).
@@ -755,7 +759,7 @@ check_pr() {
   # exclusion: replying to a finding's thread is how a fix is RECORDED
   # ("Fixed in <sha>"), and that reply necessarily post-dates the commit it
   # cites, so every resolution round trips the newer-than-last-commit signal
-  # and the report re-flags resolved threads forever. Measured on wxa_vpn#1523:
+  # and the report re-flags resolved threads forever. Measured on a fleet pull request:
   # the report's top three hits were the PR's own "Fixed in 38774043" replies,
   # posted 7-12s after the fix commit — 5/5 false positives carried
   # in_reply_to_id, 0/14 genuine bot findings did. BOT replies still count: a
@@ -796,7 +800,7 @@ check_pr() {
   # Top-level findings count only from review BOTS. Humans post round-summary
   # comments ("REVIEW-LOOP: round 7 — 1 finding, fixed in 2a5937e") that match
   # the finding markers while actually reporting a FIX — counting those cost a
-  # false positive on wxa-secrets#27. Top-level inline comments stay
+  # false positive on a fleet pull request. Top-level inline comments stay
   # author-agnostic — a human's own comment on the diff is a deliberate
   # code-level finding; the one inline exclusion is human REPLIES, per the
   # reply rule above.
@@ -911,11 +915,12 @@ check_pr() {
   # forever once the follow-up merges elsewhere. So the report never expires,
   # and each sweep re-dispatches work that is already done.
   #
-  # 2026-08-09, inbox_superpilot#211: a Codex P2 posted 78s before merge was
-  # fixed by #213 (merged 29 min later, a test file the finding asked for).
-  # #211 still reads unaddressed. THREE sessions were dispatched from that
-  # report — #213 did the work, #214 re-did it byte-identically (its squash
-  # landed empty), and a third rediscovered #213 only after writing the test.
+  # 2026-08-09, a fleet pull request: a Codex P2 posted 78s before merge was
+  # fixed by a follow-up PR (merged 29 min later, a test file the finding asked
+  # for). The first PR still reads unaddressed. THREE sessions were dispatched
+  # from that report — the follow-up did the work, a second follow-up re-did it
+  # byte-identically (its squash landed empty), and a third session
+  # rediscovered the first follow-up only after writing the test.
   #
   # The cross-reference is the cheap signal: any PR whose title or body mentions
   # this one appears in its timeline. NOT the search API — a fine-grained PAT

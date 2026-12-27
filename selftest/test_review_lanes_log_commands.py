@@ -2,7 +2,7 @@
 
 GitHub's runner reads every line a step prints, on stdout and stderr alike,
 and obeys a workflow command in it, whoever wrote the line. On 2026-12-24 the
-diff of whois-api-llc/wxa_vpn#3215 held the legacy masking command in a test.
+diff of a fleet pull request held the legacy masking command in a test.
 codex-review.yml printed Codex's transcript, that diff included, as it came;
 the runner masked every "0" from then on, withheld the outputs that hand the
 verdict to the comment job, and the review was lost. A pull request could do

@@ -3,7 +3,7 @@
 # claude-author-automerge.yml: its claude_authored=1 is the first condition of
 # every arm.
 #
-# INCIDENT CLASS (topcoder1/dotclaude#458, 2026-10-08): the trailer check was
+# INCIDENT CLASS (the fleet's private Claude configuration repository, 2026-10-08): the trailer check was
 # `git log --format=%B BASE..HEAD | grep -qiE '^Co-Authored-By:\s*Claude'`
 # under `set -euo pipefail`. grep -q exits at its first match and closes the
 # pipe; git log, still writing the older commits' bodies, takes EPIPE and

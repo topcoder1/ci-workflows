@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Behavioral test for the quiet-period + unaddressed-findings gate in
-# claude-author-automerge.yml (wxa_vpn#1392).
+# claude-author-automerge.yml.
 #
 # Incident context: review bots post findings continuously and nothing holds
 # the door between the last review and the merge — four PRs merged 3m18s to
-# 16m17s after a finding posted, with no commit in response (wxa_vpn#1385,
-# #1376, #1378, #1345; the last two carried P1s). The gate holds the ARM (not
+# 16m17s after a finding posted, with no commit in response (four fleet
+# pull requests; two of them carried P1s). The gate holds the ARM (not
 # the merge) until the conversation has been quiet for findings_quiet_minutes,
 # then runs the unaddressed-findings detector; findings decline the arm and
 # disarm any stale arm, never touching the manual merge button.
@@ -28,7 +28,7 @@
 #   V1. vendored detector, --fixture: late bot P1 comment ⇒ rc=1
 #   V2. vendored detector, --fixture: clean PR ⇒ rc=0
 #   V3. vendored detector: backticked, line-less `regression:` path ⇒ rc=1
-#       (wxa-jake-ai#1054 — this gate armed over it)
+#       (a fleet pull request — this gate armed over it)
 #   V4. vendored detector: "regression:" in prose ⇒ rc=0 (over-correction guard)
 #   V5. vendored detector: root-level extensionless `Dockerfile:12` ⇒ rc=1
 #       (the shape the OLD marker caught — the fix must not trade one for the
@@ -64,7 +64,7 @@
 #  V19. vendored detector: slug comparison is case-insensitive, so `Owner/Repo`
 #       against owner/repo stays terse (second over-correction guard)
 #  V20. vendored detector: the gate's own notice, newer than the fix commit and
-#       quoting findings older than it, is not a finding (topcoder1/dotclaude#1021);
+#       quoting findings older than it, is not a finding (the 2026-12-11 incident);
 #       its marker is this version's `<!-- claude-author-automerge:<name>:v2 -->`
 #  V21. vendored detector: every marker this workflow writes, opening a
 #       github-actions[bot] comment, is left out; the same text with the
@@ -144,7 +144,7 @@ else
 fi
 
 # S4. All FOUR anchor reads paginate. The timeline read is the review-trigger
-# anchor (wxa_vpn#1512); its behaviour is pinned in test_automerge_quiet_anchor.sh,
+# anchor (a fleet pull request, 2026-08-14); its behaviour is pinned in test_automerge_quiet_anchor.sh,
 # but it belongs in this loop because the loop's claim is "every anchor read
 # paginates" — a list that enumerates three of four silently stops being that.
 for ep in 'pulls/${PR}/commits?per_page=100' 'pulls/${PR}/comments?per_page=100' \
@@ -204,7 +204,7 @@ case "$*" in
   *pulls/*/comments*)
     cat "$T_DIR/inline.json"; exit 0 ;;
   *issues/*/timeline*)
-    # The review-trigger anchor (wxa_vpn#1512). Empty here on purpose: the
+    # The review-trigger anchor. Empty here on purpose: the
     # cases in THIS file are about the quiet/findings decision, and an empty
     # timeline is the pre-fix anchor set exactly. Its own behaviour — a recent
     # ready_for_review must anchor, an old one must not, unrelated events must
@@ -306,7 +306,8 @@ fi
 #      "$report" | head -40` under pipefail + errexit lost a race once the
 #      report took more than one write(): head exits after 40 lines, printf's
 #      next write takes EPIPE, and the step ABORTED before the comment posted —
-#      the race of topcoder1/dotclaude#458. A ~340 KB report makes it
+#      a race first seen in the fleet's private Claude configuration
+#      repository. A ~340 KB report makes it
 #      deterministic (measurements in test_regression_convention_bullet_cap.sh);
 #      the control rebuilds the step with the old pipe and must abort, or the
 #      fixture no longer exercises the race.
@@ -450,14 +451,14 @@ fi
 # ---------------------------------------------------------------------------
 # V3-V4. `regression:` findings whose path carries no `:LINE`, or is backticked.
 #
-# wxa-jake-ai#1054: claude[bot] posted, 3m41s after the last commit,
+# A fleet pull request: claude[bot] posted, 3m41s after the last commit,
 #   regression: `tests/ci/prod-model-health-author-scope.test.ts` — no test pins
 #   the cron schedule value ...
 # and the detector reported "no unaddressed findings". FINDING_RE's marker was
 # `regression: \S+:[0-9]+`, which demands a line number the finding did not have
 # and cannot skip the backtick the path is wrapped in. Nothing matched, so the
 # comment was never examined — and this gate armed auto-merge on a PR carrying a
-# live finding. A second instance (#1067) merged the same way a week later.
+# live finding. A second instance (2026-08-13) merged the same way a week later.
 #
 # V4 is the over-correction guard, and it matters more than V3: this marker is
 # the gate's sole admission test, so one that accepted any prose after
@@ -480,7 +481,7 @@ set -e
 if [ "$v3" -eq 1 ]; then
   echo "✓ V3 vendored detector flags a backticked, line-less regression: path (rc=1)"
 else
-  echo "✗ V3 vendored detector rc=$v3 on the wxa-jake-ai#1054 body — expected 1; the gate would arm over a live finding"
+  echo "✗ V3 vendored detector rc=$v3 on the original finding's body — expected 1; the gate would arm over a live finding"
   failed=1
 fi
 if [ "$v4" -eq 0 ]; then
@@ -555,7 +556,7 @@ expect_rc 1 "V6m  h6                       ###### regression: ..."          '###
 expect_rc 1 "V6n  prefix mid-body          header\n\n### regression: ..."   '**Second pass**
 
 ### regression: src/foo.ts:12'
-expect_rc 1 "V6o  #1054 backticked pathless" 'regression: `tests/ci/prod-model-health-author-scope.test.ts` — no test pins the cron value'
+expect_rc 1 "V6o  original backticked pathless" 'regression: `tests/ci/prod-model-health-author-scope.test.ts` — no test pins the cron value'
 expect_rc 1 "V6p  root extensionless       regression: Dockerfile:12"       'regression: Dockerfile:12 - the base image is stale'
 expect_rc 1 "V6q  root extensionless       regression: Makefile:8"          'regression: Makefile:8 - the target is no longer built'
 
@@ -1027,13 +1028,14 @@ fi
 fi  # raw-marker extraction guard
 
 # ---------------------------------------------------------------------------
-# V14-V15. Follow-up cross-reference hint (dotclaude#216, ported here so the
-# twins stay byte-identical below the vendored header).
+# V14-V15. Follow-up cross-reference hint (first written in the copy in
+# the fleet's private Claude configuration repository, ported here so the
+# twins' code stays the same).
 #
 # The detector's whole signal is "no commit on THIS PR answered the finding",
 # and that stays true forever once the fix lands in a LATER PR — so the report
-# never expires and every sweep re-dispatches finished work. inbox_superpilot
-# #211 cost three sessions that way. The hint reads the timeline for PRs that
+# never expires and every sweep re-dispatches finished work. A fleet pull
+# request cost three sessions that way. The hint reads the timeline for PRs that
 # cross-reference this one and prints them.
 #
 # What these two cases pin is the SAFETY shape of that hint, because it runs
@@ -1183,7 +1185,8 @@ fi
 # ---------------------------------------------------------------------------
 # V20-V24. The gate's own notices are not review findings.
 #
-# topcoder1/dotclaude#1021, 2026-12-11: the findings gate posted its sticky
+# A pull request in the fleet's private Claude configuration repository,
+# 2026-12-11: the findings gate posted its sticky
 # notice at 10:14:53Z, on the OLD head, while the author's fix commit
 # (committed 10:14:11Z) sat in bb-preflight before its push. Every real
 # finding now predated the fix commit; the notice did not. It is a
@@ -1229,14 +1232,14 @@ run_notice() {  # sets NRC and NOUT
   set -e
 }
 
-# The #1021 notice, verbatim.
+# The 2026-12-11 notice, verbatim but for its repository line.
 STICKY_1021='<!-- claude-author-automerge:findings-gate -->
 **Auto-merge withheld — review findings arrived after the last authored commit.**
 
 The quiet-period gate ran the unaddressed-findings check and it flagged:
 
 ```
-topcoder1/dotclaude#1021 — UNADDRESSED FINDINGS — do not merge yet
+topcoder1/example-repo#12 — UNADDRESSED FINDINGS — do not merge yet
   last commit: 2026-12-11T09:51:08Z — findings below arrived after it, with no commit in response
   2026-12-11T09:54:43Z  claude[bot]  bin/model-pins
     SKIP_DIRS matches a directory name at any depth, so real source under a folder called `res
@@ -1253,14 +1256,14 @@ topcoder1/dotclaude#1021 — UNADDRESSED FINDINGS — do not merge yet
 STICKY_V2="<!-- claude-author-automerge:findings-gate:v2 -->${STICKY_1021#*-->}"
 EARLY_FINDING='Flagged 1 moderate-confidence issue inline: the skip-folder, catalog and doc-name rules can silently hide real pins.'
 
-# V20. The #1021 conversation: the review finding (09:54:45Z) predates the
+# V20. The 2026-12-11 conversation: the review finding (09:54:45Z) predates the
 # fix commit (10:14:11Z); the only newer comment is the notice (10:14:53Z).
 notice_fixture \
   2026-12-11T09:54:45Z 'github-actions[bot]' "$EARLY_FINDING" \
   2026-12-11T10:14:53Z 'github-actions[bot]' "$STICKY_V2"
 run_notice
 if [ "$NRC" -eq 0 ]; then
-  echo "✓ V20 the gate's own notice, newer than the fix commit, is not a finding (dotclaude#1021)"
+  echo "✓ V20 the gate's own notice, newer than the fix commit, is not a finding (2026-12-11)"
 else
   echo "✗ V20 rc=$NRC — the gate flagged its own notice and would never re-arm: $(tr '\n' ' ' <<<"$NOUT" | head -c 300)"
   failed=1
@@ -1514,15 +1517,15 @@ fi
 # Such a comment stays on its PR after this ships, and a re-run of an older
 # run can still write one. Its body cannot say which it was, so a marker
 # without `:v2` leaves nothing out, whichever version runs the detector
-# (Codex pre-review round 4). Checked with the verbatim #1021 notice in the
-# #1021 conversation, and every name, LF and CRLF.
+# (Codex pre-review round 4). Checked with the verbatim 2026-12-11 notice in
+# the 2026-12-11 conversation, and every name, LF and CRLF.
 v27_fail=0
 notice_fixture \
   2026-12-11T09:54:45Z 'github-actions[bot]' "$EARLY_FINDING" \
   2026-12-11T10:14:53Z 'github-actions[bot]' "$STICKY_1021"
 run_notice
 if [ "$NRC" -ne 1 ]; then
-  echo "✗ V27 the verbatim #1021 notice, as an older version wrote it, was left out (rc=$NRC)"
+  echo "✗ V27 the verbatim 2026-12-11 notice, as an older version wrote it, was left out (rc=$NRC)"
   v27_fail=1
 fi
 for name in body-gate classifier-blocked findings-gate risk-tier; do

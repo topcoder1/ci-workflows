@@ -2,8 +2,9 @@ name: Audit required checks
 
 # Weekly audit of every fleet repo's required-status-check ruleset against
 # the workflows that actually report those check names. Catches the "phantom
-# required check" class of bug — see MEMORY.md "wxa-jake-ai 2026-05-01"
-# incident — proactively rather than at the moment a PR is blocked.
+# required check" class of bug — see the MEMORY.md entry on a fleet
+# repository's 2026-05-01 incident — proactively rather than at the moment a
+# PR is blocked.
 #
 # Output: a single weekly digest issue, opened only when at least one repo
 # has a FINDING (a required check that will never report on PRs), REQUIRED

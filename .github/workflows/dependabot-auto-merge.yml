@@ -84,7 +84,7 @@ jobs:
           # A commit counts as the bot's own only if ALL THREE hold:
           #
           #   author    is dependabot[bot]       catches an ordinary human push
-          #                                      (the whois-api-llc/wxa-jake-ai#1064 shape)
+          #                                      (the 2026-08-13 incident's shape)
           #   committer is a bot or web-flow     catches `git commit --amend` and
           #                                      rebase, which PRESERVE the original
           #                                      author and rewrite only the committer
@@ -95,7 +95,7 @@ jobs:
           # web-flow is GitHub's committer identity for commits it creates
           # server-side, which is what a genuine dependabot commit looks like:
           #   author=dependabot[bot] committer=web-flow verified=true reason=valid
-          # Measured on wxa-jake-ai#1063/#1064 and ci-workflows#136. Requiring a
+          # Measured on two fleet pull requests and ci-workflows#136. Requiring a
           # [bot] COMMITTER alone would therefore reject every real bump and
           # send every dependency PR to a full review.
           #
@@ -113,7 +113,7 @@ jobs:
           # sets BOTH author and committer to a bot's noreply address AND signs
           # with their own registered GPG key still reads as bot-authored. That
           # is a deliberate forgery by a person who can already push. This gate
-          # exists to stop ACCIDENTAL inheritance — #1064 was a maintainer
+          # exists to stop ACCIDENTAL inheritance — 2026-08-13 was a maintainer
           # pushing a legitimate prettier fix — and casual spoofing. It is not
           # an authentication boundary against a malicious committer; the
           # required review is.
@@ -152,7 +152,7 @@ jobs:
   # was granted for, and every later commit inherits a merge decision made
   # about a version bump.
   #
-  # whois-api-llc/wxa-jake-ai#1064: armed 2026-08-10 for a bump-only diff; a
+  # A fleet pull request: armed 2026-08-10 for a bump-only diff; a
   # hand-written commit touching src/routes/** landed 2026-08-13 22:54:12Z;
   # this workflow reported `skipped` at 22:54:23Z; the PR merged at 22:57:59Z.
   # See `revoke-stale-arm` below, and claude-review.yml for the review half.
@@ -240,7 +240,7 @@ jobs:
         # Attribution warning (2026-09-25). GitHub attributes an auto-merge to
         # whoever ARMED it and runs no push workflow for a merge attributed to
         # github-actions[bot], so an arm without the caller's user PAT merges
-        # with CI and deploys on main silently skipped: whois-api-llc/wxa_vpn's
+        # with CI and deploys on main silently skipped: one fleet repo's
         # deploy.yml missed 42 Dependabot bumps that way. This step still arms
         # then. Dependabot deletes its own branch, so the stranded-branch hazard
         # the claude-author/safe-paths gates refuse over (#217) does not apply,
@@ -352,7 +352,7 @@ jobs:
 
   # The counterweight: withdraw an arm granted by an earlier run once the PR
   # stops being the thing that was armed. The gate above only prevents NEW
-  # arms; #1064's arm was three days old by the time the human commit landed.
+  # arms; on 2026-08-13 the arm was three days old by the time the human commit landed.
   #
   # Why this matters beyond the review gate: the arming decision is made from
   # dependabot metadata (patch/minor, ecosystem != github_actions) and never
@@ -489,7 +489,7 @@ jobs:
           # user, this revoke held such a PR on every later run though no human
           # disabled it; callers without the PAT never had that hold.
           # GITHUB_TOKEN can disable an arm the PAT user placed
-          # (whois-api-llc/wxa_webcat#1715). The PAT is the fallback only,
+          # (seen on a fleet pull request). The PAT is the fallback only,
           # after the bot's attempts, so the revoke stays fail-closed; a disarm
           # that needed it is recorded as the PAT user, the old hold (or as the
           # App's bot, when the caller set the App: any actor but

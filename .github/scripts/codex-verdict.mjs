@@ -5,7 +5,7 @@
 // Why this exists: codex-review.yml has always posted Codex's verdict as a
 // PR comment and exited 0 regardless of what the verdict said (its only
 // `exit 1` is the 3000-file cost gate). A green check plus a comment nobody
-// re-reads is not a gate. On topcoder1/domain-rank#74 and #79 — both on
+// re-reads is not a gate. On two pull requests of a fleet repo — both on
 // 2026-07-27 — Codex reported a missing-test regression on each PR and both
 // merged with the finding unaddressed.
 //
@@ -214,7 +214,7 @@ const strictHits = strict
 
 // THE TRAILER IS A BONUS SIGNAL, NOT A REQUIREMENT — and that is a measured
 // decision, not a preference. An earlier revision required it and failed the
-// first real PR it ran on: topcoder1/domain-rank#82, 2026-07-28T04:57Z. The
+// first real PR it ran on, in the same repo, 2026-07-28T04:57Z. The
 // prompt asking for the trailer was verifiably in that run's log, and
 // gpt-5.6-sol at reasoning=low answered "No regressions found in the
 // requested coverage, state-mutation, or contract-drift axes." with no

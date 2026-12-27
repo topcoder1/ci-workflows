@@ -193,7 +193,7 @@ else
 fi
 
 # 1. An unquoted tag fails closed on the parser's warning in every location.
-#    The file-shaped tag is the one found on wxa_webcat#1612's always_review,
+#    The file-shaped tag is the one found on a fleet pull request's always_review,
 #    the glob-shaped one a secrets pattern. Both leave an empty string behind,
 #    so this case asserts the WARNING's message, not merely a nonzero exit —
 #    otherwise case 4's empty-entry guard would pass it on the warning guard's

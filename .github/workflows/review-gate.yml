@@ -3,8 +3,8 @@ name: Review Gate
 # The reusable half of the review gate: it computes the `review-gate` check (or
 # `review-gate (shadow)`, by the repo's `review_gate:` setting in the base branch's
 # .github/risk-paths.yml) for the pull requests an event names, and posts it through the
-# Checks API. The caller template in topcoder1/dotclaude (templates/ci-workflows/callers/
-# review-gate.yml) triggers it on pull_request_target, on the two review lanes finishing
+# Checks API. The caller template in the fleet's private Claude configuration
+# repository (templates/ci-workflows/callers/review-gate.yml) triggers it on pull_request_target, on the two review lanes finishing
 # (workflow_run), on a three-hourly sweep and by hand, and passes only `codex_classes` and
 # the two secrets.
 #

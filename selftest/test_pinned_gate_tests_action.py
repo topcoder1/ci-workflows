@@ -2,7 +2,7 @@
 pytest files from everything in the checkout that could switch them off.
 
 The action (`.github/actions/pinned-gate-tests/action.yml`) is extracted from
-topcoder1/webcrawl#585's inline `ci.yml` step. This selftest builds a throwaway
+a fleet repository's inline `ci.yml` step. This selftest builds a throwaway
 repo with two self-contained gate files plus an in-directory helper the gates
 import by bare name, then runs the action's SHIPPED `run:` block against it the
 way GitHub runs a composite `shell: bash` step (`bash --noprofile --norc -eo
@@ -19,7 +19,7 @@ empty directory named like a dotted import's package) plus a helper left out of
 `imports`. It deliberately does NOT carry executable bypass payloads — the full
 route-by-route replay (a conftest that deselects, a root `pytest.py`/`venv.py`,
 a package that re-runs the scanner, a `tests/__init__.py` that rewrites a test's
-`__code__`) lives with webcrawl#585's own corpus and is run against the repo it
+`__code__`) lives with that pull request's own corpus and is run against the repo it
 guards. Two flags whose defense only shows against such a payload — `--noconftest`
 and `--confcutdir` stopping a code-bearing `tests/__init__.py` — are held here
 structurally, by the flag-vacuum guard, and behaviorally over there.
