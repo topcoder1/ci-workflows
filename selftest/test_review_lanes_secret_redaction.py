@@ -55,6 +55,7 @@ import re
 import shutil
 import string
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1459,11 +1460,10 @@ def run_check(tmp_path, inline=(), issue=(), extra_env=None, script=None, starte
 
 def test_the_check_is_the_last_step_and_runs_after_any_posting_step():
     names = [s.get("name") for s in steps(REVIEW)]
-    # Only the review gate's steps follow it, and they post nothing: they read
-    # the base branch's rules, write the lane result and upload it.
+    # Only the review gate's last steps follow it, and they post nothing: they
+    # write the lane result and upload it.
     after = steps(REVIEW)[names.index(CHECK) + 1 :]
     assert [s.get("name") for s in after] == [
-        "Read the review gate's mode",
         "Write the review gate's lane result",
         "Upload the review gate's lane result",
     ]
@@ -1569,6 +1569,81 @@ def test_a_posting_step_without_its_redaction_is_caught(tmp_path, lane, step_id,
     run_final_message(harness, lane, step_id, values, script=mutant)
     with pytest.raises(AssertionError):
         assert_gone(harness.everything(), planted)
+
+
+def failed_inline_comment(tmp_path, body, guard_script=None, redactor=True, given=None):
+    """A review whose one inline comment held `body` and failed to post, or whose one call was
+    `given` something else for its input. Returns the harness."""
+    harness = Harness(tmp_path)
+
+    def fail_the_comment():
+        execution = harness.runner_temp / "claude-execution-output.json"
+        # in the order the tool names them, which the review writes them in
+        given_input = {"path": "config.py", "body": body, "line": 12} if given is None else given
+        call = {"type": "tool_use", "id": "tu_1", "name": INLINE_TOOL, "input": given_input}
+        answer = {"type": "tool_result", "tool_use_id": "tu_1", "is_error": True, "content": "Validation Failed"}
+        entries = json.loads(execution.read_text())
+        entries[1:1] = [
+            {"type": "assistant", "message": {"content": [call]}},
+            {"type": "user", "message": {"content": [answer]}},
+        ]
+        execution.write_text(json.dumps(entries))
+        if not redactor:
+            (harness.runner_temp / "secret-redactor" / "redact_secrets.py").unlink()
+
+    run_review_tail(harness, tmp_path, "No issues found.", [], guard_script=guard_script, before_guard=fail_the_comment)
+    return harness
+
+
+FAILED_LINE = "inline comment failed to post: "
+
+
+def test_the_guard_redacts_a_comment_that_failed_before_it_cuts_and_logs_it(tmp_path):
+    key = "at_" + rand(29)
+    # The key straddles the cut, as in the denial line's test.
+    body = "x" * (2000 - len(FAILED_LINE + '{"path":"config.py","line":12,"body":"') - 10) + key
+    harness = failed_inline_comment(tmp_path, body)
+    assert FAILED_LINE + '{"path":"config.py","line":12,"body":"xxx' in harness.logs[-1]
+    assert_gone(harness.everything(), [key])
+    assert key[:10] not in harness.logs[-1], "the line was cut before it was redacted"
+
+
+@pytest.mark.parametrize("field", ["path", "line", "body"])
+def test_the_guard_logs_no_field_of_a_failed_comment_that_is_not_plain(field, tmp_path):
+    # The redactor reads values, not the names of fields.
+    key = "at_" + rand(29)
+    for shape in ({key: "x"}, [{key: "x"}]):
+        given = {"path": "config.py", "line": 12, "body": "a comment", field: shape}
+        harness = failed_inline_comment(tmp_path / type(shape).__name__, "", given=given)
+        assert FAILED_LINE in harness.logs[-1]
+        assert f'"{field}":"(not plain text)"' in harness.logs[-1]
+        assert_gone(harness.everything(), [key])
+
+
+def test_the_guard_logs_a_long_hostile_comment_that_failed_in_no_time(tmp_path):
+    started = time.monotonic()
+    harness = failed_inline_comment(tmp_path, "##[" * 60000)
+    assert FAILED_LINE + '{"path":"config.py","line":12,"body":"#?[#?[' in harness.logs[-1]
+    # Breaking every `##[` before the line is cut took over half a minute.
+    assert time.monotonic() - started < 15
+
+
+def test_the_guard_without_the_redactor_logs_no_failed_comment(tmp_path):
+    key = "at_" + rand(29)
+    harness = failed_inline_comment(tmp_path, f"commits `{key}`", redactor=False)
+    assert "could not list the inline comments that failed" in harness.logs[-1]
+    assert FAILED_LINE not in harness.logs[-1]
+    assert_gone(harness.everything(), [key])
+
+
+def test_a_guard_that_logs_a_failed_comment_unredacted_is_caught(tmp_path):
+    script = shipped(find(REVIEW, step_id="guard"))
+    call = 'python3 "$REDACTOR" --json "$T/failed.json"'
+    assert script.count(call) == 1, "the redaction call moved; update the mutation"
+    key = "at_" + rand(29)
+    harness = failed_inline_comment(tmp_path, f"commits `{key}`", guard_script=script.replace(call, "true"))
+    with pytest.raises(AssertionError):
+        assert_gone(harness.everything(), [key])
 
 
 def test_a_guard_without_its_redaction_is_caught(tmp_path):

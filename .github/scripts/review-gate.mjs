@@ -57,6 +57,7 @@ import { isAlias, isMap, isScalar, isSeq, minimatch, parseDocument } from './cla
 import {
   CLASSES,
   DETAIL_LIMIT,
+  claudePrio,
   codexFindings,
   cutDetail,
   decide,
@@ -68,6 +69,7 @@ import {
   readLedger,
   reopenDropped,
   rulesKind,
+  untouched,
   wholeFile,
   writeLedger,
 } from './review-gate-core.mjs';
@@ -1238,7 +1240,9 @@ function postedFindings(s) {
       {
         id: `claude:${c.id}`,
         lane: 'claude',
-        prio: null,
+        // Read only from Claude's own app: every workflow's job token posts as github-actions[bot],
+        // so a comment by that one can count toward Claude's findings, but always blocks.
+        prio: c.user.login === CLAUDE_AUTHORS[0] && untouched(c) ? claudePrio(text) : null,
         where: place(c),
         text,
         first_head: c.original_commit_id ?? null,
@@ -1271,7 +1275,9 @@ function place(c) {
 }
 
 // The findings of a lost-findings comment: its items (lostItems), from the head its run
-// reviewed; with no item, the comment itself is one finding.
+// reviewed; with no item, the comment itself is one finding. None has a severity, whatever its
+// text opens with: an item has lost its line breaks (lostItems), so a second, more severe tag
+// can't be told from words, and the comment is by github-actions[bot] (postedFindings).
 function lostFindings(s, c, body, run) {
   const firstHead = run && run !== '?' ? runHead(s.ctx, run) : null;
   const make = (i, where, text) => ({

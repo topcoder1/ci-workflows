@@ -8,11 +8,14 @@
 // readLedger, merges ledgers from earlier heads with mergeLedgers, and stamps
 // `updated_at` before writing (decide leaves it as given).
 //
-// What blocks: Codex [P0]-[P2] items other than [P2] test requests (isTestRequest), Codex
-// `regression:` findings, a Codex `VERDICT: REGRESSION` that nothing it lists accounts for
-// (parseCodexItems), and every Claude finding. [P3] items and test requests never block; the
-// summary lists them. An earlier blocking finding is re-checked once per new head (never at
-// the head that raised it) and closes only when both re-check runs say `fixed` or `obsolete`.
+// What blocks (blocks, below): in either lane, a [P0], a [P1] and a finding with no severity,
+// which a Codex `regression:` finding is, as is a Codex `VERDICT: REGRESSION` that nothing it
+// lists accounts for (parseCodexItems); and a Codex [P2] other than a test request
+// (isTestRequest). A Claude finding's severity is the one it opens with (claudePrio). A [P3], a
+// Claude [P2] and a test request never block; the summary lists them, and counts the findings by
+// severity, those with none too. An earlier blocking finding is re-checked once per new head
+// (never at the head that raised it) and closes only when both re-check runs say `fixed` or
+// `obsolete`.
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
@@ -35,8 +38,8 @@
 // write checks can post a `review-gate` of its own (review-gate.yml's known limits), and so
 // can any other app that can write checks, so a reader takes the check only from GitHub
 // Actions, as review-gate.mjs reads the gate's own runs (gateRuns). The record holds a Claude
-// review that found fewer findings than it claims (rule 7) as an error even where an earlier
-// rule decided, as rule 3's dependency-bot pass does.
+// review that lost a finding (rule 7) as an error even where an earlier rule decided, as rule
+// 3's dependency-bot pass does.
 //
 // rulesKind is what a .github/risk-paths.yml means to the gate, for every reader of it:
 // review-gate.mjs, the lanes' review-gate-lane.mjs and codex-gate.mjs. It and wholeFile
@@ -385,14 +388,43 @@ export function codexFindings(parsed, prefix, firstHead, review = '') {
   return findings;
 }
 
-// A new open finding. Every Claude finding blocks; a Codex one blocks unless it is [P3] or a
-// [P2] test request.
+// How long after a comment was made GitHub can stamp its last change without anyone editing it.
+// Of 294 of the Claude lane's review comments, 258 had one time for both, and 36 a second later.
+// GitHub gives whole seconds, so an edit made less than two seconds after can't be told from none.
+const UNTOUCHED_MS = 1000;
+
+// Whether nobody changed comment `c` after it was posted. Anyone who can write to the repository
+// can edit a comment, and an edit could lower the severity the review gave, so a changed one, or
+// one with no time to tell it by, gives none, and a finding with none blocks.
+export function untouched(c) {
+  return Date.parse(c.updated_at) - Date.parse(c.created_at) <= UNTOUCHED_MS;
+}
+
+// The severity of a Claude finding, 0 to 3: the `[P0]` to `[P3]` its text opens with, as
+// claude-review.yml's prompt asks, past emphasis only: one it quotes or sets as code may not be
+// its own. A worse one anywhere in the text wins, as a comment can hold several findings; one
+// that is only named there counts too, since text alone can't tell the two apart. null when the
+// text doesn't open with one, whatever it says further on.
+export function claudePrio(text) {
+  const body = String(text ?? '');
+  if (!/^[\s*_]*\[P[0-3]\]/.test(body)) return null;
+  return Math.min(...Array.from(body.matchAll(/\[P([0-3])\]/g), (tag) => Number(tag[1])));
+}
+
+// Whether a finding of `lane`, severity `prio` and text `text` blocks. One with no severity (null)
+// does, as nothing says how bad it is.
+export function blocks(lane, prio, text) {
+  if (prio == null || prio <= 1) return true;
+  return lane === 'codex' && prio === 2 && !isTestRequest(prio, text);
+}
+
+// A new open finding.
 function newFinding({ id, lane, prio, where, text, detail, first_head }) {
   return {
     id,
     lane,
     prio: prio ?? null,
-    blocking: lane === 'claude' || prio == null || (prio <= 2 && !isTestRequest(prio, String(text ?? ''))),
+    blocking: blocks(lane, prio, String(text ?? '')),
     where: where ?? '',
     text: typeof text === 'string' ? clip(text, TEXT_LIMIT) : (text ?? ''),
     detail: detail ?? '',
@@ -583,7 +615,9 @@ function readableResult(lane, laneState, head, pr) {
   if (result.outcome === 'skipped') return true;
   if (result.outcome !== 'reviewed') return false;
   return lane === 'claude'
-    ? Number.isInteger(result.claimed_count) && result.claimed_count >= 0
+    ? Number.isInteger(result.claimed_count) &&
+        result.claimed_count >= 0 &&
+        ['boolean', 'undefined'].includes(typeof result.wrote_blocking)
     : typeof result.verdict_text === 'string' && hasVerdictTrailer(result.verdict_text);
 }
 
@@ -778,12 +812,19 @@ function laneFacts(input, findings) {
   };
   // Rule 7's count, read here so the record holds it whichever rule decides (rule 3 passes a
   // dependency-bot PR before rule 7): what a Claude review claims, and how many of the ids it
-  // found are recorded as Claude findings, which alone count. Null for no Claude review.
+  // found are recorded as Claude findings, which alone count. `lost` when it found fewer than it
+  // claims, or wrote a finding that blocks (`wrote_blocking`, read from its transcript) and found
+  // none: the claim alone can add up with minor findings in a blocking one's place. A result
+  // without `wrote_blocking` is from a workflow older than the severities, whose findings have
+  // none, so each one it found blocks. Null for no Claude review.
   let claudeCount = null;
   if (outcome('claude') === 'reviewed') {
-    const recorded = new Set(findings.filter((f) => f.lane === 'claude').map((f) => f.id));
-    const found = new Set((lanes.claude.found ?? []).filter((id) => recorded.has(id))).size;
-    claudeCount = { claimed: lanes.claude.result.claimed_count, found };
+    const ids = new Set(lanes.claude.found ?? []);
+    const recorded = findings.filter((f) => f.lane === 'claude' && ids.has(f.id));
+    const { claimed_count: claimed, wrote_blocking: wroteBlocking } = lanes.claude.result;
+    const found = recorded.length;
+    const lost = found < claimed || (wroteBlocking === true && !recorded.some((f) => f.blocking === true));
+    claudeCount = { claimed, found, lost };
   }
   return { codexKnown, expected, state, outcome, reason, riskClass, allowedSkip, byDesign, claudeCount };
 }
@@ -847,9 +888,15 @@ function judge(input, findings, recheckFailed, facts) {
   }
   if (unreadable) return result('failure', `lane error: ${LANE_NAME[unreadable]} left no readable result; re-run it`);
 
-  // Rule 7: a Claude review found every finding it claims (laneFacts counts them).
-  if (claudeCount !== null && claudeCount.found < claudeCount.claimed) {
-    return result('failure', `lane error: Claude claimed ${claudeCount.claimed} findings, found ${claudeCount.found}`);
+  // Rule 7: a Claude review found every finding it claims, and one that blocks if it wrote one
+  // (laneFacts counts them).
+  if (claudeCount?.lost) {
+    const { claimed, found } = claudeCount;
+    const title =
+      found < claimed
+        ? `lane error: Claude claimed ${claimed} findings, found ${found}`
+        : 'lane error: Claude wrote a finding that blocks, but this run posted none; re-run it';
+    return result('failure', title);
   }
 
   const refused = LANES.find((lane) => outcome(lane) === 'skipped' && !allowedSkip(lane));
@@ -904,8 +951,8 @@ function reviewsOf(input, facts, conclusion, findings) {
 }
 
 // One lane in the record, the first of these that fits:
-// - error `claimed_not_found`: a Claude review of this head that found fewer findings than it
-//   claims (rule 7's count), whichever rule decided: rule 3's dependency-bot pass comes first;
+// - error `claimed_not_found`: a Claude review of this head that lost a finding (rule 7's count),
+//   whichever rule decided: rule 3's dependency-bot pass comes first;
 // - reviewed: a review of this head the rules read (readableResult), from its run and attempt;
 // - skipped, not by design: a skip the rules refuse (rule 8, `allowedSkip`), with the lane's
 //   reason when its list holds it, else `other`, even where Codex isn't expected, which the
@@ -932,7 +979,7 @@ function laneEntry(lane, input, facts, head) {
     head_sha: onHead ? head : null,
   });
   if (outcome === 'reviewed') {
-    if (lane === 'claude' && facts.claudeCount.found < facts.claudeCount.claimed) {
+    if (lane === 'claude' && facts.claudeCount.lost) {
       return entry('error', 'claimed_not_found', { onHead: true });
     }
     return bound && head !== null ? entry('reviewed', null, { onHead: true }) : entry('error', 'no_run_binding');
@@ -1097,8 +1144,8 @@ export function escapeSummary(text) {
   return text.replace(/[\\<]/g, '\\$&');
 }
 
-// The title, the reviews record in words, then a table of findings: blocking ones still
-// open first, then advisory ones ([P3], test requests), then closed ones with their commit and evidence;
+// The title, the reviews record in words, a count of the findings by severity, then a table of
+// them: blocking ones still open first, then advisory ones, then closed ones with their commit and evidence;
 // last, the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
 // summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
@@ -1111,10 +1158,14 @@ function summarize(title, findings, reviews) {
   if (findings.length === 0) return `${heading}\n\n${reviewsLine(reviews)}\n\nNo findings recorded on this PR.${record}`;
   const rank = (f) => (!f.blocking ? 1 : f.state === 'closed' ? 2 : 0);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
+  const count = (prio) => findings.filter((f) => f.prio === prio).length;
+  const counts = [0, 1, 2, 3].map((prio) => `${count(prio)} P${prio}`).join(', ');
   const lines = [
     heading,
     '',
     reviewsLine(reviews),
+    '',
+    `Findings by severity: ${counts}, ${count(null)} with none.`,
     '',
     '| State | Lane | Priority | Where | Finding | Evidence |',
     '| --- | --- | --- | --- | --- | --- |',

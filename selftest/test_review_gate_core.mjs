@@ -9,6 +9,7 @@ import {
   LEDGER_MARKER,
   REVIEWS_MARKER,
   applyRecheck,
+  claudePrio,
   codexBlocking,
   codexFindings,
   codexReported,
@@ -1934,6 +1935,66 @@ test('rule 7: only found ids recorded as Claude findings count', () => {
   assert.deepEqual(verdict(nonePosted), { conclusion: 'failure', title: 'lane error: Claude claimed 1 findings, found 0' });
 });
 
+// A run that wrote a finding that blocks (`wrote_blocking`, review-gate-lane.mjs) has one on the
+// pull request, whatever its count says: the count can add up with minor ones in its place.
+const LOST_BLOCKING = 'lane error: Claude wrote a finding that blocks, but this run posted none; re-run it';
+
+function claudeWrote(wrote, claimed, found) {
+  const lane = claudeReviewed(claimed, found);
+  return { ...lane, result: { ...lane.result, wrote_blocking: wrote } };
+}
+
+test('rule 7: minor findings never stand in for a blocking one that Claude wrote and that is not on the pull request', () => {
+  const minor = (id, prio = 2) => finding({ id, prio, text: 'A finding.', first_head: B });
+  const run = (claude, posted) => decide(input({ posted, lanes: { claude, codex: codexReviewed() } }));
+  for (const [claude, posted] of [
+    [claudeWrote(true, 1, ['claude:1', 'claude:2']), [minor('claude:1'), minor('claude:2', 3)]], // the count adds up
+    [claudeWrote(true, 2, ['claude:1', 'claude:2']), [minor('claude:1'), minor('claude:2')]], // it counts what landed
+    [claudeWrote(true, 0, []), []], // "No issues found", after the one comment failed
+  ]) {
+    const out = run(claude, posted);
+    assert.deepEqual(verdict(out), { conclusion: 'failure', title: LOST_BLOCKING });
+    assert.deepEqual(
+      out.reviews.lanes.claude,
+      laneEntry('error', 'claimed_not_found', { state: 'done', run_id: 901, run_attempt: 1, head_sha: B })
+    );
+  }
+  // it is there: an open finding, not a lane error
+  const there = [minor('claude:1'), minor('claude:2', 1)];
+  assert.deepEqual(verdict(run(claudeWrote(true, 2, ['claude:1', 'claude:2']), there)), {
+    conclusion: 'failure',
+    title: 'open findings: 1',
+  });
+  // one with no severity, or one closed since, is there too
+  assert.deepEqual(verdict(run(claudeWrote(true, 1, ['claude:1']), [minor('claude:1', null)])), {
+    conclusion: 'failure',
+    title: 'open findings: 1',
+  });
+  const closed = finding({ id: 'claude:1', prio: 1, first_head: B, state: 'closed', closed_head: B, evidence: 'ok' });
+  const lanes = { claude: claudeWrote(true, 1, ['claude:1']), codex: codexReviewed() };
+  assert.equal(decide(input({ ledger: ledger([closed]), lanes })).conclusion, 'success');
+  // there, but not this run's: another run's finding doesn't stand in for it either
+  assert.deepEqual(verdict(run(claudeWrote(true, 1, ['claude:1']), there)), { conclusion: 'failure', title: LOST_BLOCKING });
+  // it wrote minor ones only, or comes from a workflow that doesn't say (one older than the severities)
+  for (const claude of [claudeWrote(false, 1, ['claude:1']), claudeReviewed(1, ['claude:1'])]) {
+    assert.deepEqual(verdict(run(claude, [minor('claude:1')])), {
+      conclusion: 'success',
+      title: 'clean: both reviews cleared bbbbbbb',
+    });
+  }
+});
+
+test('rule 7: a Claude result whose wrote_blocking is no boolean is no readable result', () => {
+  for (const wrote of [null, 'true', 1, {}]) {
+    const out = decide(input({ lanes: { claude: claudeWrote(wrote, 0, []), codex: codexReviewed() } }));
+    assert.deepEqual(
+      verdict(out),
+      { conclusion: 'failure', title: 'lane error: Claude left no readable result; re-run it' },
+      JSON.stringify(wrote)
+    );
+  }
+});
+
 test('rule 6 comes before rule 7: an unreadable lane is named before a short Claude count', () => {
   const out = decide(input({ lanes: { claude: claudeReviewed(2, []), codex: codexReviewed('') } }));
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Codex left no readable result; re-run it' });
@@ -2400,6 +2461,8 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
       '',
       'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
       '',
+      'Findings by severity: 0 P0, 1 P1, 0 P2, 1 P3, 2 with none.',
+      '',
       '| State | Lane | Priority | Where | Finding | Evidence |',
       '| --- | --- | --- | --- | --- | --- |',
       '| open | Claude | — | src/app.py:12 | First line. |  |',
@@ -2415,6 +2478,151 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
     clean.summary,
     `clean: both reviews cleared bbbbbbb\n\nReviews on bbbbbbb: Claude reviewed; Codex reviewed.\n\nNo findings recorded on this PR.\n\n${writeReviews(clean.reviews)}`
   );
+});
+
+// ---------------------------------------------------------------- severity
+
+test('claudePrio reads the severity a Claude finding opens with, past emphasis', () => {
+  for (const [text, prio] of [
+    ['[P0] The migration drops the table.', 0],
+    ['[P1] The retry never stops.', 1],
+    ['[P2] No test covers the empty input.', 2],
+    ['[P3] The docstring is stale.', 3],
+    ['**[P1]** The retry never stops.', 1],
+    ['**[P2] No test covers the empty input.**\n\nIt would fail.', 2],
+    ['\n  __[P2]__: no test covers the empty input.', 2],
+  ]) {
+    assert.equal(claudePrio(text), prio, text);
+  }
+});
+
+test('claudePrio takes the most severe tag anywhere in a comment that opens with one: it can hold several findings', () => {
+  for (const [text, prio] of [
+    ['[P2] No test covers the empty input.\n\n[P0] The migration drops the table.', 0],
+    ['[P2] The cache is stale.\n\n**Also [P1]:** the retry never stops.', 1],
+    ['[P2] Two problems:\n(1) [P3] a\n(2) [P1] b', 1],
+    ['[P2] Two problems:\nb) [P1] the retry never stops', 1],
+    ['[P2] and [P1] The retry never stops.', 1],
+    ['[P2] – [P1] The retry never stops.', 1],
+    ['[P2] (likely [P1]) The retry never stops.', 1],
+    ['[P2] a\r> `[P1]` b', 1],
+    [`[P2] ${'a'.repeat(60000)} [P1] b`, 1],
+    // one only named in a sentence counts too: text alone can't tell the two apart
+    ['[P2] The docs promise that a [P0] is paged, and it is not.', 0],
+    // a tag that is no worse changes nothing
+    ['[P2] No test covers the empty input. [P3] The docstring is stale.', 2],
+    ['[P2] a [P4] [P10] P1 [P 1] b', 2],
+    // code is no tag
+    ['[P3] `swap(points[p1], points[p2])` does nothing when the two are equal.', 3],
+  ]) {
+    assert.equal(claudePrio(text), prio, text.slice(0, 60));
+  }
+});
+
+test('claudePrio reads the longest comment GitHub takes in well under a second, whatever it is made of', () => {
+  const started = process.hrtime.bigint();
+  for (const piece of ['*', '_ ', '[P2]', '[P2] ', '[P', '[', ' ', '\n']) {
+    claudePrio(`[P2] a\n${piece.repeat(Math.floor(65000 / piece.length))}`);
+    claudePrio(piece.repeat(Math.floor(65000 / piece.length)));
+  }
+  assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 2000);
+});
+
+test('claudePrio reads no severity where the finding does not open with one', () => {
+  for (const text of [
+    '',
+    'The retry never stops.',
+    'The retry never stops. [P3]',
+    'The retry never stops.\n\n[P3] Also, the docstring is stale.',
+    'P2: no test covers the empty input.',
+    '[P4] The retry never stops.',
+    '[P12] The retry never stops.',
+    '[P1/P2] The retry never stops.',
+    '[p2] The retry never stops.',
+    '[Medium] The retry never stops.',
+    '(P2) The retry never stops.',
+    // a tag the comment quotes, or sets as code, a heading or a list item, may not be its own
+    '> [P3] Add a test for the retry path.\n\nThat test would hide it: the retry never stops.',
+    '`[P3]` is the wrong severity: the retry never stops.',
+    '### [P2] The retry never stops.',
+    '- [P2] The retry never stops.',
+  ]) {
+    assert.equal(claudePrio(text), null, text);
+  }
+});
+
+test('a Claude finding blocks at [P0], at [P1] and with no severity; at [P2] and [P3] it is listed only', () => {
+  for (const [prio, blocks] of [[0, true], [1, true], [2, false], [3, false], [null, true]]) {
+    const posted = [{ id: 'claude:1', lane: 'claude', prio, where: 'src/app.py:12', text: 'A finding.', first_head: B }];
+    const out = decide(input({ posted }));
+    assert.equal(out.ledger.findings[0].blocking, blocks, String(prio));
+    assert.equal(out.reviews.open_blocking, blocks ? 1 : 0, String(prio));
+    assert.deepEqual(
+      verdict(out),
+      blocks
+        ? { conclusion: 'failure', title: 'open findings: 1' }
+        : { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' },
+      String(prio)
+    );
+  }
+});
+
+test("a Claude finding's severity changes nothing for Codex: a [P2] defect still blocks, and a test request's title is Codex's alone", () => {
+  const make = (lane, text) => [{ id: `${lane}:1`, lane, prio: 2, where: 'src/a.py:3', text, first_head: B }];
+  for (const [lane, text, blocks] of [
+    ['codex', 'Close the file — src/a.py:3', true],
+    ['codex', 'Add a test for the retry path — src/a.py:3', false],
+    ['claude', '[P2] Close the file.', false],
+  ]) {
+    assert.equal(decide(input({ posted: make(lane, text) })).ledger.findings[0].blocking, blocks, `${lane} ${text}`);
+  }
+  // a [P1] title that reads as a test request blocks in either lane
+  for (const lane of ['claude', 'codex']) {
+    const posted = [{ id: `${lane}:1`, lane, prio: 1, where: 'src/a.py:3', text: 'Add a test for the retry path — src/a.py:3', first_head: B }];
+    assert.equal(decide(input({ posted })).ledger.findings[0].blocking, true, lane);
+  }
+});
+
+test("a finding recorded with no severity still blocks when its comment is read later with one", () => {
+  const recorded = finding({ prio: null, first_head: B });
+  const later = { id: 'claude:101', lane: 'claude', prio: 3, where: recorded.where, text: recorded.text, first_head: B };
+  const out = decide(input({ ledger: ledger([recorded]), posted: [later] }));
+  assert.deepEqual(out.ledger.findings, [recorded]);
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
+test('a Claude finding that is listed only is never re-checked', () => {
+  const p2 = finding({ prio: 2, blocking: false, first_head: A });
+  const out = decide(input({ ledger: ledger([p2]) }));
+  assert.deepEqual(out.due, NO_DUE);
+  assert.deepEqual(verdict(out), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' });
+});
+
+test('the summary counts the findings by severity, those with none too', () => {
+  const at = { first_head: B };
+  const l = ledger([
+    finding({ id: 'claude:1', prio: 2, blocking: false, ...at }),
+    finding({ id: 'claude:2', prio: 0, ...at }),
+    finding({ id: 'claude:3', prio: null, ...at }),
+    codexFinding({ id: 'codex:1', prio: 2, state: 'closed', closed_head: B, rechecks: 1, last_rechecked_head: B, ...at }),
+    codexFinding({ id: 'codex:2', prio: 3, blocking: false, ...at }),
+  ]);
+  const lines = decide(input({ ledger: l })).summary.split('\n');
+  assert.deepEqual(lines.slice(0, 6), [
+    'open findings: 2',
+    '',
+    'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
+    '',
+    'Findings by severity: 1 P0, 0 P1, 2 P2, 1 P3, 1 with none.',
+    '',
+  ]);
+  assert.deepEqual(lines.slice(8, 13).map((line) => line.split(' | ').slice(0, 3).join(' | ')), [
+    '| open | Claude | P0',
+    '| open | Claude | —',
+    '| advisory | Claude | P2',
+    '| advisory | Codex | P3',
+    '| closed at bbbbbbb | Codex | P2',
+  ]);
 });
 
 // --- the reviews record: what each lane did on the head, beside the gate's own result ----------
