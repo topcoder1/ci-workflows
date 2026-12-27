@@ -18,13 +18,15 @@
 //     or `error` (any other message, or none).
 //   node review-gate-lane.mjs result --out <path> --lane claude|codex --repo <owner/repo>
 //     --pr <n> --head-sha <sha> --run-id <n> --run-attempt <n> --outcome reviewed|skipped|error
-//     [--skip-reason <reason>] [--claimed-count <n>] [--verdict-file <path>]
-//     [--model <name> | --model-file <path>]
+//     [--skip-reason <reason>] [--claimed-count <n>] [--transcript-file <path>]
+//     [--verdict-file <path>] [--model <name> | --model-file <path>]
 //     Writes one LaneResult, the file review-gate.mjs reads from the lane's artifact
 //     (`review-gate-lane-<lane>`): {schema: 1, lane, repo, pr, head_sha, run_id, run_attempt,
 //     outcome, skip_reason, model}, with Claude's claimed_count on a Claude review and the
 //     whole verdict as verdict_text on a Codex review; pr, run_id, run_attempt and
-//     claimed_count are JSON integers. It refuses anything the gate would not read as this
+//     claimed_count are JSON integers. With --transcript-file, a Claude review also has
+//     wrote_blocking: whether an inline comment it tried to post, landed or not, holds a
+//     finding that blocks. It refuses anything the gate would not read as this
 //     lane's: a missing or malformed id, an unknown outcome, a skip the lane may not report,
 //     a field of the other lane or of another outcome, a Codex verdict the gate reads as none
 //     (review-gate-core.mjs's hasVerdictTrailer, the gate's own reader).
@@ -37,7 +39,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseDocument } from './classifier-deps.mjs';
-import { hasVerdictTrailer, rulesKind, wholeFile } from './review-gate-core.mjs';
+import { blocks, claudePrio, hasVerdictTrailer, rulesKind, wholeFile } from './review-gate-core.mjs';
 
 const RULES_PATH = '.github/risk-paths.yml';
 const OUTCOMES = ['reviewed', 'skipped', 'error'];
@@ -49,6 +51,8 @@ const ID = /^[1-9][0-9]*$/;
 const COUNT = /^(?:0|[1-9][0-9]*)$/;
 // A model name is shown in the gate's summary: plain text only, else left empty.
 const MODEL_NAME = /^[A-Za-z0-9][\w.:/@+-]{0,199}$/;
+// The tool Claude posts each finding with (claude-review.yml), as its transcript names it.
+const INLINE_TOOL = 'mcp__github_inline_comment__create_inline_comment';
 // The lost-findings guard's claim (claude-review.yml), as the opening of the summary.
 const CLAIM = /^flagged +([0-9]+) +(?:issues?|bugs?|findings?|problems?)/i;
 
@@ -67,6 +71,7 @@ const COMMANDS = {
       'outcome',
       'skip-reason',
       'claimed-count',
+      'transcript-file',
       'verdict-file',
       'model',
       'model-file',
@@ -79,7 +84,7 @@ const USAGE =
   '       review-gate-lane.mjs claim --summary-file <path>\n' +
   '       review-gate-lane.mjs result --out <path> --lane claude|codex --repo <owner/repo> --pr <n> ' +
   '--head-sha <sha> --run-id <n> --run-attempt <n> --outcome reviewed|skipped|error [--skip-reason <reason>] ' +
-  '[--claimed-count <n>] [--verdict-file <path>] [--model <name> | --model-file <path>]';
+  '[--claimed-count <n>] [--transcript-file <path>] [--verdict-file <path>] [--model <name> | --model-file <path>]';
 
 class Usage extends Error {}
 
@@ -254,6 +259,9 @@ function laneResult(f) {
     if (has(name) && name !== field) throw new Usage(`--${name} does not go with a ${lane} ${f.outcome} result`);
   }
   if (field && !has(field)) throw new Usage(`a ${lane} ${f.outcome} result needs --${field}`);
+  if (has('transcript-file') && field !== 'claimed-count') {
+    throw new Usage(`--transcript-file does not go with a ${lane} ${f.outcome} result`);
+  }
   if (f.outcome === 'skipped') {
     if (!SKIP_REASONS[lane].includes(f['skip-reason'])) {
       throw new Usage(`--skip-reason for ${lane} must be ${SKIP_REASONS[lane].join(' or ')}`);
@@ -264,6 +272,7 @@ function laneResult(f) {
     if (!COUNT.test(f['claimed-count']) || !Number.isSafeInteger(count))
       throw new Usage('--claimed-count must be a count');
     result.claimed_count = count;
+    if (has('transcript-file')) result.wrote_blocking = wroteBlocking(f['transcript-file']);
   } else if (field === 'verdict-file') {
     let text;
     try {
@@ -291,6 +300,29 @@ function laneResult(f) {
   model = model.trim();
   result.model = MODEL_NAME.test(model) ? model : '';
   return result;
+}
+
+// Whether a Claude review's transcript holds an inline comment that blocks, by the severity the
+// gate would read in it, whatever became of it: posted, failed, or denied. The gate holds the
+// pull request when one is and it found none (rule 7).
+function wroteBlocking(path) {
+  let entries;
+  try {
+    entries = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (e) {
+    throw new Usage(`--transcript-file could not be read: ${e.message}`);
+  }
+  if (!Array.isArray(entries)) throw new Usage('--transcript-file holds no transcript');
+  const list = (value) => (Array.isArray(value) ? value : []);
+  const bodies = entries.flatMap((entry) => [
+    ...list(entry?.message?.content)
+      .filter((part) => part?.type === 'tool_use' && part.name === INLINE_TOOL)
+      .map((part) => part.input?.body),
+    ...list(entry?.permission_denials)
+      .filter((denial) => denial?.tool_name === INLINE_TOOL)
+      .map((denial) => denial.tool_input?.body),
+  ]);
+  return bodies.some((body) => typeof body === 'string' && body.trim() !== '' && blocks('claude', claudePrio(body), body));
 }
 
 function id(value, name) {

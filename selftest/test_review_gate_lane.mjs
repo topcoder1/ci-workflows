@@ -518,6 +518,55 @@ test("result: each lane's skips, and no other", async () => {
   assert.equal(reviewedWithReason.code, 2);
 });
 
+const INLINE = 'mcp__github_inline_comment__create_inline_comment';
+const call = (body, name = INLINE) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: { body } }] } });
+const denied = (body, name = INLINE) => ({ type: 'result', permission_denials: [{ tool_name: name, tool_input: { body } }] });
+
+async function wrote(entries, args = ['--outcome', 'reviewed', '--claimed-count', '0']) {
+  const file = join(mkdtempSync(join(tmpdir(), 'lane-')), 'transcript.json');
+  writeFileSync(file, typeof entries === 'string' ? entries : JSON.stringify(entries));
+  return result(['--lane', 'claude', ...args, '--transcript-file', file]);
+}
+
+test("result: a Claude review says whether the review wrote a finding that blocks, from its transcript's inline comments, posted or not", async () => {
+  const init = { type: 'system', subtype: 'init', model: 'm' };
+  const failed = { type: 'user', message: { content: [{ type: 'tool_result', is_error: true, tool_use_id: 'x' }] } };
+  for (const [entries, want] of [
+    [[], false],
+    [[init, call('[P2] a'), call('**[P3]** b')], false],
+    [[init, call('[P2] a'), call('[P1] b'), failed], true],
+    [[call('[P0] a')], true],
+    [[call('[P2] a\n\nAlso [P1] b')], true],
+    [[call('a finding with no severity')], true],
+    [[denied('[P1] a')], true],
+    [[denied('[P2] a')], false],
+    // no comment of the review's: another tool, a blank body, or none
+    [[call('[P1] a', 'Read'), denied('[P1] a', 'Bash'), call(' \n'), call(undefined), call(7)], false],
+    // shapes a transcript doesn't have are no comment
+    [[null, 7, 'x', { type: 'assistant' }, { type: 'assistant', message: { content: 'text' } }, { type: 'result', permission_denials: 'x' }], false],
+  ]) {
+    const r = await wrote(entries);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.json.wrote_blocking, want, JSON.stringify(entries));
+  }
+});
+
+test('result: a transcript that does not read is refused, and it goes with a Claude review only', async () => {
+  for (const text of ['', '{', '{}', 'null']) {
+    const r = await wrote(text);
+    assert.equal(r.code, 2, text);
+    assert.equal(r.json, null);
+  }
+  const gone = await result(['--lane', 'claude', '--outcome', 'reviewed', '--claimed-count', '0', '--transcript-file', '/nowhere/x']);
+  assert.equal(gone.code, 2);
+  for (const args of [['--outcome', 'error'], ['--outcome', 'skipped', '--skip-reason', 'docs_only']]) {
+    assert.equal((await wrote([], args)).code, 2, args.join(' '));
+  }
+  // with no transcript given, the result doesn't say
+  const none = await result(['--lane', 'claude', '--outcome', 'reviewed', '--claimed-count', '0']);
+  assert.ok(!('wrote_blocking' in none.json));
+});
+
 test('result: an error carries no count and no verdict', async () => {
   const r = await result(['--lane', 'codex', '--outcome', 'error']);
   assert.equal(r.code, 0, r.stderr);

@@ -868,6 +868,8 @@ test("a Claude comment's severity is the one it opens with: [P2] is listed only,
     ['[P2] No test covers the empty input.', posted, 2],
     // GitHub can stamp the two times a second apart on a comment nobody touched
     ['**[P2]** No test covers the empty input.', '2026-12-10T17:05:01Z', 2],
+    // read from the whole comment, though the ledger keeps its first 1,500 characters
+    [`[P2] ${'a'.repeat(1600)} [P1] b`, posted, 1],
     ['[P1] The timeout is read but never applied.', posted, 1],
     ['The timeout is read but never applied.', posted, null],
     // an edit can lower a severity the review gave, so an edited comment's is not read
@@ -880,9 +882,9 @@ test("a Claude comment's severity is the one it opens with: [P2] is listed only,
     w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
     w.reviewComments[7] = [reviewComment(61, { body, updated_at })];
     const write = onlyWrite(gate(w));
-    const name = `${body} ${updated_at}`;
+    const name = `${body.slice(0, 80)} ${updated_at}`;
     const f = entry(write.body, 'claude:61');
-    assert.deepEqual([f.prio, f.blocking, f.text], [prio, prio !== 2, body], name);
+    assert.deepEqual([f.prio, f.blocking, f.text.slice(0, 80)], [prio, prio !== 2, body.slice(0, 80)], name);
     assert.deepEqual(
       verdict(write.body),
       prio === 2 ? done('success', 'clean: both reviews cleared bbbbbbb') : done('failure', 'open findings: 1'),

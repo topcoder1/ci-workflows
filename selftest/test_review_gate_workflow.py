@@ -1388,6 +1388,23 @@ def test_the_claude_lane_reads_the_mode_before_its_review_and_publishes_last_and
 SEVERITY_ASK = "${{ steps.gate_mode.outputs.mode != '' && env.REVIEW_SEVERITY || '' }}"
 
 
+SEVERITIES = (
+    "Start every inline comment with the finding's severity, one of these four\n"
+    "tags, with nothing before it:\n"
+    "[P0] loses or corrupts data, opens a security hole, leaks a secret, or\n"
+    "breaks the main use for everyone.\n"
+    "[P1] a real bug that people or calling code will meet in ordinary use; it\n"
+    "should be fixed before this PR merges.\n"
+    "[P2] a real problem that can wait: a bug that takes unusual input or rare\n"
+    "timing to reach, or missing test coverage.\n"
+    "[P3] a minor point.\n"
+    "The tag never decides whether you post a finding: post everything you would\n"
+    "have posted without it. Between two tags, use the more severe. One finding\n"
+    "per comment. Leave the tags out of your final message.\n"
+    "\n"
+)
+
+
 def test_the_claude_prompt_asks_for_severities_only_where_the_gate_is_on():
     job = lane(CLAUDE_LANE)["jobs"]["review"]
     prompt = next(s for s in job["steps"] if s.get("id") == "claude")["with"]["prompt"]
@@ -1397,11 +1414,9 @@ def test_the_claude_prompt_asks_for_severities_only_where_the_gate_is_on():
     for tag in ("[P0]", "[P1]", "[P2]", "[P3]", "severity"):
         assert tag not in before + after, tag
     ask = job["env"]["REVIEW_SEVERITY"]
-    # A paragraph of its own: the prompt's next one starts after a blank line.
-    assert ask.endswith("final message.\n\n") and not ask.startswith("\n")
-    assert [line[:4] for line in ask.splitlines() if line.startswith("[")] == ["[P0]", "[P1]", "[P2]", "[P3]"]
-    assert "with nothing before it" in ask
-    assert "post everything you would\nhave posted without it" in ask
+    # Whole: what each severity means decides what holds a merge. It ends in a blank line, so the
+    # prompt's next paragraph stays one of its own.
+    assert ask == SEVERITIES
     # Nothing in it is an expression, and no other step or job reads it.
     assert "${{" not in ask
     assert (LANE_WORKFLOWS / CLAUDE_LANE).read_text().count("env.REVIEW_SEVERITY") == 1
@@ -1763,6 +1778,7 @@ def test_comments_step_that_cannot_read_leaves_no_file_and_fails_nothing(tmp_pat
 
 # Claude's result step, with the scripts the mode step fetched (this repository's).
 
+INLINE_TOOL = "mcp__github_inline_comment__create_inline_comment"
 CLAUDE_REVIEWED = {
     "JOB_STATUS": "success",
     "BOT_SKIPPED": "",
@@ -1776,7 +1792,7 @@ CLAUDE_REVIEWED = {
 }
 
 
-def claude_result(tmp_path, summary, **extra):
+def claude_result(tmp_path, summary, comments=(), **extra):
     summary_file = tmp_path / "summary.md"
     if summary is not None:
         summary_file.write_text(summary)
@@ -1785,6 +1801,10 @@ def claude_result(tmp_path, summary, **extra):
         json.dumps(
             [
                 {"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"},
+                *[
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": INLINE_TOOL, "input": {"body": b}}]}}
+                    for b in comments
+                ],
                 {"type": "result", "subtype": "success", "is_error": False, "result": summary or ""},
             ]
         )
@@ -1828,8 +1848,8 @@ BOT_SKIP = {"BOT_SKIPPED": "true", "REVIEW_OUTCOME": "skipped", "REVIEWED": "", 
 @pytest.mark.parametrize(
     "summary, extra, want",
     [
-        ("Flagged 2 issues inline — see comments.\n", {}, ("reviewed", {"claimed_count": 2, **SONNET})),
-        ("No issues found. Diff is small and contained.\n", {}, ("reviewed", {"claimed_count": 0, **SONNET})),
+        ("Flagged 2 issues inline — see comments.\n", {}, ("reviewed", {"claimed_count": 2, "wrote_blocking": False, **SONNET})),
+        ("No issues found. Diff is small and contained.\n", {}, ("reviewed", {"claimed_count": 0, "wrote_blocking": False, **SONNET})),
         ("Skipped: changes are docs-only / out of review scope.\n", {}, ("skipped", {"skip_reason": "docs_only", **SONNET})),
         (None, BOT_SKIP, ("skipped", {"skip_reason": "bot_pr"})),
         ("LGTM\n", {}, ("error", SONNET)),
@@ -1850,10 +1870,20 @@ def test_claude_result_step_writes_the_lane_result(tmp_path, summary, extra, wan
     assert found == lane_result("claude", outcome, **fields)
 
 
-def test_claude_result_step_never_takes_the_model_from_a_transcript_it_cannot_read(tmp_path):
-    proc, found = claude_result(tmp_path, "No issues found.\n", EXECUTION_FILE=str(tmp_path / "missing.json"))
+@pytest.mark.parametrize("comments, wrote", [(["[P2] a", "[P3] b"], False), (["[P2] a", "[P1] b"], True), (["a"], True)])
+def test_claude_result_step_says_whether_the_review_wrote_a_finding_that_blocks(tmp_path, comments, wrote):
+    proc, found = claude_result(tmp_path, "Flagged 1 issue inline.\n", comments)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert found == lane_result("claude", "reviewed", claimed_count=0)
+    assert found == lane_result("claude", "reviewed", claimed_count=1, wrote_blocking=wrote, **SONNET)
+    # The tool is the one the review is given.
+    assert INLINE_TOOL in next(s for s in lane(CLAUDE_LANE)["jobs"]["review"]["steps"] if s.get("id") == "claude")["with"]["claude_args"]
+
+
+def test_claude_result_step_writes_no_result_for_a_review_whose_transcript_it_cannot_read(tmp_path):
+    # The gate then holds the pull request: "left no readable result; re-run it".
+    proc, found = claude_result(tmp_path, "No issues found.\n", EXECUTION_FILE=str(tmp_path / "missing.json"))
+    assert proc.returncode == 1 and found is None
+    assert "::error::review gate: could not write this run's lane result" in proc.stdout
 
 
 # Codex's result step: it fetches the lane script itself, as the comment job fetches its other script.

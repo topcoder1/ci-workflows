@@ -106,9 +106,14 @@ name: Review Gate
 #   reading only that app's comments, would keep out comments other workflows post, but
 #   not edits: anyone with write access to the repository can edit a comment on a pull
 #   request, and the comment keeps its author.
-# - A Claude comment that opens with [P2] or [P3] is listed only, unless another of its lines
-#   opens with a worse tag. One further into a line, or in a table's later cell, goes unseen: the
-#   review's prompt asks for one finding a comment, its tag first.
+# - A Claude comment that opens with [P2] or [P3] holds nothing unless it names a worse tag. The
+#   severity is Claude's own word, given after reading text the pull request controls, and a
+#   second finding in the comment with no tag goes unseen.
+# - A Claude finding that never landed holds the pull request when Claude claims more findings
+#   than it posted, or when it blocks and no finding that blocks landed with it. Lost beside one
+#   that did, or in an earlier run, it goes unseen.
+# - Only a comment by the Claude app gives a severity. A review posted with the job token, as on
+#   a pull request that changes the workflow that calls it, blocks on every finding, minor or not.
 # - Claude's `docs_only` skip passes only when classify.mjs, on the base branch's rules,
 #   puts the change in class `trivial`. A repo whose rules have no `trivial:` globs gets
 #   "needs Jonathan" on every such skip.

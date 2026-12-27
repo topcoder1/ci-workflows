@@ -198,8 +198,9 @@ jobs:
       # What the prompt adds where the review gate is on ("Read the review
       # gate's mode"): each finding's severity, which decides whether it holds
       # the pull request. The gate reads the `[P0]` to `[P3]` a comment opens
-      # with (review-gate-core.mjs, claudePrio): [P0] and [P1] block, [P2] and
-      # [P3] are listed only, and a comment without one blocks. Its last line
+      # with, or a worse one further on (review-gate-core.mjs, claudePrio):
+      # [P0] and [P1] block, [P2] and [P3] are listed only, and a comment
+      # without one blocks. Its last line
       # is blank, so the prompt's next paragraph stays one of its own. It is no
       # part of the 2026-12-10 replay that chose the model and the prompt (see
       # claude_args below). On 2026-12-22 the pinned model reviewed four made-up
@@ -2253,7 +2254,8 @@ jobs:
           # the job when the review's output cannot be trusted. A bot PR is
           # the bot check's skip. Otherwise the summary says what the review
           # did, as review-gate-lane.mjs reads it (the redacted summary the
-          # guard read).
+          # guard read), and the transcript whether it wrote a finding that
+          # blocks: the gate holds the pull request when one was lost.
           if [ "${JOB_STATUS:-}" != success ]; then
             outcome=(--outcome error)
           elif [ "${BOT_SKIPPED:-}" = true ]; then
@@ -2263,7 +2265,7 @@ jobs:
           else
             claim="$(node "$lane" claim --summary-file "${SUMMARY_FILE:-}" < /dev/null)" || claim=error
             case "$claim" in
-              "reviewed "*) outcome=(--outcome reviewed --claimed-count "${claim#reviewed }") ;;
+              "reviewed "*) outcome=(--outcome reviewed --claimed-count "${claim#reviewed }" --transcript-file "${EXECUTION_FILE:-}") ;;
               "skipped docs_only") outcome=(--outcome skipped --skip-reason docs_only) ;;
               *) outcome=(--outcome error) ;;
             esac

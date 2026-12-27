@@ -390,7 +390,7 @@ export function codexFindings(parsed, prefix, firstHead, review = '') {
 
 // How long after a comment was made GitHub can stamp its last change without anyone editing it.
 // Of 294 of the Claude lane's review comments, 258 had one time for both, and 36 a second later.
-// An edit made within that second can't be told from none.
+// GitHub gives whole seconds, so an edit made less than two seconds after can't be told from none.
 const UNTOUCHED_MS = 1000;
 
 // Whether nobody changed comment `c` after it was posted. Anyone who can write to the repository
@@ -401,25 +401,19 @@ export function untouched(c) {
 }
 
 // The severity of a Claude finding, 0 to 3: the `[P0]` to `[P3]` its text opens with, as
-// claude-review.yml's prompt asks, any emphasis, quote, heading or `-` before it read past.
-// Where more lines open with one, as in a comment that holds several findings, or a line opens
-// with several, the most severe: such a line is read past emphasis and the regression rule's
-// block markers (BLOCK_PREFIX), in any order, and one in a code block or a quote counts, as text
-// can be made to look like either. null when the text doesn't open with one, whatever it says
-// further on.
+// claude-review.yml's prompt asks, past emphasis only: one it quotes or sets as code may not be
+// its own. A worse one anywhere in the text wins, as a comment can hold several findings; one
+// that is only named there counts too, since text alone can't tell the two apart. null when the
+// text doesn't open with one, whatever it says further on.
 export function claudePrio(text) {
-  const body = String(text ?? '').trimStart();
-  if (!/^[ \t>*_`#-]*\[P[0-3]\]/.test(body)) return null;
-  const tags = body.split(/\r\n?|\n/).flatMap((line) => {
-    const opening = line.replace(/^(?:[ \t*_`>|#•–—+-]|\[[ xX]\]|[0-9]{1,9}[.)])+/, '');
-    return (opening.match(/^(?:\[P[0-3]\][ \t*_`/,|&+:-]*)+/)?.[0] ?? '').match(/[0-3]/g) ?? [];
-  });
-  return Math.min(...tags.map(Number));
+  const body = String(text ?? '');
+  if (!/^[\s*_]*\[P[0-3]\]/.test(body)) return null;
+  return Math.min(...Array.from(body.matchAll(/\[P([0-3])\]/gi), (tag) => Number(tag[1])));
 }
 
 // Whether a finding of `lane`, severity `prio` and text `text` blocks. One with no severity (null)
 // does, as nothing says how bad it is.
-function blocks(lane, prio, text) {
+export function blocks(lane, prio, text) {
   if (prio == null || prio <= 1) return true;
   return lane === 'codex' && prio === 2 && !isTestRequest(prio, text);
 }
@@ -621,7 +615,9 @@ function readableResult(lane, laneState, head, pr) {
   if (result.outcome === 'skipped') return true;
   if (result.outcome !== 'reviewed') return false;
   return lane === 'claude'
-    ? Number.isInteger(result.claimed_count) && result.claimed_count >= 0
+    ? Number.isInteger(result.claimed_count) &&
+        result.claimed_count >= 0 &&
+        ['boolean', 'undefined'].includes(typeof result.wrote_blocking)
     : typeof result.verdict_text === 'string' && hasVerdictTrailer(result.verdict_text);
 }
 
@@ -816,12 +812,19 @@ function laneFacts(input, findings) {
   };
   // Rule 7's count, read here so the record holds it whichever rule decides (rule 3 passes a
   // dependency-bot PR before rule 7): what a Claude review claims, and how many of the ids it
-  // found are recorded as Claude findings, which alone count. Null for no Claude review.
+  // found are recorded as Claude findings, which alone count. `lost` when it found fewer than it
+  // claims, or wrote a finding that blocks (`wrote_blocking`, read from its transcript) and found
+  // none: the claim alone can add up with minor findings in a blocking one's place. A result
+  // without `wrote_blocking` is from a workflow older than the severities, whose findings have
+  // none, so each one it found blocks. Null for no Claude review.
   let claudeCount = null;
   if (outcome('claude') === 'reviewed') {
-    const recorded = new Set(findings.filter((f) => f.lane === 'claude').map((f) => f.id));
-    const found = new Set((lanes.claude.found ?? []).filter((id) => recorded.has(id))).size;
-    claudeCount = { claimed: lanes.claude.result.claimed_count, found };
+    const ids = new Set(lanes.claude.found ?? []);
+    const recorded = findings.filter((f) => f.lane === 'claude' && ids.has(f.id));
+    const { claimed_count: claimed, wrote_blocking: wroteBlocking } = lanes.claude.result;
+    const found = recorded.length;
+    const lost = found < claimed || (wroteBlocking === true && !recorded.some((f) => f.blocking === true));
+    claudeCount = { claimed, found, lost };
   }
   return { codexKnown, expected, state, outcome, reason, riskClass, allowedSkip, byDesign, claudeCount };
 }
@@ -885,9 +888,15 @@ function judge(input, findings, recheckFailed, facts) {
   }
   if (unreadable) return result('failure', `lane error: ${LANE_NAME[unreadable]} left no readable result; re-run it`);
 
-  // Rule 7: a Claude review found every finding it claims (laneFacts counts them).
-  if (claudeCount !== null && claudeCount.found < claudeCount.claimed) {
-    return result('failure', `lane error: Claude claimed ${claudeCount.claimed} findings, found ${claudeCount.found}`);
+  // Rule 7: a Claude review found every finding it claims, and one that blocks if it wrote one
+  // (laneFacts counts them).
+  if (claudeCount?.lost) {
+    const { claimed, found } = claudeCount;
+    const title =
+      found < claimed
+        ? `lane error: Claude claimed ${claimed} findings, found ${found}`
+        : 'lane error: Claude wrote a finding that blocks, but none is on this pull request; re-run it';
+    return result('failure', title);
   }
 
   const refused = LANES.find((lane) => outcome(lane) === 'skipped' && !allowedSkip(lane));
@@ -942,8 +951,8 @@ function reviewsOf(input, facts, conclusion, findings) {
 }
 
 // One lane in the record, the first of these that fits:
-// - error `claimed_not_found`: a Claude review of this head that found fewer findings than it
-//   claims (rule 7's count), whichever rule decided: rule 3's dependency-bot pass comes first;
+// - error `claimed_not_found`: a Claude review of this head that lost a finding (rule 7's count),
+//   whichever rule decided: rule 3's dependency-bot pass comes first;
 // - reviewed: a review of this head the rules read (readableResult), from its run and attempt;
 // - skipped, not by design: a skip the rules refuse (rule 8, `allowedSkip`), with the lane's
 //   reason when its list holds it, else `other`, even where Codex isn't expected, which the
@@ -970,7 +979,7 @@ function laneEntry(lane, input, facts, head) {
     head_sha: onHead ? head : null,
   });
   if (outcome === 'reviewed') {
-    if (lane === 'claude' && facts.claudeCount.found < facts.claudeCount.claimed) {
+    if (lane === 'claude' && facts.claudeCount.lost) {
       return entry('error', 'claimed_not_found', { onHead: true });
     }
     return bound && head !== null ? entry('reviewed', null, { onHead: true }) : entry('error', 'no_run_binding');
