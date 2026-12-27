@@ -1997,6 +1997,9 @@ done <<'BESIDE'
 1|1.2. The retry loop never stops.
 1|(#2) The retry loop never stops.
 1|4: The retry loop never stops.
+1|(1). The retry loop never stops.
+1|-> The retry loop never stops.
+1|=> The retry loop never stops.
 1|**•** The retry loop never stops.
 1|  _-_ The retry loop never stops.
 1|`-` The retry loop never stops.

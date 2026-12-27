@@ -628,7 +628,7 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # FINDING_RE, the widest test here, and a [P0]-[P2], `regression:` or the
 # verdict in any markup (a name like `p1_count` is no [P1]); a place in the code
 # at the margin, or opening an indented line; and any list item, quoted or not,
-# whatever its mark (`-`, `•`, `—`, `1.`, `(a)`, `### iv:`, bold or not), if a blank
+# whatever its mark (`-`, `•`, `->`, `1.`, `(a)`, `### iv:`, bold or not), if a blank
 # follows it: Codex prints each finding as one, and the [Pn] in it is the model's
 # to write. A problem told with none of these goes unseen beside a test request, in
 # plain prose, in HTML or with its place further on in an indented line: it can't be
@@ -662,6 +662,7 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # All of these are linear (see BACKTRACKING DISCIPLINE above).
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
 CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^<>\n]*-->[[:space:]]*)?$'
+# shellcheck disable=SC2016
 CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>[^[:space:]](.*[^[:space:]])?)[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
 STATEMENT_VERB='((is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(n?[^a-z \t]t)?|cannot|won[^a-z \t]t|never|still|not)'
 FIX_VERB='(add|avoid|block|change|clear|close|correct|delete|disable|drop|enable|enforce|escape|fix|guard|handle|keep|limit|log|make|move|preserve|prevent|raise|refuse|reject|remove|rename|replace|require|reset|restore|retry|return|revert|sanitize|set|skip|stop|throw|treat|update|use|validate)'
@@ -670,10 +671,13 @@ ACCESS_WORD='(access|auth|authn|authz|authenticat[a-z]*|authoriz[a-z]*|owns|owne
 TEST_WORD='(automated|behavioral|branch|direct|e2e|end-to-end|integration|missing|regression|test|unit)'
 TEST_REQUEST_RE='^((test|assert) (?!((?!(an?|the|that|when|where|whether|if|how|what|which) )[^ ]+ ){0,3}'"$STATEMENT_VERB"' )|add ((an?|the) )?(((?!'"$JOINING_WORD"' )[^ /]+ ){0,2}tests?|('"$TEST_WORD"' ){0,2}coverage)( (for|of|that|asserting|pinning|covering) |$))'
 SAYS_TEST_RE='(^|[^[:alnum:]])(un)?test(s|ed|ing)?([^[:alnum:]]|$)'
+# shellcheck disable=SC2016
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
+# shellcheck disable=SC2016
 PROBLEM_SIGN_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regressions?[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression'
 TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|^assert.*[^[:alnum:]](before|$ACCESS_WORD)([^[:alnum:]]|\$)|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
-OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<]{1,9}|[*_`]*[([#]{0,2}([0-9][0-9.-]{0,8}|[a-z][0-9]{0,3}|[ivxlcdm]{2,9})[*_`]*[]).:][*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
+# shellcheck disable=SC2016
+OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`]*[([#]{0,2}([0-9][0-9.-]{0,8}|[a-z][0-9]{0,3}|[ivxlcdm]{2,9})[*_`]*[]).:]{1,2}[*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`

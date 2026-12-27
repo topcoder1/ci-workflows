@@ -154,12 +154,13 @@ const TEST_REQUEST = new RegExp(
 const SAYS_TEST = /(?<![\p{Alphabetic}\p{Nd}])(?:un)?test(?:s|ed|ing)?(?![\p{Alphabetic}\p{Nd}])/iu;
 // A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N
 // issues`, `regression:`, the verdict, a list item, quoted or not, whatever its mark (`-`, `•`,
-// `—`, `1.`, `(a)`, `### iv:`, bold or not) if a blank follows it, or a place in the code at the margin or opening an indented line. Codex
-// prints each finding as a list item, and the [Pn] in it is the model's to write, so an item
-// without one counts too. In what a review says besides its test requests, a sign means that they
-// are not all it reports. A problem told with none of these goes unseen beside a test request, in
-// plain prose, in HTML or with its place further on in an indented line: it can't be told from the summary
-// that opens every review, or from the request's own explanation.
+// `->`, `1.`, `(a)`, `### iv:`, bold or not) if a blank follows it, or a place in the code at the
+// margin or opening an indented line. Codex prints each finding as a list item, and the [Pn] in it
+// is the model's to write, so an item without one counts too. In what a review says besides its
+// test requests, a sign means that they are not all it reports. A problem told with none of these
+// goes unseen beside a test request, in plain prose, in HTML or with its place further on in an
+// indented line: it can't be told from the summary that opens every review, or from the request's
+// own explanation.
 const SIGNS = [
   '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]s?_*(?![\\p{Alphabetic}\\p{Nd}_])',
   'flagged \\d+[^.!?\\n]{0,60}? issue',
@@ -169,7 +170,7 @@ const SIGNS = [
 const OTHER_PROBLEM = new RegExp(
   [
     ...SIGNS,
-    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<]{1,9}|[*_`]*[(\\[#]{0,2}(?:\\d[\\d.-]{0,8}|[a-z]\\d{0,3}|[ivxlcdm]{2,9})[*_`]*[\\]).:][*_`]*)[ \\t]',
+    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<][^\\p{Alphabetic}\\p{Nd}\\s#<]{0,8}|[*_`]*[(\\[#]{0,2}(?:\\d[\\d.-]{0,8}|[a-z]\\d{0,3}|[ivxlcdm]{2,9})[*_`]*[\\]).:]{1,2}[*_`]*)[ \\t]',
     '^(?![ \\t]).*\\S:\\d',
     '^[ \\t>]+(?:[*_([]*`)?(?!\\d+:)[^\\s`:>][^\\s`:]*(?:`[*_]*)?:\\d+(?!\\.?\\d)',
   ].join('|'),
