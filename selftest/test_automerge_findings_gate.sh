@@ -203,6 +203,10 @@ case "$*" in
     echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; exit 0 ;;
   "api repos/o/r/contents/.github/workflows/claude-author-automerge.yml?ref=abcdef "*)
     cat "$T_DIR/head-blob"; exit $? ;;
+  "label create automerge:blocked-recheck "*) exit 1 ;; # already present
+  "api -X POST repos/o/r/issues/1/labels -f labels[]=automerge:blocked-recheck")
+    [ ! -f "$T_DIR/post-failed" ] || exit 1
+    cat "$T_DIR/post-result"; exit $? ;;
   "api repos/o/r/pulls/1")
     cat "$T_DIR/live.json"; exit $? ;;
   *pulls/*/commits*)
@@ -388,16 +392,19 @@ fi
 grep -A1 '^      - name: Quiet gate deferred for recheck$' "$WF" |
   grep -F "if: steps.quiet_findings.outputs.reason == 'deferred'" >/dev/null
 live='{"state":"open","base":{"ref":"main"},"draft":false,"head":{"repo":{"full_name":"o/r"},"sha":"abcdef"},"auto_merge":null}'
-for variant in healthy stale future invalid unknown armed moved old recovery failing older-caller caller-unavailable retargeted; do
+for variant in healthy stale future invalid unknown armed moved old recovery failing older-caller caller-unavailable retargeted label-absent label-failed; do
   new_case
   printf '%s' "$OLD_COMMITS" > "$CASE/commits.json"
   printf '%s' "$YOUNG_INLINE" > "$CASE/inline.json"
   printf '%s' "$live" > "$CASE/live.json"
   echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > "$CASE/head-blob"
+  echo '[{"name":"risk:standard"},{"name":"automerge:blocked-recheck"}]' > "$CASE/post-result"
   beat=1006900
   event=2026-01-01T02:00:00Z
   attempt=1
   case "$variant" in
+    label-absent) echo '[{"name":"risk:standard"}]' > "$CASE/post-result" ;;
+    label-failed) touch "$CASE/post-failed" ;;
     older-caller) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > "$CASE/head-blob" ;;
     caller-unavailable) rm "$CASE/head-blob" ;;
     retargeted) echo "${live/main/other}" > "$CASE/live.json" ;;
@@ -416,6 +423,7 @@ for variant in healthy stale future invalid unknown armed moved old recovery fai
     healthy)
       [ "$RC" -eq 0 ] && [ ! -s "$CASE/sleep.log" ] &&
         grep -qx 'clear=0' "$CASE/output" && grep -qx 'reason=deferred' "$CASE/output" &&
+        grep -qF 'labels[]=automerge:blocked-recheck' "$CASE/gh.log" &&
         ! grep -q 'unaddressed-findings.sh' "$CASE/gh.log" || failed=1 ;;
     old)
       [ "$RC" -eq 0 ] && grep -qx 'reason=quiet-cap' "$CASE/output" &&
@@ -424,6 +432,10 @@ for variant in healthy stale future invalid unknown armed moved old recovery fai
     *)
       [ "$RC" -eq 0 ] && grep -qx '1000' "$CASE/sleep.log" &&
         grep -qx 'reason=quiet+clean' "$CASE/output" || failed=1 ;;
+  esac
+  case "$variant" in
+    healthy|label-absent|label-failed) ;;
+    *) if grep -qF 'labels[]=automerge:blocked-recheck' "$CASE/gh.log"; then failed=1; fi ;;
   esac
   echo "B5 worker $variant: rc=$RC $(tr '\n' ' ' < "$CASE/output")"
 done

@@ -104,7 +104,7 @@ Auto-merges Dependabot PRs for patch (and optionally minor) version bumps once r
 
 The default wait stays on the runner. An external timer can opt in by updating the caller repository variable `AUTOMERGE_RECHECK_HEARTBEAT` with its Unix timestamp. Only set this variable at repository scope after the timer is installed. The caller must use the standard file name and match the copy on main. A heartbeat at most 15 minutes old lets the workflow defer an unarmed, open, same-repository PR while review is pending. Missing or stale heartbeats and existing arms keep the inline wait. Keep `findings_quiet_minutes` enabled.
 
-A deferred run reports `clear=0` and a successful **Quiet gate deferred for recheck** step. Its timer must re-run only the latest matching attempt on the same live head. Each new attempt repeats all checks, including the findings detector once reviews are quiet. The timer has no authority to clear a gate. If the timer stops after a deferral, manually re-run that pending workflow after the heartbeat expires.
+Before releasing the runner, the workflow confirms the temporary `automerge:blocked-recheck` label so merge helpers keep waiting. A failed or unconfirmed label write keeps the inline wait. The next terminal decision reconciles the hold. A deferred run reports `clear=0` and a successful **Quiet gate deferred for recheck** step. Its timer must re-run only the latest matching attempt on the same live head. Each new attempt repeats all checks, including the findings detector once reviews are quiet. The timer has no authority to clear a gate. If the timer stops after a deferral, manually re-run that pending workflow after the heartbeat expires.
 
 ### `coverage-floor.yml`
 

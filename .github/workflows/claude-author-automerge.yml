@@ -231,7 +231,10 @@ name: Claude-author Auto-merge (reusable)
 # autoMergeRequest=null + an `automerge:*` label = deliberate abstention —
 # read the label description for the lever; the same signature with NO
 # `automerge:*` label is the wedge shape — re-fire with a human label
-# event. Selftest: selftest/test_automerge_decision_label.sh.
+# event. A deferred run has no final verdict yet. It must add and verify
+# automerge:blocked-recheck before yielding, preserving any existing holds.
+# The next terminal verdict reconciles the temporary label in the usual way.
+# Selftest: selftest/test_automerge_decision_label.sh.
 
 on:
   workflow_call:
@@ -2739,6 +2742,17 @@ jobs:
           # A re-run gets the original PR event, so repeated attempts cannot
           # restart the cap. Never credit elapsed time towards a clean verdict:
           # read_anchor, review_state and the detector still decide that.
+          # Direct-merge helpers treat a green, unarmed PR with no hold as
+          # eligible for recovery. Put their blocking label on it BEFORE
+          # yielding. An unconfirmed write means we must wait inline instead.
+          hold_for_recheck() {
+            local label=automerge:blocked-recheck labels
+            gh label create "$label" --repo "$GITHUB_REPOSITORY" --color fbca04 \
+              --description "Review quiet period pending. Wait for the automatic recheck or re-run the workflow." \
+              >/dev/null 2>&1 || true  # it can already exist
+            labels=$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/labels" -f "labels[]=$label") &&
+              jq -e --arg label "$label" 'any(.[]; .name == $label)' <<< "$labels" >/dev/null
+          }
           defer=0
           if [[ ${RECHECK_HEARTBEAT:-} =~ ^[1-9][0-9]{5,10}$ && ${EVENT_UPDATED_AT:-} =~ ^[0-9]{4}- ]] &&
              start=$(date -u -d "$EVENT_UPDATED_AT" +%s); then
@@ -2813,7 +2827,8 @@ jobs:
                live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR") &&
                jq -e --arg head "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
                  .state == "open" and .base.ref == "main" and .draft == false and has("auto_merge") and .auto_merge == null
-                 and .head.sha == $head and .head.repo.full_name == $repo' <<< "$live" >/dev/null; then
+                 and .head.sha == $head and .head.repo.full_name == $repo' <<< "$live" >/dev/null &&
+               hold_for_recheck; then
               echo "Quiet gate pending. The external timer will re-run this workflow with all gates intact."
               { echo "clear=0"; echo "reason=deferred"; } >> "$GITHUB_OUTPUT"
               exit 0
