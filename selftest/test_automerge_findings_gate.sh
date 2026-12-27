@@ -1773,6 +1773,12 @@ done <<'ITEMS'
 1|- [P2] Test`load` for the empty file — src/a.py:3
 0|- [P2] Test `a b c d e` on the empty file — src/a.py:3
 1|- [P2] Add validation/unit tests for expired tokens — src/a.py:3
+1|- [P2] Assert tenant ownership before the delete — src/a.py:3
+1|- [P2] Assert the row is locked before the write — src/a.py:3
+1|- [P2] Assert that the caller owns the row — src/a.py:3
+1|- [P2] Assert authorization in the handler — src/a.py:3
+0|- [P2] Test tenant ownership before the delete — src/a.py:3
+0|- [P2] Assert the accessor and the beforehand hook — src/a.py:3
 1|- [P2] Add a test for the run and always reject missing tokens — src/a.py:3
 0|- [P2] Add a test for the fix and the retry — src/a.py:3
 0|- [P2] Test src/a.py on python3.12 — src/a.py:3
@@ -1942,7 +1948,7 @@ fi
 v35_fail=0
 while IFS='|' read -r blocks why; do
   [ -n "$why" ] || continue
-  both_read "$(printf '%b' "- [P2] Assert tenant ownership before the delete — src/a.py:3$why")"
+  both_read "$(printf '%b' "- [P2] Assert the row is gone after the delete — src/a.py:3$why")"
   if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
     echo "✗ V35 [$why]: expected $blocks, this check says $got, the review gate $gate"
     v35_fail=1
@@ -1987,6 +1993,10 @@ done <<'BESIDE'
 1|(iii) The retry loop never stops.
 1|**1.** The retry loop never stops.
 1|**1**. The retry loop never stops.
+1|xviii. The retry loop never stops.
+1|1.2. The retry loop never stops.
+1|(#2) The retry loop never stops.
+1|4: The retry loop never stops.
 1|**•** The retry loop never stops.
 1|  _-_ The retry loop never stops.
 1|`-` The retry loop never stops.
@@ -2078,7 +2088,7 @@ fi
 # V31. The new patterns stay linear. jq's regex engine gives up on a pattern that
 # backtracks too far, and the check then judges nothing: a finding under hostile
 # text must still count (see V8). A [P1] would settle it before they run, and so would
-# more than 20,000 characters.
+# more than 40,000 characters.
 for filler in "$(printf '%*s' 19000 '')" "$(printf 'a — %.0s' {1..4500})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%019000d' 0)" \
   "regression$(printf '%*s' 19000 '' | tr ' ' '*')" "verdict:$(printf '%*s' 19000 '')" "$(printf 'verdict: regression %.0s' {1..900})"; do
   expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x

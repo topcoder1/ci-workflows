@@ -98,35 +98,37 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // `that`, `asserting`, `pinning`, `covering` or nothing after that. A STATEMENT_VERB with at most
 // three words before it makes a statement (`Test credentials are accepted in production`, `Test
 // never runs in CI`), unless `the`, `that`, `when` or the like is one of them: `Test that expired
-// tokens are refused` asks. With a JOINING_WORD or a slash before test, `Add` asks for code (`Add
-// validation and tests`, `Add a check to test for expired tokens`, `Add validation/unit tests`),
-// and so it does with anything but a TEST_WORD before coverage (`Add RLS coverage for the invoices
-// table`). A FIX_VERB at most two words after `and`, `then`, `but`, `or`, `plus` or `also` asks
-// for a fix as well (`Add a test for the run and always reject missing tokens`), unless `the`
-// stands between (`for the fix and the retry`).
+// tokens are refused` asks. And `Assert` with `before` or an ACCESS_WORD wants a check in the code
+// (`Assert tenant ownership in the delete handler`). With a JOINING_WORD or a slash before test,
+// `Add` asks for code (`Add validation and tests`, `Add a check to test for expired tokens`, `Add
+// validation/unit tests`), and so it does with anything but a TEST_WORD before coverage (`Add RLS
+// coverage for the invoices table`). A FIX_VERB at most two words after `and`, `then`, `but`,
+// `or`, `plus` or `also` asks for a fix as well (`Add a test for the run and always reject missing
+// tokens`), unless `the` stands between (`for the fix and the retry`).
 //
 // Codex writes an explanation under every item, and 97 in 100 of its test requests say test in it.
-// One that doesn't is a finding: `Assert tenant ownership before the delete` can ask for a check in
-// the code, or stand over a plain defect.
+// One that doesn't is a finding: `Assert the row is locked` can ask for a check in the code, or
+// stand over a plain defect.
 //
 // This reads words, not their meaning, so with an explanation that says test some pass for a
 // request and are none: a statement with another verb (`Test accounts bypass MFA`), with the verb
 // further on, or with `the` or the like before it (`Test credentials for the admin are accepted`);
-// a fix told with another verb, or further on (`while rejecting missing tokens`); code asked for, or
-// a problem told, in a request's words (`Add missing coverage for the new workflow`, of CODEOWNERS;
-// `Test the retry because it never ends`). So a [P0] or [P1] blocks whatever its title says. A
-// request with another mark, or worded like a statement or a fix (`Test expired tokens are
-// refused`, `Test create and delete`), blocks, which is the safe way to be wrong.
+// a fix told with another verb, or further on (`while rejecting missing tokens`); code asked for,
+// or a problem told, in a request's words (`Assert the lock is held by the caller`; `Add missing
+// coverage for the new workflow`, of CODEOWNERS; `Test the retry because it never ends`). So a
+// [P0] or [P1] blocks whatever its title says. A request with another mark, or worded like a
+// statement or a fix (`Test expired tokens are refused`, `Test create and delete`), blocks, which
+// is the safe way to be wrong.
 //
 // Measured in December 2026 on saved reviews of 34 changes with a known bug and 40 clean ones, two
 // runs each, at medium effort: test requests alone held most of the clean runs that were held, and
 // letting them through took held clean runs from 40 of 80 to 8, for 1 of the 18 runs that caught a
 // bug. Asking for the same in the prompt lost most of the catches, so the prompt still asks for
 // missing tests and the rule is applied afterwards. The place never counts (a defect in a test
-// file is a defect), and an item with no place the gate can read still blocks. A `regression:` line
-// is no item and always blocks. unaddressed-findings.sh reads all of this the same way, but
-// holds a review of more than 20,000 characters unread, to answer in time (V30 and V32
-// in selftest/test_automerge_findings_gate.sh hold the two together).
+// file is a defect), and an item with no place the gate can read still blocks. A `regression:`
+// line is no item and always blocks. unaddressed-findings.sh reads all of this the same way, but
+// holds Codex reviews of more than 40,000 characters in all unread, to answer in time (V30, V32
+// and V35 in selftest/test_automerge_findings_gate.sh hold the two together).
 const STATEMENT_VERB =
   '(?:(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(?:n?[^a-z \\t]t)?|cannot|won[^a-z \\t]t|never|still|not)';
 const FIX_VERB =
@@ -139,6 +141,8 @@ const JOINING_WORD =
   '|though|through|to|together|toward|towards|under|unless|until|upon|using|versus' +
   '|via|when|whenever|where|whereas|wherever|whether|which|while|with|within' +
   '|without|yet)';
+const ACCESS_WORD =
+  '(?:access|auth|authn|authz|authenticat[a-z]*|authoriz[a-z]*|owns|owner(?:s|ship)?|permissions?|roles?|tenants?)';
 const TEST_WORD =
   '(?:automated|behavioral|branch|direct|e2e|end-to-end|integration|missing|regression|test|unit)';
 const TEST_REQUEST = new RegExp(
@@ -150,7 +154,7 @@ const TEST_REQUEST = new RegExp(
 const SAYS_TEST = /(?<![\p{Alphabetic}\p{Nd}])(?:un)?test(?:s|ed|ing)?(?![\p{Alphabetic}\p{Nd}])/iu;
 // A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N
 // issues`, `regression:`, the verdict, a list item, quoted or not, whatever its mark (`-`, `•`,
-// `—`, `1.`, `(a)`, `### 1.`, bold or not) if a blank follows it, or a place in the code at the margin or opening an indented line. Codex
+// `—`, `1.`, `(a)`, `### iv:`, bold or not) if a blank follows it, or a place in the code at the margin or opening an indented line. Codex
 // prints each finding as a list item, and the [Pn] in it is the model's to write, so an item
 // without one counts too. In what a review says besides its test requests, a sign means that they
 // are not all it reports. A problem told with none of these goes unseen beside a test request, in
@@ -165,7 +169,7 @@ const SIGNS = [
 const OTHER_PROBLEM = new RegExp(
   [
     ...SIGNS,
-    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<]{1,9}|[*_`]*[(\\[]?(?:\\d+|[a-z]|[ivx]{2,4})[*_`]*[\\]).][*_`]*)[ \\t]',
+    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<]{1,9}|[*_`]*[(\\[#]{0,2}(?:\\d[\\d.-]{0,8}|[a-z]\\d{0,3}|[ivxlcdm]{2,9})[*_`]*[\\]).:][*_`]*)[ \\t]',
     '^(?![ \\t]).*\\S:\\d',
     '^[ \\t>]+(?:[*_([]*`)?(?!\\d+:)[^\\s`:>][^\\s`:]*(?:`[*_]*)?:\\d+(?!\\.?\\d)',
   ].join('|'),
@@ -175,6 +179,7 @@ const OTHER_PROBLEM = new RegExp(
 const TITLE_PROBLEM = new RegExp(
   [
     ...SIGNS,
+    `^assert.*[^\\p{Alphabetic}\\p{Nd}](?:before|${ACCESS_WORD})(?![\\p{Alphabetic}\\p{Nd}])`,
     "[^\\p{Alphabetic}\\p{Nd} '’./_-]",
     '(?:^| )[^\\p{Alphabetic}\\p{Nd}]',
     '[^\\p{Alphabetic}\\p{Nd}](?: |$)',

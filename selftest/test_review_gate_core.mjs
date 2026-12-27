@@ -764,6 +764,8 @@ const TEST_REQUESTS = [
   "- [P2] Test the caller's token — src/a.py:3",
   '- [P2] Test the caller\u2019s token — src/a.py:3',
   '- [P2] Add новый test for the run — src/a.py:3',
+  '- [P2] Test tenant ownership before the delete — src/a.py:3',
+  '- [P2] Assert the accessor and the beforehand hook — src/a.py:3',
   `- [P2] Test ${'a'.repeat(95)} — src/a.py:3`,
   `- [P2] Test  \`${'a'.repeat(95)}\` — src/a.py:3`,
   // what is joined is another thing to test
@@ -797,7 +799,13 @@ const TEST_REQUESTS = [
 ].map(explained);
 const NOT_TEST_REQUESTS = [
   // the explanation says no test: a check in the code, or a plain defect
-  '- [P2] Assert tenant ownership before the delete — src/a.py:3\n  Any tenant can delete the rows.',
+  '- [P2] Assert the row is locked — src/a.py:3\n  Two workers write it.',
+  // an assertion about access, or before something, is a check the code lacks
+  '- [P2] Assert tenant ownership before the delete — src/a.py:3',
+  '- [P2] Assert the row is locked before the write — src/a.py:3',
+  '- [P2] Assert that the caller owns the row — src/a.py:3',
+  '- [P2] Assert authorization in the handler — src/a.py:3',
+  "- [P2] Assert the caller's permissions in the handler — src/a.py:3",
   '- [P2] Add a null test for the handler — src/a.py:3\n  A null row ends the worker.',
   '- [P2] Test accounts bypass MFA — src/auth.ts:12\n  They sign in with a password alone.',
   '- [P2] Add a test for the retry — src/a.py:3\n  The retry never ends in the latest contest.',
@@ -1040,6 +1048,10 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     '(iii) The retry loop never stops.',
     '**1.** The retry loop never stops.',
     '**1**. The retry loop never stops.',
+    'xviii. The retry loop never stops.',
+    '1.2. The retry loop never stops.',
+    '(#2) The retry loop never stops.',
+    '4: The retry loop never stops.',
     '**•** The retry loop never stops.',
     '`-` The retry loop never stops.',
     '### 1. The retry loop never stops.',

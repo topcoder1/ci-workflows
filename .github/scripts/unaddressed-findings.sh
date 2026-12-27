@@ -588,7 +588,9 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #   * Test or Assert, then anything but a statement. A STATEMENT_VERB with at most
 #     three words before it makes one (`Test credentials are accepted in
 #     production`, `Test never runs in CI`), unless `the`, `that`, `when` or the
-#     like is one of them: `Test that expired tokens are refused` asks.
+#     like is one of them: `Test that expired tokens are refused` asks. And `Assert`
+#     with `before` or an ACCESS_WORD wants a check in the code (`Assert tenant
+#     ownership in the delete handler`).
 #   * `Add`, an article if any, at most two words, then test, tests or coverage, and
 #     `for`, `of`, `that`, `asserting`, `pinning`, `covering` or nothing after that.
 #     With a JOINING_WORD or a slash before test it asks for code (`Add validation
@@ -601,8 +603,8 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #
 # The explanation is the indented and empty lines below the title. Codex writes one
 # for every item, and 97 in 100 of its test requests say test in it. One that doesn't
-# is a finding: `Assert tenant ownership before the delete` or `Add a null test for
-# the handler` can ask for a check in the code, or stand over a plain defect.
+# is a finding: `Assert the row is locked` or `Add a null test for the handler` can
+# ask for a check in the code, or stand over a plain defect.
 #
 # This reads words, not their meaning, so with an explanation that says test some
 # pass for a request and are none:
@@ -610,8 +612,9 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     further on, or with `the` or the like before it (`Test credentials for the
 #     admin are accepted`);
 #   * a fix told with another verb, or further on (`while rejecting missing tokens`);
-#   * code asked for, or a problem told, in a request's words (`Add missing coverage
-#     for the new workflow`, of CODEOWNERS; `Test the retry because it never ends`).
+#   * code asked for, or a problem told, in a request's words (`Assert the lock is held
+#     by the caller`; `Add missing coverage for the new workflow`, of CODEOWNERS;
+#     `Test the retry because it never ends`).
 # So a [P0] or [P1] is a finding whatever its title says. At medium effort, measured
 # in December 2026 on saved reviews of 74 merged changes, test requests alone held
 # most of the clean changes that were held; letting them through cost 1 of the 18
@@ -625,7 +628,7 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # FINDING_RE, the widest test here, and a [P0]-[P2], `regression:` or the
 # verdict in any markup (a name like `p1_count` is no [P1]); a place in the code
 # at the margin, or opening an indented line; and any list item, quoted or not,
-# whatever its mark (`-`, `•`, `—`, `1.`, `(a)`, `### 1.`, bold or not), if a blank
+# whatever its mark (`-`, `•`, `—`, `1.`, `(a)`, `### iv:`, bold or not), if a blank
 # follows it: Codex prints each finding as one, and the [Pn] in it is the model's
 # to write. A problem told with none of these goes unseen beside a test request, in
 # plain prose, in HTML or with its place further on in an indented line: it can't be
@@ -653,8 +656,9 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     proves nothing: Claude Adversarial Review opens with its MODEL'S text, as
 #     the same bot, and only the line its workflow adds last tells them apart
 #     (see REVIEW_FOOTER_RE);
-#   * a test request in a review of more than 20,000 characters. The longest of about
-#     2,400 had 8,329, and the merge guard waits 15 seconds at most.
+#   * a test request when the Codex reviews since the last commit have more than 40,000
+#     characters in all. The longest of about 2,400 had 8,329, and the merge guard waits
+#     15 seconds at most.
 # All of these are linear (see BACKTRACKING DISCIPLINE above).
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
 CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^<>\n]*-->[[:space:]]*)?$'
@@ -662,13 +666,14 @@ CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<t
 STATEMENT_VERB='((is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(n?[^a-z \t]t)?|cannot|won[^a-z \t]t|never|still|not)'
 FIX_VERB='(add|avoid|block|change|clear|close|correct|delete|disable|drop|enable|enforce|escape|fix|guard|handle|keep|limit|log|make|move|preserve|prevent|raise|refuse|reject|remove|rename|replace|require|reset|restore|retry|return|revert|sanitize|set|skip|stop|throw|treat|update|use|validate)'
 JOINING_WORD='(about|above|across|after|against|along|alongside|also|although|amid|among|and|around|as|at|because|before|below|beneath|beside|besides|between|beyond|but|by|despite|during|except|excluding|for|from|if|in|including|inside|into|like|near|nor|not|of|off|on|once|onto|or|outside|over|per|plus|since|so|than|that|then|though|through|to|together|toward|towards|under|unless|until|upon|using|versus|via|when|whenever|where|whereas|wherever|whether|which|while|with|within|without|yet)'
+ACCESS_WORD='(access|auth|authn|authz|authenticat[a-z]*|authoriz[a-z]*|owns|owner(s|ship)?|permissions?|roles?|tenants?)'
 TEST_WORD='(automated|behavioral|branch|direct|e2e|end-to-end|integration|missing|regression|test|unit)'
 TEST_REQUEST_RE='^((test|assert) (?!((?!(an?|the|that|when|where|whether|if|how|what|which) )[^ ]+ ){0,3}'"$STATEMENT_VERB"' )|add ((an?|the) )?(((?!'"$JOINING_WORD"' )[^ /]+ ){0,2}tests?|('"$TEST_WORD"' ){0,2}coverage)( (for|of|that|asserting|pinning|covering) |$))'
 SAYS_TEST_RE='(^|[^[:alnum:]])(un)?test(s|ed|ing)?([^[:alnum:]]|$)'
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
 PROBLEM_SIGN_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regressions?[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression'
-TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
-OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<]{1,9}|[*_`]*[([]?([0-9]+|[a-z]|[ivx]{2,4})[*_`]*[]).][*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
+TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|^assert.*[^[:alnum:]](before|$ACCESS_WORD)([^[:alnum:]]|\$)|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
+OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<]{1,9}|[*_`]*[([#]{0,2}([0-9][0-9.-]{0,8}|[a-z][0-9]{0,3}|[ivxlcdm]{2,9})[*_`]*[]).:][*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -951,6 +956,8 @@ check_pr() {
                  --arg vend "$VERDICT_ENDS_LINE_RE" --arg other "$OTHER_PROBLEM_RE" \
                  --arg tother "$TITLE_PROBLEM_RE" --arg says "$SAYS_TEST_RE" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
+    ([.[] | select(.created_at > $cutoff) | .body | select(type == "string" and test($codex)) | length]
+      | add // 0) as $codex_size |
     # Whether the title of an item asks for a test and nothing else.
     def words: split(" ") | map(select(. != "")) | join(" ");
     def asks: .prio == "2" and (.title | split("`")
@@ -969,9 +976,9 @@ check_pr() {
           | .says = ($it == {} and ($line[0:1] | . == "" or . == " " or test("[[:space:]]"))
                      and (.says or ($line | (ascii_downcase | contains("test")) and test($says; "i"))));
           .row)] | reverse;
-    # A Codex review short enough to read line by line: the longest seen had 8,329 characters.
-    def codex_review: .user.login == "github-actions[bot]"
-      and ((.body // "") | length <= 20000 and test($codex) and test($cfoot));
+    # A Codex review, when there is little enough of them to read each line.
+    def codex_review: $codex_size <= 40000 and .user.login == "github-actions[bot]"
+      and ((.body // "") | test($codex) and test($cfoot));
     # A [P0] or [P1] settles it, and is looked for first: a long review of those is
     # then not read line by line.
     def only_test_requests: codex_review
@@ -984,11 +991,11 @@ check_pr() {
                        | join("\n") | test($other; "i") | not)));
     # What the report quotes: a Codex review from its first regression line or item that is
     # no [P3] and no test request, any other comment, and one with neither, from its top.
-    def excerpt: codex_review as $codex_s | (.body // "") | .[0:9000]
+    def excerpt: codex_review as $codex_s | (.body // "")
       | if $codex_s then lines as $l
           | first((range($l | length) as $i | $l[$i] | select((.asks | not)
               and ((.prio // "3") != "3" or (.line | test("regressions?[[:space:]*_`]*:"; "i")))) | $i), 0) as $from
-          | $l[$from:] | map(.line) else split("\n") end
+          | $l[$from:] | map(.line) else .[0:9000] | split("\n") end
       | join(" ") | .[0:90];
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
