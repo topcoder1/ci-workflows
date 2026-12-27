@@ -38,8 +38,8 @@
 // write checks can post a `review-gate` of its own (review-gate.yml's known limits), and so
 // can any other app that can write checks, so a reader takes the check only from GitHub
 // Actions, as review-gate.mjs reads the gate's own runs (gateRuns). The record holds a Claude
-// review that found fewer findings than it claims (rule 7) as an error even where an earlier
-// rule decided, as rule 3's dependency-bot pass does.
+// review that lost a finding (rule 7) as an error even where an earlier rule decided, as rule
+// 3's dependency-bot pass does.
 //
 // rulesKind is what a .github/risk-paths.yml means to the gate, for every reader of it:
 // review-gate.mjs, the lanes' review-gate-lane.mjs and codex-gate.mjs. It and wholeFile
@@ -408,7 +408,7 @@ export function untouched(c) {
 export function claudePrio(text) {
   const body = String(text ?? '');
   if (!/^[\s*_]*\[P[0-3]\]/.test(body)) return null;
-  return Math.min(...Array.from(body.matchAll(/\[P([0-3])\]/gi), (tag) => Number(tag[1])));
+  return Math.min(...Array.from(body.matchAll(/\[P([0-3])\]/g), (tag) => Number(tag[1])));
 }
 
 // Whether a finding of `lane`, severity `prio` and text `text` blocks. One with no severity (null)
@@ -895,7 +895,7 @@ function judge(input, findings, recheckFailed, facts) {
     const title =
       found < claimed
         ? `lane error: Claude claimed ${claimed} findings, found ${found}`
-        : 'lane error: Claude wrote a finding that blocks, but none is on this pull request; re-run it';
+        : 'lane error: Claude wrote a finding that blocks, but this run posted none; re-run it';
     return result('failure', title);
   }
 

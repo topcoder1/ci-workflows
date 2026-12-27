@@ -1844,6 +1844,25 @@ jobs:
                    ([.[] | objects | select(.type == "assistant") | .message.content[]? | objects | select(.type == "tool_use" and .name == $t) | .id]) as $ids
                    | [.[] | objects | select(.type == "user") | .message.content[]? | objects
                       | select(.type == "tool_result" and .is_error == true and ((.tool_use_id as $i | $ids | index($i)) != null))] | length' "$EXECUTION_FILE" 2>/dev/null) || INLINE_ERR=0
+            # An inline comment that failed to post (a line GitHub refuses,
+            # say) is logged the same way. The review often posts it again at
+            # another line, so nothing is posted for it unless the count
+            # below falls short; the log is where to look when the review gate
+            # says a finding that blocks was never posted.
+            if [ "$INLINE_ERR" -gt 0 ]; then
+              if jq -c --arg t "$INLINE_TOOL" '
+                     ([.[] | objects | select(.type == "user") | .message.content[]? | objects | select(.type == "tool_result" and .is_error == true) | .tool_use_id]) as $err
+                     | [.[] | objects | select(.type == "assistant") | .message.content[]? | objects
+                        | select(.type == "tool_use" and .name == $t and ((.id as $i | $err | index($i)) != null)) | .input]' "$EXECUTION_FILE" > "$T/failed.json" 2>/dev/null \
+                 && python3 "$REDACTOR" --json "$T/failed.json" \
+                 && jq -r '.[] | "inline comment failed to post: \(tostring)"' "$T/failed.json" > "$T/failed.txt" 2>/dev/null; then
+                while IFS= read -r failure; do
+                  note "${failure:0:400}"
+                done < "$T/failed.txt"
+              else
+                warn "transcript: could not list the inline comments that failed (unexpected shape, or the redactor failed)"
+              fi
+            fi
             SUBAGENT_CALLS=$(jq '[.[] | objects | select(.type == "assistant") | .message.content[]? | objects
                    | select(.type == "tool_use" and (.name == "Task" or .name == "Agent" or .name == "Skill" or .name == "Workflow"))] | length' "$EXECUTION_FILE" 2>/dev/null) || SUBAGENT_CALLS=0
             note "transcript: inline-comment calls=${INLINE_CALLS} (errored=${INLINE_ERR}) subagent/skill calls=${SUBAGENT_CALLS} permission denials=${DENIED_N}${DENIED_TOOLS:+ (${DENIED_TOOLS})}"
@@ -2203,7 +2222,7 @@ jobs:
       # the review gate's mode", above) they don't run. With one, "Write the
       # review gate's lane result" writes this run's result
       # (review-gate-lane.mjs result: reviewed with the count the summary
-      # claims, skipped for a bot PR or a "Skipped:" summary, or error for
+      # claims and whether it wrote a finding that blocks, skipped for a bot PR or a "Skipped:" summary, or error for
       # anything else and any failed or cancelled job) and the artifact
       # `review-gate-lane-claude` carries it, a re-run attempt's replacing the
       # first's. None of them fails the job: each continues on error, and a
@@ -2255,7 +2274,8 @@ jobs:
           # the bot check's skip. Otherwise the summary says what the review
           # did, as review-gate-lane.mjs reads it (the redacted summary the
           # guard read), and the transcript whether it wrote a finding that
-          # blocks: the gate holds the pull request when one was lost.
+          # blocks: the gate holds the pull request when it did and none that
+          # blocks landed. The guard's log shows each comment that failed.
           if [ "${JOB_STATUS:-}" != success ]; then
             outcome=(--outcome error)
           elif [ "${BOT_SKIPPED:-}" = true ]; then

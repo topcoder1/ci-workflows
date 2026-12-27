@@ -1000,6 +1000,20 @@ else
   fail "S24 CONTROL could not be built from the shipped guard"
 fi
 
+# --- S25: a comment that failed is in the log, though the count adds up ------------------
+# The gate holds a pull request whose review wrote a finding that blocks and posted none
+# (review-gate-core.mjs, rule 7): the log says which one.
+transcript_errored_inline "Flagged 1 issue inline." > "$T/x25.json"
+EXECUTION_FILE="$T/x25.json" GH_PULLS_JSON="$T/p9.json" run_guard s25
+line25=$(grep -F "review-guard: inline comment failed to post: " "$T/out.s25.txt" || true)
+if [ "$RC" -eq 0 ] && ! posted && [ "$(grep -c . <<<"$line25")" -eq 1 ] \
+   && grep -qF -- "$FINDING1" <<<"$line25" && grep -qF '"line":325' <<<"$line25" \
+   && ! grep -qF "failed to post" "$T/out.s3.txt"; then
+  pass "S25 claim 1 / posted 1 / one inline call errored: its place and text are in the log, no comment, exit 0"
+else
+  fail "S25 (rc=$RC):"; sed 's/^/    /' "$T/out.s25.txt"
+fi
+
 echo
 if [ "$failed" -ne 0 ]; then
   echo "FAILED"

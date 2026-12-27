@@ -1570,6 +1570,48 @@ def test_a_posting_step_without_its_redaction_is_caught(tmp_path, lane, step_id,
         assert_gone(harness.everything(), planted)
 
 
+def failed_inline_comment(tmp_path, body, guard_script=None):
+    """A review whose one inline comment held `body` and failed to post. Returns the harness."""
+    harness = Harness(tmp_path)
+
+    def fail_the_comment():
+        execution = harness.runner_temp / "claude-execution-output.json"
+        call = {"type": "tool_use", "id": "tu_1", "name": INLINE_TOOL, "input": {"path": "config.py", "line": 12, "body": body}}
+        answer = {"type": "tool_result", "tool_use_id": "tu_1", "is_error": True, "content": "Validation Failed"}
+        entries = json.loads(execution.read_text())
+        entries[1:1] = [
+            {"type": "assistant", "message": {"content": [call]}},
+            {"type": "user", "message": {"content": [answer]}},
+        ]
+        execution.write_text(json.dumps(entries))
+
+    run_review_tail(harness, tmp_path, "No issues found.", [], guard_script=guard_script, before_guard=fail_the_comment)
+    return harness
+
+
+FAILED_LINE = "inline comment failed to post: "
+
+
+def test_the_guard_redacts_a_comment_that_failed_before_it_cuts_and_logs_it(tmp_path):
+    key = "at_" + rand(29)
+    # The key straddles the cut, as in the denial line's test.
+    body = "x" * (400 - len(FAILED_LINE + '{"path":"config.py","line":12,"body":"') - 10) + key
+    harness = failed_inline_comment(tmp_path, body)
+    assert FAILED_LINE + '{"path":"config.py","line":12,"body":"xxx' in harness.logs[-1]
+    assert_gone(harness.everything(), [key])
+    assert key[:10] not in harness.logs[-1], "the line was cut before it was redacted"
+
+
+def test_a_guard_that_logs_a_failed_comment_unredacted_is_caught(tmp_path):
+    script = shipped(find(REVIEW, step_id="guard"))
+    call = 'python3 "$REDACTOR" --json "$T/failed.json"'
+    assert script.count(call) == 1, "the redaction call moved; update the mutation"
+    key = "at_" + rand(29)
+    harness = failed_inline_comment(tmp_path, f"commits `{key}`", guard_script=script.replace(call, "true"))
+    with pytest.raises(AssertionError):
+        assert_gone(harness.everything(), [key])
+
+
 def test_a_guard_without_its_redaction_is_caught(tmp_path):
     script = shipped(find(REVIEW, step_id="guard"))
     calls = [

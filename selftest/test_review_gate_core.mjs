@@ -1937,7 +1937,7 @@ test('rule 7: only found ids recorded as Claude findings count', () => {
 
 // A run that wrote a finding that blocks (`wrote_blocking`, review-gate-lane.mjs) has one on the
 // pull request, whatever its count says: the count can add up with minor ones in its place.
-const LOST_BLOCKING = 'lane error: Claude wrote a finding that blocks, but none is on this pull request; re-run it';
+const LOST_BLOCKING = 'lane error: Claude wrote a finding that blocks, but this run posted none; re-run it';
 
 function claudeWrote(wrote, claimed, found) {
   const lane = claudeReviewed(claimed, found);
@@ -1965,6 +1965,14 @@ test('rule 7: minor findings never stand in for a blocking one that Claude wrote
     conclusion: 'failure',
     title: 'open findings: 1',
   });
+  // one with no severity, or one closed since, is there too
+  assert.deepEqual(verdict(run(claudeWrote(true, 1, ['claude:1']), [minor('claude:1', null)])), {
+    conclusion: 'failure',
+    title: 'open findings: 1',
+  });
+  const closed = finding({ id: 'claude:1', prio: 1, first_head: B, state: 'closed', closed_head: B, evidence: 'ok' });
+  const lanes = { claude: claudeWrote(true, 1, ['claude:1']), codex: codexReviewed() };
+  assert.equal(decide(input({ ledger: ledger([closed]), lanes })).conclusion, 'success');
   // there, but not this run's: another run's finding doesn't stand in for it either
   assert.deepEqual(verdict(run(claudeWrote(true, 1, ['claude:1']), there)), { conclusion: 'failure', title: LOST_BLOCKING });
   // it wrote minor ones only, or comes from a workflow that doesn't say (one older than the severities)
@@ -2497,7 +2505,6 @@ test('claudePrio takes the most severe tag anywhere in a comment that opens with
     ['[P2] and [P1] The retry never stops.', 1],
     ['[P2] – [P1] The retry never stops.', 1],
     ['[P2] (likely [P1]) The retry never stops.', 1],
-    ['[P3] a | [p1] b', 1],
     ['[P2] a\r> `[P1]` b', 1],
     [`[P2] ${'a'.repeat(60000)} [P1] b`, 1],
     // one only named in a sentence counts too: text alone can't tell the two apart
@@ -2505,6 +2512,8 @@ test('claudePrio takes the most severe tag anywhere in a comment that opens with
     // a tag that is no worse changes nothing
     ['[P2] No test covers the empty input. [P3] The docstring is stale.', 2],
     ['[P2] a [P4] [P10] P1 [P 1] b', 2],
+    // code is no tag
+    ['[P3] `swap(points[p1], points[p2])` does nothing when the two are equal.', 3],
   ]) {
     assert.equal(claudePrio(text), prio, text.slice(0, 60));
   }

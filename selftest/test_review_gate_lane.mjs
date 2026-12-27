@@ -519,7 +519,7 @@ test("result: each lane's skips, and no other", async () => {
 });
 
 const INLINE = 'mcp__github_inline_comment__create_inline_comment';
-const call = (body, name = INLINE) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: { body } }] } });
+const call = (body, name = INLINE) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'x', name, input: { body } }] } });
 const denied = (body, name = INLINE) => ({ type: 'result', permission_denials: [{ tool_name: name, tool_input: { body } }] });
 
 async function wrote(entries, args = ['--outcome', 'reviewed', '--claimed-count', '0']) {
@@ -530,6 +530,7 @@ async function wrote(entries, args = ['--outcome', 'reviewed', '--claimed-count'
 
 test("result: a Claude review says whether the review wrote a finding that blocks, from its transcript's inline comments, posted or not", async () => {
   const init = { type: 'system', subtype: 'init', model: 'm' };
+  // the answer to a call that ran and failed, as one at a line GitHub refuses does
   const failed = { type: 'user', message: { content: [{ type: 'tool_result', is_error: true, tool_use_id: 'x' }] } };
   for (const [entries, want] of [
     [[], false],
