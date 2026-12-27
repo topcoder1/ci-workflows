@@ -199,9 +199,9 @@ cat > "$T/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$T_DIR/gh.log"
 case "$*" in
-  "api repos/o/r/contents/.github/workflows/claude-author-automerge.yml?ref=main "*)
-    echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; exit 0 ;;
-  "api repos/o/r/contents/.github/workflows/claude-author-automerge.yml?ref=abcdef "*)
+  "api repos/o/r/contents/.github/workflows/claude-author-automerge.yml?ref=main")
+    cat "$T_DIR/base-blob"; exit $? ;;
+  "api repos/o/r/contents/.github/workflows/claude-author-automerge.yml?ref=abcdef")
     cat "$T_DIR/head-blob"; exit $? ;;
   "label create automerge:blocked-recheck "*) exit 1 ;; # already present
   "api -X POST repos/o/r/issues/1/labels -f labels[]=automerge:blocked-recheck")
@@ -392,12 +392,13 @@ fi
 grep -A1 '^      - name: Quiet gate deferred for recheck$' "$WF" |
   grep -F "if: steps.quiet_findings.outputs.reason == 'deferred'" >/dev/null
 live='{"state":"open","base":{"ref":"main"},"draft":false,"head":{"repo":{"full_name":"o/r"},"sha":"abcdef"},"auto_merge":null}'
-for variant in healthy stale future invalid unknown armed moved old recovery failing older-caller caller-unavailable retargeted label-absent label-failed; do
+for variant in healthy stale future invalid unknown armed moved old recovery failing older-caller caller-unavailable caller-cut base-cut empty-files retargeted label-absent label-failed; do
   new_case
   printf '%s' "$OLD_COMMITS" > "$CASE/commits.json"
   printf '%s' "$YOUNG_INLINE" > "$CASE/inline.json"
   printf '%s' "$live" > "$CASE/live.json"
-  echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > "$CASE/head-blob"
+  echo '{"type":"file","size":3,"encoding":"base64","content":"YWJj"}' > "$CASE/base-blob"
+  cp "$CASE/base-blob" "$CASE/head-blob"
   echo '[{"name":"risk:standard"},{"name":"automerge:blocked-recheck"}]' > "$CASE/post-result"
   beat=1006900
   event=2026-01-01T02:00:00Z
@@ -405,7 +406,12 @@ for variant in healthy stale future invalid unknown armed moved old recovery fai
   case "$variant" in
     label-absent) echo '[{"name":"risk:standard"}]' > "$CASE/post-result" ;;
     label-failed) touch "$CASE/post-failed" ;;
-    older-caller) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > "$CASE/head-blob" ;;
+    older-caller) sed 's/YWJj/ZGVm/' "$CASE/base-blob" > "$CASE/head-blob" ;;
+    caller-cut) sed 's/"size":3/"size":4/' "$CASE/base-blob" > "$CASE/head-blob" ;;
+    base-cut) sed 's/"size":3/"size":4/' "$CASE/head-blob" > "$CASE/base-blob" ;;
+    empty-files)
+      echo '{"type":"file","size":0,"encoding":"base64","content":""}' > "$CASE/base-blob"
+      cp "$CASE/base-blob" "$CASE/head-blob" ;;
     caller-unavailable) rm "$CASE/head-blob" ;;
     retargeted) echo "${live/main/other}" > "$CASE/live.json" ;;
     stale) beat=1006099 ;;

@@ -2732,6 +2732,47 @@ jobs:
             return 1
           }
 
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
+          }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
+
+          # Compare whole, nonempty files without executing either one.
+          # A cut response, missing file or different caller keeps the inline wait.
+          caller_unchanged() {
+            local dir same=1
+            dir=$(mktemp -d) || return 1
+            if take_whole "repos/$GITHUB_REPOSITORY/contents/.github/workflows/claude-author-automerge.yml?ref=main" "$dir/base" &&
+               take_whole "repos/$GITHUB_REPOSITORY/contents/.github/workflows/claude-author-automerge.yml?ref=$HEAD_SHA" "$dir/head" &&
+               [ -s "$dir/base" ] && cmp -s "$dir/base" "$dir/head"; then
+              same=0
+            fi
+            rm -f "$dir/base" "$dir/head"
+            rmdir "$dir"
+            return "$same"
+          }
+
           REVIEW_POLL_S=60
           warned_review_perm=0
           waited=0
@@ -2818,12 +2859,7 @@ jobs:
             fi
             # The worker refuses a caller changed from main. A branch
             # predating a caller update must wait here too.
-            caller="repos/$GITHUB_REPOSITORY/contents/.github/workflows/claude-author-automerge.yml"
-            if (( defer == 1 )) &&
-               base_blob=$(gh api "$caller?ref=main" --jq 'select(.type == "file") | .sha') &&
-               [[ "$base_blob" =~ ^[0-9a-f]{40}$ ]] &&
-               head_blob=$(gh api "$caller?ref=$HEAD_SHA" --jq 'select(.type == "file") | .sha') &&
-               [ "$base_blob" = "$head_blob" ] &&
+            if (( defer == 1 )) && caller_unchanged &&
                live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR") &&
                jq -e --arg head "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
                  .state == "open" and .base.ref == "main" and .draft == false and has("auto_merge") and .auto_merge == null
@@ -2849,31 +2885,6 @@ jobs:
           # CONSULT — fetched from this repo's default branch exactly like
           # classify.mjs: one detector, no drift between what the operator
           # CLI flags and what this gate declines on.
-          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
-          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
-          # number. A file over 1 MB answers with encoding "none" and no content, and a
-          # script cut between two statements can still run and exit 0; either fails
-          # here, and leaves no file behind.
-          whole_answer() {  # $1: a contents API answer, $2: the file to write
-            local size
-            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
-                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
-              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
-              [ "$(wc -c < "$2")" -eq "$size" ]; then
-              return 0
-            fi
-            rm -f "$2"
-            return 1
-          }
-          take_whole() {  # $1: a contents API path, $2: the file to write
-            local answer
-            if answer="$(gh api "$1" < /dev/null)"; then
-              whole_answer "$answer" "$2"
-              return
-            fi
-            rm -f "$2"
-            return 1
-          }
           work=$(mktemp -d)
           retry take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/unaddressed-findings.sh" "$work/unaddressed-findings.sh" || {
             echo "::error::could not fetch a whole unaddressed-findings.sh after retries — refusing to arm auto-merge (fail closed)."
