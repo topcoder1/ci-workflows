@@ -1791,6 +1791,8 @@ done <<'ITEMS'
 1|- [P2] Add a test for the retry path
 1|- [P2] Close the file — tests/my app.py:3
 1|- [P2] Add a test for the retry path — src/a.py:3 and stop the loop
+1|- [P2] Add a test for the 10:30 run — src/a.py:3
+1|- [P2] Add a test for python:3.12 — src/a.py:3
 1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
 1|- [P2] Add a test for the retry path — src/a.py:1 - [p1] Close the file — src/b.py:2
 1|- [P2] Close the file — tests/test_a.py:3-9 - [P3] Rename the helper — src/u.py:1

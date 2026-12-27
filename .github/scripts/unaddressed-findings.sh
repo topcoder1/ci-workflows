@@ -608,6 +608,10 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     defect in a test file is a defect. CODEX_ITEM_RE splits the title from its
 #     place, and an item with no place it can read, or its title on a line of
 #     its own, keeps its tag;
+#   * a test request with one of those signs in its own words: a time or version
+#     in its title (`Add a test for the 10:30 run`) reads as a place, a list in
+#     its explanation as more items. It asks for a test and holds all the same,
+#     which is the safe way to be wrong, and rare: 1 of 210 saved reviews;
 #   * a test request in any other comment, whoever wrote it. Codex's has
 #     `### Codex review` first AND its workflow's `<sub>Model: ...</sub>` last,
 #     with at most the review gate's marker after it. The first line alone

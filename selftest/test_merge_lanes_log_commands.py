@@ -152,6 +152,15 @@ def classify(**pr):
 # ---------------------------------------------------------------------------
 # claude-author-automerge.yml.
 
+# The timer's last sign of life, empty where the caller has set up no timer. The
+# step then waits out the quiet period itself.
+NO_RECHECK_TIMER = (
+    "github.event_name == 'pull_request'"
+    " && github.event.pull_request.base.ref == 'main'"
+    " && github.event.pull_request.head.repo.full_name == github.repository"
+    " && vars.AUTOMERGE_RECHECK_HEARTBEAT || ''"
+)
+
 
 def risk(tmp_path, edit):
     lane = Lane(tmp_path, edit)
@@ -213,6 +222,8 @@ esac
         values = {
             "inputs.findings_quiet_minutes": "20",
             "inputs.review_check_names": "",
+            NO_RECHECK_TIMER: "",
+            "github.event.pull_request.updated_at": "",
         }
         return lane.run(
             "claude-author-automerge.yml",
