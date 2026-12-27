@@ -1754,6 +1754,25 @@ done <<'ITEMS'
 0|- [P2] Add the test – src/g.py:7-8
 0|- [P2] Add the missing regression test for the rollback — src/b.py:4
 0|- [P2] Add an Android login test for the app — src/b.py:4
+0|- [P2] Add missing coverage for the fallback — src/a.py:3
+0|- [P2] **Add a test for the empty input** — src/a.py:3
+0|- [P2] Add a `retry` test for _the_ loop — src/a.py:3
+0|- [P2] Add  a test for the empty input — src/a.py:3
+0|- [P2] Test the pre-set values and obj.update calls — src/a.py:3
+1|- [P2] Test tokens **are** accepted in production — src/auth.ts:12
+1|- [P2] Test tokens _are_ accepted in production — src/auth.ts:12
+1|- [P2] **Test** tokens ~~are~~ accepted in production — src/auth.ts:12
+1|- [P2] Test tokens are accepted in production — src/auth.ts:12
+1|- [P2] Test — the retry never ends — src/a.py:3
+1|- [P2] Add validation: tests for the flag — src/a.ts:3
+1|- [P2] Add validation. Test for the flag — src/a.ts:3
+1|- [P2] Add a check to test for expired tokens — src/a.ts:3
+1|- [P2] Add cleanup between tests — tests/conftest.py:12
+1|- [P2] Add RLS coverage for the invoices table — db/a.sql:3
+1|- [P2] Add a test for the run and **reject missing tokens** — src/a.py:3
+1|- [P2] Add a test for the run—fix the parser — src/a.py:3
+1|- [P2] Add a test for the run (and fix the parser) — src/a.py:3
+1|- [P2] Add a test for the run and/or fix the parser — src/a.py:3
 1|- [P0] Cover the untested rollback — ./src/b.py:4-9
 1|- [P1] Add a test for the retry path — src/a.py:3
 1|- [P2] Add the missing authorization check to the test endpoint — src/api.ts:10
@@ -1821,7 +1840,9 @@ done <<'ITEMS'
 1|- [P2] Fix the тестtest defect — src/a.py:1
 1|- [P2] Fix the testтест defect — src/a.py:1
 1|- [P2] Проверка: add a test — src/a.py:1
-0|- [P2] Add проверка: a test — src/a.py:1
+1|- [P2] Add проверка: a test — src/a.py:1
+0|- [P2] Add новый test — src/a.py:1
+1|- [P2] Add a test for the run—исправить, fix the parser — src/a.py:1
 1|- [P2] Add a test for the retry path
 1|- [P2] Close the file — tests/my app.py:3
 1|- [P2] Add a test for the retry path — src/a.py:3 and stop the loop
@@ -1914,6 +1935,15 @@ VERDICT: REGRESSION"
 done <<'BESIDE'
 1|I found one regression: the retry loop never stops when the server answers 429.
 1|I found one **regression**: the retry loop never stops when the server answers 429.
+1|Regressions: the retry loop never stops when the server answers 429.
+1|--- The retry loop never stops.
+1|(iii) The retry loop never stops.
+1|**1.** The retry loop never stops.
+1|### 1. The retry loop never stops.
+1|  `src/b.py:3` leaks the token.
+1|  **`src/b.py:3`** leaks the token.
+1|  `src/b.py`:3 leaks the token.
+0|  The run at 10:30 on python:3.12 is slow.
 1|One regression: src/b.py:3 - the retry never stops
 1|One regression\n: the retry loop never stops when the server answers 429.
 1|Two problems; regression: src/b.py:3 - drops the auth header
