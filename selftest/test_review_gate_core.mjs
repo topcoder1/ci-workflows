@@ -743,16 +743,37 @@ test('a marked-up VERDICT: REGRESSION is the verdict, its line kept as written; 
 // otherwise take its test with it.
 const TEST_REQUESTS = [
   '- [P2] Add a test for the retry path — src/retry.py:12-20',
-  '- [P1] Tests never reach the new branch — src/a.py:3',
-  '- [P0] Cover the untested rollback — ./src/b.py:4-9',
-  '- [P2] The error path is not tested — `src/c.py:8`',
-  '- [P2] Keep testing the old flag — src/d.py:1-1',
-  '- [P2] Restore coverage of the fallback — src/e.py:5-6',
+  '- [P2] Test the new branch — `src/a.py:3`',
+  '- [P2] Cover the untested rollback — ./src/b.py:4-9',
+  '- [P2] Cover what is tested by hand — src/b.py:4',
+  '- [P2] Add testing for the old flag — src/d.py:1-1',
+  '- [P2] Add coverage of the fallback — src/e.py:5-6',
   '- [P2] Assert the post-state of the cache — src/f.py:7',
-  '- [P2] Missing assertion on the counter – src/g.py:7-8',
+  '- [P2] Exercise the counter in a test – src/g.py:7-8',
   '* [P2] ADD A TEST — src/h.py:1',
 ];
 const NOT_TEST_REQUESTS = [
+  // a title that opens like a request can still report a defect, so only a [P2] is advice
+  '- [P1] Add a guard that keeps test routes off in production — src/auth.ts:12',
+  '- [P1] Test credentials are accepted in production — src/auth.ts:12',
+  '- [P1] Add a test for the retry path — src/retry.py:12-20',
+  '- [P0] Cover the untested rollback — ./src/b.py:4-9',
+  // a word about tests that doesn't make the title ask for one
+  '- [P2] Verify test credentials are refused in production — src/auth.ts:12',
+  '- [P2] Update the tests that delete live rows — src/a.py:3',
+  '- [P2] Fix the test that deletes live rows — src/a.py:3',
+  '- [P2] Restore coverage of the fallback — src/e.py:5-6',
+  '- [P2] Keep testing the old flag — src/d.py:1-1',
+  '- [P2] SAML assertion signature is never verified — src/login.ts:40',
+  '- [P2] JWT claims are asserted from a client header — src/auth.ts:12',
+  '- [P2] Verify the SAML assertion signature — src/login.ts:40',
+  '- [P2] Add SAML assertion audience validation — src/login.ts:40',
+  '- [P2] Reject test credentials in production — src/auth.ts:12',
+  '- [P2] Test-only login route is reachable in production — src/auth.ts:12',
+  '- [P2] Add a guard that keeps test-only routes off in production — src/auth.ts:12',
+  '- [P2] Tests never reach the new branch — src/a.py:3',
+  '- [P2] The error path is not tested — src/c.py:8',
+  '- [P2] Coverage amount is billed in the wrong currency — src/e.py:5-6',
   // only the place is about tests: a defect in a test file is still a defect
   '- [P2] Close the temporary file — tests/test_app.py:12-20',
   '- [P2] Stop leaking the token — test/coverage/assert.py:3',
@@ -760,6 +781,9 @@ const NOT_TEST_REQUESTS = [
   '- [P2] Use the latest contest entry — src/a.py:1',
   '- [P2] Rename test_mode before it ships — src/a.py:1',
   '- [P2] Check the attestation signature — src/a.py:1',
+  '- [P2] Add the latest contest entry — src/a.py:1',
+  '- [P2] Add test_mode before it ships — src/a.py:1',
+  '- [P2] Add the attestation check — src/a.py:1',
   // no place the gate can read, so the title can't be told from a path
   '- [P2] Add a test for the retry path',
   '- [P2] Close the file — tests/my app.py:3',
@@ -771,7 +795,7 @@ const NOT_TEST_REQUESTS = [
   '- [P2] Validate the signature first — src/a.py:1-2\n  No test covers this, so add one.',
 ];
 
-test('a Codex item whose title asks for tests is advisory, whatever its priority; its record keeps the priority', () => {
+test('a Codex [P2] item whose title asks for tests is advisory; its record keeps the priority', () => {
   for (const line of TEST_REQUESTS) {
     const parsed = parseCodexItems(line);
     assert.equal(parsed.items.length, 1, line);
@@ -837,7 +861,7 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     '• The retry loop never stops.',
     '> - The retry loop never stops.',
     '- [P3] Rename the helper',
-    '- [P1]\n  Cover the rollback with a test — src/c.py:4',
+    '- [P2]\n  Cover the rollback with a test — src/c.py:4',
     'The file opened at src/b.py:3 is never closed.',
     'x:12 never closes the file.',
     '- [P3] One regression: the retry loop never stops — src/a.py:3',

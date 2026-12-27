@@ -577,8 +577,14 @@ SEVERITY_RE="(\bP[012]:${_NOT_EMPTY}|(^|\n)[[:space:]]*([-*+][[:space:]]*)?(\[P[
 GATE_NOTICE_RE='^<!-- claude-author-automerge:(body-gate|classifier-blocked|findings-gate|risk-tier):v2 -->(\r?\n|$)'
 REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 
-# A TEST REQUEST is advice, not a finding: a [P0]-[P2] item of a Codex review
-# whose TITLE is about tests, by the words of TEST_WORDS_RE. At medium effort,
+# A TEST REQUEST is advice, not a finding: a [P2] item of a Codex review whose
+# TITLE asks for a test (TEST_REQUEST_RE): it opens with Test or Assert and a
+# blank, or with Add, Cover or Exercise and then names a test or coverage, as a
+# whole word with no hyphen after it. The first word decides, for Codex writes
+# titles as instructions: a word about tests anywhere in one also took `Verify
+# the SAML assertion signature` for a request. A title can still open that way
+# and report a defect (`Add a guard that keeps test routes off in production`),
+# so a [P0] or [P1] is a finding whatever its title says. At medium effort,
 # measured in December 2026 on saved reviews of 74 merged changes, test
 # requests alone held most of the clean changes that were held; letting them
 # through cost 1 of the 18 runs that caught a known bug. The review gate reads
@@ -612,7 +618,7 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
 CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^<>\n]*-->[[:space:]]*)?$'
 CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>[^[:space:]](.*[^[:space:]])?)[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
-TEST_WORDS_RE='\b(tests?|tested|testing|untested|coverage|assert\w*)\b'
+TEST_REQUEST_RE='^((test|assert)[ \t]|(add|cover|exercise)[ \t](.*\b)?(tests?|tested|testing|untested|coverage)\b(?!-))'
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
 OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t>]*([-*+•]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
 
@@ -893,10 +899,10 @@ check_pr() {
                  --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
                  --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" \
                  --arg codex "$CODEX_REVIEW_RE" --arg cfoot "$CODEX_FOOTER_RE" \
-                 --arg item "$CODEX_ITEM_RE" --arg twords "$TEST_WORDS_RE" \
+                 --arg item "$CODEX_ITEM_RE" --arg twords "$TEST_REQUEST_RE" \
                  --arg vend "$VERDICT_ENDS_LINE_RE" --arg other "$OTHER_PROBLEM_RE" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
-    def item: capture($item) | .asks = (.prio != "3" and (.title | test($twords; "i")));
+    def item: capture($item) | .asks = (.prio == "2" and (.title | test($twords; "i")));
     def only_test_requests: .user.login == "github-actions[bot]"
       and ((.body // "") | split("\r") | join("\n")
            | test($codex) and test($cfoot) and any(split("\n")[] | item; .asks)

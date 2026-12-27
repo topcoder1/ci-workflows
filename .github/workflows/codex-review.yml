@@ -36,7 +36,7 @@ on:
           the trailer: the model frequently omits it, and requiring it
           reddened a clean PR the first time this ran for real.
 
-          A request for a test counts here as before, though the review gate
+          A [P2] request for a test counts here as before, though the review gate
           and the merge check take it as advice (December 2026).
 
           Opting in also withdraws the auto-merge bypass on a bad review:
@@ -1301,9 +1301,9 @@ jobs:
           # 68 runs, medium in 18, high in 14. Medium costs about twice as
           # much a review as low and takes about 40 seconds, against 20. It
           # also asks for more tests, which held clean changes: 40 of 80
-          # runs, against low's 27. So test requests no longer hold a merge
+          # runs, against low's 27. So a [P2] test request holds no merge
           # (isTestRequest in review-gate-core.mjs, and
-          # unaddressed-findings.sh): that leaves 17 catches and 7 held.
+          # unaddressed-findings.sh): that leaves 17 catches and 8 held.
           # Lower one without the other and medium holds more merges than
           # low did. review-gate-recheck.mjs runs at the same effort.
           #

@@ -8,7 +8,7 @@
 // readLedger, merges ledgers from earlier heads with mergeLedgers, and stamps
 // `updated_at` before writing (decide leaves it as given).
 //
-// What blocks: Codex [P0]-[P2] items other than test requests (isTestRequest), Codex
+// What blocks: Codex [P0]-[P2] items other than [P2] test requests (isTestRequest), Codex
 // `regression:` findings, a Codex `VERDICT: REGRESSION` that nothing it lists accounts for
 // (parseCodexItems), and every Claude finding. [P3] items and test requests never block; the
 // summary lists them. An earlier blocking finding is re-checked once per new head (never at
@@ -87,11 +87,16 @@ const EMPTY_BUCKET =
   /^(?:none|nothing|n\/a|not applicable|no (?:findings|issues)|(?:0|zero) (?:findings?|issues?))(?: (?:found|identified|noted|reported|flagged|remain|to report|to flag))?[.!]?$/i;
 // Codex's review format ends an item's title with its place: `<title> — <path>:<lines>`.
 const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
-// A test request: a [P0]-[P2] item whose title is about tests, by these words alone. It is
-// advice: posted and listed, never blocking. Measured in December 2026 on saved reviews of 34
+// A test request: a [P2] item whose title asks for a test: it opens with Test or Assert and a
+// blank, or with Add, Cover or Exercise and then names a test or coverage, as a whole word with
+// no hyphen after it. The first word decides, for Codex writes titles as instructions: a word
+// about tests anywhere in one also took `Verify the SAML assertion signature` for a request. A
+// title can still open that way and report a defect (`Add a guard that keeps test routes off in
+// production`), so a [P0] or [P1] blocks whatever its title says. A test request is advice:
+// posted and listed, never blocking. Measured in December 2026 on saved reviews of 34
 // changes with a known bug and 40 clean ones, two runs each, at medium effort: test requests
 // alone held most of the clean runs that were held, and letting them through took held clean
-// runs from 40 of 80 to 7, for 1 of the 18 runs that caught a bug. Asking for the same in the
+// runs from 40 of 80 to 8, for 1 of the 18 runs that caught a bug. Asking for the same in the
 // prompt lost most of the catches, so the prompt still asks for missing tests and the rule is
 // applied afterwards. Only the title counts, never its place (a defect in a test file is a
 // defect) or its explanation, and an item with no place the gate can read still blocks. A
@@ -100,7 +105,10 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // together). jq's `\b` knows every script's letters where JavaScript's knows ASCII's, so the
 // word edges are spelled out here, as Unicode defines `\w` (UTS #18, annex C).
 const EDGE = '[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}]';
-const TEST_WORDS = new RegExp(`(?<!${EDGE})(?:tests?|tested|testing|untested|coverage|assert${EDGE}*)(?!${EDGE})`, 'iu');
+const TEST_REQUEST = new RegExp(
+  `^(?:(?:test|assert)[ \\t]|(?:add|cover|exercise)[ \\t](?:.*(?<!${EDGE}))?(?:tests?|tested|testing|untested|coverage)(?!${EDGE}|-))`,
+  'iu'
+);
 // A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N
 // issues`, `regression:`, the verdict, a list item, quoted or not, or a place in the code at the
 // margin. Codex prints each finding as a list item, and the [Pn] in it is the model's to write,
@@ -341,10 +349,10 @@ function lineAround(body, start, length) {
   return body.slice(body.lastIndexOf('\n', start) + 1, end < 0 ? body.length : end).trim();
 }
 
-// Whether an item of priority `prio` and text line `raw` is a test request (TEST_WORDS above).
+// Whether an item of priority `prio` and text line `raw` is a test request (TEST_REQUEST above).
 function isTestRequest(prio, raw) {
   const at = raw.match(LOCATION);
-  return prio <= 2 && at !== null && TEST_WORDS.test(at[1]) && !OTHER_PROBLEM.test(at[1]);
+  return prio === 2 && at !== null && TEST_REQUEST.test(at[1]) && !OTHER_PROBLEM.test(at[1]);
 }
 
 // How many problems a parsed Codex output reports: its [P0]-[P2] items, test requests among
@@ -381,7 +389,7 @@ export function codexFindings(parsed, prefix, firstHead, review = '') {
 }
 
 // A new open finding. Every Claude finding blocks; a Codex one blocks unless it is [P3] or a
-// test request.
+// [P2] test request.
 function newFinding({ id, lane, prio, where, text, detail, first_head }) {
   return {
     id,
