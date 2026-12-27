@@ -579,19 +579,20 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 
 # A TEST REQUEST is advice, not a finding: a [P2] item of a Codex review whose
 # TITLE asks for a test (TEST_REQUEST_RE): it opens with Test or Assert and a
-# blank, or with Add, Cover or Exercise and then names a test or coverage, as a
-# whole word with no hyphen after it. After Add the test must come before any
-# `to`, `that`, `for` or the like, so it is the thing to add: `Add the missing
-# login check to the test endpoint` asks for none. The first word decides, for
-# Codex writes titles as instructions: a word about tests anywhere in one also
-# took `Verify the SAML assertion signature` for a request. A title can still
-# open that way and report a defect (`Test credentials are accepted in
-# production`), so a [P0] or [P1] is a finding whatever its title says. At
-# medium effort, measured in December 2026 on saved reviews of 74 merged
-# changes, test requests alone held most of the clean changes that were held;
-# letting them through cost 1 of the 18 runs that caught a known bug. The review
-# gate reads the same titles the same way (ci-workflows review-gate-core.mjs,
-# isTestRequest, which says more; its selftest runs both on one corpus).
+# blank, or with Add, Cover or Exercise and then names a test, tests or
+# coverage, with `for`, `of`, `to`, `that`, `asserting`, `pinning` or `covering`
+# right after it, or nothing. Any other word there (`the test endpoint`, `test
+# accounts`) makes it a finding, so a title this rule doesn't know holds. The
+# first word decides, for Codex writes titles as instructions: a word about
+# tests anywhere in one also took `Verify the SAML assertion signature` for a
+# request. A title can still open that way and report a defect (`Test
+# credentials are accepted in production`), so a [P0] or [P1] is a finding
+# whatever its title says. At medium effort, measured in December 2026 on saved
+# reviews of 74 merged changes, test requests alone held most of the clean
+# changes that were held; letting them through cost 1 of the 18 runs that caught
+# a known bug. The review gate reads the same titles the same way (ci-workflows
+# review-gate-core.mjs, isTestRequest, which says more; its selftest runs both
+# on one corpus).
 #
 # A Codex comment is left out when test requests are all it reports: cut each
 # one, and each [P3] item, to its title, take VERDICT: REGRESSION off where it
@@ -624,7 +625,7 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
 CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^<>\n]*-->[[:space:]]*)?$'
 CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>[^[:space:]](.*[^[:space:]])?)[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
-TEST_REQUEST_RE='^((test|assert)[ \t]|(add(?=[ \t])((?![ \t](to|that|which|for|from|in|on|of|by|with|before|after|when|so)[ \t]).)*|(cover|exercise)[ \t].*)\b(tests?|tested|testing|untested|coverage)\b(?!-))'
+TEST_REQUEST_RE='^((test|assert)[ \t]|(add|cover|exercise)[ \t](.*\b)?(tests?|coverage)(?=[ \t]+(for|of|to|that|asserting|pinning|covering)[ \t]|[ \t]*$))'
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
 OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t>]*([-*+•]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
 

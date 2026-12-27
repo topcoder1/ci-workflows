@@ -1743,32 +1743,35 @@ while IFS='|' read -r blocks item; do
     v30_fail=1
   fi
 done <<'ITEMS'
-0|- [P2] Cover the untested rollback — ./src/b.py:4-9
-0|- [P2] Cover what is tested by hand — src/d.py:1
+0|- [P2] Add tests that reach the new branch — src/b.py:4
+0|- [P2] Add tests asserting the cached state — src/b.py:4-9
+0|- [P2] Add a test pinning the old format — src/d.py:1-1
+0|- [P2] Add a regression test covering the retry — src/d.py:1
+0|- [P2] Cover the rollback with a test — ./src/b.py:4-9
 0|- [P2] Assert that a denied login writes no session — `src/c.py:8`
 0|- [P2] Add coverage of the fallback — src/e.py:5-6
 0|- [P2] Add unit and integration tests to the parser — src/e.py:5-6
 0|- [P2] Exercise the counter in a test – src/g.py:7-8
-0|- [P2] Add testing for the old flag — src/d.py:1-1
-0|- [P2] Cover what the tests skip — src/d.py:1
 1|- [P0] Cover the untested rollback — ./src/b.py:4-9
 1|- [P1] Add a test for the retry path — src/a.py:3
 1|- [P2] Add the missing authorization check to the test endpoint — src/api.ts:10
 1|- [P2] Add a null check before the call in the coverage report — src/a.py:3
 1|- [P2] Add a guard that keeps test routes off in production — src/auth.ts:12
+1|- [P2] Add rate limiting against test accounts — src/auth.ts:12
+1|- [P2] Add a null check into the test hook — src/auth.ts:12
+1|- [P2] Add validation at the test endpoint — src/auth.ts:12
+1|- [P2] Cover the login bypass for test accounts — src/auth.ts:12
+1|- [P2] Exercise the login bypass with test accounts — src/auth.ts:12
+1|- [P2] Add test endpoint authorization — src/auth.ts:12
 1|- [P2] Add a test-mode check to the login route — src/auth.ts:12
-1|- [P2] Add a check which rejects test tokens — src/auth.ts:12
-1|- [P2] Add rate limiting for test accounts — src/auth.ts:12
-1|- [P2] Add isolation from test tenants — src/auth.ts:12
-1|- [P2] Add authentication in the test endpoint — src/auth.ts:12
-1|- [P2] Add a limit on test uploads — src/auth.ts:12
-1|- [P2] Add validation of test uploads — src/auth.ts:12
-1|- [P2] Add filtering by test tenant — src/auth.ts:12
-1|- [P2] Add a login page with test accounts disabled — src/auth.ts:12
-1|- [P2] Add a null check before the test hook runs — src/auth.ts:12
-1|- [P2] Add cleanup after test uploads — src/auth.ts:12
-1|- [P2] Add a guard when test mode is on — src/auth.ts:12
-1|- [P2] Add a lock so test runs cannot overlap — src/auth.ts:12
+1|- [P2] Add an early return if the test flag is set — src/auth.ts:12
+1|- [P2] Cover the untested rollback — ./src/b.py:4-9
+1|- [P2] Add testing for the old flag — src/d.py:1-1
+1|- [P2] Cover what the tests skip — src/d.py:1
+1|- [P2] Add a contest for new users — src/a.py:1
+1|- [P2] Add a guard against test tokens — src/auth.ts:12
+1|- [P2] Verify the login test for expired tokens — src/auth.ts:12
+1|- [P2] Add a load_test for the run — src/a.py:1
 1|- [P1] Test credentials are accepted in production — src/auth.ts:12
 1|- [P2] Verify test credentials are refused in production — src/auth.ts:12
 1|- [P2] Update the tests that delete live rows — src/a.py:3
@@ -1790,8 +1793,8 @@ done <<'ITEMS'
 1|- [P2] Tests never reach the new branch — src/a.py:3
 1|- [P2] The error path is not tested — src/c.py:8
 1|- [P2] Coverage amount is billed in the wrong currency — src/e.py:5-6
-1|- [P2] Add the тестtest helper — src/a.py:1
-1|- [P2] Add the testтест helper — src/a.py:1
+1|- [P2] Add a тестtest for the run — src/a.py:1
+1|- [P2] Add a testтест for the run — src/a.py:1
 0|* [P2] ADD A TEST — src/h.py:1
 0|  - [P2] Test the fallback - src/i.py:1
 0|+ [P2] Add a test — src/j.py:1
