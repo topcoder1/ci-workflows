@@ -1756,6 +1756,19 @@ done <<'ITEMS'
 1|- [P2] Add the missing authorization check to the test endpoint — src/api.ts:10
 1|- [P2] Add a null check before the call in the coverage report — src/a.py:3
 1|- [P2] Add a guard that keeps test routes off in production — src/auth.ts:12
+1|- [P2] Add a test-mode check to the login route — src/auth.ts:12
+1|- [P2] Add a check which rejects test tokens — src/auth.ts:12
+1|- [P2] Add rate limiting for test accounts — src/auth.ts:12
+1|- [P2] Add isolation from test tenants — src/auth.ts:12
+1|- [P2] Add authentication in the test endpoint — src/auth.ts:12
+1|- [P2] Add a limit on test uploads — src/auth.ts:12
+1|- [P2] Add validation of test uploads — src/auth.ts:12
+1|- [P2] Add filtering by test tenant — src/auth.ts:12
+1|- [P2] Add a login page with test accounts disabled — src/auth.ts:12
+1|- [P2] Add a null check before the test hook runs — src/auth.ts:12
+1|- [P2] Add cleanup after test uploads — src/auth.ts:12
+1|- [P2] Add a guard when test mode is on — src/auth.ts:12
+1|- [P2] Add a lock so test runs cannot overlap — src/auth.ts:12
 1|- [P1] Test credentials are accepted in production — src/auth.ts:12
 1|- [P2] Verify test credentials are refused in production — src/auth.ts:12
 1|- [P2] Update the tests that delete live rows — src/a.py:3
