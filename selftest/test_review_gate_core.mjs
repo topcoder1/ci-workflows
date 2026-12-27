@@ -741,6 +741,9 @@ test('a marked-up VERDICT: REGRESSION is the verdict, its line kept as written; 
 
 // Written out, never built from the rule's own words: a rule that narrowed or widened would
 // otherwise take its test with it.
+// Codex explains every item. One written here without an explanation gets the usual one of a test
+// request, so that its title alone decides.
+const explained = (item) => item.replace(/^([ \t]*[-*+][ \t]*\[P\d\].*)$(?!\n[ \t])/gm, '$1\n  No test covers it.');
 const TEST_REQUESTS = [
   '- [P2] Add a test for the retry path — src/retry.py:12-20',
   '- [P2] Test the new branch — `src/a.py:3`',
@@ -750,16 +753,25 @@ const TEST_REQUESTS = [
   '- [P2] Add a regression test covering the retry — src/d.py:1',
   '- [P2] Add an end-to-end regression test for the rollback — ./src/b.py:4-9',
   '- [P2] Add coverage of the fallback — src/e.py:5-6',
-  '- [P2] Add slow integration tests to the parser — src/e.py:5-6',
+  '- [P2] Add slow integration tests for the parser — src/e.py:5-6',
   '- [P2] Assert the post-state of the cache — src/f.py:7',
   '- [P2] Add the test – src/g.py:7-8',
   '- [P2] Add the missing regression test for the rollback — src/b.py:4',
   '- [P2] Add an Android login test for the app — src/b.py:4',
   '* [P2] ADD A TEST — src/h.py:1',
-  // a time or a version is no place in the code
-  '- [P2] Add a test for the 10:30 run — src/a.py:3',
-  '- [P2] Add a test for python:3.12 — src/a.py:3',
-  '- [P2] Test the switch at 02:00 — src/a.py:3',
+  // marks inside a word, letters of any alphabet, and a title as long as they get
+  '- [P2] Test src/a.py on python3.12 — src/a.py:3',
+  "- [P2] Test the caller's token — src/a.py:3",
+  '- [P2] Test the caller\u2019s token — src/a.py:3',
+  '- [P2] Add новый test for the run — src/a.py:3',
+  `- [P2] Test ${'a'.repeat(95)} — src/a.py:3`,
+  // what is joined is another thing to test
+  '- [P2] Add a test for the fix and the retry — src/a.py:3',
+  '- [P2] Test the lock and release paths — src/a.py:3',
+  // however the explanation says test, and wherever
+  '- [P2] Assert the exit code — src/a.py:3\n  The path is untested.',
+  '- [P2] Assert the exit code — src/a.py:3\n  It is new.\n\n    TESTS pass without it.',
+  '- [P2] Assert the exit code — src/a.py:3\n  `test_exit` never reads it.',
   // Test and Assert are the verb here, whatever verb comes later
   '- [P2] Test that expired tokens are refused — src/a.py:3',
   '- [P2] Test the case where the queue is empty — src/a.py:3',
@@ -776,14 +788,34 @@ const TEST_REQUESTS = [
   '- [P2] Assert what is logged — src/a.py:3',
   '- [P2] Add missing coverage for the fallback — src/a.py:3',
   '- [P2] Add regression coverage — src/a.py:3',
-  // neither markup nor a second blank changes a word
-  '- [P2] **Add a test for the empty input** — src/a.py:3',
-  '- [P2] Add a `retry` test for _the_ loop — src/a.py:3',
+  // neither a code mark nor a second blank changes a word
+  '- [P2] Add a `retry` test for `load_all` — src/a.py:3',
   '- [P2] Add  a test for the empty input — src/a.py:3',
   // a mark or a fixing word that joins nothing
   '- [P2] Test the pre-set values and obj.update calls — src/a.py:3',
-];
+].map(explained);
 const NOT_TEST_REQUESTS = [
+  // the explanation says no test: a check in the code, or a plain defect
+  '- [P2] Assert tenant ownership before the delete — src/a.py:3\n  Any tenant can delete the rows.',
+  '- [P2] Add a null test for the handler — src/a.py:3\n  A null row ends the worker.',
+  '- [P2] Test accounts bypass MFA — src/auth.ts:12\n  They sign in with a password alone.',
+  '- [P2] Add a test for the retry — src/a.py:3\n  The retry never ends in the latest contest.',
+  '- [P2] Add a test for the retry — src/a.py:3\n  The retry never ends.\nNo test covers it.',
+  // a mark that could join a second problem, whatever it joins
+  '- [P2] Add a test for the 10:30 run — src/a.py:3',
+  '- [P2] Add a test for python:3.12 — src/a.py:3',
+  '- [P2] **Add a test for the empty input** — src/a.py:3',
+  '- [P2] Test that `parse()` is called — src/a.py:3',
+  '- [P2] Test the -O flag — src/a.py:3',
+  "- [P2] Test the callers' tokens — src/a.py:3",
+  '- [P2] Add missing authorization check tests for the login — src/a.ts:3',
+  '- [P2] Add a missing\ttest for the loop — src/a.py:3',
+  '- [P2] Add a test for the retry, which never ends — src/a.py:3',
+  '- [P2] Add a test for the retry; utf8:3 leaks the token — src/a.py:3',
+  '- [P2] Test open and close — src/a.py:3',
+  `- [P2] Test ${'a'.repeat(96)} — src/a.py:3`,
+  '- [P2] Add a null test to the handler — src/a.py:3',
+  '- [P2] Add a test for the run and always reject missing tokens — src/a.py:3',
   // markup or an odd blank hides no word
   '- [P2] Test tokens **are** accepted in production — src/auth.ts:12',
   '- [P2] Test tokens _are_ accepted in production — src/auth.ts:12',
@@ -931,7 +963,7 @@ const NOT_TEST_REQUESTS = [
   '- [P2] Close the file — tests/a.py:3 — src/b.py:3',
   // the explanation is not the title
   '- [P2] Validate the signature first — src/a.py:1-2\n  No test covers this, so add one.',
-];
+].map(explained);
 
 test('a Codex [P2] item whose title asks for tests is advisory; its record keeps the priority', () => {
   for (const line of TEST_REQUESTS) {
@@ -1010,7 +1042,7 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     '• The retry loop never stops.',
     '> - The retry loop never stops.',
     '- [P3] Rename the helper',
-    '- [P2]\n  Add a rollback test — src/c.py:4',
+    '- [P2]\n  Add a rollback test — src/c.py:4\n  No test covers it.',
     'The file opened at src/b.py:3 is never closed.',
     'x:12 never closes the file.',
     '- [P3] One regression: the retry loop never stops — src/a.py:3',

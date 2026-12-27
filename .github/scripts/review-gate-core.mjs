@@ -87,52 +87,58 @@ const EMPTY_BUCKET =
   /^(?:none|nothing|n\/a|not applicable|no (?:findings|issues)|(?:0|zero) (?:findings?|issues?))(?: (?:found|identified|noted|reported|flagged|remain|to report|to flag))?[.!]?$/i;
 // Codex's review format ends an item's title with its place: `<title> — <path>:<lines>`.
 const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
-// A test request: a [P2] item whose title asks for a test, read without its markup and with one
-// blank between words (asWords), so that neither hides a word. It opens with Test or Assert, or it is `Add`, an article if any, at most two words, then test,
-// tests or coverage, and `for`, `of`, `to`, `that`, `asserting`, `pinning`, `covering` or nothing
-// after that. None of the two words is a JOINING_WORD or ends a clause (`,`, `;`, `:`, `.`, a
-// dash): `Add validation and tests` and `Add a check to test for expired tokens` ask for code. Before coverage each is a
-// TEST_WORD: `Add RLS coverage for the invoices table` asks for code too. Codex's requests are
-// that short, so a longer title, or one worded any other way, is a finding. After Test or Assert,
-// a STATEMENT_VERB with at most three words between makes it a statement, so a finding (`Test
-// credentials are accepted in production`, `Test never runs in CI`), unless `the`, `that`, `when`
-// or the like is one of them: `Test that expired tokens are refused` asks. A FIX_VERB with something
-// after it, right after `and`, `then`, `but`, `or`, `plus`, `also` or a mark, asks for a fix as well (`Add a test for the run and reject missing
-// tokens`), so a finding.
+// A test request: a [P2] item whose title asks for a test and whose explanation says `test`. It
+// is advice: posted and listed, never blocking.
 //
-// This reads words, not their meaning, and the lists of words are short on purpose. What passes for
-// a request and is none: a statement with another verb (`Test accounts bypass MFA`), with the
-// verb further on or a comma after it, or with `the` or the like before it (`Test credentials for
-// the admin are accepted`); a fix told with another verb, or not right after the joining word
-// (`and always reject missing tokens`, `while rejecting missing tokens`); an assertion wanted in
-// the code (`Assert tenant ownership before the delete`); a problem told in the request itself
-// (`Add a test for the retry, which never ends`), or code asked for in a request's words (`Add
-// missing coverage for the new workflow`, of CODEOWNERS). So a [P0] or [P1] blocks whatever its
-// title says. A request worded like a statement (`Test expired tokens are refused`) blocks, which
-// is the safe way to be wrong. A test request is advice: posted and listed, never blocking.
+// The title is at most 100 characters of plain words: letters and digits, with `'`, `.`, `/`, `_`
+// or `-` inside a word, read without its backticks and with one blank between words. Any other
+// mark could join a second problem or a fix, so it makes the title a finding. The words are Test
+// or Assert, then anything but a statement; or `Add`, an article if any, at most two words, then
+// test, tests or coverage, and `for`, `of`, `that`, `asserting`, `pinning`, `covering` or nothing
+// after that. A STATEMENT_VERB with at most three words before it makes a statement (`Test
+// credentials are accepted in production`, `Test never runs in CI`), unless `the`, `that`, `when`
+// or the like is one of them: `Test that expired tokens are refused` asks. With a JOINING_WORD
+// before test, `Add` asks for code (`Add validation and tests`, `Add a check to test for expired
+// tokens`), and so it does with anything but a TEST_WORD before coverage (`Add RLS coverage for
+// the invoices table`). A FIX_VERB at most two words after `and`, `then`, `but`, `or`, `plus` or
+// `also` asks for a fix as well (`Add a test for the run and always reject missing tokens`).
+//
+// Codex writes an explanation under every item, and 97 in 100 of its test requests say test in it.
+// One that doesn't is a finding: `Assert tenant ownership before the delete` can ask for a check in
+// the code, or stand over a plain defect.
+//
+// This reads words, not their meaning, so with an explanation that says test some pass for a
+// request and are none: a statement with another verb (`Test accounts bypass MFA`), with the verb
+// further on, or with `the` or the like before it (`Test credentials for the admin are accepted`);
+// a fix told with another verb, or further on (`while rejecting missing tokens`); code asked for, or
+// a problem told, in a request's words (`Add missing coverage for the new workflow`, of CODEOWNERS;
+// `Test the retry because it never ends`). So a [P0] or [P1] blocks whatever its title says. A
+// request with another mark, or worded like a statement or a fix (`Test expired tokens are
+// refused`, `Test create and delete`), blocks, which is the safe way to be wrong.
+//
 // Measured in December 2026 on saved reviews of 34 changes with a known bug and 40 clean ones, two
 // runs each, at medium effort: test requests alone held most of the clean runs that were held, and
 // letting them through took held clean runs from 40 of 80 to 8, for 1 of the 18 runs that caught a
 // bug. Asking for the same in the prompt lost most of the catches, so the prompt still asks for
-// missing tests and the rule is applied afterwards. Only the title counts, never its place (a
-// defect in a test file is a defect) or its explanation, and an item with no place the gate can
-// read still blocks. A `regression:` line is no item and always blocks.
-// unaddressed-findings.sh reads all of this the same way (V30 and V32 in
-// selftest/test_automerge_findings_gate.sh hold the two together).
+// missing tests and the rule is applied afterwards. The place never counts (a defect in a test
+// file is a defect), and an item with no place the gate can read still blocks. A `regression:` line
+// is no item and always blocks. unaddressed-findings.sh reads all of this the same way (V30 and V32
+// in selftest/test_automerge_findings_gate.sh hold the two together).
 const STATEMENT_VERB =
   '(?:(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(?:n?[^a-z \\t]t)?|cannot|won[^a-z \\t]t|never|still|not)';
 const FIX_VERB =
   '(?:add|avoid|block|change|clear|close|correct|delete|disable|drop|enable|enforce|escape|fix|guard|handle|keep|limit|log|make|move|preserve|prevent|raise|refuse|reject|remove|rename|replace|require|reset|restore|retry|return|revert|sanitize|set|skip|stop|throw|treat|update|use|validate)';
 const JOINING_WORD =
-  '(?:about|across|after|against|and|around|as|at|because|before|between|but|by|during|for|from|if|in|inside|into|like|nor|not|of|on|or|outside|over|per|plus|since|so|than|that|then|through|to|under|unless|until|using|via|when|where|which|while|with|within|without|yet|&|\\+)';
+  '(?:about|across|after|against|and|around|as|at|because|before|between|but|by|during|for|from|if|in|inside|into|like|nor|not|of|on|or|outside|over|per|plus|since|so|than|that|then|through|to|under|unless|until|using|via|when|where|which|while|with|within|without|yet)';
 const TEST_WORD =
   '(?:automated|behavioral|branch|direct|e2e|end-to-end|integration|missing|regression|test|unit)';
 const TEST_REQUEST = new RegExp(
-  `^(?:(?:test|assert) (?![^\\p{Alphabetic}\\p{Nd} ]+ )(?!(?:(?!(?:an?|the|that|when|where|whether|if|how|what|which) )[^ ]+ ){0,3}${STATEMENT_VERB} )` +
-    `|add (?:(?:an?|the) )?(?:(?:(?!${JOINING_WORD} )[\\p{Alphabetic}\\p{Nd}](?:[^ ,;:—–]*[^ ,;:—–.!?])? ){0,2}tests?|(?:${TEST_WORD} ){0,2}coverage)` +
-    '(?: (?:for|of|to|that|asserting|pinning|covering) |$))',
+  `^(?:(?:test|assert) (?!(?:(?!(?:an?|the|that|when|where|whether|if|how|what|which) )[^ ]+ ){0,3}${STATEMENT_VERB} )` +
+    `|add (?:(?:an?|the) )?(?:(?:(?!${JOINING_WORD} )[^ ]+ ){0,2}tests?|(?:${TEST_WORD} ){0,2}coverage)` +
+    '(?: (?:for|of|that|asserting|pinning|covering) |$))',
   'iu'
 );
+const SAYS_TEST = /(?<![\p{Alphabetic}\p{Nd}])(?:un)?test(?:s|ed|ing)?(?![\p{Alphabetic}\p{Nd}])/iu;
 // A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N
 // issues`, `regression:`, the verdict, a list item, quoted or not, whatever its mark (`-`, `•`,
 // `—`, `1.`, `(a)`, `### 1.`), or a place in the code at the margin or opening an indented line. Codex
@@ -156,16 +162,14 @@ const OTHER_PROBLEM = new RegExp(
   ].join('|'),
   'imu'
 );
-// A title can hold a second item, so one with a sign of its own is no test request. There a
-// place is a name and a line (`src/a.py:3`, `Makefile:3`), but a time or a version is none
-// (`the 10:30 run`, `python:3.12`), and a bare name that ends in a digit is missed (`utf8:3`).
+// What no test request's title holds: a sign, any mark that is not inside a word, or a fix.
 const TITLE_PROBLEM = new RegExp(
   [
     ...SIGNS,
-    '[—–-]\\s+`?[^\\s`]+:\\d',
-    '(?:\\.[a-z][a-z0-9_]{0,9}|/[^\\s:]{1,80}):\\d',
-    '[^\\s\\d]:\\d+(?!\\.?\\d)',
-    `(?:(?:[^\\p{Alphabetic}\\p{Nd} ]|[ (](?:and(?:/or)?|then|but|or|plus|also)) |[,;(—–])${FIX_VERB}[ ,;:—–]`,
+    "[^\\p{Alphabetic}\\p{Nd} '’./_-]",
+    '(?:^| )[^\\p{Alphabetic}\\p{Nd}]',
+    '[^\\p{Alphabetic}\\p{Nd}](?: |$)',
+    ` (?:and(?:/or)?|then|but|or|plus|also) (?:(?!(?:an?|the) )[^ ]+ ){0,2}${FIX_VERB}(?: |$)`,
   ].join('|'),
   'iu'
 );
@@ -273,12 +277,12 @@ export function parseCodexItems(text) {
   }
   // one blank for each mark, so the match's place is the same in the body
   const verdict = body.replace(/[`*_]/g, ' ').match(VERDICT_REGRESSION);
-  const asks = items.some((item) => isTestRequest(item.prio, item.raw));
-  const listed = regression.length > 0 || items.some((item) => item.prio <= 2 && !isTestRequest(item.prio, item.raw));
+  const asks = items.some(isTestRequest);
+  const listed = regression.length > 0 || items.some((item) => item.prio <= 2 && !isTestRequest(item));
   return {
     items,
     regression,
-    verdict_regression: !listed && (asks ? OTHER_PROBLEM.test(besides(body)) : verdict !== null),
+    verdict_regression: !listed && (asks ? OTHER_PROBLEM.test(besides(body, items)) : verdict !== null),
     verdict_line: verdict ? lineAround(body, verdict.index, verdict[0].length) : '',
   };
 }
@@ -286,12 +290,13 @@ export function parseCodexItems(text) {
 // What a review says besides its test requests: the review without their lines, each [P3] item
 // cut to its title, and without VERDICT: REGRESSION where that ends a line. An item with
 // no place, or its text on a line of its own, is no line Codex prints, and stays whole.
-function besides(body) {
+function besides(body, items) {
+  const asks = new Set(items.filter(isTestRequest).map((item) => item.raw));
   const lines = body.split('\n').map((line) => {
     const tag = line.match(ITEM_START)?.[0] ?? '';
     const raw = line.slice(tag.length).trim();
     const prio = Number(tag.at(-2));
-    if (isTestRequest(prio, raw)) return '';
+    if (prio === 2 && asks.has(raw)) return '';
     return (prio === 3 && raw.match(LOCATION)?.[1]) || line.replace(VERDICT_ENDS_LINE, '');
   });
   return lines.join('\n');
@@ -391,20 +396,12 @@ function lineAround(body, start, length) {
   return body.slice(body.lastIndexOf('\n', start) + 1, end < 0 ? body.length : end).trim();
 }
 
-// A title as its words read: no markup, one blank between two words.
-function asWords(title) {
-  return title
-    .replace(/[*`~]+|(?<![\p{Alphabetic}\p{Nd}])_+|_+(?![\p{Alphabetic}\p{Nd}])/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-// Whether an item of priority `prio` and text line `raw` is a test request (TEST_REQUEST above).
-function isTestRequest(prio, raw) {
+// Whether an item is a test request (TEST_REQUEST above).
+function isTestRequest({ prio, raw, detail }) {
   const title = raw.match(LOCATION)?.[1];
-  if (prio !== 2 || title === undefined) return false;
-  const words = asWords(title);
-  return TEST_REQUEST.test(words) && !TITLE_PROBLEM.test(words) && !TITLE_PROBLEM.test(title);
+  if (prio !== 2 || title === undefined || [...title].length > 100 || !SAYS_TEST.test(detail)) return false;
+  const words = title.replaceAll('`', ' ').split(' ').filter(Boolean).join(' ');
+  return TEST_REQUEST.test(words) && !TITLE_PROBLEM.test(words);
 }
 
 // How many problems a parsed Codex output reports: its [P0]-[P2] items, test requests among
@@ -416,7 +413,7 @@ export function codexReported(parsed) {
 
 // How many of them block.
 export function codexBlocking(parsed) {
-  return codexReported(parsed) - parsed.items.filter((item) => isTestRequest(item.prio, item.raw)).length;
+  return codexReported(parsed) - parsed.items.filter(isTestRequest).length;
 }
 
 // One open finding per item (id `<prefix>:<index>`; [P3] and test requests non-blocking), then one per
@@ -447,7 +444,7 @@ function newFinding({ id, lane, prio, where, text, detail, first_head }) {
     id,
     lane,
     prio: prio ?? null,
-    blocking: lane === 'claude' || prio == null || (prio <= 2 && !isTestRequest(prio, String(text ?? ''))),
+    blocking: lane === 'claude' || prio == null || (prio <= 2 && !isTestRequest({ prio, raw: String(text ?? ''), detail: detail ?? '' })),
     where: where ?? '',
     text: typeof text === 'string' ? clip(text, TEXT_LIMIT) : (text ?? ''),
     detail: detail ?? '',

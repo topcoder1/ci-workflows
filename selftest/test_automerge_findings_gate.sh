@@ -1631,7 +1631,7 @@ fi
 #
 # The review gate reads a [P2] item whose title asks for tests as advisory
 # (review-gate-core.mjs, isTestRequest). This check holds the merge in every
-# repo where that gate only reports, so the two must agree: V30 and V32 run both
+# repo where that gate only reports, so the two must agree: V30, V32 and V35 run both
 # on one corpus. The corpus is written out here, never built from either rule.
 # ---------------------------------------------------------------------------
 ACTIONS='github-actions[bot]'
@@ -1646,6 +1646,7 @@ expect_rc 0 "V28a one test request, the lane's REGRESSION line" "$(codex_says "$
 VERDICT: REGRESSION")" "$ACTIONS"
 expect_rc 0 "V28b two of them" "$(codex_says "$ASK
 - [P2] Assert the post-state of the cache — ./src/cache.py:7
+  The test stops at the write.
 
 VERDICT: REGRESSION")" "$ACTIONS"
 expect_rc 0 "V28c the comment with CRLF line ends" "$(codex_says "$ASK
@@ -1733,11 +1734,12 @@ both_read() {
   ' "file://$PWD/.github/scripts/review-gate-core.mjs" "$1" < /dev/null)
 }
 
-# V30. The gate and this check read each title alike.
+# V30. The gate and this check read each title alike, over an explanation that says test.
 v30_fail=0
 while IFS='|' read -r blocks item; do
   [ -n "$item" ] || continue
-  both_read "$item"
+  both_read "$item
+    No test covers it."
   if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
     echo "✗ V30 [$item]: expected $blocks, this check says $got, the review gate $gate"
     v30_fail=1
@@ -1750,13 +1752,22 @@ done <<'ITEMS'
 0|- [P2] Add an end-to-end regression test for the rollback — ./src/b.py:4-9
 0|- [P2] Assert that a denied login writes no session — `src/c.py:8`
 0|- [P2] Add coverage of the fallback — src/e.py:5-6
-0|- [P2] Add slow integration tests to the parser — src/e.py:5-6
+1|- [P2] Add slow integration tests to the parser — src/e.py:5-6
 0|- [P2] Add the test – src/g.py:7-8
 0|- [P2] Add the missing regression test for the rollback — src/b.py:4
 0|- [P2] Add an Android login test for the app — src/b.py:4
 0|- [P2] Add missing coverage for the fallback — src/a.py:3
-0|- [P2] **Add a test for the empty input** — src/a.py:3
-0|- [P2] Add a `retry` test for _the_ loop — src/a.py:3
+1|- [P2] **Add a test for the empty input** — src/a.py:3
+0|- [P2] Add a `retry` test for `load_all` — src/a.py:3
+1|- [P2] Add a retry test for _the_ loop — src/a.py:3
+1|- [P2] Test that `parse()` is called — src/a.py:3
+1|- [P2] Add a test for the retry; utf8:3 leaks the token — src/a.py:3
+1|- [P2] Add a test for the retry, which never ends — src/a.py:3
+1|- [P2] Add a null test to the handler — src/a.py:3
+1|- [P2] Add a test for the run and always reject missing tokens — src/a.py:3
+0|- [P2] Add a test for the fix and the retry — src/a.py:3
+0|- [P2] Test src/a.py on python3.12 — src/a.py:3
+0|- [P2] Test the caller’s token — src/a.py:3
 0|- [P2] Add  a test for the empty input — src/a.py:3
 0|- [P2] Test the pre-set values and obj.update calls — src/a.py:3
 1|- [P2] Test tokens **are** accepted in production — src/auth.ts:12
@@ -1846,9 +1857,9 @@ done <<'ITEMS'
 1|- [P2] Add a test for the retry path
 1|- [P2] Close the file — tests/my app.py:3
 1|- [P2] Add a test for the retry path — src/a.py:3 and stop the loop
-0|- [P2] Add a test for the 10:30 run — src/a.py:3
-0|- [P2] Add a test for python:3.12 — src/a.py:3
-0|- [P2] Test the switch at 02:00 — src/a.py:3
+1|- [P2] Add a test for the 10:30 run — src/a.py:3
+1|- [P2] Add a test for python:3.12 — src/a.py:3
+1|- [P2] Test the switch at 02:00 — src/a.py:3
 0|- [P2] Test that expired tokens are refused — src/a.py:3
 0|- [P2] Test the case where the queue is empty — src/a.py:3
 0|- [P2] Test when retries are due — src/a.py:3
@@ -1918,6 +1929,32 @@ else
   failed=1
 fi
 
+# V35. They read each explanation alike too.
+v35_fail=0
+while IFS='|' read -r blocks why; do
+  [ -n "$why" ] || continue
+  both_read "$(printf '%b' "- [P2] Assert tenant ownership before the delete — src/a.py:3$why")"
+  if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
+    echo "✗ V35 [$why]: expected $blocks, this check says $got, the review gate $gate"
+    v35_fail=1
+  fi
+done <<'WHY'
+1|\n
+1|\n  Any tenant can delete the rows of another.
+1|\n  The latest contest and the attestation still pass.
+1|\n  Any tenant can delete the rows.\nNo test covers it.
+0|\n  No test covers it.
+0|\n  The check is untested.
+0|\n  It is new.\n\n    TESTS pass without it.
+0|\n  `test_delete` never reads the owner.
+0|\n\tNo test covers it.
+WHY
+if [ "$v35_fail" -eq 0 ]; then
+  echo "✓ V35 this check and the review gate read an explanation alike"
+else
+  failed=1
+fi
+
 # V32. They read what stands beside a test request alike too: each holds on any sign
 # of another problem, however Codex wrote it, as each did before test requests became
 # advice. Every line goes between a test request and VERDICT: REGRESSION.
@@ -1983,10 +2020,10 @@ done <<'BESIDE'
 1|x:12 never closes the file.
 1|- [P3] regression: src/a.py:3 - drops the header — src/a.py:3
 1|- [P3] VERDICT: REGRESSION — src/a.py:3
-1|- [P2] Add a test — src/a.py:1\rregression: src/b.py:3 - drops the auth header — src/b.py:3
+1|- [P2] Add a test — src/a.py:1\r  No test covers it.\rregression: src/b.py:3 - drops the auth header — src/b.py:3
 1|  No test reaches it.\r- Close the file on the error path — src/b.py:3
-0|- [P2] Add a rollback test — src/c.py:4
-0|-[P2] Add a rollback test — src/c.py:4
+0|- [P2] Add a rollback test — src/c.py:4\n  No test covers it.
+0|-[P2] Add a rollback test — src/c.py:4\n  No test covers it.
 0|- [P3] Rename the helper — src/u.py:1
 0|  The loop at src/retry.py:14 runs three times.
 0|  Nothing reads p1_count, max_p2, p2sh or STAGE_P0_END.
