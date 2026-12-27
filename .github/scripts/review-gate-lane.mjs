@@ -57,9 +57,14 @@ const INLINE_TOOL = 'mcp__github_inline_comment__create_inline_comment';
 const CLAIM = /^flagged +([0-9]+) +(?:issues?|bugs?|findings?|problems?)/i;
 // The same with what kind of issue it is before the noun ("Flagged 2 low-severity issues"), or
 // with "comments". Only words like those real reviews use there: any word at all would take "1
-// critical and two minor issues" for one. Never a count of zero, which says nothing of the rest.
+// critical and two minor issues" for one. Never a count of zero, which says nothing of the rest,
+// nor "high-severity": a comment tagged as minor would let the finding it speaks of through.
 const KIND_CLAIM =
-  /^flagged +([1-9][0-9]*)(?: +(?:inline|minor|(?:low|medium|moderate|high)-(?:severity|impact|confidence)))* +(?:issues?|bugs?|findings?|problems?|comments?)\b/i;
+  /^flagged +([1-9][0-9]*)(?: +(?:inline|minor|(?:low|medium|moderate)-(?:severity|impact)|(?:low|medium|moderate|high)-confidence))* +(?:issues?|bugs?|findings?|problems?|comments?)\b/i;
+// What follows a claim that counts more issues ("Flagged 1 issue and 2 high-severity issues"):
+// its first number is not how many there are.
+const COUNTS_MORE =
+  /\b(?:and|plus) +(?:[0-9]+|an?|one|two|three|four|five|another) +(?:[\w-]+ +){0,2}(?:issues?|bugs?|findings?|problems?|ones?)\b/i;
 
 const COMMANDS = {
   config: { flags: ['repo', 'base', 'default'], required: ['repo', 'base'] },
@@ -221,7 +226,8 @@ function readRules(gh, repo, ref) {
 // inline — see comments.", "No issues found. ..." or "Skipped: ...". The first line that isn't
 // blank, past any markdown it opens with, decides, whichever of the three it opens with: a
 // "flagged N <issues>" there is a claim of N (without the lost-findings guard's need for the
-// word "inline": a claim the gate counts must be found), and one anywhere else claims nothing.
+// word "inline": a claim the gate counts must be found), unless the line goes on to count more,
+// and one anywhere else claims nothing.
 // Anything else is an error, never a guess.
 export function claudeClaim(text) {
   const summary = String(text ?? '').replace(/\r\n?/g, '\n');
@@ -230,7 +236,8 @@ export function claudeClaim(text) {
   const claim = opening.match(CLAIM) ?? opening.match(KIND_CLAIM);
   if (claim) {
     const count = Number(claim[1]);
-    return Number.isSafeInteger(count) ? { outcome: 'reviewed', claimed_count: count } : { outcome: 'error' };
+    const whole = Number.isSafeInteger(count) && !COUNTS_MORE.test(opening.slice(claim[0].length));
+    return whole ? { outcome: 'reviewed', claimed_count: count } : { outcome: 'error' };
   }
   if (/^no issues found\b/i.test(opening)) return { outcome: 'reviewed', claimed_count: 0 };
   if (/^skipped:/i.test(opening)) return { outcome: 'skipped', skip_reason: 'docs_only' };

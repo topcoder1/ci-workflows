@@ -388,6 +388,32 @@ test('claim: "flagged N" may say what kind of issue, in the words real reviews u
   }
 });
 
+// Two minor findings no longer hold a pull request, so a count that leaves out a serious one, or
+// a summary that calls serious what its comment tags as minor, can't be read as a whole review.
+test('claim: a summary that counts more issues further on, or calls one high-severity, is an error', async () => {
+  const { claudeClaim } = await lane();
+  for (const text of [
+    'Flagged 1 minor issue and 2 high-severity issues inline.',
+    'Flagged 1 issue and 2 high-severity issues inline.',
+    'Flagged 2 minor issues inline, plus one serious bug outside the diff.',
+    'Flagged 1 low-severity issue inline and another in the summary: and another high-severity issue.',
+    'Flagged 1 issue inline (and a serious problem that has no line in the diff).',
+    'Flagged 0 issues and 2 bugs.',
+    'Flagged 1 high-severity issue inline.',
+    'Flagged 1 high-impact issue inline.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'error' }, text);
+  }
+  for (const text of [
+    'Flagged 2 issues inline: a race and a leak in the retry.',
+    'Flagged 2 issues inline, and I ran no tests.',
+    'Flagged 2 high-confidence issues inline.',
+    'Flagged 2 medium-severity issues inline.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'reviewed', claimed_count: 2 }, text);
+  }
+});
+
 test('claim: any other summary, or none, is an error', async () => {
   const { claudeClaim } = await lane();
   for (const text of [
