@@ -100,6 +100,12 @@ Auto-merges Dependabot PRs for patch (and optionally minor) version bumps once r
 
 **A GitHub App instead of the PAT (optional):** `app_client_id` (input, not a secret) and `app_private_key` (secret). With both set, the job mints a one-hour token of that App, limited to the caller repository and to Contents and Pull requests write, and arms with it instead of `automerge_pat`; the revoke uses it as its fallback. GitHub attributes the merge to the App's bot, and an App's merge still fires push workflows, so no user's token needs to reach the job. The App must be installed on the caller repository with those two permissions. One setting without the other fails the arm job, which then arms nothing rather than arming with another token; a mint that fails does the same. Map the key from the Actions store, like the PAT, never from the Dependabot store. Pinned by `selftest/test_dependabot_app_token.py`.
 
+### `claude-author-automerge.yml` quiet timer
+
+The default wait stays on the runner. An external timer can opt in by updating the caller repository variable `AUTOMERGE_RECHECK_HEARTBEAT` with its Unix timestamp. Only set this variable at repository scope after the timer is installed. The caller must use the standard file name and match the copy on main. A heartbeat at most 15 minutes old lets the workflow defer an unarmed, open, same-repository PR while review is pending. Missing or stale heartbeats and existing arms keep the inline wait. Keep `findings_quiet_minutes` enabled.
+
+A deferred run reports `clear=0` and a successful **Quiet gate deferred for recheck** step. Its timer must re-run only the latest matching attempt on the same live head. Each new attempt repeats all checks, including the findings detector once reviews are quiet. The timer has no authority to clear a gate. If the timer stops after a deferral, manually re-run that pending workflow after the heartbeat expires.
+
 ### `coverage-floor.yml`
 
 Measures test coverage on pull requests and pushes, and fails a pull request whose coverage falls below the floor recorded in the caller's `.coverage-floor` file. On a push to `main` while no floor exists, it opens a PR that seeds one. The required check is `<caller job> / Measure coverage and enforce floor`.

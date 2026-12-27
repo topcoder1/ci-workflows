@@ -175,6 +175,7 @@ if [ "$1" = "-u" ] && [ "$2" = "+%s" ]; then cat "$T_NOW"; exit 0; fi
 if [ "$1" = "-u" ] && [ "$2" = "-d" ]; then
   case "$3" in
     2026-01-01T00:00:00Z) echo 1000000 ;;
+    2026-01-01T01:00:00Z) echo 1003000 ;;
     2026-01-01T02:00:00Z) echo 1006800 ;;
     2026-01-01T09:09:09Z) echo $(( $(cat "$T_NOW") - 100 )) ;;
     *) echo "date-stub: unmapped timestamp '$3'" >&2; exit 1 ;;
@@ -198,6 +199,12 @@ cat > "$T/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$T_DIR/gh.log"
 case "$*" in
+  "api repos/o/r/contents/.github/workflows/claude-author-automerge.yml?ref=main "*)
+    echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; exit 0 ;;
+  "api repos/o/r/contents/.github/workflows/claude-author-automerge.yml?ref=abcdef "*)
+    cat "$T_DIR/head-blob"; exit $? ;;
+  "api repos/o/r/pulls/1")
+    cat "$T_DIR/live.json"; exit $? ;;
   *pulls/*/commits*)
     [ -f "$T_DIR/fail_commits" ] && exit 1
     cat "$T_DIR/commits.json"; exit 0 ;;
@@ -260,7 +267,8 @@ exec_gate() {
   PATH="$T/bin:$PATH" T_DIR="$CASE" T_NOW="$CASE/now" \
     GITHUB_OUTPUT="$CASE/output" GITHUB_REPOSITORY="o/r" \
     PR=1 PR_URL="https://example.invalid/pr/1" QUIET_MINUTES="$1" \
-    PR_CREATED_AT="" \
+    PR_CREATED_AT="" RECHECK_HEARTBEAT="${2:-}" EVENT_UPDATED_AT="${3:-}" \
+    GITHUB_RUN_ATTEMPT="${4:-1}" HEAD_SHA="abcdef" \
     bash "${QF_SH:-$T/qf.sh}" > "$CASE/stdout" 2>&1
   RC=$?
   set -e
@@ -374,6 +382,57 @@ else
   echo "✗ B5: rc=$RC sleeps=[$(tr '\n' ' ' < "$CASE/sleep.log")] output=[$(tr '\n' ' ' < "$CASE/output")]"
   failed=1
 fi
+
+# The worker defers only a live, unarmed PR. Check both the marker and
+# the verdict: the arm step can never run on the deferred result.
+grep -A1 '^      - name: Quiet gate deferred for recheck$' "$WF" |
+  grep -F "if: steps.quiet_findings.outputs.reason == 'deferred'" >/dev/null
+live='{"state":"open","base":{"ref":"main"},"draft":false,"head":{"repo":{"full_name":"o/r"},"sha":"abcdef"},"auto_merge":null}'
+for variant in healthy stale future invalid unknown armed moved old recovery failing older-caller caller-unavailable retargeted; do
+  new_case
+  printf '%s' "$OLD_COMMITS" > "$CASE/commits.json"
+  printf '%s' "$YOUNG_INLINE" > "$CASE/inline.json"
+  printf '%s' "$live" > "$CASE/live.json"
+  echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > "$CASE/head-blob"
+  beat=1006900
+  event=2026-01-01T02:00:00Z
+  attempt=1
+  case "$variant" in
+    older-caller) echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > "$CASE/head-blob" ;;
+    caller-unavailable) rm "$CASE/head-blob" ;;
+    retargeted) echo "${live/main/other}" > "$CASE/live.json" ;;
+    stale) beat=1006099 ;;
+    future) beat=1007001 ;;
+    invalid) beat=oops ;;
+    unknown) echo '{}' > "$CASE/live.json" ;;
+    armed) echo "${live/null/true}" > "$CASE/live.json" ;;
+    moved) echo "${live/abcdef/abcdef2}" > "$CASE/live.json" ;;
+    old) attempt=3; event=2026-01-01T01:00:00Z ;;
+    recovery) attempt=4; event=2026-01-01T00:00:00Z ;;
+    failing) touch "$CASE/fail_commits" ;;
+  esac
+  exec_gate 20 "$beat" "$event" "$attempt"
+  case "$variant" in
+    healthy)
+      [ "$RC" -eq 0 ] && [ ! -s "$CASE/sleep.log" ] &&
+        grep -qx 'clear=0' "$CASE/output" && grep -qx 'reason=deferred' "$CASE/output" &&
+        ! grep -q 'unaddressed-findings.sh' "$CASE/gh.log" || failed=1 ;;
+    old)
+      [ "$RC" -eq 0 ] && grep -qx 'reason=quiet-cap' "$CASE/output" &&
+        grep -qx 'disable-auto' "$CASE/calls.log" || failed=1 ;;
+    failing) [ "$RC" -ne 0 ] || failed=1 ;;
+    *)
+      [ "$RC" -eq 0 ] && grep -qx '1000' "$CASE/sleep.log" &&
+        grep -qx 'reason=quiet+clean' "$CASE/output" || failed=1 ;;
+  esac
+  echo "B5 worker $variant: rc=$RC $(tr '\n' ' ' < "$CASE/output")"
+done
+new_case
+printf '%s' "$OLD_COMMITS" > "$CASE/commits.json"
+echo 1 > "$CASE/checker_rc"
+exec_gate 20 1006900 2026-01-01T02:00:00Z 2
+[ "$RC" -eq 0 ] && grep -qx 'reason=findings' "$CASE/output" &&
+  grep -qx 'disable-auto' "$CASE/calls.log" || failed=1
 
 # B6. No anchor resolvable ⇒ nonzero exit (an absence is not a timestamp).
 new_case
