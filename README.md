@@ -126,7 +126,7 @@ Measures test coverage on pull requests and pushes, and fails a pull request who
 
 **`pre_measured_coverage_artifact`** names an artifact that an earlier job of the caller uploaded. `measure` downloads it into `$RUNNER_TEMP`, outside the checkout, and reads only `coverage-percent.txt` from it, as data.
 
-Pinned by `selftest/test_coverage_floor_split.py` (the split, the routing between the two measuring jobs, the checks on handed-over values, and a verdict that cannot skip), `selftest/test_coverage_floor_script_inputs.py` (no `${{ inputs.* }}` or `${{ needs.* }}` pasted into a writing job's script, and the artifact unpacked outside the checkout), `selftest/test_coverage_floor_main_alert.py`, and the coverage-floor tests in `selftest/test_workflow_guards.py`.
+Pinned by `selftest/test_coverage_floor_split.py` (the split, the routing between the two measuring jobs, the checks on handed-over values, and a verdict that cannot skip), `selftest/test_coverage_floor_script_inputs.py` (no `${{ inputs.* }}` or `${{ needs.* }}` pasted into a writing job's script, and the artifact unpacked outside the checkout), `selftest/test_coverage_floor_checkout_ref.py` (a pull request's run checks out the commit of its event, even after the branch is deleted or has moved on), `selftest/test_coverage_floor_main_alert.py`, and the coverage-floor tests in `selftest/test_workflow_guards.py`.
 
 **Caller template:** `~/.claude/templates/ci-workflows/callers/coverage-floor.yml`
 
