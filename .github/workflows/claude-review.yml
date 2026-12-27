@@ -1852,14 +1852,17 @@ jobs:
             # when the review gate says a finding that blocks was never
             # posted. The text is Claude's, on one line after our own words,
             # with `##[`, which the runner reads anywhere in a line, broken
-            # (selftest/test_review_lanes_log_commands.py).
+            # (selftest/test_review_lanes_log_commands.py). A field that is an
+            # object or a list is not shown: the redactor reads values, not
+            # the names of fields. Cut before `##[` is broken, which is slow
+            # on a long text full of them.
             if [ "$INLINE_ERR" -gt 0 ]; then
               if jq -c --arg t "$INLINE_TOOL" '
                      ([.[] | objects | select(.type == "user") | .message.content[]? | objects | select(.type == "tool_result" and .is_error == true) | .tool_use_id]) as $err
                      | [.[] | objects | select(.type == "assistant") | .message.content[]? | objects
                         | select(.type == "tool_use" and .name == $t and ((.id as $i | $err | index($i)) != null)) | .input]' "$EXECUTION_FILE" > "$T/failed.json" 2>/dev/null \
                  && python3 "$REDACTOR" --json "$T/failed.json" \
-                 && jq -r '.[] | objects | "inline comment failed to post: \({path, line, body} | tojson | gsub("##\\["; "#?["))"' "$T/failed.json" > "$T/failed.txt" 2>/dev/null; then
+                 && jq -r '.[] | objects | "inline comment failed to post: \({path, line, body} | map_values(if type == "object" or type == "array" then "(not plain text)" else . end) | tojson | .[:2000] | gsub("##\\["; "#?["))"' "$T/failed.json" > "$T/failed.txt" 2>/dev/null; then
                 while IFS= read -r failure; do
                   note "${failure:0:2000}"
                 done < "$T/failed.txt"

@@ -55,6 +55,7 @@ import re
 import shutil
 import string
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1605,6 +1606,26 @@ def test_the_guard_redacts_a_comment_that_failed_before_it_cuts_and_logs_it(tmp_
     assert FAILED_LINE + '{"path":"config.py","line":12,"body":"xxx' in harness.logs[-1]
     assert_gone(harness.everything(), [key])
     assert key[:10] not in harness.logs[-1], "the line was cut before it was redacted"
+
+
+@pytest.mark.parametrize("field", ["path", "line", "body"])
+def test_the_guard_logs_no_field_of_a_failed_comment_that_is_not_plain(field, tmp_path):
+    # The redactor reads values, not the names of fields.
+    key = "at_" + rand(29)
+    for shape in ({key: "x"}, [{key: "x"}]):
+        given = {"path": "config.py", "line": 12, "body": "a comment", field: shape}
+        harness = failed_inline_comment(tmp_path / type(shape).__name__, "", given=given)
+        assert FAILED_LINE in harness.logs[-1]
+        assert f'"{field}":"(not plain text)"' in harness.logs[-1]
+        assert_gone(harness.everything(), [key])
+
+
+def test_the_guard_logs_a_long_hostile_comment_that_failed_in_no_time(tmp_path):
+    started = time.monotonic()
+    harness = failed_inline_comment(tmp_path, "##[" * 60000)
+    assert FAILED_LINE + '{"path":"config.py","line":12,"body":"#?[#?[' in harness.logs[-1]
+    # Breaking every `##[` before the line is cut took over half a minute.
+    assert time.monotonic() - started < 15
 
 
 def test_the_guard_without_the_redactor_logs_no_failed_comment(tmp_path):

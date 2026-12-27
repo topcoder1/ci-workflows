@@ -455,6 +455,7 @@ test('claim: prose after the count that counts nothing leaves the claim as it is
     'Flagged 2 issues inline: a race and a lock hiding the bug.',
     'Flagged 2 issues inline: a leak and one lock hiding the bug.',
     'Flagged 2 issues inline: a race and a more subtle leak.',
+    'Flagged 2 issues inline in 2 comments.', // no "and" or comma before the number
     'Flagged 2 issues inline (moderate confidence), and the comments say how to fix them.',
     'Flagged 2 issues inline: `a.py` drops the error, `b.py` retries 3 times.',
   ]) {
