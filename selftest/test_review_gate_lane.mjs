@@ -414,6 +414,54 @@ test('claim: a summary that counts more issues further on, or calls one high-sev
   }
 });
 
+// Every word the check for a second count knows, one by one, so none can drop out unseen.
+test('claim: a second count is seen in each of its wordings', async () => {
+  const { claudeClaim } = await lane();
+  const error = (text) => assert.deepEqual(claudeClaim(text), { outcome: 'error' }, text);
+  for (const lead of [' and ', ' plus ', ', ', '; ', ' (']) {
+    for (const number of ['2', '12', 'one', 'two', 'three', 'four', 'five', 'another']) {
+      error(`Flagged 1 issue inline${lead}${number} high-severity problem.`);
+    }
+  }
+  const nouns = ['issue', 'issues', 'bug', 'bugs', 'finding', 'findings', 'problem', 'problems'];
+  for (const noun of [...nouns, 'comment', 'comments', 'one', 'ones', 'more', 'other', 'others']) {
+    error(`Flagged 1 issue inline and 2 ${noun}.`);
+    error(`Flagged 2 minor comments and 1 very serious ${noun} inline.`);
+  }
+  for (const article of ['a', 'an']) {
+    for (const noun of ['issue', 'bug', 'finding', 'problem', 'comment', 'one']) {
+      error(`Flagged 1 issue inline and ${article} ${noun}.`);
+      error(`Flagged 1 issue inline, plus ${article} urgent data-loss ${noun}.`);
+    }
+  }
+  error('Flagged 1 issue inline AND 2 High-Severity Bugs.');
+});
+
+// One line can't tell these from a second count, so they cost a re-run, never a wrong pass.
+test('claim: a breakdown of the same issues, or a list that ends in a counted noun, is an error too', async () => {
+  const { claudeClaim } = await lane();
+  for (const text of [
+    'Flagged 3 issues inline: 1 medium-severity and 2 low-severity issues.',
+    'Flagged 2 issues inline: a missing test and a docstring problem.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'error' }, text);
+  }
+});
+
+test('claim: prose after the count that counts nothing leaves the claim as it is', async () => {
+  const { claudeClaim } = await lane();
+  for (const text of [
+    // three words before the noun
+    'Flagged 2 issues inline: a race and a lock hiding the bug.',
+    'Flagged 2 issues inline: a leak and one lock hiding the bug.',
+    'Flagged 2 issues inline: a race and a more subtle leak.',
+    'Flagged 2 issues inline (moderate confidence), and the comments say how to fix them.',
+    'Flagged 2 issues inline: `a.py` drops the error, `b.py` retries 3 times.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'reviewed', claimed_count: 2 }, text);
+  }
+});
+
 test('claim: any other summary, or none, is an error', async () => {
   const { claudeClaim } = await lane();
   for (const text of [

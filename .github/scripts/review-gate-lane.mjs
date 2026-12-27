@@ -58,13 +58,21 @@ const CLAIM = /^flagged +([0-9]+) +(?:issues?|bugs?|findings?|problems?)/i;
 // The same with what kind of issue it is before the noun ("Flagged 2 low-severity issues"), or
 // with "comments". Only words like those real reviews use there: any word at all would take "1
 // critical and two minor issues" for one. Never a count of zero, which says nothing of the rest,
-// nor "high-severity": a comment tagged as minor would let the finding it speaks of through.
+// nor "high-severity" there: a comment tagged as minor would let the finding it speaks of through.
 const KIND_CLAIM =
   /^flagged +([1-9][0-9]*)(?: +(?:inline|minor|(?:low|medium|moderate)-(?:severity|impact)|(?:low|medium|moderate|high)-confidence))* +(?:issues?|bugs?|findings?|problems?|comments?)\b/i;
-// What follows a claim that counts more issues ("Flagged 1 issue and 2 high-severity issues"):
-// its first number is not how many there are.
-const COUNTS_MORE =
-  /\b(?:and|plus) +(?:[0-9]+|an?|one|two|three|four|five|another) +(?:[\w-]+ +){0,2}(?:issues?|bugs?|findings?|problems?|ones?)\b/i;
+// A second count after the claim ("Flagged 1 issue and 2 high-severity issues"), so its first
+// number may not be how many there are: a number after "and", "plus", a comma, a semicolon or
+// a bracket, or "a" after "and" or "plus", then up to two words and a word for a finding. A
+// breakdown of the same issues ("3 issues: 1 medium-severity and 2 low-severity issues") looks
+// the same and matches too: that costs a re-run, a wrong pass a review.
+const FINDING = 'issues?|bugs?|findings?|problems?|comments?|ones?';
+const COUNTS_MORE = new RegExp(
+  `\\b(?:and|plus) +an? +(?:[\\w-]+ +){0,2}(?:${FINDING})\\b|` +
+    '(?:\\b(?:and|plus) +|[,;(] *)(?:[0-9]+|one|two|three|four|five|another) +' +
+    `(?:[\\w-]+ +){0,2}(?:${FINDING}|more|others?)\\b`,
+  'i'
+);
 
 const COMMANDS = {
   config: { flags: ['repo', 'base', 'default'], required: ['repo', 'base'] },
@@ -226,9 +234,8 @@ function readRules(gh, repo, ref) {
 // inline — see comments.", "No issues found. ..." or "Skipped: ...". The first line that isn't
 // blank, past any markdown it opens with, decides, whichever of the three it opens with: a
 // "flagged N <issues>" there is a claim of N (without the lost-findings guard's need for the
-// word "inline": a claim the gate counts must be found), unless the line goes on to count more,
-// and one anywhere else claims nothing.
-// Anything else is an error, never a guess.
+// word "inline": a claim the gate counts must be found), unless what follows it may count more
+// (COUNTS_MORE), and one anywhere else claims nothing. Anything else is an error, never a guess.
 export function claudeClaim(text) {
   const summary = String(text ?? '').replace(/\r\n?/g, '\n');
   const first = summary.split('\n').find((line) => line.trim() !== '') ?? '';
