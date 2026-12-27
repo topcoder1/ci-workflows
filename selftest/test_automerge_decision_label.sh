@@ -657,6 +657,17 @@ expect "10: quiet-cap publishes automerge:withheld-quiet-cap" \
   "labels[]=automerge:withheld-quiet-cap" "$T/gh.log"
 
 # ---------------------------------------------------------------------------
+# The pending marker blocks fallback merges throughout a deferral and is
+# removed by the next terminal decision, including a successful arm.
+export QF_REASON="deferred" STUB_LABELS=$'automerge:blocked-recheck\nautomerge:withheld-findings'
+run_case pending_recheck
+expect_absent "10b: deferral keeps existing holds" "api -X DELETE" "$T/gh.log"
+export QF_REASON="quiet+clean" ARMED="1"
+run_case armed_after_recheck
+expect "10c: a successful arm clears the temporary hold" \
+  "api -X DELETE /repos/stub/repo/issues/42/labels/automerge%3Ablocked-recheck" "$T/gh.log"
+export ARMED="" STUB_LABELS=""
+
 # 11. base refusal outranks a simultaneous risky match.
 # ---------------------------------------------------------------------------
 export QF_REASON="" BASE_REFUSE="1" RISKY="1"

@@ -231,7 +231,10 @@ name: Claude-author Auto-merge (reusable)
 # autoMergeRequest=null + an `automerge:*` label = deliberate abstention —
 # read the label description for the lever; the same signature with NO
 # `automerge:*` label is the wedge shape — re-fire with a human label
-# event. Selftest: selftest/test_automerge_decision_label.sh.
+# event. A deferred run has no final verdict yet. It must add and verify
+# automerge:blocked-recheck before yielding, preserving any existing holds.
+# The next terminal verdict reconciles the temporary label in the usual way.
+# Selftest: selftest/test_automerge_decision_label.sh.
 
 on:
   workflow_call:
@@ -2521,6 +2524,10 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           QUIET_MINUTES: ${{ inputs.findings_quiet_minutes }}
+          # Caller-repo variable. No new workflow_call input is required
+          # for either repository to land or roll back independently.
+          RECHECK_HEARTBEAT: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository && vars.AUTOMERGE_RECHECK_HEARTBEAT || '' }}
+          EVENT_UPDATED_AT: ${{ github.event.pull_request.updated_at }}
           # The c5 anchor (see read_anchor). From the event payload rather
           # than an API read; immutable, so a later labeled/synchronize
           # re-run sees the same fixed value aged out.
@@ -2757,10 +2764,82 @@ jobs:
             return 1
           }
 
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
+          }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
+
+          # Compare whole, nonempty files without executing either one.
+          # A cut response, missing file or different caller keeps the inline wait.
+          caller_unchanged() {
+            local dir same=1
+            dir=$(mktemp -d) || return 1
+            if take_whole "repos/$GITHUB_REPOSITORY/contents/.github/workflows/claude-author-automerge.yml?ref=main" "$dir/base" &&
+               take_whole "repos/$GITHUB_REPOSITORY/contents/.github/workflows/claude-author-automerge.yml?ref=$HEAD_SHA" "$dir/head" &&
+               [ -s "$dir/base" ] && cmp -s "$dir/base" "$dir/head"; then
+              same=0
+            fi
+            rm -f "$dir/base" "$dir/head"
+            rmdir "$dir"
+            return "$same"
+          }
+
           REVIEW_POLL_S=60
           warned_review_perm=0
           waited=0
           cap=$(( QUIET_S * 3 ))
+          # Optional timer outside Actions. Only an unarmed, same-repo PR can
+          # leave this job early. Missing or stale heartbeat, uncertain state,
+          # and every existing arm keep the normal inline checks and revokes.
+          # A re-run gets the original PR event, so repeated attempts cannot
+          # restart the cap. Never credit elapsed time towards a clean verdict:
+          # read_anchor, review_state and the detector still decide that.
+          # Direct-merge helpers treat a green, unarmed PR with no hold as
+          # eligible for recovery. Put their blocking label on it BEFORE
+          # yielding. An unconfirmed write means we must wait inline instead.
+          hold_for_recheck() {
+            local label=automerge:blocked-recheck labels
+            gh label create "$label" --repo "$GITHUB_REPOSITORY" --color fbca04 \
+              --description "Review quiet period pending. Wait for the automatic recheck or re-run the workflow." \
+              >/dev/null 2>&1 || true  # it can already exist
+            labels=$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/labels" -f "labels[]=$label") &&
+              jq -e --arg label "$label" 'any(.[]; .name == $label)' <<< "$labels" >/dev/null
+          }
+          defer=0
+          if [[ ${RECHECK_HEARTBEAT:-} =~ ^[1-9][0-9]{5,10}$ && ${EVENT_UPDATED_AT:-} =~ ^[0-9]{4}- ]] &&
+             start=$(date -u -d "$EVENT_UPDATED_AT" +%s); then
+            now=$(date -u +%s)
+            # The timer ignores old runs. A long-queued initial attempt or
+            # late manual recovery must therefore finish on this runner.
+            if (( now >= RECHECK_HEARTBEAT && now - RECHECK_HEARTBEAT <= 900 &&
+                  now >= start && now - start < 6300 )); then
+              defer=1
+              if (( ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
+                waited=$(( now - start ))
+              fi
+            fi
+          fi
           while :; do
             anchor=$(read_anchor) || {
               echo "::error::could not read the quiet-period anchors (commits/inline/issue comments) after retries — refusing to arm auto-merge (fail closed)."
@@ -2810,6 +2889,19 @@ jobs:
               { echo "clear=0"; echo "reason=quiet-cap"; } >> "$GITHUB_OUTPUT"
               exit 0
             fi
+            # The worker refuses a caller changed from main. A branch
+            # predating a caller update must wait here too.
+            if (( defer == 1 )) && caller_unchanged &&
+               live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR") &&
+               jq -e --arg head "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+                 .state == "open" and .base.ref == "main" and .draft == false and has("auto_merge") and .auto_merge == null
+                 and .head.sha == $head and .head.repo.full_name == $repo' <<< "$live" >/dev/null &&
+               hold_for_recheck; then
+              echo "Quiet gate pending. The external timer will re-run this workflow with all gates intact."
+              { echo "clear=0"; echo "reason=deferred"; } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            defer=0
             if [ "$remaining" -gt 0 ]; then
               sleep_for=$remaining
               [ "$sleep_for" -gt "$QUIET_S" ] && sleep_for=$QUIET_S
@@ -2825,31 +2917,6 @@ jobs:
           # CONSULT — fetched from this repo's default branch exactly like
           # classify.mjs: one detector, no drift between what the operator
           # CLI flags and what this gate declines on.
-          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
-          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
-          # number. A file over 1 MB answers with encoding "none" and no content, and a
-          # script cut between two statements can still run and exit 0; either fails
-          # here, and leaves no file behind.
-          whole_answer() {  # $1: a contents API answer, $2: the file to write
-            local size
-            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
-                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
-              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
-              [ "$(wc -c < "$2")" -eq "$size" ]; then
-              return 0
-            fi
-            rm -f "$2"
-            return 1
-          }
-          take_whole() {  # $1: a contents API path, $2: the file to write
-            local answer
-            if answer="$(gh api "$1" < /dev/null)"; then
-              whole_answer "$answer" "$2"
-              return
-            fi
-            rm -f "$2"
-            return 1
-          }
           work=$(mktemp -d)
           retry take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/unaddressed-findings.sh" "$work/unaddressed-findings.sh" || {
             echo "::error::could not fetch a whole unaddressed-findings.sh after retries — refusing to arm auto-merge (fail closed)."
@@ -2928,6 +2995,12 @@ jobs:
           { echo "clear=0"; echo "reason=findings"; } >> "$GITHUB_OUTPUT"
           echo "::notice::Auto-merge withheld: unaddressed review findings (see the sticky comment). Manual merge remains available."
           exit 0
+
+      # A successful step with this exact name is the timer's receipt. The
+      # timer reads the latest attempt only and never arms a PR itself.
+      - name: Quiet gate deferred for recheck
+        if: steps.quiet_findings.outputs.reason == 'deferred'
+        run: echo 'No arm. Re-run this workflow manually if the timer is offline.'
 
       - name: Enable auto-merge
         id: arm
