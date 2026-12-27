@@ -86,7 +86,13 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set -euo pipefail
-          git fetch --quiet origin "$BASE_REF"
+          # git quotes a submodule name it will not use from the PR's
+          # .gitmodules, and the runner obeys a workflow command in any line a
+          # step prints. So every line gets something of ours in front, and the
+          # older form, two hashes and a bracket, loses its bracket. pipefail
+          # keeps git's exit status.
+          git fetch --quiet origin "$BASE_REF" 2>&1 \
+            | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
           # Use merge-base, not base tip, so we only see what THIS PR changed —
           # not what main happened to add since the branch forked. Two-dot diff
           # against the moving base tip false-positives on stale-base PRs
@@ -206,11 +212,21 @@ jobs:
 
           # Lessons changed. Now check whether a regression test was added or
           # modified under $REGRESSION_DIR.
-          CHANGED_TEST_FILES=$(git diff --name-only --diff-filter=AM "$BASE_SHA..$HEAD_SHA" -- "$REGRESSION_DIR/" || true)
+          # Only the names are kept. Looking for renames, git reads the PR's
+          # .gitattributes and warns about it on stderr, quoting it, so stderr is
+          # filtered as in the step above.
+          CHANGED_TEST_FILES=$(
+            {
+              git diff --name-only --diff-filter=AM "$BASE_SHA..$HEAD_SHA" -- "$REGRESSION_DIR/" 2>&1 >&3 \
+                | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /' >&2
+            } 3>&1 || true
+          )
 
           if [[ -n "$CHANGED_TEST_FILES" ]]; then
             echo "PASS: lessons changed in [${LESSONS_CHANGED_IN[*]}], and PR adds/modifies regression test(s):"
-            echo "$CHANGED_TEST_FILES" | sed 's/^/  /'
+            # File names, filtered too.
+            printf '%s\n' "$CHANGED_TEST_FILES" \
+              | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
             exit 0
           fi
 
@@ -300,7 +316,10 @@ jobs:
               n=${#line}
               if (( n > MAX_CHARS )); then
                 VIOLATIONS=$((VIOLATIONS + 1))
-                echo "::error file=${path}::lessons bullet is ${n} chars > ${MAX_CHARS} and already cites a paired test: ${line:0:90}…"
+                # A carriage return in the bullet would end the line and let the
+                # runner read a workflow command after it.
+                shown=${line:0:90}
+                echo "::error file=${path}::lessons bullet is ${n} chars > ${MAX_CHARS} and already cites a paired test: ${shown//$'\r'/ }…"
               fi
             done <<<"$HEAD_SECTION"
           done

@@ -286,7 +286,7 @@ expect "a modified source file is not all-safe and sets no reason" 0 - -
 printf '%s\n' 'src/worker.py=>docs/archive/worker.py' | files_fixture
 run_step "$T/step.sh"
 expect "a rename from src/ into docs/ is not armable, and still reaches tier 3" 1 0 -
-if grep -Fxq 'src/worker.py' <<<"$LOG"; then
+if grep -Fxq '    | src/worker.py' <<<"$LOG"; then
   echo "✓ the step log lists the rename's old path"
 else
   echo "✗ the step log does not list src/worker.py. Output:"

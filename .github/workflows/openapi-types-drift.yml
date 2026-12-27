@@ -196,7 +196,9 @@ jobs:
               if [ -n "$matched_line" ]; then
                 # Strip inline comments (// indirect, // comments) then take the
                 # last whitespace-separated word as the version token.
-                version_token=$(echo "$matched_line" | sed 's/\/\/.*$//' | awk '{print $NF}')
+                # No carriage return: the warning below quotes the token, and the
+                # runner would read a workflow command after one.
+                version_token=$(echo "$matched_line" | sed 's/\/\/.*$//' | awk '{print $NF}' | tr -d '\r')
                 # Pseudo-version: extract 12-char SHA suffix for direct commit checkout
                 sha_suffix=$(echo "$version_token" | sed -n 's/.*-\([0-9a-f]\{12\}\)$/\1/p')
                 if [ -n "$sha_suffix" ]; then
@@ -211,7 +213,11 @@ jobs:
                   # contracts_rev_source=contracts-rev with a full 40-char SHA.
                   echo "::warning::go.mod contains pseudo-version '$version_token'. Pseudo-versions are not git tags and cannot be resolved by actions/checkout. Falling back to contracts default branch. Switch to contracts_rev_source=contracts-rev for a precise pin."
                   rev=""
-                elif echo "$version_token" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+                # A version to its end: actions/checkout prints the ref it is given,
+                # into a log no step can filter, and the runner obeys a workflow
+                # command there. (A package.json spec can't pass one on: only what
+                # follows its last # becomes a ref.)
+                elif echo "$version_token" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z._+-]*$'; then
                   rev="$version_token"
                 else
                   rev=""
@@ -242,9 +248,16 @@ jobs:
               else
                 pkg_name=$(basename "${{ inputs.contracts_repo }}")
               fi
-              raw_rev=$(jq -r --arg pkg "$pkg_name" \
+              # On one line, as every real spec is: the warnings below quote it,
+              # and the runner would read a workflow command after a line break,
+              # and $GITHUB_OUTPUT another output.
+              # jq's own errors quote the file too, so ours stands in for them.
+              if ! raw_rev=$(jq -r --arg pkg "$pkg_name" \
                 '(.dependencies // {}) + (.devDependencies // {}) | .[$pkg] // ""' \
-                "$pkgjson")
+                "$pkgjson" 2>/dev/null | tr -d '\r\n'); then
+                echo "::error::jq could not read the dependencies in package.json."
+                exit 1
+              fi
               if [ -z "$raw_rev" ]; then
                 echo "::warning::Package '$pkg_name' not found in package.json deps — falling back to default branch. If the npm package name differs from the repo basename, set the contracts_package_name input."
                 echo "rev=" >> "$GITHUB_OUTPUT"
@@ -369,7 +382,12 @@ jobs:
             echo "diff_lines=$lines" >> "$GITHUB_OUTPUT"
             echo "::error::types.gen.ts is out of sync with contracts spec at $REV."
             echo "First 60 lines of diff:"
-            head -60 /tmp/types-drift.diff
+            # The diff quotes the PR's types file, and the runner obeys a
+            # workflow command in any line a step prints. So every line gets
+            # something of ours in front, and the older form, two hashes and a
+            # bracket, loses its bracket.
+            head -60 /tmp/types-drift.diff \
+              | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
           fi
 
       - name: Post sticky PR comment on drift
