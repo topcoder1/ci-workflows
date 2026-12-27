@@ -1700,7 +1700,8 @@ jobs:
       # This step:
       #   1. prints a digest of the transcript the action leaves on disk
       #      (`execution_file`): every permission denial WITH its tool name
-      #      and input, plus inline-comment / subagent call counts;
+      #      and input, every inline comment that failed to post, plus
+      #      inline-comment / subagent call counts;
       #   2. reads the FACT from GitHub — inline review comments the bot
       #      created since the anchor above (the buffered
       #      classify_inline_comments path posts at the end of the action's
@@ -1719,9 +1720,9 @@ jobs:
       #      Recovered and posted = warn, green. Partial loss (0 < posted < N)
       #      posts whatever was recovered and never fails.
       # Every piece of transcript text it prints or posts (the denied
-      # inputs, the recovered bodies, the reports, the final message) goes
-      # through the secret redactor first; text it cannot redact is neither
-      # printed nor posted.
+      # inputs, the failed comments, the recovered bodies, the reports, the
+      # final message) goes through the secret redactor first; text it cannot
+      # redact is neither printed nor posted.
       #
       # FAIL-SAFE on the reads that decide the verdict: an API error listing
       # the inline comments, or a summary phrased outside "Flagged N issue(s)",
@@ -1845,19 +1846,22 @@ jobs:
                    | [.[] | objects | select(.type == "user") | .message.content[]? | objects
                       | select(.type == "tool_result" and .is_error == true and ((.tool_use_id as $i | $ids | index($i)) != null))] | length' "$EXECUTION_FILE" 2>/dev/null) || INLINE_ERR=0
             # An inline comment that failed to post (a line GitHub refuses,
-            # say) is logged the same way. The review often posts it again at
-            # another line, so nothing is posted for it unless the count
-            # below falls short; the log is where to look when the review gate
-            # says a finding that blocks was never posted.
+            # say) is logged too, redacted before it is cut. The review often
+            # posts it again at another line, so nothing is posted for it
+            # unless the count below falls short; the log is where to look
+            # when the review gate says a finding that blocks was never
+            # posted. The text is Claude's, on one line after our own words,
+            # with `##[`, which the runner reads anywhere in a line, broken
+            # (selftest/test_review_lanes_log_commands.py).
             if [ "$INLINE_ERR" -gt 0 ]; then
               if jq -c --arg t "$INLINE_TOOL" '
                      ([.[] | objects | select(.type == "user") | .message.content[]? | objects | select(.type == "tool_result" and .is_error == true) | .tool_use_id]) as $err
                      | [.[] | objects | select(.type == "assistant") | .message.content[]? | objects
                         | select(.type == "tool_use" and .name == $t and ((.id as $i | $err | index($i)) != null)) | .input]' "$EXECUTION_FILE" > "$T/failed.json" 2>/dev/null \
                  && python3 "$REDACTOR" --json "$T/failed.json" \
-                 && jq -r '.[] | "inline comment failed to post: \(tostring)"' "$T/failed.json" > "$T/failed.txt" 2>/dev/null; then
+                 && jq -r '.[] | objects | "inline comment failed to post: \({path, line, body} | tojson | gsub("##\\["; "#?["))"' "$T/failed.json" > "$T/failed.txt" 2>/dev/null; then
                 while IFS= read -r failure; do
-                  note "${failure:0:400}"
+                  note "${failure:0:2000}"
                 done < "$T/failed.txt"
               else
                 warn "transcript: could not list the inline comments that failed (unexpected shape, or the redactor failed)"
@@ -2222,8 +2226,9 @@ jobs:
       # the review gate's mode", above) they don't run. With one, "Write the
       # review gate's lane result" writes this run's result
       # (review-gate-lane.mjs result: reviewed with the count the summary
-      # claims and whether it wrote a finding that blocks, skipped for a bot PR or a "Skipped:" summary, or error for
-      # anything else and any failed or cancelled job) and the artifact
+      # claims and whether it wrote a finding that blocks, skipped for a bot
+      # PR or a "Skipped:" summary, or error for anything else and any failed
+      # or cancelled job) and the artifact
       # `review-gate-lane-claude` carries it, a re-run attempt's replacing the
       # first's. None of them fails the job: each continues on error, and a
       # step that runs out of its time limit fails like any other (GitHub's
