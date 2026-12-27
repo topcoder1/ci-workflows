@@ -118,9 +118,9 @@ const OUT_OF_FUNDS = {
 const LOW_CREDIT = /^Your credit balance is too low to access the Anthropic API\b/;
 // Each lane's model as the lane runs it. Claude's thinks before it answers (on by default
 // for claude-sonnet-5-5), and the thinking counts toward max_tokens: room for both. The
-// Codex lane passes `-c model_reasoning_effort=low` to the Codex CLI.
+// Codex lane passes `-c model_reasoning_effort=medium` to the Codex CLI.
 const CLAUDE_MAX_TOKENS = 16_000;
-const CODEX_EFFORT = 'low';
+const CODEX_EFFORT = 'medium';
 // A run Dependabot starts on these events gets Dependabot secrets in place of Actions
 // secrets (GitHub's "Dependabot on GitHub Actions" reference).
 const DEPENDABOT_SECRETS_EVENTS = [
