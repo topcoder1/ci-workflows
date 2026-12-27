@@ -1764,6 +1764,15 @@ done <<'ITEMS'
 1|- [P2] Add a test for the retry; utf8:3 leaks the token — src/a.py:3
 1|- [P2] Add a test for the retry, which never ends — src/a.py:3
 1|- [P2] Add a null test to the handler — src/a.py:3
+1|- [P2] Add validation and/or tests for expired tokens — src/a.py:3
+1|- [P2] Add a test for the null row and a guard for empty files — src/a.py:3
+1|- [P2] `test` job skips pull requests from forks — ci.yml:3
+1|- [P2] Add `test` for the release branch — ci.yml:3
+1|- [P2] Test `the` credentials are accepted in production — src/a.py:3
+0|- [P2] Test `the run` and `the retry` — src/a.py:3
+1|- [P2] Test`load` for the empty file — src/a.py:3
+0|- [P2] Test `a b c d e` on the empty file — src/a.py:3
+1|- [P2] Add validation/unit tests for expired tokens — src/a.py:3
 1|- [P2] Add a test for the run and always reject missing tokens — src/a.py:3
 0|- [P2] Add a test for the fix and the retry — src/a.py:3
 0|- [P2] Test src/a.py on python3.12 — src/a.py:3
@@ -1942,6 +1951,7 @@ done <<'WHY'
 1|\n
 1|\n  Any tenant can delete the rows of another.
 1|\n  The latest contest and the attestation still pass.
+1|\n  The testimonial page ends the worker.
 1|\n  Any tenant can delete the rows.\nNo test covers it.
 0|\n  No test covers it.
 0|\n  The check is untested.
@@ -1976,6 +1986,11 @@ done <<'BESIDE'
 1|--- The retry loop never stops.
 1|(iii) The retry loop never stops.
 1|**1.** The retry loop never stops.
+1|**1**. The retry loop never stops.
+1|**•** The retry loop never stops.
+1|  _-_ The retry loop never stops.
+1|`-` The retry loop never stops.
+1|### • The retry loop never stops.
 1|### 1. The retry loop never stops.
 1|  `src/b.py:3` leaks the token.
 1|  **`src/b.py:3`** leaks the token.
@@ -2062,24 +2077,25 @@ fi
 
 # V31. The new patterns stay linear. jq's regex engine gives up on a pattern that
 # backtracks too far, and the check then judges nothing: a finding under hostile
-# text must still count (see V8).
-for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%020000d' 0)" \
-  "regression$(printf '%*s' 20000 '' | tr ' ' '*')" "verdict:$(printf '%*s' 20000 '')" "$(printf 'verdict: regression %.0s' {1..2000})"; do
+# text must still count (see V8). A [P1] would settle it before they run, and so would
+# more than 20,000 characters.
+for filler in "$(printf '%*s' 19000 '')" "$(printf 'a — %.0s' {1..4500})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%019000d' 0)" \
+  "regression$(printf '%*s' 19000 '' | tr ' ' '*')" "verdict:$(printf '%*s' 19000 '')" "$(printf 'verdict: regression %.0s' {1..900})"; do
   expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
-- [P1] Close the file — src/a.py:1")" "$ACTIONS"
+- [P2] Close the file — src/a.py:1")" "$ACTIONS"
 done
 expect_rc 1 "V31 a defect after an item that opens like a request, with 4000 words" "$(codex_says "- [P2] Add $(printf 'x %.0s' {1..4000})x — src/b.py:1
-- [P1] Close the file — src/a.py:1")" "$ACTIONS"
-expect_rc 1 "V31 a defect after an item with 20000 blanks before its title" "$(codex_says "- [P2]$(printf '%*s' 20000 '')x
-- [P1] Close the file — src/a.py:1")" "$ACTIONS"
-for tail in "<sub>Model: $(printf '</sub> %.0s' {1..5000})x" "<sub>Model: x</sub>$(printf '%*s' 20000 '')x" \
-  "$(printf '<sub>Model: x</sub>\n%.0s' {1..3000})x" "<sub>Model: x</sub>
-$(printf '<!-- review-gate -->\n%.0s' {1..3000})x" \
-  "<sub>Model: $(printf '</sub><!-- review-gate %.0s' {1..1000})$(printf '%*s' 20000 '' | tr ' ' '-')"; do
+- [P2] Close the file — src/a.py:1")" "$ACTIONS"
+expect_rc 1 "V31 a defect after an item with 19000 blanks before its title" "$(codex_says "- [P2]$(printf '%*s' 19000 '')x
+- [P2] Close the file — src/a.py:1")" "$ACTIONS"
+for tail in "<sub>Model: $(printf '</sub> %.0s' {1..2700})x" "<sub>Model: x</sub>$(printf '%*s' 19000 '')x" \
+  "$(printf '<sub>Model: x</sub>\n%.0s' {1..900})x" "<sub>Model: x</sub>
+$(printf '<!-- review-gate -->\n%.0s' {1..900})x" \
+  "<sub>Model: $(printf '</sub><!-- review-gate %.0s' {1..400})$(printf '%*s' 9000 '' | tr ' ' '-')"; do
   expect_rc 1 "V31 a defect above a hostile footer of ${#tail} characters" "### Codex review
 
 $ASK
-- [P1] Close the file — src/a.py:1
+- [P2] Close the file — src/a.py:1
 
 $tail" "$ACTIONS"
 done

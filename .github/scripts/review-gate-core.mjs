@@ -92,16 +92,18 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 //
 // The title is at most 100 characters of plain words: letters and digits, with `'`, `.`, `/`, `_`
 // or `-` inside a word, read without its backticks and with one blank between words. Any other
-// mark could join a second problem or a fix, so it makes the title a finding. The words are Test
-// or Assert, then anything but a statement; or `Add`, an article if any, at most two words, then
-// test, tests or coverage, and `for`, `of`, `that`, `asserting`, `pinning`, `covering` or nothing
-// after that. A STATEMENT_VERB with at most three words before it makes a statement (`Test
-// credentials are accepted in production`, `Test never runs in CI`), unless `the`, `that`, `when`
-// or the like is one of them: `Test that expired tokens are refused` asks. With a JOINING_WORD
-// before test, `Add` asks for code (`Add validation and tests`, `Add a check to test for expired
-// tokens`), and so it does with anything but a TEST_WORD before coverage (`Add RLS coverage for
-// the invoices table`). A FIX_VERB at most two words after `and`, `then`, `but`, `or`, `plus` or
-// `also` asks for a fix as well (`Add a test for the run and always reject missing tokens`).
+// mark could join a second problem or a fix, so it makes the title a finding. The words, none of
+// them the name of something in backticks, are Test or Assert, then anything but a statement; or
+// `Add`, an article if any, at most two words, then test, tests or coverage, and `for`, `of`,
+// `that`, `asserting`, `pinning`, `covering` or nothing after that. A STATEMENT_VERB with at most
+// three words before it makes a statement (`Test credentials are accepted in production`, `Test
+// never runs in CI`), unless `the`, `that`, `when` or the like is one of them: `Test that expired
+// tokens are refused` asks. With a JOINING_WORD or a slash before test, `Add` asks for code (`Add
+// validation and tests`, `Add a check to test for expired tokens`, `Add validation/unit tests`),
+// and so it does with anything but a TEST_WORD before coverage (`Add RLS coverage for the invoices
+// table`). A FIX_VERB at most two words after `and`, `then`, `but`, `or`, `plus` or `also` asks
+// for a fix as well (`Add a test for the run and always reject missing tokens`), unless `the`
+// stands between (`for the fix and the retry`).
 //
 // Codex writes an explanation under every item, and 97 in 100 of its test requests say test in it.
 // One that doesn't is a finding: `Assert tenant ownership before the delete` can ask for a check in
@@ -122,30 +124,37 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // bug. Asking for the same in the prompt lost most of the catches, so the prompt still asks for
 // missing tests and the rule is applied afterwards. The place never counts (a defect in a test
 // file is a defect), and an item with no place the gate can read still blocks. A `regression:` line
-// is no item and always blocks. unaddressed-findings.sh reads all of this the same way (V30 and V32
+// is no item and always blocks. unaddressed-findings.sh reads all of this the same way, but
+// holds a review of more than 20,000 characters unread, to answer in time (V30 and V32
 // in selftest/test_automerge_findings_gate.sh hold the two together).
 const STATEMENT_VERB =
   '(?:(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(?:n?[^a-z \\t]t)?|cannot|won[^a-z \\t]t|never|still|not)';
 const FIX_VERB =
   '(?:add|avoid|block|change|clear|close|correct|delete|disable|drop|enable|enforce|escape|fix|guard|handle|keep|limit|log|make|move|preserve|prevent|raise|refuse|reject|remove|rename|replace|require|reset|restore|retry|return|revert|sanitize|set|skip|stop|throw|treat|update|use|validate)';
 const JOINING_WORD =
-  '(?:about|across|after|against|and|around|as|at|because|before|between|but|by|during|for|from|if|in|inside|into|like|nor|not|of|on|or|outside|over|per|plus|since|so|than|that|then|through|to|under|unless|until|using|via|when|where|which|while|with|within|without|yet)';
+  '(?:about|above|across|after|against|along|alongside|also|although|amid|among|and' +
+  '|around|as|at|because|before|below|beneath|beside|besides|between|beyond|but|by' +
+  '|despite|during|except|excluding|for|from|if|in|including|inside|into|like|near' +
+  '|nor|not|of|off|on|once|onto|or|outside|over|per|plus|since|so|than|that|then' +
+  '|though|through|to|together|toward|towards|under|unless|until|upon|using|versus' +
+  '|via|when|whenever|where|whereas|wherever|whether|which|while|with|within' +
+  '|without|yet)';
 const TEST_WORD =
   '(?:automated|behavioral|branch|direct|e2e|end-to-end|integration|missing|regression|test|unit)';
 const TEST_REQUEST = new RegExp(
   `^(?:(?:test|assert) (?!(?:(?!(?:an?|the|that|when|where|whether|if|how|what|which) )[^ ]+ ){0,3}${STATEMENT_VERB} )` +
-    `|add (?:(?:an?|the) )?(?:(?:(?!${JOINING_WORD} )[^ ]+ ){0,2}tests?|(?:${TEST_WORD} ){0,2}coverage)` +
+    `|add (?:(?:an?|the) )?(?:(?:(?!${JOINING_WORD} )[^ /]+ ){0,2}tests?|(?:${TEST_WORD} ){0,2}coverage)` +
     '(?: (?:for|of|that|asserting|pinning|covering) |$))',
   'iu'
 );
 const SAYS_TEST = /(?<![\p{Alphabetic}\p{Nd}])(?:un)?test(?:s|ed|ing)?(?![\p{Alphabetic}\p{Nd}])/iu;
 // A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N
 // issues`, `regression:`, the verdict, a list item, quoted or not, whatever its mark (`-`, `•`,
-// `—`, `1.`, `(a)`, `### 1.`), or a place in the code at the margin or opening an indented line. Codex
+// `—`, `1.`, `(a)`, `### 1.`, bold or not) if a blank follows it, or a place in the code at the margin or opening an indented line. Codex
 // prints each finding as a list item, and the [Pn] in it is the model's to write, so an item
 // without one counts too. In what a review says besides its test requests, a sign means that they
 // are not all it reports. A problem told with none of these goes unseen beside a test request, in
-// plain prose or with its place further on in an indented line: it can't be told from the summary
+// plain prose, in HTML or with its place further on in an indented line: it can't be told from the summary
 // that opens every review, or from the request's own explanation.
 const SIGNS = [
   '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]s?_*(?![\\p{Alphabetic}\\p{Nd}_])',
@@ -156,7 +165,7 @@ const SIGNS = [
 const OTHER_PROBLEM = new RegExp(
   [
     ...SIGNS,
-    '^[ \\t>]*(?:[^\\p{Alphabetic}\\p{Nd}\\s_>#`<]{1,3}|(?:#{1,6}[ \\t]+)?[*_]*[(\\[]?(?:\\d+|[a-z]|[ivx]{2,4})[\\]).][*_]*)[ \\t]',
+    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<]{1,9}|[*_`]*[(\\[]?(?:\\d+|[a-z]|[ivx]{2,4})[*_`]*[\\]).][*_`]*)[ \\t]',
     '^(?![ \\t]).*\\S:\\d',
     '^[ \\t>]+(?:[*_([]*`)?(?!\\d+:)[^\\s`:>][^\\s`:]*(?:`[*_]*)?:\\d+(?!\\.?\\d)',
   ].join('|'),
@@ -169,7 +178,7 @@ const TITLE_PROBLEM = new RegExp(
     "[^\\p{Alphabetic}\\p{Nd} '’./_-]",
     '(?:^| )[^\\p{Alphabetic}\\p{Nd}]',
     '[^\\p{Alphabetic}\\p{Nd}](?: |$)',
-    ` (?:and(?:/or)?|then|but|or|plus|also) (?:(?!(?:an?|the) )[^ ]+ ){0,2}${FIX_VERB}(?: |$)`,
+    ` (?:and(?:/or)?|then|but|or|plus|also) (?:(?!the )[^ ]+ ){0,2}${FIX_VERB}(?: |$)`,
   ].join('|'),
   'iu'
 );
@@ -399,9 +408,13 @@ function lineAround(body, start, length) {
 // Whether an item is a test request (TEST_REQUEST above).
 function isTestRequest({ prio, raw, detail }) {
   const title = raw.match(LOCATION)?.[1];
-  if (prio !== 2 || title === undefined || [...title].length > 100 || !SAYS_TEST.test(detail)) return false;
-  const words = title.replaceAll('`', ' ').split(' ').filter(Boolean).join(' ');
-  return TEST_REQUEST.test(words) && !TITLE_PROBLEM.test(words);
+  if (prio !== 2 || title === undefined || !SAYS_TEST.test(detail)) return false;
+  const asWords = (parts) => parts.join('').split(' ').filter(Boolean).join(' ');
+  const parts = title.split('`');
+  const words = asWords(parts.map((part) => `${part} `));
+  if ([...words].length > 100 || !TEST_REQUEST.test(words) || TITLE_PROBLEM.test(words)) return false;
+  // again with each name in backticks as an x: `test` may be a job, no request
+  return TEST_REQUEST.test(asWords(parts.map((part, i) => (i % 2 ? 'x' : part))));
 }
 
 // How many problems a parsed Codex output reports: its [P0]-[P2] items, test requests among
