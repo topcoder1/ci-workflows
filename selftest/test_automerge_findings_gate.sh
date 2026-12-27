@@ -1629,7 +1629,7 @@ fi
 # ---------------------------------------------------------------------------
 # V28-V34. A Codex comment that only asks for tests is advice.
 #
-# The review gate reads a [P0]-[P2] item whose title asks for tests as advisory
+# The review gate reads a [P2] item whose title asks for tests as advisory
 # (review-gate-core.mjs, isTestRequest). This check holds the merge in every
 # repo where that gate only reports, so the two must agree: V30 and V32 run both
 # on one corpus. The corpus is written out here, never built from either rule.
@@ -1644,8 +1644,8 @@ ASK='- [P2] Add a test for the retry path — ./src/retry.py:12-20
 expect_rc 0 "V28a one test request, the lane's REGRESSION line" "$(codex_says "$ASK
 
 VERDICT: REGRESSION")" "$ACTIONS"
-expect_rc 0 "V28b two, a [P1] among them" "$(codex_says "$ASK
-- [P1] Assert the post-state of the cache — ./src/cache.py:7
+expect_rc 0 "V28b two of them" "$(codex_says "$ASK
+- [P2] Assert the post-state of the cache — ./src/cache.py:7
 
 VERDICT: REGRESSION")" "$ACTIONS"
 expect_rc 0 "V28c the comment with CRLF line ends" "$(codex_says "$ASK
@@ -1743,12 +1743,73 @@ while IFS='|' read -r blocks item; do
     v30_fail=1
   fi
 done <<'ITEMS'
-0|- [P1] Tests never reach the new branch — src/a.py:3
-0|- [P0] Cover the untested rollback — ./src/b.py:4-9
-0|- [P2] The error path is not tested — `src/c.py:8`
-0|- [P2] Keep testing the old flag — src/d.py:1-1
-0|- [P2] Restore coverage of the fallback — src/e.py:5-6
-0|- [P2] Missing assertion on the counter – src/g.py:7-8
+0|- [P2] Add tests that reach the new branch — src/b.py:4
+0|- [P2] Add tests asserting the cached state — src/b.py:4-9
+0|- [P2] Add a test pinning the old format — src/d.py:1-1
+0|- [P2] Add a regression test covering the retry — src/d.py:1
+0|- [P2] Add an end-to-end regression test for the rollback — ./src/b.py:4-9
+0|- [P2] Assert that a denied login writes no session — `src/c.py:8`
+0|- [P2] Add coverage of the fallback — src/e.py:5-6
+0|- [P2] Add slow integration tests to the parser — src/e.py:5-6
+0|- [P2] Add the test – src/g.py:7-8
+0|- [P2] Add the missing regression test for the rollback — src/b.py:4
+0|- [P2] Add an Android login test for the app — src/b.py:4
+1|- [P0] Cover the untested rollback — ./src/b.py:4-9
+1|- [P1] Add a test for the retry path — src/a.py:3
+1|- [P2] Add the missing authorization check to the test endpoint — src/api.ts:10
+1|- [P2] Add a null check before the call in the coverage report — src/a.py:3
+1|- [P2] Add a guard that keeps test routes off in production — src/auth.ts:12
+1|- [P2] Add rate limiting against test accounts — src/auth.ts:12
+1|- [P2] Add a null check into the test hook — src/auth.ts:12
+1|- [P2] Add validation at the test endpoint — src/auth.ts:12
+1|- [P2] Cover the login bypass for test accounts — src/auth.ts:12
+1|- [P2] Exercise the login bypass with test accounts — src/auth.ts:12
+1|- [P2] Add test endpoint authorization — src/auth.ts:12
+1|- [P2] Add a test-mode check to the login route — src/auth.ts:12
+1|- [P2] Add an early return if the test flag is set — src/auth.ts:12
+1|- [P2] Add the missing authorization check to the admin route and tests for it — src/a.ts:3
+1|- [P2] Add rate limiting to /login, and a test for it — src/auth.ts:12
+1|- [P2] Add validation and tests for it — src/a.ts:3
+1|- [P2] Add validation with tests — src/a.ts:3
+1|- [P2] Add validation plus tests — src/a.ts:3
+1|- [P2] Add validation & tests — src/a.ts:3
+1|- [P2] Add validation, tests for it — src/a.ts:3
+1|- [P2] Add a guard against real tests — src/a.ts:3
+1|- [P2] Add validation + tests for it — src/a.ts:3
+1|- [P2] Cover the login test for expired tokens — src/a.ts:3
+1|- [P2] Exercise the login test for expired tokens — src/a.ts:3
+1|- [P2] Cover the rollback with a test — ./src/b.py:4-9
+1|- [P2] Exercise the counter in a test — src/g.py:7-8
+1|- [P2] Cover the untested rollback — ./src/b.py:4-9
+1|- [P2] Add testing for the old flag — src/d.py:1-1
+1|- [P2] Cover what the tests skip — src/d.py:1
+1|- [P2] Add a contest for new users — src/a.py:1
+1|- [P2] Add a guard against test tokens — src/auth.ts:12
+1|- [P2] Verify the login test for expired tokens — src/auth.ts:12
+1|- [P2] Add a load_test for the run — src/a.py:1
+1|- [P1] Test credentials are accepted in production — src/auth.ts:12
+1|- [P2] Verify test credentials are refused in production — src/auth.ts:12
+1|- [P2] Update the tests that delete live rows — src/a.py:3
+1|- [P2] Fix the test that deletes live rows — src/a.py:3
+1|- [P2] Restore coverage of the fallback — src/e.py:5-6
+1|- [P2] Keep testing the old flag — src/d.py:1-1
+1|- [P2] Add the latest contest entry — src/a.py:1
+1|- [P2] Add test_mode before it ships — src/a.py:1
+1|- [P2] Add the attestation check — src/a.py:1
+1|- [P2] SAML assertion signature is never verified — src/login.ts:40
+1|- [P2] JWT claims are asserted from a client header — src/auth.ts:12
+1|- [P2] Verify the SAML assertion signature — src/login.ts:40
+1|- [P2] Add SAML assertion audience validation — src/login.ts:40
+1|- [P2] Reject test credentials in production — src/auth.ts:12
+1|- [P2] Test-only login route is reachable in production — src/auth.ts:12
+1|- [P2] Add a guard that keeps test-only routes off in production — src/auth.ts:12
+1|- [P2] Assertion failures end the worker — src/a.py:3
+1|- [P2] Address tests that delete live rows — src/a.py:3
+1|- [P2] Tests never reach the new branch — src/a.py:3
+1|- [P2] The error path is not tested — src/c.py:8
+1|- [P2] Coverage amount is billed in the wrong currency — src/e.py:5-6
+1|- [P2] Add a тестtest for the run — src/a.py:1
+1|- [P2] Add a testтест for the run — src/a.py:1
 0|* [P2] ADD A TEST — src/h.py:1
 0|  - [P2] Test the fallback - src/i.py:1
 0|+ [P2] Add a test — src/j.py:1
@@ -1759,10 +1820,13 @@ done <<'ITEMS'
 1|- [P2] Check the attestation signature — src/a.py:1
 1|- [P2] Fix the тестtest defect — src/a.py:1
 1|- [P2] Fix the testтест defect — src/a.py:1
-0|- [P2] Проверка: add a test — src/a.py:1
+1|- [P2] Проверка: add a test — src/a.py:1
+0|- [P2] Add проверка: a test — src/a.py:1
 1|- [P2] Add a test for the retry path
 1|- [P2] Close the file — tests/my app.py:3
 1|- [P2] Add a test for the retry path — src/a.py:3 and stop the loop
+1|- [P2] Add a test for the 10:30 run — src/a.py:3
+1|- [P2] Add a test for python:3.12 — src/a.py:3
 1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
 1|- [P2] Add a test for the retry path — src/a.py:1 - [p1] Close the file — src/b.py:2
 1|- [P2] Close the file — tests/test_a.py:3-9 - [P3] Rename the helper — src/u.py:1
@@ -1826,15 +1890,15 @@ done <<'BESIDE'
 1|• The retry loop never stops when the server answers 429.
 1|> - The retry loop never stops when the server answers 429.
 1|- [P3] Rename the helper
-1|- [P1]\n  Cover the rollback with a test — src/c.py:4
+1|- [P2]\n  Add a rollback test — src/c.py:4
 1|The file opened at src/b.py:3 is never closed.
 1|x:12 never closes the file.
 1|- [P3] regression: src/a.py:3 - drops the header — src/a.py:3
 1|- [P3] VERDICT: REGRESSION — src/a.py:3
 1|- [P2] Add a test — src/a.py:1\rregression: src/b.py:3 - drops the auth header — src/b.py:3
 1|  No test reaches it.\r- Close the file on the error path — src/b.py:3
-0|- [P1] Cover the rollback with a test — src/c.py:4
-0|-[P1] Cover the rollback with a test — src/c.py:4
+0|- [P2] Add a rollback test — src/c.py:4
+0|-[P2] Add a rollback test — src/c.py:4
 0|- [P3] Rename the helper — src/u.py:1
 0|  The loop at src/retry.py:14 runs three times.
 0|  Nothing reads p1_count, max_p2, p2sh or STAGE_P0_END.
@@ -1879,6 +1943,8 @@ for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(p
   expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
 - [P1] Close the file — src/a.py:1")" "$ACTIONS"
 done
+expect_rc 1 "V31 a defect after an item that opens like a request, with 4000 words" "$(codex_says "- [P2] Add $(printf 'x %.0s' {1..4000})x — src/b.py:1
+- [P1] Close the file — src/a.py:1")" "$ACTIONS"
 expect_rc 1 "V31 a defect after an item with 20000 blanks before its title" "$(codex_says "- [P2]$(printf '%*s' 20000 '')x
 - [P1] Close the file — src/a.py:1")" "$ACTIONS"
 for tail in "<sub>Model: $(printf '</sub> %.0s' {1..5000})x" "<sub>Model: x</sub>$(printf '%*s' 20000 '')x" \
