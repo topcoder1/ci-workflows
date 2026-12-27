@@ -1747,12 +1747,15 @@ done <<'ITEMS'
 0|- [P2] Cover what is tested by hand — src/d.py:1
 0|- [P2] Assert that a denied login writes no session — `src/c.py:8`
 0|- [P2] Add coverage of the fallback — src/e.py:5-6
+0|- [P2] Add unit and integration tests to the parser — src/e.py:5-6
 0|- [P2] Exercise the counter in a test – src/g.py:7-8
 0|- [P2] Add testing for the old flag — src/d.py:1-1
 0|- [P2] Cover what the tests skip — src/d.py:1
 1|- [P0] Cover the untested rollback — ./src/b.py:4-9
 1|- [P1] Add a test for the retry path — src/a.py:3
-1|- [P1] Add a guard that keeps test routes off in production — src/auth.ts:12
+1|- [P2] Add the missing authorization check to the test endpoint — src/api.ts:10
+1|- [P2] Add a null check before the call in the coverage report — src/a.py:3
+1|- [P2] Add a guard that keeps test routes off in production — src/auth.ts:12
 1|- [P1] Test credentials are accepted in production — src/auth.ts:12
 1|- [P2] Verify test credentials are refused in production — src/auth.ts:12
 1|- [P2] Update the tests that delete live rows — src/a.py:3

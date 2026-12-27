@@ -89,10 +89,12 @@ const EMPTY_BUCKET =
 const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // A test request: a [P2] item whose title asks for a test: it opens with Test or Assert and a
 // blank, or with Add, Cover or Exercise and then names a test or coverage, as a whole word with
-// no hyphen after it. The first word decides, for Codex writes titles as instructions: a word
-// about tests anywhere in one also took `Verify the SAML assertion signature` for a request. A
-// title can still open that way and report a defect (`Add a guard that keeps test routes off in
-// production`), so a [P0] or [P1] blocks whatever its title says. A test request is advice:
+// no hyphen after it. After Add the test must come before any `to`, `that`, `for` or the like, so
+// it is the thing to add: `Add the missing login check to the test endpoint` asks for none. The
+// first word decides, for Codex writes titles as instructions: a word about tests anywhere in one
+// also took `Verify the SAML assertion signature` for a request. A title can still open that way
+// and report a defect (`Test credentials are accepted in production`), so a [P0] or [P1] blocks
+// whatever its title says. A test request is advice:
 // posted and listed, never blocking. Measured in December 2026 on saved reviews of 34
 // changes with a known bug and 40 clean ones, two runs each, at medium effort: test requests
 // alone held most of the clean runs that were held, and letting them through took held clean
@@ -105,8 +107,9 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // together). jq's `\b` knows every script's letters where JavaScript's knows ASCII's, so the
 // word edges are spelled out here, as Unicode defines `\w` (UTS #18, annex C).
 const EDGE = '[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}]';
+const BEFORE_ANOTHER_THING = '(?:(?![ \\t](?:to|that|which|for|from|in|on|of|by|with|before|after|when|so)[ \\t]).)*';
 const TEST_REQUEST = new RegExp(
-  `^(?:(?:test|assert)[ \\t]|(?:add|cover|exercise)[ \\t](?:.*(?<!${EDGE}))?(?:tests?|tested|testing|untested|coverage)(?!${EDGE}|-))`,
+  `^(?:(?:test|assert)[ \\t]|(?:add(?=[ \\t])${BEFORE_ANOTHER_THING}|(?:cover|exercise)[ \\t].*)(?<!${EDGE})(?:tests?|tested|testing|untested|coverage)(?!${EDGE}|-))`,
   'iu'
 );
 // A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N

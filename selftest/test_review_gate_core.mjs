@@ -748,16 +748,20 @@ const TEST_REQUESTS = [
   '- [P2] Cover what is tested by hand — src/b.py:4',
   '- [P2] Add testing for the old flag — src/d.py:1-1',
   '- [P2] Add coverage of the fallback — src/e.py:5-6',
+  '- [P2] Add unit and integration tests to the parser — src/e.py:5-6',
   '- [P2] Assert the post-state of the cache — src/f.py:7',
   '- [P2] Exercise the counter in a test – src/g.py:7-8',
   '* [P2] ADD A TEST — src/h.py:1',
 ];
 const NOT_TEST_REQUESTS = [
   // a title that opens like a request can still report a defect, so only a [P2] is advice
-  '- [P1] Add a guard that keeps test routes off in production — src/auth.ts:12',
   '- [P1] Test credentials are accepted in production — src/auth.ts:12',
   '- [P1] Add a test for the retry path — src/retry.py:12-20',
   '- [P0] Cover the untested rollback — ./src/b.py:4-9',
+  // a test is named, but it is not the thing to add
+  '- [P2] Add the missing authorization check to the test endpoint — src/api.ts:10',
+  '- [P2] Add a null check before the call in the coverage report — src/a.py:3',
+  '- [P2] Add a guard that keeps test routes off in production — src/auth.ts:12',
   // a word about tests that doesn't make the title ask for one
   '- [P2] Verify test credentials are refused in production — src/auth.ts:12',
   '- [P2] Update the tests that delete live rows — src/a.py:3',
