@@ -106,6 +106,9 @@ name: Review Gate
 #   reading only that app's comments, would keep out comments other workflows post, but
 #   not edits: anyone with write access to the repository can edit a comment on a pull
 #   request, and the comment keeps its author.
+# - A Claude comment that opens with [P2] or [P3] is listed only, unless another of its lines
+#   opens with a worse tag. One further into a line, or in a table's later cell, goes unseen: the
+#   review's prompt asks for one finding a comment, its tag first.
 # - Claude's `docs_only` skip passes only when classify.mjs, on the base branch's rules,
 #   puts the change in class `trivial`. A repo whose rules have no `trivial:` globs gets
 #   "needs Jonathan" on every such skip.

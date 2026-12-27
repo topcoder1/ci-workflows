@@ -8,11 +8,14 @@
 // readLedger, merges ledgers from earlier heads with mergeLedgers, and stamps
 // `updated_at` before writing (decide leaves it as given).
 //
-// What blocks: Codex [P0]-[P2] items other than [P2] test requests (isTestRequest), Codex
-// `regression:` findings, a Codex `VERDICT: REGRESSION` that nothing it lists accounts for
-// (parseCodexItems), and every Claude finding. [P3] items and test requests never block; the
-// summary lists them. An earlier blocking finding is re-checked once per new head (never at
-// the head that raised it) and closes only when both re-check runs say `fixed` or `obsolete`.
+// What blocks (blocks, below): in either lane, a [P0], a [P1] and a finding with no severity,
+// which a Codex `regression:` finding is, as is a Codex `VERDICT: REGRESSION` that nothing it
+// lists accounts for (parseCodexItems); and a Codex [P2] other than a test request
+// (isTestRequest). A Claude finding's severity is the one it opens with (claudePrio). A [P3], a
+// Claude [P2] and a test request never block; the summary lists them, and counts the findings by
+// severity, those with none too. An earlier blocking finding is re-checked once per new head
+// (never at the head that raised it) and closes only when both re-check runs say `fixed` or
+// `obsolete`.
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
@@ -385,14 +388,49 @@ export function codexFindings(parsed, prefix, firstHead, review = '') {
   return findings;
 }
 
-// A new open finding. Every Claude finding blocks; a Codex one blocks unless it is [P3] or a
-// [P2] test request.
+// How long after a comment was made GitHub can stamp its last change without anyone editing it.
+// Of 294 of the Claude lane's review comments, 258 had one time for both, and 36 a second later.
+// An edit made within that second can't be told from none.
+const UNTOUCHED_MS = 1000;
+
+// Whether nobody changed comment `c` after it was posted. Anyone who can write to the repository
+// can edit a comment, and an edit could lower the severity the review gave, so a changed one, or
+// one with no time to tell it by, gives none, and a finding with none blocks.
+export function untouched(c) {
+  return Date.parse(c.updated_at) - Date.parse(c.created_at) <= UNTOUCHED_MS;
+}
+
+// The severity of a Claude finding, 0 to 3: the `[P0]` to `[P3]` its text opens with, as
+// claude-review.yml's prompt asks, any emphasis, quote, heading or `-` before it read past.
+// Where more lines open with one, as in a comment that holds several findings, or a line opens
+// with several, the most severe: such a line is read past emphasis and the regression rule's
+// block markers (BLOCK_PREFIX), in any order, and one in a code block or a quote counts, as text
+// can be made to look like either. null when the text doesn't open with one, whatever it says
+// further on.
+export function claudePrio(text) {
+  const body = String(text ?? '').trimStart();
+  if (!/^[ \t>*_`#-]*\[P[0-3]\]/.test(body)) return null;
+  const tags = body.split(/\r\n?|\n/).flatMap((line) => {
+    const opening = line.replace(/^(?:[ \t*_`>|#•–—+-]|\[[ xX]\]|[0-9]{1,9}[.)])+/, '');
+    return (opening.match(/^(?:\[P[0-3]\][ \t*_`/,|&+:-]*)+/)?.[0] ?? '').match(/[0-3]/g) ?? [];
+  });
+  return Math.min(...tags.map(Number));
+}
+
+// Whether a finding of `lane`, severity `prio` and text `text` blocks. One with no severity (null)
+// does, as nothing says how bad it is.
+function blocks(lane, prio, text) {
+  if (prio == null || prio <= 1) return true;
+  return lane === 'codex' && prio === 2 && !isTestRequest(prio, text);
+}
+
+// A new open finding.
 function newFinding({ id, lane, prio, where, text, detail, first_head }) {
   return {
     id,
     lane,
     prio: prio ?? null,
-    blocking: lane === 'claude' || prio == null || (prio <= 2 && !isTestRequest(prio, String(text ?? ''))),
+    blocking: blocks(lane, prio, String(text ?? '')),
     where: where ?? '',
     text: typeof text === 'string' ? clip(text, TEXT_LIMIT) : (text ?? ''),
     detail: detail ?? '',
@@ -1097,8 +1135,8 @@ export function escapeSummary(text) {
   return text.replace(/[\\<]/g, '\\$&');
 }
 
-// The title, the reviews record in words, then a table of findings: blocking ones still
-// open first, then advisory ones ([P3], test requests), then closed ones with their commit and evidence;
+// The title, the reviews record in words, a count of the findings by severity, then a table of
+// them: blocking ones still open first, then advisory ones, then closed ones with their commit and evidence;
 // last, the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
 // summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
@@ -1111,10 +1149,14 @@ function summarize(title, findings, reviews) {
   if (findings.length === 0) return `${heading}\n\n${reviewsLine(reviews)}\n\nNo findings recorded on this PR.${record}`;
   const rank = (f) => (!f.blocking ? 1 : f.state === 'closed' ? 2 : 0);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
+  const count = (prio) => findings.filter((f) => f.prio === prio).length;
+  const counts = [0, 1, 2, 3].map((prio) => `${count(prio)} P${prio}`).join(', ');
   const lines = [
     heading,
     '',
     reviewsLine(reviews),
+    '',
+    `Findings by severity: ${counts}, ${count(null)} with none.`,
     '',
     '| State | Lane | Priority | Where | Finding | Evidence |',
     '| --- | --- | --- | --- | --- | --- |',

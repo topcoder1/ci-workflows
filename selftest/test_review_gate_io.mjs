@@ -139,7 +139,8 @@ function cutAnswer(text, n) {
 }
 
 function comment(id, login, body, over = {}) {
-  return { id, user: { login }, body, created_at: '2026-12-10T17:05:00Z', ...over };
+  const created_at = over.created_at ?? '2026-12-10T17:05:00Z';
+  return { id, user: { login }, body, created_at, updated_at: created_at, ...over };
 }
 
 function reviewComment(id, over = {}) {
@@ -859,6 +860,65 @@ test("(i) a lost-findings comment's items count toward what Claude found", () =>
   other.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 2 });
   other.issueComments[7] = [comment(72, 'github-actions[bot]', fixture('lost-findings.md', { RUN_ID: '777' }))];
   assert.deepEqual(verdict(onlyWrite(gate(other)).body), done('failure', 'lane error: Claude claimed 2 findings, found 0'));
+});
+
+test("a Claude comment's severity is the one it opens with: [P2] is listed only, [P1] and none block, and an edited comment has none", () => {
+  const posted = '2026-12-10T17:05:00Z';
+  const cases = [
+    ['[P2] No test covers the empty input.', posted, 2],
+    // GitHub can stamp the two times a second apart on a comment nobody touched
+    ['**[P2]** No test covers the empty input.', '2026-12-10T17:05:01Z', 2],
+    ['[P1] The timeout is read but never applied.', posted, 1],
+    ['The timeout is read but never applied.', posted, null],
+    // an edit can lower a severity the review gave, so an edited comment's is not read
+    ['[P2] The timeout is read but never applied.', '2026-12-10T17:05:02Z', null],
+    ['[P2] The timeout is read but never applied.', '2026-12-10T17:06:00Z', null],
+    ['[P2] The timeout is read but never applied.', undefined, null],
+  ];
+  for (const [body, updated_at, prio] of cases) {
+    const w = cleanWorld();
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
+    w.reviewComments[7] = [reviewComment(61, { body, updated_at })];
+    const write = onlyWrite(gate(w));
+    const name = `${body} ${updated_at}`;
+    const f = entry(write.body, 'claude:61');
+    assert.deepEqual([f.prio, f.blocking, f.text], [prio, prio !== 2, body], name);
+    assert.deepEqual(
+      verdict(write.body),
+      prio === 2 ? done('success', 'clean: both reviews cleared bbbbbbb') : done('failure', 'open findings: 1'),
+      name
+    );
+  }
+});
+
+test("only claude[bot]'s own comment gives a severity: any workflow can post as github-actions[bot]", () => {
+  // A workflow's [P2] posted while Claude ran would count as one of the findings Claude claims,
+  // in place of a [P1] that was lost, and hold nothing.
+  for (const [login, prio, title] of [
+    ['claude[bot]', 2, null],
+    ['github-actions[bot]', null, 'open findings: 1'],
+  ]) {
+    const w = cleanWorld();
+    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
+    const at = '2026-12-10T17:05:00Z';
+    w.reviewComments[7] = [reviewComment(61, { user: { login }, body: '[P2] No test covers it.', updated_at: at })];
+    const write = onlyWrite(gate(w));
+    assert.equal(entry(write.body, 'claude:61').prio, prio, login);
+    assert.deepEqual(verdict(write.body), title ? done('failure', title) : done('success', 'clean: both reviews cleared bbbbbbb'), login);
+  }
+});
+
+test('a recovered finding has no severity, whatever its text says: it lost its line breaks, and any workflow can post one', () => {
+  const at = '2026-12-10T17:05:00Z';
+  const body = fixture('lost-findings.md', { RUN_ID: '901' })
+    .replace('- The retry loop', '- [P2] The retry loop')
+    .replace('- The timeout is', '- [P3] The timeout is');
+  const w = cleanWorld();
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 2 });
+  w.issueComments[7] = [comment(71, 'github-actions[bot]', body, { created_at: at, updated_at: at })];
+  const write = onlyWrite(gate(w));
+  assert.deepEqual(readLedger(write.body.output.text).findings.map((f) => [f.prio, f.blocking]), [[null, true], [null, true]]);
+  assert.deepEqual(verdict(write.body), done('failure', 'open findings: 2'));
 });
 
 test("(j) an unmarked Codex [P1] comment on a PR with no ledger stays open, so a clean review alone doesn't pass it", () => {

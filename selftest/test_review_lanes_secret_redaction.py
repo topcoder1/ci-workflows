@@ -1459,11 +1459,10 @@ def run_check(tmp_path, inline=(), issue=(), extra_env=None, script=None, starte
 
 def test_the_check_is_the_last_step_and_runs_after_any_posting_step():
     names = [s.get("name") for s in steps(REVIEW)]
-    # Only the review gate's steps follow it, and they post nothing: they read
-    # the base branch's rules, write the lane result and upload it.
+    # Only the review gate's last steps follow it, and they post nothing: they
+    # write the lane result and upload it.
     after = steps(REVIEW)[names.index(CHECK) + 1 :]
     assert [s.get("name") for s in after] == [
-        "Read the review gate's mode",
         "Write the review gate's lane result",
         "Upload the review gate's lane result",
     ]

@@ -195,6 +195,31 @@ jobs:
       # subagents stopped) needs >= 2.1.217; the pre-install step refuses to
       # review on any other version than the pin.
       CLAUDE_CODE_VERSION: "2.1.233"
+      # What the prompt adds where the review gate is on ("Read the review
+      # gate's mode"): each finding's severity, which decides whether it holds
+      # the pull request. The gate reads the `[P0]` to `[P3]` a comment opens
+      # with (review-gate-core.mjs, claudePrio): [P0] and [P1] block, [P2] and
+      # [P3] are listed only, and a comment without one blocks. Its last line
+      # is blank, so the prompt's next paragraph stays one of its own. It is no
+      # part of the 2026-12-10 replay that chose the model and the prompt (see
+      # claude_args below). On 2026-12-22 the pinned model reviewed four made-up
+      # PRs three times with it and three times without: every one of its 15
+      # comments opened with a tag, both found the same planted bugs, and
+      # neither commented on the PR with none.
+      REVIEW_SEVERITY: |+
+        Start every inline comment with the finding's severity, one of these four
+        tags, with nothing before it:
+        [P0] loses or corrupts data, opens a security hole, leaks a secret, or
+        breaks the main use for everyone.
+        [P1] a real bug that people or calling code will meet in ordinary use; it
+        should be fixed before this PR merges.
+        [P2] a real problem that can wait: a bug that takes unusual input or rare
+        timing to reach, or missing test coverage.
+        [P3] a minor point.
+        The tag never decides whether you post a finding: post everything you would
+        have posted without it. Between two tags, use the more severe. One finding
+        per comment. Leave the tags out of your final message.
+
     permissions:
       contents: read
       pull-requests: write # action posts inline comments
@@ -1077,6 +1102,89 @@ jobs:
           fi
           echo "secret redactor installed in ${dir}"
 
+      # THE REVIEW GATE (review-gate.yml), read before the review because the
+      # review's prompt depends on it: with a mode, the prompt asks for each
+      # finding's severity (REVIEW_SEVERITY, in the job's env), which the gate
+      # judges it by; with none, the prompt is what it was before the gate.
+      # A rules file that doesn't parse reads as `enforce`, key or no key: the
+      # gate posts its error under that name (review-gate-lane.mjs).
+      # The mode comes from the BASE branch's .github/risk-paths.yml
+      # (`review_gate: shadow|enforce`; absent there, the default branch's),
+      # as the gate reads it, never the PR's copy. A read that fails counts as
+      # no mode, with a warning: the review runs as ever and publishes no lane
+      # result (the job's last steps). It continues on error, and its 2
+      # minutes are well above the seconds it takes: its reads try three times
+      # (at most 75 s of waits between tries: 15 s for each of its three
+      # script fetches, for the base branch's rules file and, with none there,
+      # for the default branch's). Pinned by
+      # selftest/test_review_gate_workflow.py and
+      # selftest/test_fetched_gate_scripts.py.
+      - name: Read the review gate's mode
+        id: gate_mode
+        if: ${{ always() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          off() {
+            echo "::warning::review gate: $1, so this run publishes no lane result; a review gate that is on holds the pull request until a run publishes one (re-run this job)."
+            echo "mode=" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          # This repository's scripts, fetched into a directory made for this
+          # run, never the PR's checkout: the lane script, and the gate's core
+          # (whose reader of the rules file it shares with the gate) and the
+          # classifier-deps.mjs bundle, which it imports beside it.
+          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
+          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
+          # number. A file over 1 MB answers with encoding "none" and no content, and a
+          # script cut between two statements can still run and exit 0; either fails
+          # here, and leaves no file behind.
+          whole_answer() {  # $1: a contents API answer, $2: the file to write
+            local size
+            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
+                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
+              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
+              [ "$(wc -c < "$2")" -eq "$size" ]; then
+              return 0
+            fi
+            rm -f "$2"
+            return 1
+          }
+          take_whole() {  # $1: a contents API path, $2: the file to write
+            local answer
+            if answer="$(gh api "$1" < /dev/null)"; then
+              whole_answer "$answer" "$2"
+              return
+            fi
+            rm -f "$2"
+            return 1
+          }
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-scripts.XXXXXX")"
+          for s in review-gate-lane.mjs review-gate-core.mjs classifier-deps.mjs; do
+            ok=""
+            for attempt in 1 2 3; do
+              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" "$dir/$s"; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            { [ -n "$ok" ] && [ -s "$dir/$s" ]; } || off "could not fetch ${s} from topcoder1/ci-workflows"
+          done
+          echo "REVIEW_GATE_SCRIPTS=$dir" >> "$GITHUB_ENV"
+          mode="$(node "$dir/review-gate-lane.mjs" config --repo "$REPO" --base "$BASE_REF" --default "$DEFAULT_BRANCH" < /dev/null)" \
+            || off "could not read the base branch's .github/risk-paths.yml"
+          case "$mode" in
+            mode=|mode=shadow|mode=enforce) echo "$mode" >> "$GITHUB_OUTPUT" ;;
+            *) off "review-gate-lane.mjs printed no mode" ;;
+          esac
+
       # Wall-clock anchor for the lost-findings guard below: only comments the
       # review bot creates AFTER this instant count as this run's output. A
       # re-run attempt gets a fresh anchor, so an earlier attempt's comments
@@ -1213,7 +1321,7 @@ jobs:
             cases: empty or missing input, boundaries, error and retry paths, and
             concurrent use. Still skip style, naming and generic "consider" suggestions.
 
-            Never repeat a credential from the diff (an API key, token, password,
+            ${{ steps.gate_mode.outputs.mode != '' && env.REVIEW_SEVERITY || '' }}Never repeat a credential from the diff (an API key, token, password,
             private key, or a URL with a password in it), in full or in part, in an
             inline comment or in your final message. Name its kind and place
             instead: "a WhoisXML API key at config.py:12".
@@ -2090,99 +2198,25 @@ jobs:
 
       # THE REVIEW GATE (review-gate.yml) reads what this run reviewed from a
       # lane result this job uploads: the steps below, the job's last, which
-      # run after everything above has decided the check and change nothing
-      # about the review. They read the gate's mode from the BASE branch's
-      # .github/risk-paths.yml (`review_gate: shadow|enforce`; absent there,
-      # the default branch's), as the gate reads it, never the PR's copy:
-      # with no mode they do nothing more. With one, "Write the review gate's
-      # lane result" writes this run's result (review-gate-lane.mjs result:
-      # reviewed with the count the summary claims, skipped for a bot PR or a
-      # "Skipped:" summary, or error for anything else and any failed or
-      # cancelled job) and the artifact `review-gate-lane-claude` carries it,
-      # a re-run attempt's replacing the first's. None of them fails the
-      # job: each continues on error, and a step that runs out of its time
-      # limit fails like any other (GitHub's runner marks it failed, then
-      # applies continue-on-error). A result that is missing or doesn't read
-      # is the gate's to judge, and it holds the pull request until a run
-      # publishes one. Each has a limit well above the seconds it takes, so a
-      # slow GitHub read can't take the job's 40 minutes: 2 for the mode,
-      # whose reads try three times (at most 75 s of waits between tries:
-      # 15 s for each of its three script fetches, for the base branch's
-      # rules file and, with none there, for the default branch's),
-      # and 1 for each of the others. That is 4 in all; with the review
-      # step's 30 and 5 for the steps before the review, 39 of the job's 40.
-      # The job's own limit can end these steps only when the steps before
-      # them took more than 36 minutes.
+      # run after everything above has decided the check. With no mode ("Read
+      # the review gate's mode", above) they don't run. With one, "Write the
+      # review gate's lane result" writes this run's result
+      # (review-gate-lane.mjs result: reviewed with the count the summary
+      # claims, skipped for a bot PR or a "Skipped:" summary, or error for
+      # anything else and any failed or cancelled job) and the artifact
+      # `review-gate-lane-claude` carries it, a re-run attempt's replacing the
+      # first's. None of them fails the job: each continues on error, and a
+      # step that runs out of its time limit fails like any other (GitHub's
+      # runner marks it failed, then applies continue-on-error). A result that
+      # is missing or doesn't read is the gate's to judge, and it holds the
+      # pull request until a run publishes one. Each has 1 minute, well above
+      # the seconds it takes. With the mode step's 2, the review step's 30 and
+      # 5 for the other steps before the review, that is 39 of the job's 40,
+      # whose own limit can end these steps only when the steps before them
+      # took more than 38 minutes.
       # Pinned by selftest/test_review_gate_workflow.py (with the job's
-      # permissions, which these steps leave as they were) and
-      # selftest/test_fetched_gate_scripts.py.
-      - name: Read the review gate's mode
-        id: gate_mode
-        if: ${{ always() }}
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          off() {
-            echo "::warning::review gate: $1, so this run publishes no lane result; a review gate that is on holds the pull request until a run publishes one (re-run this job)."
-            echo "mode=" >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          # This repository's scripts, fetched into a directory made for this
-          # run, never the PR's checkout: the lane script, and the gate's core
-          # (whose reader of the rules file it shares with the gate) and the
-          # classifier-deps.mjs bundle, which it imports beside it.
-          # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
-          # base64 and a string `content` that decodes to exactly `size` bytes, a whole
-          # number. A file over 1 MB answers with encoding "none" and no content, and a
-          # script cut between two statements can still run and exit 0; either fails
-          # here, and leaves no file behind.
-          whole_answer() {  # $1: a contents API answer, $2: the file to write
-            local size
-            if size="$(jq -er 'select(.encoding == "base64" and (.content | type) == "string")
-                | .size | select(type == "number" and . >= 0 and . == floor)' <<< "$1")" &&
-              jq -r '.content' <<< "$1" | base64 -d > "$2" &&
-              [ "$(wc -c < "$2")" -eq "$size" ]; then
-              return 0
-            fi
-            rm -f "$2"
-            return 1
-          }
-          take_whole() {  # $1: a contents API path, $2: the file to write
-            local answer
-            if answer="$(gh api "$1" < /dev/null)"; then
-              whole_answer "$answer" "$2"
-              return
-            fi
-            rm -f "$2"
-            return 1
-          }
-          dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-scripts.XXXXXX")"
-          for s in review-gate-lane.mjs review-gate-core.mjs classifier-deps.mjs; do
-            ok=""
-            for attempt in 1 2 3; do
-              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" "$dir/$s"; then
-                ok=1
-                break
-              fi
-              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
-            done
-            { [ -n "$ok" ] && [ -s "$dir/$s" ]; } || off "could not fetch ${s} from topcoder1/ci-workflows"
-          done
-          echo "REVIEW_GATE_SCRIPTS=$dir" >> "$GITHUB_ENV"
-          mode="$(node "$dir/review-gate-lane.mjs" config --repo "$REPO" --base "$BASE_REF" --default "$DEFAULT_BRANCH" < /dev/null)" \
-            || off "could not read the base branch's .github/risk-paths.yml"
-          case "$mode" in
-            mode=|mode=shadow|mode=enforce) echo "$mode" >> "$GITHUB_OUTPUT" ;;
-            *) off "review-gate-lane.mjs printed no mode" ;;
-          esac
-
-      # It runs the lane script on the runner's own Node, as the step above
+      # permissions, which these steps leave as they were).
+      # It runs the lane script on the runner's own Node, as the mode step
       # does. No actions/setup-node here: among the PR's files it prints what
       # npm and yarn say after reading the PR's .npmrc and .yarnrc, and the
       # runner obeys a workflow command in that text. Pinned by

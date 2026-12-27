@@ -1330,27 +1330,37 @@ def upload_settings(lane_name):
     }
 
 
-def test_the_claude_lane_publishes_last_and_only_with_a_mode():
+def test_the_claude_lane_reads_the_mode_before_its_review_and_publishes_last_and_only_with_a_mode():
     steps = lane(CLAUDE_LANE)["jobs"]["review"]["steps"]
     names = [s.get("name") for s in steps]
-    assert names[-4:] == [
+    assert names[-3:] == [
         "Check what the review posted for credentials",
-        MODE_STEP,
         RESULT_STEP,
         UPLOAD_STEP,
     ]
-    mode, result, upload = steps[-3:]
+    # Read before the review, whose prompt depends on it, and before the start mark, so the time
+    # it takes is none of the review's.
+    at = names.index(MODE_STEP)
+    assert names[at : at + 3] == [
+        MODE_STEP,
+        "Record review start (lost-findings guard anchor)",
+        "Claude Code Review",
+    ]
+    mode = steps[at]
+    result, upload = steps[-2:]
+    # always(): a failed step before it is still a lane result, an error one.
     assert mode["id"] == "gate_mode" and mode["if"] == "${{ always() }}"
     for s in (result, upload):
         assert s["if"] == CLAUDE_GATE_ON, s["name"]
-    for s in steps[-3:]:
+    for s in (mode, result, upload):
         assert s["continue-on-error"] is True, s["name"]
     assert result["id"] == "gate_result"
     assert upload["uses"] == "actions/upload-artifact@v7"
     assert upload["with"] == upload_settings("claude")
-    # The review itself runs as it did: no step before these reads the mode.
-    for s in steps[:-3]:
-        assert "gate_mode" not in json.dumps(s), s.get("name")
+    # Of the other steps, only the review's prompt reads the mode, once (SEVERITY_ASK).
+    for s in steps[:-2]:
+        want = 1 if s.get("id") == "claude" else 0
+        assert json.dumps({k: v for k, v in s.items() if k != "id"}).count("gate_mode") == want, s.get("name")
     assert result["env"] == {
         "JOB_STATUS": "${{ job.status }}",
         "BOT_SKIPPED": "${{ steps.bot_check.outputs.skipped }}",
@@ -1370,6 +1380,53 @@ def test_the_claude_lane_publishes_last_and_only_with_a_mode():
         "BASE_REF": "${{ github.event.pull_request.base.ref }}",
         "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
     }
+
+
+# Where the gate is on, the review's prompt asks for each finding's severity, which the gate reads
+# back (review-gate-core.mjs, claudePrio). With no mode the expression is '', so the prompt is
+# byte for byte the one a repository without the gate always had.
+SEVERITY_ASK = "${{ steps.gate_mode.outputs.mode != '' && env.REVIEW_SEVERITY || '' }}"
+
+
+def test_the_claude_prompt_asks_for_severities_only_where_the_gate_is_on():
+    job = lane(CLAUDE_LANE)["jobs"]["review"]
+    prompt = next(s for s in job["steps"] if s.get("id") == "claude")["with"]["prompt"]
+    before, after = prompt.split(SEVERITY_ASK)
+    assert before.endswith('Still skip style, naming and generic "consider" suggestions.\n\n')
+    assert after.startswith("Never repeat a credential from the diff")
+    for tag in ("[P0]", "[P1]", "[P2]", "[P3]", "severity"):
+        assert tag not in before + after, tag
+    ask = job["env"]["REVIEW_SEVERITY"]
+    # A paragraph of its own: the prompt's next one starts after a blank line.
+    assert ask.endswith("final message.\n\n") and not ask.startswith("\n")
+    assert [line[:4] for line in ask.splitlines() if line.startswith("[")] == ["[P0]", "[P1]", "[P2]", "[P3]"]
+    assert "with nothing before it" in ask
+    assert "post everything you would\nhave posted without it" in ask
+    # Nothing in it is an expression, and no other step or job reads it.
+    assert "${{" not in ask
+    assert (LANE_WORKFLOWS / CLAUDE_LANE).read_text().count("env.REVIEW_SEVERITY") == 1
+
+
+def test_the_gate_reads_each_severity_the_claude_prompt_asks_for():
+    ask = lane(CLAUDE_LANE)["jobs"]["review"]["env"]["REVIEW_SEVERITY"]
+    tags = re.findall(r"^\[P\d\]", ask, re.M)
+    core = (SCRIPTS_DIR / "review-gate-core.mjs").as_uri()
+    done = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            f"import {{ claudePrio }} from {json.dumps(core)};"
+            "process.stdout.write(JSON.stringify(process.argv.slice(1).map(claudePrio)));",
+            *[f"{tag} the retry never stops" for tag in tags],
+            "the retry never stops",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(done.stdout) == [0, 1, 2, 3, None]
 
 
 def test_the_codex_lane_reads_the_mode_and_earlier_reviews_before_its_cost_gate():
@@ -1513,7 +1570,7 @@ def test_the_claude_jobs_review_gate_steps_fit_in_what_its_review_step_leaves():
     review = next(s for s in job["steps"] if s.get("id") == "claude")
     assert (job["timeout-minutes"], review["timeout-minutes"]) == (40, 30)
     limits = [lane_step(job, n)["timeout-minutes"] for n in (MODE_STEP, RESULT_STEP, UPLOAD_STEP)]
-    before_review = 5  # checkout, diff, install, caller check, redactor, start mark
+    before_review = 5  # checkout, diff, install, caller check, redactor, start mark: all but the mode
     assert sum(limits) + before_review <= job["timeout-minutes"] - review["timeout-minutes"]
 
 
