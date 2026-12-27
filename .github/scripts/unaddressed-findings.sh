@@ -579,13 +579,12 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 
 # A TEST REQUEST is advice, not a finding: a [P2] item of a Codex review whose
 # TITLE asks for a test (TEST_REQUEST_RE): it opens with Test or Assert and a
-# blank, or with Add, Cover or Exercise and then names a test, tests or
-# coverage, with `for`, `of`, `to`, `that`, `asserting`, `pinning` or `covering`
-# right after it, or nothing. Any other word there (`the test endpoint`, `test
-# accounts`) makes it a finding, so a title this rule doesn't know holds. The
-# first word decides, for Codex writes titles as instructions: a word about
-# tests anywhere in one also took `Verify the SAML assertion signature` for a
-# request. A title can still open that way and report a defect (`Test
+# blank, or it is `Add`, an article if any, at most two words, then test, tests
+# or coverage, and `for`, `of`, `to`, `that`, `asserting`, `pinning`, `covering`
+# or nothing after that. None of the two words is `and`, `with`, `plus`, `&` or
+# `+` or holds a comma: `Add validation and tests` asks for a fix too. Codex's
+# requests are that short, so a longer title, or one worded any other way, is a
+# finding. A title can still open with Test or Assert and report a defect (`Test
 # credentials are accepted in production`), so a [P0] or [P1] is a finding
 # whatever its title says. At medium effort, measured in December 2026 on saved
 # reviews of 74 merged changes, test requests alone held most of the clean
@@ -625,7 +624,7 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
 CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^<>\n]*-->[[:space:]]*)?$'
 CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>[^[:space:]](.*[^[:space:]])?)[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
-TEST_REQUEST_RE='^((test|assert)[ \t]|(add|cover|exercise)[ \t](.*\b)?(tests?|coverage)(?=[ \t]+(for|of|to|that|asserting|pinning|covering)[ \t]|[ \t]*$))'
+TEST_REQUEST_RE='^((test|assert)[ \t]|add[ \t]((an?|the)[ \t])?((?!(and|with|plus|&|\+)[ \t])[^ \t,]+[ \t]){0,2}(tests?|coverage)([ \t](for|of|to|that|asserting|pinning|covering)[ \t]|[ \t]*$))'
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
 OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t>]*([-*+•]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
 

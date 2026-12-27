@@ -1747,11 +1747,13 @@ done <<'ITEMS'
 0|- [P2] Add tests asserting the cached state — src/b.py:4-9
 0|- [P2] Add a test pinning the old format — src/d.py:1-1
 0|- [P2] Add a regression test covering the retry — src/d.py:1
-0|- [P2] Cover the rollback with a test — ./src/b.py:4-9
+0|- [P2] Add an end-to-end regression test for the rollback — ./src/b.py:4-9
 0|- [P2] Assert that a denied login writes no session — `src/c.py:8`
 0|- [P2] Add coverage of the fallback — src/e.py:5-6
-0|- [P2] Add unit and integration tests to the parser — src/e.py:5-6
-0|- [P2] Exercise the counter in a test – src/g.py:7-8
+0|- [P2] Add slow integration tests to the parser — src/e.py:5-6
+0|- [P2] Add the test – src/g.py:7-8
+0|- [P2] Add the missing regression test for the rollback — src/b.py:4
+0|- [P2] Add an Android login test for the app — src/b.py:4
 1|- [P0] Cover the untested rollback — ./src/b.py:4-9
 1|- [P1] Add a test for the retry path — src/a.py:3
 1|- [P2] Add the missing authorization check to the test endpoint — src/api.ts:10
@@ -1765,6 +1767,19 @@ done <<'ITEMS'
 1|- [P2] Add test endpoint authorization — src/auth.ts:12
 1|- [P2] Add a test-mode check to the login route — src/auth.ts:12
 1|- [P2] Add an early return if the test flag is set — src/auth.ts:12
+1|- [P2] Add the missing authorization check to the admin route and tests for it — src/a.ts:3
+1|- [P2] Add rate limiting to /login, and a test for it — src/auth.ts:12
+1|- [P2] Add validation and tests for it — src/a.ts:3
+1|- [P2] Add validation with tests — src/a.ts:3
+1|- [P2] Add validation plus tests — src/a.ts:3
+1|- [P2] Add validation & tests — src/a.ts:3
+1|- [P2] Add validation, tests for it — src/a.ts:3
+1|- [P2] Add a guard against real tests — src/a.ts:3
+1|- [P2] Add validation + tests for it — src/a.ts:3
+1|- [P2] Cover the login test for expired tokens — src/a.ts:3
+1|- [P2] Exercise the login test for expired tokens — src/a.ts:3
+1|- [P2] Cover the rollback with a test — ./src/b.py:4-9
+1|- [P2] Exercise the counter in a test — src/g.py:7-8
 1|- [P2] Cover the untested rollback — ./src/b.py:4-9
 1|- [P2] Add testing for the old flag — src/d.py:1-1
 1|- [P2] Cover what the tests skip — src/d.py:1
@@ -1875,15 +1890,15 @@ done <<'BESIDE'
 1|• The retry loop never stops when the server answers 429.
 1|> - The retry loop never stops when the server answers 429.
 1|- [P3] Rename the helper
-1|- [P2]\n  Cover the rollback with a test — src/c.py:4
+1|- [P2]\n  Add a rollback test — src/c.py:4
 1|The file opened at src/b.py:3 is never closed.
 1|x:12 never closes the file.
 1|- [P3] regression: src/a.py:3 - drops the header — src/a.py:3
 1|- [P3] VERDICT: REGRESSION — src/a.py:3
 1|- [P2] Add a test — src/a.py:1\rregression: src/b.py:3 - drops the auth header — src/b.py:3
 1|  No test reaches it.\r- Close the file on the error path — src/b.py:3
-0|- [P2] Cover the rollback with a test — src/c.py:4
-0|-[P2] Cover the rollback with a test — src/c.py:4
+0|- [P2] Add a rollback test — src/c.py:4
+0|-[P2] Add a rollback test — src/c.py:4
 0|- [P3] Rename the helper — src/u.py:1
 0|  The loop at src/retry.py:14 runs three times.
 0|  Nothing reads p1_count, max_p2, p2sh or STAGE_P0_END.

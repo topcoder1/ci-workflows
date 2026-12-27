@@ -88,30 +88,24 @@ const EMPTY_BUCKET =
 // Codex's review format ends an item's title with its place: `<title> — <path>:<lines>`.
 const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // A test request: a [P2] item whose title asks for a test: it opens with Test or Assert and a
-// blank, or with Add, Cover or Exercise and then names a test, tests or coverage, with `for`,
-// `of`, `to`, `that`, `asserting`, `pinning` or `covering` right after it, or nothing. Any
-// other word there (`the test endpoint`, `test accounts`) makes it a finding, so a title this
-// rule doesn't know holds. The first word decides, for Codex writes titles as instructions: a
-// word about tests anywhere in one also took `Verify the SAML assertion signature` for a
-// request. A title can still open that way and report a defect (`Test credentials are accepted
-// in production`), so a [P0] or [P1] blocks whatever its title says. A test request is advice:
-// posted and listed, never blocking. Measured in December 2026 on saved reviews of 34 changes
-// with a known bug and 40 clean ones, two runs each, at medium effort: test requests alone
-// held most of the clean runs that were held, and letting them through took held clean runs
-// from 40 of 80 to 8, for 1 of the 18 runs that caught a bug. Asking for the same in the
-// prompt lost most of the catches, so the prompt still asks for missing tests and the rule is
-// applied afterwards. Only the title counts, never its place (a defect in a test file is a
-// defect) or its explanation, and an item with no place the gate can read still blocks. A
-// `regression:` line is no item and always blocks. unaddressed-findings.sh reads all of this
-// the same way (V30 and V32 in selftest/test_automerge_findings_gate.sh hold the two
-// together). jq's `\b` knows every script's letters where JavaScript's knows ASCII's, so the
-// word edges are spelled out here, as Unicode defines `\w` (UTS #18, annex C).
-const EDGE = '[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}]';
-const NEXT_WORD = '(?=[ \\t]+(?:for|of|to|that|asserting|pinning|covering)[ \\t]|[ \\t]*$)';
-const TEST_REQUEST = new RegExp(
-  `^(?:(?:test|assert)[ \\t]|(?:add|cover|exercise)[ \\t](?:.*(?<!${EDGE}))?(?:tests?|coverage)${NEXT_WORD})`,
-  'iu'
-);
+// blank, or it is `Add`, an article if any, at most two words, then test, tests or coverage,
+// and `for`, `of`, `to`, `that`, `asserting`, `pinning`, `covering` or nothing after that.
+// None of the two words is `and`, `with`, `plus`, `&` or `+` or holds a comma: `Add validation
+// and tests` asks for a fix too. Codex's requests are that short, so a longer title, or one
+// worded any other way, is a finding. A title can still open with Test or Assert and report a
+// defect (`Test credentials are accepted in production`), so a [P0] or [P1] blocks whatever
+// its title says. A test request is advice: posted and listed, never blocking. Measured in
+// December 2026 on saved reviews of 34 changes with a known bug and 40 clean ones, two runs
+// each, at medium effort: test requests alone held most of the clean runs that were held, and
+// letting them through took held clean runs from 40 of 80 to 8, for 1 of the 18 runs that
+// caught a bug. Asking for the same in the prompt lost most of the catches, so the prompt
+// still asks for missing tests and the rule is applied afterwards. Only the title counts,
+// never its place (a defect in a test file is a defect) or its explanation, and an item with
+// no place the gate can read still blocks. A `regression:` line is no item and always blocks.
+// unaddressed-findings.sh reads all of this the same way (V30 and V32 in
+// selftest/test_automerge_findings_gate.sh hold the two together).
+const TEST_REQUEST =
+  /^(?:(?:test|assert)[ \t]|add[ \t](?:(?:an?|the)[ \t])?(?:(?!(?:and|with|plus|&|\+)[ \t])[^ \t,]+[ \t]){0,2}(?:tests?|coverage)(?:[ \t](?:for|of|to|that|asserting|pinning|covering)[ \t]|[ \t]*$))/iu;
 // A sign of another problem: a priority (`__P1__` too, but no name like `p1_count`), `flagged N
 // issues`, `regression:`, the verdict, a list item, quoted or not, or a place in the code at the
 // margin. Codex prints each finding as a list item, and the [Pn] in it is the model's to write,
