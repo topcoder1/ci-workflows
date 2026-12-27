@@ -282,14 +282,14 @@ jobs:
       contents: read
     # Read by the enforce job, which admits each value as data. commit is
     # the commit the coverage was measured on, floor_commit the one the
-    # floor was read from. The checkout takes the tip of the branch, which a
-    # push landing before it moves past the pushed commit; coverage measured
-    # here comes from that checkout, so the two match. Coverage from a
-    # caller's artifact is credited to the pushed commit (github.sha): when
-    # main moved on before this job checked out, the two differ and the
-    # alert compares nothing. When they match, main did not move between the
-    # push and the checkout, so the caller's job, which ran in between,
-    # measured that commit.
+    # floor was read from. On a push, the checkout takes the tip of the
+    # branch, which a push landing before it moves past the pushed commit;
+    # coverage measured here comes from that checkout, so the two match.
+    # Coverage from a caller's artifact is credited to the pushed commit
+    # (github.sha): when main moved on before this job checked out, the two
+    # differ and the alert compares nothing. When they match, main did not
+    # move between the push and the checkout, so the caller's job, which ran
+    # in between, measured that commit.
     outputs: &measure-outputs
       mode: ${{ steps.floor.outputs.mode }}
       current: ${{ steps.floor.outputs.current }}
@@ -346,8 +346,14 @@ jobs:
         id: checkout
         with:
           fetch-depth: 0
-          # The PR's head branch, as this job has always measured it.
-          ref: ${{ github.event.pull_request.head.ref || github.ref }}
+          # The PR's own commit, not its branch by name: the branch may be gone
+          # once the PR merges, may have moved on, or may be a fork's. A push
+          # takes the tip of its branch, as the outputs above expect. By commit,
+          # git prints the commit's title in this step's log, where the runner
+          # obeys a workflow command. Accepted, as in the other lanes that need
+          # the PR's files: only the author's own check can turn red. Pinned by
+          # selftest/test_coverage_floor_checkout_ref.py.
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
           token: ${{ github.token }}
 
       - &read-floor
@@ -383,10 +389,11 @@ jobs:
             echo "mode=$MODE"
           } >> "$GITHUB_OUTPUT"
           # The values are the PR's, and the runner obeys a workflow command in any
-          # line a step prints. A caller that passes a measurement in runs none of
-          # the PR's code here, so this is where its text would get in. Every line
-          # gets something of ours in front, and the older form, two hashes and a
-          # bracket, loses its bracket.
+          # line a step prints, also when a caller passes a measurement in and none
+          # of the PR's code runs here. (The checkout's own log carries the PR's
+          # text too: the commit's title, and git's complaints about its
+          # .gitattributes.) Every line printed here gets something of ours in
+          # front, and the older form, two hashes and a bracket, loses a hash.
           echo ".coverage-floor: current=$CURRENT target=$TARGET last_bumped=$LAST_BUMPED mode=$MODE" \
             | tr '\r' '\n' | LC_ALL=C sed -e 's/##\[/#?[/g' -e 's/^/    | /'
 

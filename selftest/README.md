@@ -1181,6 +1181,20 @@ arbitrary helper scripts; that's a different kind of repo.
     prefix title match, pull requests counted, closed issues listed, one
     page only, a parser that reads only the first page's array, the label
     created without `--force`, and `create || create`.
+- `test_coverage_floor_checkout_ref.py` — `coverage-floor.yml` checks out the
+  commit its pull request event names. Background: the measuring jobs checked
+  out the branch by name. A fleet pull request merged on 2026-12-26 while its
+  coverage job, not a required check there, was still queued. GitHub deleted
+  the branch, and the checkout failed. Pins, with the shipped `ref`
+  checked out from a real repository by the git commands `actions/checkout`
+  runs:
+  - both measuring jobs check out the event's commit when nothing has changed,
+    after a merge that deletes the branch, after a later push or a force-push,
+    and for a fork's branch named like one here;
+  - a push still checks out the tip of its branch, which the seed and alert
+    jobs rely on;
+  - negative controls: by name, the merged pull request fails with the
+    message seen that day, and the other three check out another commit.
 - `test_coverage_floor_script_inputs.py` — `coverage-floor.yml` pastes no
   input or job output into a script. Background: the 2026-12-08 review
   found `${{ inputs.pre_measured_coverage_artifact }}` inside the bash of
