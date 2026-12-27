@@ -51,6 +51,11 @@ const COUNT = /^(?:0|[1-9][0-9]*)$/;
 const MODEL_NAME = /^[A-Za-z0-9][\w.:/@+-]{0,199}$/;
 // The lost-findings guard's claim (claude-review.yml), as the opening of the summary.
 const CLAIM = /^flagged +([0-9]+) +(?:issues?|bugs?|findings?|problems?)/i;
+// The same with what kind of issue it is before the noun ("Flagged 2 low-severity issues"), or
+// with "comments". Only words like those real reviews use there: any word at all would take "1
+// critical and two minor issues" for one. Never a count of zero, which says nothing of the rest.
+const KIND_CLAIM =
+  /^flagged +([1-9][0-9]*)(?: +(?:inline|minor|(?:low|medium|moderate|high)-(?:severity|impact|confidence)))* +(?:issues?|bugs?|findings?|problems?|comments?)\b/i;
 
 const COMMANDS = {
   config: { flags: ['repo', 'base', 'default'], required: ['repo', 'base'] },
@@ -217,7 +222,7 @@ export function claudeClaim(text) {
   const summary = String(text ?? '').replace(/\r\n?/g, '\n');
   const first = summary.split('\n').find((line) => line.trim() !== '') ?? '';
   const opening = first.replace(/^[\s>*_#"'`]+/, '');
-  const claim = opening.match(CLAIM);
+  const claim = opening.match(CLAIM) ?? opening.match(KIND_CLAIM);
   if (claim) {
     const count = Number(claim[1]);
     return Number.isSafeInteger(count) ? { outcome: 'reviewed', claimed_count: count } : { outcome: 'error' };
