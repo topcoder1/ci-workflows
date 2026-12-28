@@ -4591,13 +4591,14 @@ const OWN_CHANGE = changed('src/app.py', '@@ -10,3 +10,4 @@ def run():\n a\n+b\n
 const ELSEWHERE = changed('docs/x.md', '@@ -1 +1 @@\n-x\n+y', { sha: hex(0x901) });
 
 // PR #7, reviewed by both lanes at head A, then main merged into it once for each head of `heads`.
-// The gate ran at A; each new head's own lane runs have only started.
-function mergedWorld({ heads = MERGE, own = () => [OWN_CHANGE], moved = [ELSEWHERE], ledger = [] } = {}) {
+// The gate ran at A, where the pull request's changes are `first`; each new head's own lane runs
+// have only started.
+function mergedWorld({ heads = MERGE, first = [OWN_CHANGE], own = () => [OWN_CHANGE], moved = [ELSEWHERE], ledger = [] } = {}) {
   const w = world({ prs: { 7: pr(7, A) } });
   w.runs[A] = [laneRun('claude', A), laneRun('codex', A)];
   w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', A);
   w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', A);
-  w.patches[`main...${A}`] = compared(MAIN[0], [OWN_CHANGE]);
+  w.patches[`main...${A}`] = compared(MAIN[0], first);
   w.commits[7] = [commit(A)];
   if (ledger.length > 0) w.checkRuns[A] = [checkRun(4000, 'review-gate', A, ledgerText(ledger))];
   heads.forEach((head, i) => {
@@ -4714,6 +4715,8 @@ test('the same patch where main changed the same file too is told by its lines, 
     ['other words in the hunk', [shifted(5, { patch: '@@ -15,3 +15,4 @@ def run():\n a\n+B\n c\n d' })], [ABOVE], false],
     ['GitHub gives no patch', [shifted(5, { patch: undefined })], [ABOVE], false],
     ['GitHub gives a cut patch', [shifted(5, { additions: 2 })], [ABOVE], false],
+    ["GitHub cuts main's patch", [shifted(5)], [{ ...ABOVE, patch: ABOVE.patch.slice(0, -3) }], false],
+    ['one more hunk, below the first', [shifted(5, { additions: 2, patch: `${shifted(5).patch}\n@@ -40 +41,2 @@\n e\n+f` })], [ABOVE], false],
     ['main went back', [OWN_CHANGE], null, false],
     ['main renamed the file', [shifted(5)], [{ ...ABOVE, status: 'renamed', filename: 'src/new.py', previous_filename: 'src/app.py' }], false],
     ['main left the file alone and it reads otherwise', [{ ...OWN_CHANGE, sha: hex(0x905) }], [ELSEWHERE], false],
@@ -4730,6 +4733,21 @@ test('the same patch where main changed the same file too is told by its lines, 
     gate(w, { event: syncEvent(D, A) });
     const r = push(w, A, MERGE[0]);
     assert.deepEqual(verdict(atHead(w, MERGE[0])), same ? BOTH_CARRIED : pending('waiting: Claude review'), `${name}\n${r.stderr}`);
+  }
+});
+
+test('a file whose changes GitHub gives no way to compare counts as changed, though both readings are alike', () => {
+  const renamed = { ...OWN_CHANGE, filename: 'src/new.py', previous_filename: 'src/app.py', status: 'renamed' };
+  const onEmpty = changed('src/app.py', '@@ -0,0 +1 @@\n+b');
+  for (const [name, first, own, moved] of [
+    ['it has no blob', { ...OWN_CHANGE, sha: null }, { ...OWN_CHANGE, sha: null }, ELSEWHERE],
+    ['the pull request renamed it, and main changed it', renamed, { ...shifted(5), ...renamed, sha: hex(0x904), patch: shifted(5).patch }, ABOVE],
+    ['it was empty before, and main wrote to it too', onEmpty, { ...onEmpty, sha: hex(0x904) }, changed('src/app.py', '@@ -0,0 +1,2 @@\n+1\n+2')],
+  ]) {
+    const w = mergedWorld({ heads: [MERGE[0]], first: [first], own: () => [own], moved: [moved] });
+    gate(w, { event: syncEvent(D, A) });
+    push(w, A, MERGE[0]);
+    assert.deepEqual(verdict(atHead(w, MERGE[0])), pending('waiting: Claude review'), name);
   }
 });
 

@@ -1204,8 +1204,7 @@ function laneState(s, lane, run, head) {
 // made: it speaks of the commits, which a merge adds to. `head` names where a carried result was
 // made, `here` what the lane has done on the head itself, which the reviews record gives.
 function carriedLanes(s, lanes, start) {
-  const { pull_request: pull, before, workflow_run: run } = s.ctx.event;
-  const named = [pull?.number === s.number ? before : null, run?.head_sha];
+  const named = [s.ctx.event.before, s.ctx.event.workflow_run?.head_sha];
   const there = new Map();
   const out = { ...lanes };
   for (const lane of LANES) {
@@ -1681,23 +1680,23 @@ function equalHunks(a, b, main) {
   return a.every((h, i) => {
     if (main.some((m) => m.from < h.from + h.lines && h.from < m.from + m.lines)) return false;
     const shift = main.filter((m) => m.from < h.from).reduce((n, m) => n + m.grew, 0);
-    return b[i].from === h.from + shift && b[i].to - b[i].from === h.to - h.from && b[i].body === h.body;
+    return b[i].from === h.from + shift && b[i].body === h.body;
   });
 }
 
-// A file's hunks: the line each starts at before (`from`) and after (`to`), its `lines` before, how
-// many it `grew` by, and its text. null when GitHub gave no patch, or one that doesn't hold what
+// A file's hunks: the line each starts at before (`from`), its `lines` before, how many it `grew`
+// by, and its text. null when GitHub gave no patch, or one that doesn't hold what
 // its own counts say (a cut one), or a hunk on an empty file, which has no line to start at.
 function hunks(file) {
   if (typeof file.patch !== 'string') return null;
-  const [before, ...parts] = file.patch.split(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@.*$/m);
+  const [before, ...parts] = file.patch.split(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@.*$/m);
   const found = [];
-  for (let i = 0; i < parts.length; i += 5) {
-    const [from, lines, to, after] = [parts[i], parts[i + 1] ?? 1, parts[i + 2], parts[i + 3] ?? 1].map(Number);
-    const body = parts[i + 4].replace(/^\n|\n$/g, '');
+  for (let i = 0; i < parts.length; i += 4) {
+    const [from, lines, after] = [parts[i], parts[i + 1] ?? 1, parts[i + 2] ?? 1].map(Number);
+    const body = parts[i + 3].replace(/^\n|\n$/g, '');
     const count = (marks) => body.split('\n').filter((line) => marks.includes(line[0])).length;
     if (lines === 0 || count(' -') !== lines || count(' +') !== after) return null;
-    found.push({ from, to, lines, grew: after - lines, body, added: count('+'), removed: count('-') });
+    found.push({ from, lines, grew: after - lines, body, added: count('+'), removed: count('-') });
   }
   const total = (key) => found.reduce((n, h) => n + h[key], 0);
   return before === '' && total('added') === file.additions && total('removed') === file.deletions ? found : null;
