@@ -566,7 +566,7 @@ def test_a_review_of_test_requests_gets_the_regression_line_without_asking(
     # contradict the review, and asking would be a paid call for an answer already known.
     review = (
         f"{summary}\n\nReview comment:\n\n"
-        "- [P2] Add a test for the retry loop — ./app.py:3-9\n  Nothing exercises it."
+        "- [P2] Add a test for the retry loop — ./app.py:3-9\n  Nothing tests it."
     )
     assert gate_blocking(review) == blocks
     r = Run(tmp_path, review, "VERDICT: CLEAN")

@@ -578,30 +578,65 @@ GATE_NOTICE_RE='^<!-- claude-author-automerge:(body-gate|classifier-blocked|find
 REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 
 # A TEST REQUEST is advice, not a finding: a [P2] item of a Codex review whose
-# TITLE asks for a test (TEST_REQUEST_RE): it opens with Test or Assert and a
-# blank, or it is `Add`, an article if any, at most two words, then test, tests
-# or coverage, and `for`, `of`, `to`, `that`, `asserting`, `pinning`, `covering`
-# or nothing after that. None of the two words is `and`, `with`, `plus`, `&` or
-# `+` or holds a comma: `Add validation and tests` asks for a fix too. Codex's
-# requests are that short, so a longer title, or one worded any other way, is a
-# finding. A title can still open with Test or Assert and report a defect (`Test
-# credentials are accepted in production`), so a [P0] or [P1] is a finding
-# whatever its title says. At medium effort, measured in December 2026 on saved
-# reviews of 74 merged changes, test requests alone held most of the clean
-# changes that were held; letting them through cost 1 of the 18 runs that caught
-# a known bug. The review gate reads the same titles the same way (ci-workflows
-# review-gate-core.mjs, isTestRequest, which says more; its selftest runs both
-# on one corpus).
+# title asks for a test and whose explanation says `test`.
 #
-# A Codex comment is left out when test requests are all it reports: cut each
-# one, and each [P3] item, to its title, take VERDICT: REGRESSION off where it
-# ends a line, and OTHER_PROBLEM_RE matches nothing in the rest. It is
-# FINDING_RE, the widest test here, and a [P0]-[P2], `regression:` or the verdict
-# in any markup (a name like `p1_count` is no [P1]), a place in the code at the
-# margin, and any list item, quoted or not: Codex prints each finding as one,
-# and the [Pn] in it is the model's to write. A problem told in plain prose with
-# none of these goes unseen beside a test request: it can't be told from the
-# summary that opens every review.
+# The title is at most 100 characters of plain words: letters and digits, with `'`,
+# `.`, `/`, `_` or `-` inside a word, read without its backticks and with one blank
+# between words. Any other mark could join a second problem or a fix, so it makes
+# the title a finding, and so does a backtick inside a word (`won` and `t` round one
+# are no verb any more). Of about 1,090 real requests 5 had such a mark, none of them a
+# backtick inside a word, and the longest title had 67 characters. The words, none of
+# them the name of something in backticks, are:
+#   * Test or Assert, then anything but a statement. A STATEMENT_VERB with at most
+#     three words before it makes one (`Test credentials are accepted in
+#     production`, `Test never runs in CI`), unless `the`, `that`, `when` or the
+#     like is one of them: `Test that expired tokens are refused` asks. And `Assert`
+#     with `before`, `prior` or an ACCESS_WORD wants a check in the code (`Assert tenant
+#     ownership in the delete handler`).
+#   * `Add`, an article if any, at most two words, then test, tests or coverage, and
+#     `for`, `of`, `that`, `asserting`, `pinning`, `covering` or nothing after that.
+#     With a JOINING_WORD or a slash before test it asks for code (`Add validation
+#     and tests`, `Add a check to test for expired tokens`, `Add validation/unit
+#     tests`), and so it does with anything but a TEST_WORD before coverage (`Add RLS
+#     coverage for the invoices table`).
+# In both, a FIX_VERB at most two words after `and`, `then`, `but`, `or`, `plus` or
+# `also` asks for a fix as well (`Add a test for the run and always reject missing
+# tokens`), so a finding, unless `the` stands between (`for the fix and the retry`).
+#
+# The explanation is the indented and empty lines below the title. Codex writes one
+# for every item, and 97 in 100 of its test requests say test in it. One that doesn't
+# is a finding: `Assert the row is locked` or `Add a null test for the handler` can
+# ask for a check in the code, or stand over a plain defect.
+#
+# This reads words, not their meaning, so with an explanation that says test some
+# pass for a request and are none:
+#   * a statement with another verb (`Test accounts bypass MFA`), with the verb
+#     further on, or with `the` or the like before it (`Test credentials for the
+#     admin are accepted`);
+#   * a fix told with another verb, or further on (`while rejecting missing tokens`);
+#   * code asked for, or a problem told, in a request's words (`Assert the lock is held
+#     by the caller`; `Add missing coverage for the new workflow`, of CODEOWNERS;
+#     `Test the retry because it never ends`).
+# So a [P0] or [P1] is a finding whatever its title says. At medium effort, measured
+# in December 2026 on saved reviews of 74 merged changes, test requests alone held
+# most of the clean changes that were held; letting them through cost 1 of the 18
+# runs that caught a known bug. The review gate reads the same items the same way
+# (ci-workflows review-gate-core.mjs, isTestRequest; its selftest runs both on one
+# corpus).
+#
+# A Codex comment is left out when test requests are all it reports: take each
+# one's line out, cut each [P3] item to its title, take VERDICT: REGRESSION off
+# where it ends a line, and OTHER_PROBLEM_RE matches nothing in the rest. It is
+# FINDING_RE, the widest test here, and a [P0]-[P2], `regression:` or the
+# verdict in any markup (a name like `p1_count` is no [P1]); a place in the code
+# at the margin, or opening an indented line; and any list item, quoted or not,
+# whatever its mark (`-`, `•`, `->`, `1.`, `(a)`, `### iv:`, bold or not, or just a
+# bold `1`), if a blank follows it: Codex prints each finding as one, and the [Pn] in
+# it is the model's to write. A problem told with none of these goes unseen beside a
+# test request, in plain prose, in HTML or with its place further on in an indented
+# line: it can't be told from the summary that opens every review, or from the
+# request's own explanation.
+#
 # If anything shows, the comment is judged WHOLE, by the tests below, never by
 # what was left of it: a clean phrase about another axis cancels a mid-line
 # [P1], so with the item's own tag gone a real finding on its line would pass.
@@ -610,23 +645,42 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     defect in a test file is a defect. CODEX_ITEM_RE splits the title from its
 #     place, and an item with no place it can read, or its title on a line of
 #     its own, keeps its tag;
-#   * a test request with one of those signs in its own words: a time or version
-#     in its title (`Add a test for the 10:30 run`) reads as a place, a list in
-#     its explanation as more items. It asks for a test and holds all the same,
-#     which is the safe way to be wrong, and rare: 1 of 210 saved reviews;
+#   * a test request with another mark in its title (`the 10:30 run`, `parse()`,
+#     bold, a plural `s` right after a backtick), or with one of those signs beside
+#     it: a list in its explanation, a line that only opens like an item (`UI: `,
+#     `(optional) `), a time at the margin, `No P1/P2 issues found.` It asks for a
+#     test and holds all the same, which is the safe way to be wrong;
+#   * a test request worded like a statement (`Test expired tokens are refused`: 2 of
+#     about 790 real titles) or like a fix (`Test create and delete`), or whose
+#     explanation doesn't say test, for the same reason;
 #   * a test request in any other comment, whoever wrote it. Codex's has
 #     `### Codex review` first AND its workflow's `<sub>Model: ...</sub>` last,
 #     with at most the review gate's marker after it. The first line alone
 #     proves nothing: Claude Adversarial Review opens with its MODEL'S text, as
 #     the same bot, and only the line its workflow adds last tells them apart
-#     (see REVIEW_FOOTER_RE).
+#     (see REVIEW_FOOTER_RE);
+#   * a test request when the Codex reviews since the last commit have more than 20,000
+#     characters in all. The longest of about 2,400 had 8,329, and the merge guard waits
+#     15 seconds at most.
 # All of these are linear (see BACKTRACKING DISCIPLINE above).
 CODEX_REVIEW_RE='^[[:space:]]*### Codex review[[:blank:]]*(\r?\n|$)'
 CODEX_FOOTER_RE='(^|\n)<sub>Model: [^<\n]*</sub>[[:space:]]*(<!-- review-gate [^<>\n]*-->[[:space:]]*)?$'
+# shellcheck disable=SC2016
 CODEX_ITEM_RE='^[[:blank:]]*[-*+][[:blank:]]*\[P(?<prio>[0-3])\][[:blank:]]*(?<title>[^[:space:]](.*[^[:space:]])?)[[:space:]]+[—–-][[:space:]]+`?[^[:space:]`]+:[0-9]+(-[0-9]+)?`?[[:space:]]*$'
-TEST_REQUEST_RE='^((test|assert)[ \t]|add[ \t]((an?|the)[ \t])?((?!(and|with|plus|&|\+)[ \t])[^ \t,]+[ \t]){0,2}(tests?|coverage)([ \t](for|of|to|that|asserting|pinning|covering)[ \t]|[ \t]*$))'
+STATEMENT_VERB='((is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(n?[^a-z \t]t)?|cannot|won[^a-z \t]t|never|still|not)'
+FIX_VERB='(add|avoid|block|change|clear|close|correct|delete|disable|drop|enable|enforce|escape|fix|guard|handle|keep|limit|log|make|move|preserve|prevent|raise|refuse|reject|remove|rename|replace|require|reset|restore|retry|return|revert|sanitize|set|skip|stop|throw|treat|update|use|validate)'
+JOINING_WORD='(about|above|across|after|against|along|alongside|also|although|amid|among|and|around|as|at|because|before|below|beneath|beside|besides|between|beyond|but|by|despite|during|except|excluding|for|from|if|in|including|inside|into|like|near|nor|not|of|off|on|once|onto|or|outside|over|per|plus|since|so|than|that|then|though|through|to|together|toward|towards|under|unless|until|upon|using|versus|via|when|whenever|where|whereas|wherever|whether|which|while|with|within|without|yet)'
+ACCESS_WORD='(access|auth|authn|authz|authenticat[a-z]*|authoriz[a-z]*|owns|owner(s|ship)?|permissions?|roles?|tenants?)'
+TEST_WORD='(automated|behavioral|branch|direct|e2e|end-to-end|integration|missing|regression|test|unit)'
+TEST_REQUEST_RE='^((test|assert) (?!((?!(an?|the|that|when|where|whether|if|how|what|which) )[^ ]+ ){0,3}'"$STATEMENT_VERB"' )|add ((an?|the) )?(((?!'"$JOINING_WORD"' )[^ /]+ ){0,2}tests?|('"$TEST_WORD"' ){0,2}coverage)( (for|of|that|asserting|pinning|covering) |$))'
+SAYS_TEST_RE='(^|[^[:alnum:]])(un)?test(s|ed|ing)?([^[:alnum:]]|$)'
+# shellcheck disable=SC2016
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
-OTHER_PROBLEM_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regression[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression|(^|\n)[ \t>]*([-*+•]|[0-9]+[.)])[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]'
+# shellcheck disable=SC2016
+PROBLEM_SIGN_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regressions?[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression'
+TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|^assert.*[^[:alnum:]](before|prior|$ACCESS_WORD)([^[:alnum:]]|\$)|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
+# shellcheck disable=SC2016
+OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`([#]{0,8}(([0-9][[:alnum:].-]{0,8}|[0-9]+|[a-z]{1,2}[0-9]{0,3}|[ivxlcdm]{2,15})[*_`]*[]).:]|[[:alnum:]]{1,9}[*_`]*[])])[]).:*_`]{0,8}|[*_]{1,8}([0-9]+|[a-z])[*_]{1,8}|[*_]{0,8}[0-9]\x{FE0F}?\x{20E3}[*_]{0,8})[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -832,8 +886,8 @@ check_pr() {
   # siblings the null-safety was POSITIONAL — it held only because the null
   # arm happened to be evaluated first, and swapping them in a refactor would
   # send null into `endswith`, a jq TYPE ERROR that `2>/dev/null` swallows:
-  # late_inline comes back empty and every inline finding on the PR silently
-  # vanishes (exit 0). Inside one pipeline the short-circuit is structural:
+  # no inline finding on the PR could be judged (exit 2 until that comment is
+  # gone). Inside one pipeline the short-circuit is structural:
   # the type test guards `endswith` no matter how the outer arms are
   # arranged. It is `type != "string"` rather than `. == null` so a NON-null
   # non-string login (an integer id from a caching proxy, a schema change)
@@ -899,22 +953,60 @@ check_pr() {
   #     a CHECKED checkbox recording a fix. The raw spelling keeps the override
   #     and drops the widening: exact parity with round 3, measured both ways.
   local late_issue
-  late_issue=$(printf '%s' "$issue" | jq -r --arg cutoff "$cutoff" \
+  late_issue=$(printf '%s' "$issue" | jq -rs --arg cutoff "$cutoff" \
                  --arg find "$FINDING_RE" --arg clean "$CLEAN_RE" \
                  --arg sev "$SEVERITY_RE" --arg rmark "$_REGRESSION_MARKER_RAW" \
                  --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
                  --arg blk "$_BLOCK_PREFIX" --arg mark "$_MARKER_CANON" \
                  --arg codex "$CODEX_REVIEW_RE" --arg cfoot "$CODEX_FOOTER_RE" \
                  --arg item "$CODEX_ITEM_RE" --arg twords "$TEST_REQUEST_RE" \
-                 --arg vend "$VERDICT_ENDS_LINE_RE" --arg other "$OTHER_PROBLEM_RE" '
+                 --arg vend "$VERDICT_ENDS_LINE_RE" --arg other "$OTHER_PROBLEM_RE" \
+                 --arg tother "$TITLE_PROBLEM_RE" --arg says "$SAYS_TEST_RE" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
-    def item: capture($item) | .asks = (.prio == "2" and (.title | test($twords; "i")));
-    def only_test_requests: .user.login == "github-actions[bot]"
+    # A comment as the Codex workflow posts one, and how long those are on all pages together.
+    def from_codex: .user.login == "github-actions[bot]"
+      and ((.body // "") | test($codex) and test($cfoot));
+    [.[][]] | ([.[] | select(.created_at > $cutoff and from_codex) | .body | length] | add // 0) as $codex_size |
+    # Whether the title of an item asks for a test and nothing else.
+    def words: split(" ") | map(select(. != "")) | join(" ");
+    def asks: .prio == "2"
+      and (.title | contains("`") and test("[[:alnum:]]`+[[:alnum:]]") | not) and (.title | split("`")
+      | (join(" ") | words | length <= 100 and test($twords; "i") and (test($tother; "i") | not))
+        # Again with each name in backticks as an x: `test` may be a job, no request.
+        and (to_entries | map(if .key % 2 == 1 then "x" else .value end) | join("") | words
+             | test($twords; "i")));
+    # The lines of a comment, an item with its priority and title, and `asks` on a test
+    # request: read from the last line up, as the explanation is below the title. jq
+    # compiles a pattern at each use, so plain text rules out most lines first.
+    def lines: split("\n") as $l
+      | [foreach range(($l | length) - 1; -1; -1) as $i ({says: false};
+          $l[$i] as $line
+          | ((if $line | contains("[P") then $line | capture($item) else null end) // {}) as $it
+          | .row = {line: $line} + $it + {asks: (.says and ($it | asks))}
+          | .says = ($it == {} and ($line[0:1] | . == "" or . == " " or test("[[:space:]]"))
+                     and (.says or ($line | (ascii_downcase | contains("test")) and test($says; "i"))));
+          .row)] | reverse;
+    # A Codex review, when there is little enough of them to read each line.
+    def codex_review: $codex_size <= 20000 and from_codex;
+    # A [P0] or [P1] settles it, and is looked for first: a long review of those is
+    # then not read line by line.
+    def only_test_requests: codex_review
       and ((.body // "") | split("\r") | join("\n")
-           | test($codex) and test($cfoot) and any(split("\n")[] | item; .asks)
-             and (split("\n")
-                  | map((item | select(.asks or .prio == "3") | .title) // sub($vend; ""; "i"))
-                  | join("\n") | test($other; "i") | not));
+           | (test("\\[P[01]\\]") | not)
+             and (lines | any(.asks)
+                  and (map(if .asks then "" elif .prio == "3" then .title
+                           elif .line | ascii_downcase | contains("regression") then (.line | sub($vend; ""; "i"))
+                           else .line end)
+                       | join("\n") | test($other; "i") | not)));
+    # What the report quotes: a Codex review from its first regression line or item that is
+    # no [P3] and no test request; one with neither, one past the limit and any other
+    # comment from its top.
+    def excerpt: codex_review as $codex_s | (.body // "")
+      | if $codex_s then lines as $l
+          | first((range($l | length) as $i | $l[$i] | select((.asks | not)
+              and ((.prio // "3") != "3" or (.line | test("regressions?[[:space:]*_`]*:"; "i")))) | $i), 0) as $from
+          | $l[$from:] | map(.line) else .[0:9000] | split("\n") end
+      | join(" ") | .[0:90];
     [ .[] | select(.created_at > $cutoff)
           | select(.user.login | type == "string" and endswith("[bot]"))
           | select((.user.login == "github-actions[bot]"
@@ -928,7 +1020,7 @@ check_pr() {
                           or ($raw | test($sev; "i"))
                           or ($raw | test($rmark; "i")))) ]
     | .[] | [.created_at, (.user.login // "-"), "-",
-             ((.body // "") | gsub("\n"; " ") | .[0:90])] | @tsv' 2>/dev/null) \
+             excerpt] | @tsv' 2>/dev/null) \
     || { echo "error: could not judge the top-level comments of $repo#$pr" >&2; exit 2; }
   # `(.user.login // "-")` on BOTH output lines is an OUTPUT CONVENTION, not
   # a null guard: the two @tsv rows land in the same report, so a missing
