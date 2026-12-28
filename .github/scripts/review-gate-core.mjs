@@ -15,7 +15,8 @@
 // Claude [P2] and a test request never block; the summary lists them, and counts the findings by
 // severity, those with none too. An earlier blocking finding is re-checked once per new head
 // (never at the head that raised it) and closes only when both re-check runs say `fixed` or
-// `obsolete`.
+// `obsolete`. A finding the repositories' owner accepted (review-gate.mjs, acceptances) stays
+// recorded, with who, when, which comment and why, and holds nothing while that comment stands.
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
@@ -58,6 +59,9 @@ const TEXT_LIMIT = 1500;
 const EVIDENCE_LIMIT = 500;
 const RECHECK_CAP = 5;
 const SUMMARY_ROWS = 50;
+
+// The one person whose word clears a finding (review-gate.mjs, acceptances).
+export const OWNER = 'topcoder1';
 
 const LANES = ['claude', 'codex'];
 const LANE_NAME = { claude: 'Claude', codex: 'Codex' };
@@ -511,7 +515,13 @@ function badField(f) {
   for (const key of ['first_head', 'last_rechecked_head', 'closed_head', 'evidence']) {
     if (f[key] !== null && typeof f[key] !== 'string') return key;
   }
+  // set only on a finding its owner accepted (decide)
+  if (f.accepted !== undefined && !isAcceptance(f.accepted)) return 'accepted';
   return null;
+}
+
+function isAcceptance(a) {
+  return Number.isInteger(a?.comment) && ['by', 'at', 'reason'].every((key) => typeof a[key] === 'string');
 }
 
 // The union of one PR's ledgers by finding id. An id in several takes its entry from
@@ -545,10 +555,15 @@ export function mergeLedgers(ls) {
   return { v: 1, pr: latest.pr, updated_at: latest.updated_at, findings };
 }
 
-// Due for a re-check at `head`: open, blocking, raised at another head (an unknown
+// Whether a finding can hold the pull request: it blocks, and nobody accepted it.
+function holds(f) {
+  return f.blocking === true && f.accepted === undefined;
+}
+
+// Due for a re-check at `head`: open, holding, raised at another head (an unknown
 // head counts as earlier) and not yet re-checked at this one.
 export function isDue(f, head) {
-  return f.state === 'open' && f.blocking === true && f.first_head !== head && f.last_rechecked_head !== head;
+  return f.state === 'open' && holds(f) && f.first_head !== head && f.last_rechecked_head !== head;
 }
 
 // One re-check (two independent runs) of a finding at `head`. A finding not due there
@@ -690,7 +705,9 @@ export function decide(input) {
   if (!Array.isArray(input.workflowFilesChanged)) throw new Error('decide: workflowFilesChanged is not a list');
   const head = input.headSha;
   const pr = input.ledger.pr;
-  const findings = input.ledger.findings.map((f) => ({ ...f }));
+  // Whether a finding is accepted is read afresh, never taken from the ledger, so deleting or
+  // editing the comment takes the acceptance back.
+  const findings = input.ledger.findings.map(({ accepted, ...f }) => f);
   const at = new Map(findings.map((f, i) => [f.id, i]));
   // A finding already recorded keeps its identity and state. A posted finding never replaces
   // or rewords a recorded one, so an edit neither drops nor rewords a recorded finding. It
@@ -733,6 +750,10 @@ export function decide(input) {
     const review = codex.result.verdict_text;
     const prefix = `codex:${codex.runId}.${codex.runAttempt}`;
     for (const f of codexFindings(parseCodexItems(review), prefix, head, review)) record(f, true);
+  }
+  for (const { id, ...acceptance } of input.accepted ?? []) {
+    const i = at.get(id);
+    if (i !== undefined) findings[i] = { ...findings[i], accepted: findings[i].accepted ?? acceptance };
   }
   const recheckFailed = new Set();
   for (const lane of LANES) {
@@ -840,7 +861,7 @@ function judge(input, findings, recheckFailed, facts) {
   }
   // Rule 3: a dependency-bot PR passes at once, so a clean one doesn't wait on lanes that
   // get no secrets; on an always-review path, or with a finding open, it goes on.
-  const blocking = findings.filter((f) => f.blocking === true);
+  const blocking = findings.filter(holds);
   const hits = input.alwaysReviewHit;
   if (input.depBotOnly && hits.length === 0 && blocking.every((f) => f.state === 'closed')) {
     return result('success', 'skipped by design: dependency bot');
@@ -944,8 +965,8 @@ function reviewsOf(input, facts, conclusion, findings) {
     mode: input.mode === 'shadow' ? 'shadow' : 'enforce',
     verdict: conclusion === 'success' || conclusion === 'failure' ? conclusion : 'pending',
     risk_class: facts.riskClass,
-    // blocking findings still open, or capped at their fifth re-check
-    open_blocking: findings.filter((f) => f.blocking === true && ['open', 'capped'].includes(f.state)).length,
+    // blocking findings nobody accepted that are still open, or capped at their fifth re-check
+    open_blocking: findings.filter((f) => holds(f) && ['open', 'capped'].includes(f.state)).length,
     lanes: { claude: laneEntry('claude', input, facts, head), codex: laneEntry('codex', input, facts, head) },
   };
 }
@@ -1145,8 +1166,9 @@ export function escapeSummary(text) {
 }
 
 // The title, the reviews record in words, a count of the findings by severity, then a table of
-// them: blocking ones still open first, then advisory ones, then closed ones with their commit and evidence;
-// last, the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
+// them: blocking ones still open first, then accepted ones, then advisory ones, then closed ones
+// with their commit and evidence; then the comment that accepts each one still held; last, the
+// record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, and as many comments, so the
 // summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
 // loses the record, which a reader then takes as none. The title is escaped as a cell is
@@ -1156,7 +1178,7 @@ function summarize(title, findings, reviews) {
   const heading = escapeSummary(title);
   const record = `\n\n${writeReviews(reviews)}`;
   if (findings.length === 0) return `${heading}\n\n${reviewsLine(reviews)}\n\nNo findings recorded on this PR.${record}`;
-  const rank = (f) => (!f.blocking ? 1 : f.state === 'closed' ? 2 : 0);
+  const rank = (f) => (!f.blocking ? 2 : f.state === 'closed' ? 3 : f.accepted ? 1 : 0);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
   const count = (prio) => findings.filter((f) => f.prio === prio).length;
   const counts = [0, 1, 2, 3].map((prio) => `${count(prio)} P${prio}`).join(', ');
@@ -1182,12 +1204,22 @@ function summarize(title, findings, reviews) {
     lines.push(`| ${cells.join(' | ')} |`);
   }
   if (rows.length > SUMMARY_ROWS) lines.push('', `${rows.length - SUMMARY_ROWS} more finding(s) are in the ledger.`);
+  const held = rows.filter((f) => holds(f) && f.state !== 'closed');
+  if (held.length > 0) {
+    lines.push(
+      '',
+      `To let one finding go, ${OWNER} comments its line on the pull request, with nothing before it and, if wanted, a reason after it. The gate's next run reads it: within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back.`,
+      '',
+      ...held.slice(0, SUMMARY_ROWS).map((f) => `- \`/accept-finding ${f.id}\``)
+    );
+  }
   return `${lines.join('\n')}${record}`;
 }
 
 function stateText(f) {
   if (!f.blocking) return 'advisory';
   if (f.state === 'closed') return `closed at ${(f.closed_head ?? '').slice(0, 7)}`;
+  if (f.accepted) return `accepted by ${f.accepted.by}`;
   if (f.state === 'capped') return `capped after ${f.rechecks} re-checks`;
   const notes = [f.rechecks > 0 && `re-checked ${f.rechecks}`, f.split && 'split', f.disputed && 'disputed'];
   return ['open', ...notes.filter(Boolean)].join(', ');

@@ -2470,6 +2470,11 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
       '| advisory | Codex | P3 | src/u.py:1-1 | Rename the helper \\| \\<b>now\\</b> |  |',
       '| closed at bbbbbbb | Claude | — | src/app.py:12 | The retry loop never stops on a 4xx reply. | returns on a 4xx reply |',
       '',
+      "To let one finding go, topcoder1 comments its line on the pull request, with nothing before it and, if wanted, a reason after it. The gate's next run reads it: within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back.",
+      '',
+      '- `/accept-finding claude:101`',
+      '- `/accept-finding codex:902.1:0`',
+      '',
       writeReviews(listed.reviews),
     ].join('\n')
   );
@@ -2939,6 +2944,122 @@ test('readReviews: none without the marker line; it refuses the marker twice, a 
     [(r) => (r.lanes.codex.state = 'running'), /codex: run_id$/],
   ];
   for (const [change, pattern] of cases) refuses(changed(change), pattern);
+});
+
+// ---------------------------------------------------------------- accepting one finding
+
+const accept = (id, over = {}) => ({ id, by: 'topcoder1', at: '2026-12-10T17:30:00Z', comment: 5001, reason: 'a known limit', ...over });
+const recorded = ({ id, ...who }) => who;
+
+test('an accepted finding holds nothing: open, disputed, capped, or due for a re-check; the ledger keeps who, when, which comment and why', () => {
+  for (const f of [
+    finding({ first_head: B }),
+    finding({ first_head: B, disputed: true }),
+    finding({ state: 'capped', rechecks: 5, last_rechecked_head: A }),
+    finding(), // raised at an earlier head: due
+    codexFinding({ first_head: B }),
+  ]) {
+    const yes = accept(f.id);
+    const out = decide(input({ ledger: ledger([f]), accepted: [yes] }));
+    const name = JSON.stringify([f.id, f.state, f.disputed]);
+    assert.deepEqual(verdict(out), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' }, name);
+    assert.deepEqual(out.due, NO_DUE, name);
+    assert.deepEqual(out.ledger.findings, [{ ...f, accepted: recorded(yes) }], name);
+    // what the gate wrote, it reads back
+    assert.deepEqual(readLedger(writeLedger(out.ledger)), out.ledger, name);
+  }
+});
+
+test('an acceptance clears its own finding only', () => {
+  const two = [finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:12', first_head: B })];
+  const one = decide(input({ ledger: ledger(two), accepted: [accept('claude:1')] }));
+  assert.deepEqual(verdict(one), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.deepEqual(one.ledger.findings.map((f) => 'accepted' in f), [true, false]);
+  for (const id of ['claude:2', 'claude:', 'claude:1 ', 'CLAUDE:1', '']) {
+    const none = decide(input({ ledger: ledger(two), accepted: [accept(id)] }));
+    assert.deepEqual(verdict(none), { conclusion: 'failure', title: 'open findings: 2' }, id);
+  }
+});
+
+test('an acceptance lasts as long as its comment: one the ledger recorded and the pull request no longer has holds again', () => {
+  const f = finding({ first_head: B, accepted: recorded(accept('claude:101')) });
+  for (const accepted of [[], undefined]) {
+    const out = decide(input({ ledger: ledger([f]), accepted }));
+    assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+    assert.equal('accepted' in out.ledger.findings[0], false);
+  }
+});
+
+test('the first acceptance of a finding is the one recorded', () => {
+  const f = finding({ first_head: B });
+  const out = decide(input({ ledger: ledger([f]), accepted: [accept(f.id), accept(f.id, { comment: 5002, reason: 'again' })] }));
+  assert.equal(out.ledger.findings[0].accepted.comment, 5001);
+});
+
+test('an acceptance never clears a lane error, a claimed finding nobody can find, or a change to the workflow files', () => {
+  const f = finding({ first_head: B });
+  const base = { ledger: ledger([f]), accepted: [accept(f.id)] };
+  const crashed = { state: 'error', runId: 901, runAttempt: 1, conclusion: 'failure' };
+  for (const [over, title] of [
+    [{ lanes: { claude: crashed, codex: codexReviewed() } }, /^lane error: Claude run failed/],
+    [{ lanes: { claude: claudeReviewed(2, [f.id]), codex: codexReviewed() } }, /^lane error: Claude claimed 2 findings, found 1/],
+    [{ callerFilesChanged: ['.github/workflows/review-gate.yml'] }, /^needs Jonathan: changes review workflow files/],
+    [{ workflowFilesChanged: ['.github/workflows/ci.yml'] }, /^needs Jonathan: changes workflow files/],
+  ]) {
+    const out = decide(input({ ...base, ...over }));
+    assert.equal(out.conclusion, 'failure', String(title));
+    assert.match(out.title, title);
+  }
+});
+
+test("the reviews record counts no accepted finding as open, and stays whole below the accept lines", () => {
+  const two = ledger([finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:2', state: 'capped', rechecks: 5, last_rechecked_head: A })]);
+  for (const [ids, open, verdictOf] of [
+    [[], 2, 'failure'],
+    [['claude:2'], 1, 'failure'],
+    [['claude:1', 'claude:2'], 0, 'success'],
+  ]) {
+    const out = decide(input({ ledger: two, accepted: ids.map((id) => accept(id)) }));
+    assert.deepEqual([out.reviews.open_blocking, out.reviews.verdict], [open, verdictOf], String(ids));
+    assert.deepEqual(readReviews(out.summary), out.reviews, String(ids));
+  }
+});
+
+test('an accepted finding still counts as the one its review wrote and claimed', () => {
+  const f = finding({ prio: 0, first_head: B });
+  const claude = claudeReviewed(1, [f.id]);
+  claude.result.wrote_blocking = true;
+  const out = decide(input({ ledger: ledger([f]), accepted: [accept(f.id)], lanes: { claude, codex: codexReviewed() } }));
+  assert.deepEqual(verdict(out), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' });
+});
+
+test('the summary shows an accepted finding as accepted, and gives the line to accept each one still held', () => {
+  const l = ledger([
+    finding({ id: 'claude:1', first_head: B }),
+    finding({ id: 'claude:2', first_head: B }),
+    finding({ id: 'claude:3', prio: 2, blocking: false, first_head: B }),
+    codexFinding({ id: 'codex:902.1:0', state: 'capped', rechecks: 5, first_head: A }),
+    codexFinding({ id: 'codex:902.1:1', state: 'closed', closed_head: B, first_head: A }),
+  ]);
+  const out = decide(input({ ledger: l, accepted: [accept('claude:2')] }));
+  const states = out.summary.split('\n').filter((line) => line.startsWith('| ')).slice(2).map((line) => line.split(' | ')[0]);
+  assert.deepEqual(states, ['| open', '| capped after 5 re-checks', '| accepted by topcoder1', '| advisory', '| closed at bbbbbbb']);
+  assert.deepEqual(out.summary.split('\n').filter((line) => line.includes('`/accept-finding')), [
+    '- `/accept-finding claude:1`',
+    '- `/accept-finding codex:902.1:0`',
+  ]);
+  // a table row keeps its six cells, which a report outside this repository reads
+  for (const line of out.summary.split('\n').filter((l2) => l2.startsWith('| '))) assert.equal(line.split(' | ').length, 6, line);
+  const clean = decide(input({ ledger: ledger([finding({ first_head: B })]), accepted: [accept('claude:101')] }));
+  assert.doesNotMatch(clean.summary, /accept-finding/);
+});
+
+test('a ledger whose acceptance is not one is refused, never read as accepted', () => {
+  const ok = recorded(accept('claude:101'));
+  readLedger(writeLedger(ledger([finding({ accepted: ok })])));
+  for (const bad of [true, null, [], 'topcoder1', { ...ok, by: 7 }, { ...ok, comment: '5001' }, { ...ok, at: undefined }, { ...ok, reason: null }]) {
+    assert.throws(() => readLedger(writeLedger(ledger([finding({ accepted: bad })]))), /bad accepted/, JSON.stringify(bad));
+  }
 });
 
 // --- rulesKind: what a .github/risk-paths.yml means to the gate --------------------------------

@@ -186,6 +186,18 @@ name: Review Gate
 #   closed, a config error (rules that don't parse, a review_gate other than shadow or
 #   enforce, an empty codex_classes), a command line the script refuses (exit 2), a read
 #   or a write that failed, a failed step, a cancelled run, and the job's time limit).
+# - The repositories' owner accepts one finding with a comment of his own on the pull request,
+#   `/accept-finding <id>` as its first line (review-gate-core.mjs, OWNER), and the check's
+#   summary and ledger name who, when, which comment and why. Four limits:
+#   - GitHub shows a comment posted with his token as his. The gate refuses one posted through a
+#     GitHub App; an AI session on his computer, of whatever tool, runs `gh` with that token, and
+#     only a guard there can refuse it. Turn the gate on only where that guard is live.
+#   - The gate's next run reads the comment: no comment starts one, so it takes effect within a
+#     sweep (three hours), or on the pull request's next event, such as an edit to its description.
+#   - An acceptance is of one id. A later review that raises the same problem again records a
+#     new finding, with an id of its own, to be fixed or accepted by itself.
+#   - A comment edited after it was posted accepts nothing, as anyone who can write to the
+#     repository can edit it; deleting it takes the acceptance back.
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
