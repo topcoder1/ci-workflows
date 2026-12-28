@@ -1631,7 +1631,7 @@ fi
 #
 # The review gate reads a [P2] item whose title asks for tests as advisory
 # (review-gate-core.mjs, isTestRequest). This check holds the merge in every
-# repo where that gate only reports, so the two must agree: V30 and V32 run both
+# repo where that gate only reports, so the two must agree: V30, V32 and V35 run both
 # on one corpus. The corpus is written out here, never built from either rule.
 # ---------------------------------------------------------------------------
 ACTIONS='github-actions[bot]'
@@ -1646,6 +1646,7 @@ expect_rc 0 "V28a one test request, the lane's REGRESSION line" "$(codex_says "$
 VERDICT: REGRESSION")" "$ACTIONS"
 expect_rc 0 "V28b two of them" "$(codex_says "$ASK
 - [P2] Assert the post-state of the cache — ./src/cache.py:7
+  The test stops at the write.
 
 VERDICT: REGRESSION")" "$ACTIONS"
 expect_rc 0 "V28c the comment with CRLF line ends" "$(codex_says "$ASK
@@ -1733,11 +1734,12 @@ both_read() {
   ' "file://$PWD/.github/scripts/review-gate-core.mjs" "$1" < /dev/null)
 }
 
-# V30. The gate and this check read each title alike.
+# V30. The gate and this check read each title alike, over an explanation that says test.
 v30_fail=0
 while IFS='|' read -r blocks item; do
   [ -n "$item" ] || continue
-  both_read "$item"
+  both_read "$item
+    No test covers it."
   if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
     echo "✗ V30 [$item]: expected $blocks, this check says $got, the review gate $gate"
     v30_fail=1
@@ -1750,10 +1752,54 @@ done <<'ITEMS'
 0|- [P2] Add an end-to-end regression test for the rollback — ./src/b.py:4-9
 0|- [P2] Assert that a denied login writes no session — `src/c.py:8`
 0|- [P2] Add coverage of the fallback — src/e.py:5-6
-0|- [P2] Add slow integration tests to the parser — src/e.py:5-6
+1|- [P2] Add slow integration tests to the parser — src/e.py:5-6
 0|- [P2] Add the test – src/g.py:7-8
 0|- [P2] Add the missing regression test for the rollback — src/b.py:4
 0|- [P2] Add an Android login test for the app — src/b.py:4
+0|- [P2] Add missing coverage for the fallback — src/a.py:3
+1|- [P2] **Add a test for the empty input** — src/a.py:3
+0|- [P2] Add a `retry` test for `load_all` — src/a.py:3
+1|- [P2] Add a retry test for _the_ loop — src/a.py:3
+1|- [P2] Test that `parse()` is called — src/a.py:3
+1|- [P2] Add a test for the retry; utf8:3 leaks the token — src/a.py:3
+1|- [P2] Add a test for the retry, which never ends — src/a.py:3
+1|- [P2] Add a null test to the handler — src/a.py:3
+1|- [P2] Add validation and/or tests for expired tokens — src/a.py:3
+1|- [P2] Add a test for the null row and a guard for empty files — src/a.py:3
+1|- [P2] `test` job skips pull requests from forks — ci.yml:3
+1|- [P2] Add `test` for the release branch — ci.yml:3
+1|- [P2] Test `the` credentials are accepted in production — src/a.py:3
+0|- [P2] Test `the run` and `the retry` — src/a.py:3
+1|- [P2] Test`load` for the empty file — src/a.py:3
+0|- [P2] Test `a b c d e` on the empty file — src/a.py:3
+1|- [P2] Add validation/unit tests for expired tokens — src/a.py:3
+1|- [P2] Assert tenant ownership before the delete — src/a.py:3
+1|- [P2] Assert the row is locked before the write — src/a.py:3
+1|- [P2] Assert the row is locked prior to the write — src/a.py:3
+1|- [P2] Assert that the caller owns the row — src/a.py:3
+1|- [P2] Assert authorization in the handler — src/a.py:3
+0|- [P2] Test tenant ownership before the delete — src/a.py:3
+0|- [P2] Assert the accessor and the beforehand hook — src/a.py:3
+1|- [P2] Add a test for the run and always reject missing tokens — src/a.py:3
+0|- [P2] Add a test for the fix and the retry — src/a.py:3
+0|- [P2] Test src/a.py on python3.12 — src/a.py:3
+0|- [P2] Test the caller’s token — src/a.py:3
+0|- [P2] Add  a test for the empty input — src/a.py:3
+0|- [P2] Test the pre-set values and obj.update calls — src/a.py:3
+1|- [P2] Test tokens **are** accepted in production — src/auth.ts:12
+1|- [P2] Test tokens _are_ accepted in production — src/auth.ts:12
+1|- [P2] **Test** tokens ~~are~~ accepted in production — src/auth.ts:12
+1|- [P2] Test tokens are accepted in production — src/auth.ts:12
+1|- [P2] Test — the retry never ends — src/a.py:3
+1|- [P2] Add validation: tests for the flag — src/a.ts:3
+1|- [P2] Add validation. Test for the flag — src/a.ts:3
+1|- [P2] Add a check to test for expired tokens — src/a.ts:3
+1|- [P2] Add cleanup between tests — tests/conftest.py:12
+1|- [P2] Add RLS coverage for the invoices table — db/a.sql:3
+1|- [P2] Add a test for the run and **reject missing tokens** — src/a.py:3
+1|- [P2] Add a test for the run—fix the parser — src/a.py:3
+1|- [P2] Add a test for the run (and fix the parser) — src/a.py:3
+1|- [P2] Add a test for the run and/or fix the parser — src/a.py:3
 1|- [P0] Cover the untested rollback — ./src/b.py:4-9
 1|- [P1] Add a test for the retry path — src/a.py:3
 1|- [P2] Add the missing authorization check to the test endpoint — src/api.ts:10
@@ -1821,12 +1867,73 @@ done <<'ITEMS'
 1|- [P2] Fix the тестtest defect — src/a.py:1
 1|- [P2] Fix the testтест defect — src/a.py:1
 1|- [P2] Проверка: add a test — src/a.py:1
-0|- [P2] Add проверка: a test — src/a.py:1
+1|- [P2] Add проверка: a test — src/a.py:1
+0|- [P2] Add новый test — src/a.py:1
+1|- [P2] Add a test for the run—исправить, fix the parser — src/a.py:1
 1|- [P2] Add a test for the retry path
 1|- [P2] Close the file — tests/my app.py:3
 1|- [P2] Add a test for the retry path — src/a.py:3 and stop the loop
 1|- [P2] Add a test for the 10:30 run — src/a.py:3
 1|- [P2] Add a test for python:3.12 — src/a.py:3
+1|- [P2] Test the switch at 02:00 — src/a.py:3
+0|- [P2] Test that expired tokens are refused — src/a.py:3
+0|- [P2] Test the case where the queue is empty — src/a.py:3
+0|- [P2] Test when retries are due — src/a.py:3
+0|- [P2] Test whether it is idempotent — src/a.py:3
+0|- [P2] Test how retries are counted — src/a.py:3
+0|- [P2] Test the queue is drained — src/a.py:3
+0|- [P2] Test an order is refused — src/a.py:3
+0|- [P2] Test where rows are kept — src/a.py:3
+0|- [P2] Test if tokens are refused — src/a.py:3
+0|- [P2] Test which rows are kept — src/a.py:3
+0|- [P2] Assert a cookie is secure — src/a.py:3
+0|- [P2] Test rollback after partial writes is atomic — src/a.py:3
+0|- [P2] Assert what is logged — src/a.py:3
+1|- [P2] Test credentials are accepted in production — src/auth.ts:12
+1|- [P2] Assert statements are stripped under -O, skipping validation — src/v.py:9
+1|- [P2] Test never runs in CI — tests/test_a.py:12
+1|- [P2] Test doesn't reach the error path — tests/test_a.py:12
+1|- [P2] Assert is stripped under -O — src/v.py:9
+1|- [P2] Test accounts can bypass MFA — src/auth.ts:12
+1|- [P2] Test tenant admin accounts have write access — src/auth.ts:12
+1|- [P2] Add a test for the run; app.py:4 leaks the token — src/a.py:3
+1|- [P2] Add a test for the run; bin/run:4 leaks the token — src/a.py:3
+1|- [P2] Add a test for the run — Makefile:3 leaks the token — src/a.py:3
+1|- [P2] Add a test for the run; Makefile:3 leaks the token — src/a.py:3
+1|- [P2] Add a test for the run; .dockerignore:4 ships the key — src/a.py:3
+1|- [P2] Add a test for the run; lib/utf8:4 leaks the token — src/a.py:3
+1|- [P2] Add a test for the run; song.mp3:4 leaks the token — src/a.py:3
+1|- [P2] Add a test for the run — step2:4 leaks the token — src/a.py:3
+1|- [P2] Add a test for the run, [P1] the retry never ends — src/a.py:3
+1|- [P2] Add a test for the run, regression: the retry never ends — src/a.py:3
+1|- [P2] Add a test for the run, verdict: regression in the retry — src/a.py:3
+1|- [P2] Test tokens is revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens are revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens was revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens were revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens has revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens have revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens had revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens do revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens does revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens did revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens can revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens could revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens may revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens might revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens must revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens should revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens will revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens would revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens cannot revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens never revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens still revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens not revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens isn't revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens can't revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens won't revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens won`t expire — src/auth.ts:12
+1|- [P2] Test tokens can’t be revoked — src/auth.ts:12
 1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
 1|- [P2] Add a test for the retry path — src/a.py:1 - [p1] Close the file — src/b.py:2
 1|- [P2] Close the file — tests/test_a.py:3-9 - [P3] Rename the helper — src/u.py:1
@@ -1835,6 +1942,44 @@ done <<'ITEMS'
 ITEMS
 if [ "$v30_fail" -eq 0 ]; then
   echo "✓ V30 this check and the review gate read the same titles as test requests"
+else
+  failed=1
+fi
+
+# V35. They read each explanation alike too.
+v35_fail=0
+while IFS='|' read -r blocks why; do
+  [ -n "$why" ] || continue
+  both_read "$(printf '%b' "- [P2] Assert the row is gone after the delete — src/a.py:3$why")"
+  if [ "$got" != "$blocks" ] || [ "$gate" != "$blocks" ]; then
+    echo "✗ V35 [$why]: expected $blocks, this check says $got, the review gate $gate"
+    v35_fail=1
+  fi
+done <<'WHY'
+1|\n
+1|\n  Any tenant can delete the rows of another.
+1|\n  The latest contest and the attestation still pass.
+1|\n  The testimonial page ends the worker.
+1|\n  Any tenant can delete the rows.\nNo test covers it.
+0|\n  No test covers it.
+0|\n  The check is untested.
+0|\n  It is new.\n\n    TESTS pass without it.
+0|\n  `test_delete` never reads the owner.
+0|\n\tNo test covers it.
+WHY
+# But for a long one, on purpose: the gate keeps 2,000 characters of an explanation, and a word
+# for a test further on is not among them, so it blocks what this check, which reads on, passes.
+for long in "0 1900" "1 2000"; do
+  both_read "- [P2] Assert the row is gone after the delete — src/a.py:3
+  $(printf '%*s' "${long#* }" '' | tr ' ' x)
+  No test covers it."
+  if [ "$got" != 0 ] || [ "$gate" != "${long% *}" ]; then
+    echo "✗ V35 test after ${long#* } characters: expected 0 here and ${long% *} at the review gate, got $got and $gate"
+    v35_fail=1
+  fi
+done
+if [ "$v35_fail" -eq 0 ]; then
+  echo "✓ V35 this check and the review gate read an explanation alike"
 else
   failed=1
 fi
@@ -1856,6 +2001,41 @@ VERDICT: REGRESSION"
 done <<'BESIDE'
 1|I found one regression: the retry loop never stops when the server answers 429.
 1|I found one **regression**: the retry loop never stops when the server answers 429.
+1|Regressions: the retry loop never stops when the server answers 429.
+1|--- The retry loop never stops.
+1|(iii) The retry loop never stops.
+1|**1.** The retry loop never stops.
+1|**1**. The retry loop never stops.
+1|xviii. The retry loop never stops.
+1|1.2. The retry loop never stops.
+1|(#2) The retry loop never stops.
+1|4: The retry loop never stops.
+1|(1). The retry loop never stops.
+1|1a) The retry loop never stops.
+1|1234567890. The retry loop never stops.
+1|(**1**) The retry loop never stops.
+1|(**a**) The retry loop never stops.
+1|[__2__] The retry loop never stops.
+1|**(**3**)** The retry loop never stops.
+1|`(4)`. The retry loop never stops.
+1|(_iv_). The retry loop never stops.
+1|aa) The retry loop never stops.
+1|(ab) The retry loop never stops.
+1|ac. The retry loop never stops.
+1|(first) The retry loop never stops.
+1|one) The retry loop never stops.
+1|dccclxxxviii. The retry loop never stops.
+1|-> The retry loop never stops.
+1|=> The retry loop never stops.
+1|**•** The retry loop never stops.
+1|  _-_ The retry loop never stops.
+1|`-` The retry loop never stops.
+1|### • The retry loop never stops.
+1|### 1. The retry loop never stops.
+1|  `src/b.py:3` leaks the token.
+1|  **`src/b.py:3`** leaks the token.
+1|  `src/b.py`:3 leaks the token.
+0|  The run at 10:30 on python:3.12 is slow.
 1|One regression: src/b.py:3 - the retry never stops
 1|One regression\n: the retry loop never stops when the server answers 429.
 1|Two problems; regression: src/b.py:3 - drops the auth header
@@ -1895,10 +2075,10 @@ done <<'BESIDE'
 1|x:12 never closes the file.
 1|- [P3] regression: src/a.py:3 - drops the header — src/a.py:3
 1|- [P3] VERDICT: REGRESSION — src/a.py:3
-1|- [P2] Add a test — src/a.py:1\rregression: src/b.py:3 - drops the auth header — src/b.py:3
+1|- [P2] Add a test — src/a.py:1\r  No test covers it.\rregression: src/b.py:3 - drops the auth header — src/b.py:3
 1|  No test reaches it.\r- Close the file on the error path — src/b.py:3
-0|- [P2] Add a rollback test — src/c.py:4
-0|-[P2] Add a rollback test — src/c.py:4
+0|- [P2] Add a rollback test — src/c.py:4\n  No test covers it.
+0|-[P2] Add a rollback test — src/c.py:4\n  No test covers it.
 0|- [P3] Rename the helper — src/u.py:1
 0|  The loop at src/retry.py:14 runs three times.
 0|  Nothing reads p1_count, max_p2, p2sh or STAGE_P0_END.
@@ -1937,24 +2117,25 @@ fi
 
 # V31. The new patterns stay linear. jq's regex engine gives up on a pattern that
 # backtracks too far, and the check then judges nothing: a finding under hostile
-# text must still count (see V8).
-for filler in "$(printf '%*s' 20000 '')" "$(printf 'a — %.0s' {1..5000})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%020000d' 0)" \
-  "regression$(printf '%*s' 20000 '' | tr ' ' '*')" "verdict:$(printf '%*s' 20000 '')" "$(printf 'verdict: regression %.0s' {1..2000})"; do
+# text must still count (see V8). A [P1] would settle it before they run, and so would
+# more than 20,000 characters.
+for filler in "$(printf '%*s' 19000 '')" "$(printf 'a — %.0s' {1..4500})" "$(printf 'a:1%.0s' {1..6000})" "$(printf ':%019000d' 0)" \
+  "regression$(printf '%*s' 19000 '' | tr ' ' '*')" "verdict:$(printf '%*s' 19000 '')" "$(printf 'verdict: regression %.0s' {1..900})"; do
   expect_rc 1 "V31 a defect after a hostile item line of ${#filler} characters" "$(codex_says "- [P2] test ${filler}x
-- [P1] Close the file — src/a.py:1")" "$ACTIONS"
+- [P2] Close the file — src/a.py:1")" "$ACTIONS"
 done
 expect_rc 1 "V31 a defect after an item that opens like a request, with 4000 words" "$(codex_says "- [P2] Add $(printf 'x %.0s' {1..4000})x — src/b.py:1
-- [P1] Close the file — src/a.py:1")" "$ACTIONS"
-expect_rc 1 "V31 a defect after an item with 20000 blanks before its title" "$(codex_says "- [P2]$(printf '%*s' 20000 '')x
-- [P1] Close the file — src/a.py:1")" "$ACTIONS"
-for tail in "<sub>Model: $(printf '</sub> %.0s' {1..5000})x" "<sub>Model: x</sub>$(printf '%*s' 20000 '')x" \
-  "$(printf '<sub>Model: x</sub>\n%.0s' {1..3000})x" "<sub>Model: x</sub>
-$(printf '<!-- review-gate -->\n%.0s' {1..3000})x" \
-  "<sub>Model: $(printf '</sub><!-- review-gate %.0s' {1..1000})$(printf '%*s' 20000 '' | tr ' ' '-')"; do
+- [P2] Close the file — src/a.py:1")" "$ACTIONS"
+expect_rc 1 "V31 a defect after an item with 19000 blanks before its title" "$(codex_says "- [P2]$(printf '%*s' 19000 '')x
+- [P2] Close the file — src/a.py:1")" "$ACTIONS"
+for tail in "<sub>Model: $(printf '</sub> %.0s' {1..2700})x" "<sub>Model: x</sub>$(printf '%*s' 19000 '')x" \
+  "$(printf '<sub>Model: x</sub>\n%.0s' {1..900})x" "<sub>Model: x</sub>
+$(printf '<!-- review-gate -->\n%.0s' {1..900})x" \
+  "<sub>Model: $(printf '</sub><!-- review-gate %.0s' {1..400})$(printf '%*s' 9000 '' | tr ' ' '-')"; do
   expect_rc 1 "V31 a defect above a hostile footer of ${#tail} characters" "### Codex review
 
 $ASK
-- [P1] Close the file — src/a.py:1
+- [P2] Close the file — src/a.py:1
 
 $tail" "$ACTIONS"
 done
@@ -1997,6 +2178,37 @@ else
   echo "✗ V34 the same comments before a newer commit: expected exit 0, got $got"
   failed=1
 fi
+
+# V36. Codex reviews of more than 20,000 characters in all since the last commit hold unread,
+# those on every page of comments counted together. Each review here only asks for a test.
+# $1 = expected rc, $2 = case name, then one page of comments per argument: the lengths of its
+# reviews, `old:` before one posted before the last commit.
+expect_long() {
+  local want="$1" why="$2" got page
+  shift 2
+  for page in "$@"; do
+    jq -n --arg body "$(codex_says "$ASK@fill@")" --arg sizes "$page" --arg login "$ACTIONS" '
+      ($body | split("@fill@")) as [$top, $foot]
+      | [$sizes | split(" ")[] | ltrimstr("old:") as $n
+         | {created_at: (if $n == . then "2026-01-01T01:00:00Z" else "2020-01-01T00:00:00Z" end), user: {login: $login},
+            body: ($top + " " * (($n | tonumber) - ($top + $foot | length)) + $foot)}]'
+  done > "$FX/issue.json"
+  set +e
+  bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+  set -e
+  if [ "$got" -eq "$want" ]; then
+    echo "✓ V36 $why"
+  else
+    echo "✗ V36 $why: expected exit $want, got $got"
+    failed=1
+  fi
+}
+expect_long 0 "20,000 characters in one review are read" 20000
+expect_long 1 "one more, and it holds" 20001
+expect_long 0 "20,000 characters on two pages are read" 10000 10000
+expect_long 1 "one more on the second page, and they hold" 10000 10001
+expect_long 1 "one more on the first page, and they hold" "5000 5001" 10000
+expect_long 0 "a review from before the last commit does not count" "old:15000 10000" 10000
 
 echo
 if [ "$failed" -ne 0 ]; then

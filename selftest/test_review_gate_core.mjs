@@ -742,6 +742,9 @@ test('a marked-up VERDICT: REGRESSION is the verdict, its line kept as written; 
 
 // Written out, never built from the rule's own words: a rule that narrowed or widened would
 // otherwise take its test with it.
+// Codex explains every item. One written here without an explanation gets the usual one of a test
+// request, so that its title alone decides.
+const explained = (item) => item.replace(/^([ \t]*[-*+][ \t]*\[P\d\].*)$(?!\n[ \t])/gm, '$1\n  No test covers it.');
 const TEST_REQUESTS = [
   '- [P2] Add a test for the retry path — src/retry.py:12-20',
   '- [P2] Test the new branch — `src/a.py:3`',
@@ -751,14 +754,171 @@ const TEST_REQUESTS = [
   '- [P2] Add a regression test covering the retry — src/d.py:1',
   '- [P2] Add an end-to-end regression test for the rollback — ./src/b.py:4-9',
   '- [P2] Add coverage of the fallback — src/e.py:5-6',
-  '- [P2] Add slow integration tests to the parser — src/e.py:5-6',
+  '- [P2] Add slow integration tests for the parser — src/e.py:5-6',
   '- [P2] Assert the post-state of the cache — src/f.py:7',
   '- [P2] Add the test – src/g.py:7-8',
   '- [P2] Add the missing regression test for the rollback — src/b.py:4',
   '- [P2] Add an Android login test for the app — src/b.py:4',
   '* [P2] ADD A TEST — src/h.py:1',
-];
+  // marks inside a word, letters of any alphabet, and a title as long as they get
+  '- [P2] Test src/a.py on python3.12 — src/a.py:3',
+  "- [P2] Test the caller's token — src/a.py:3",
+  '- [P2] Test the caller\u2019s token — src/a.py:3',
+  '- [P2] Add новый test for the run — src/a.py:3',
+  '- [P2] Test tenant ownership before the delete — src/a.py:3',
+  '- [P2] Assert the accessor and the beforehand hook — src/a.py:3',
+  `- [P2] Test ${'a'.repeat(95)} — src/a.py:3`,
+  `- [P2] Test  \`${'a'.repeat(95)}\` — src/a.py:3`,
+  // what is joined is another thing to test
+  '- [P2] Add a test for the fix and the retry — src/a.py:3',
+  '- [P2] Test the lock and release paths — src/a.py:3',
+  // however the explanation says test, and wherever
+  '- [P2] Assert the exit code — src/a.py:3\n  The path is untested.',
+  '- [P2] Assert the exit code — src/a.py:3\n  It is new.\n\n    TESTS pass without it.',
+  '- [P2] Assert the exit code — src/a.py:3\n  `test_exit` never reads it.',
+  // Test and Assert are the verb here, whatever verb comes later
+  '- [P2] Test that expired tokens are refused — src/a.py:3',
+  '- [P2] Test the case where the queue is empty — src/a.py:3',
+  '- [P2] Test when retries are due — src/a.py:3',
+  '- [P2] Test whether it is idempotent — src/a.py:3',
+  '- [P2] Test how retries are counted — src/a.py:3',
+  '- [P2] Test the queue is drained — src/a.py:3',
+  '- [P2] Test an order is refused — src/a.py:3',
+  '- [P2] Test where rows are kept — src/a.py:3',
+  '- [P2] Test if tokens are refused — src/a.py:3',
+  '- [P2] Test which rows are kept — src/a.py:3',
+  '- [P2] Assert a cookie is secure — src/a.py:3',
+  '- [P2] Test rollback after partial writes is atomic — src/a.py:3',
+  '- [P2] Assert what is logged — src/a.py:3',
+  '- [P2] Add missing coverage for the fallback — src/a.py:3',
+  '- [P2] Add regression coverage — src/a.py:3',
+  // neither a code mark nor a second blank changes a word
+  '- [P2] Add a `retry` test for `load_all` — src/a.py:3',
+  '- [P2] Add  a test for the empty input — src/a.py:3',
+  // a mark or a fixing word that joins nothing
+  '- [P2] Test the pre-set values and obj.update calls — src/a.py:3',
+].map(explained);
 const NOT_TEST_REQUESTS = [
+  // the explanation says no test: a check in the code, or a plain defect
+  '- [P2] Assert the row is locked — src/a.py:3\n  Two workers write it.',
+  // an assertion about access, or before something, is a check the code lacks
+  '- [P2] Assert tenant ownership before the delete — src/a.py:3',
+  ...[
+    'access', 'auth', 'authn', 'authz', 'authenticated', 'authentication', 'authorized', 'authorization',
+    'owns', 'owner', 'owners', 'ownership', 'permission', 'permissions', 'role', 'roles', 'tenant', 'tenants',
+  ].map((word) => `- [P2] Assert the ${word} in the handler — src/a.py:3`),
+  '- [P2] Assert the row is locked before the write — src/a.py:3',
+  '- [P2] Assert the row is locked prior to the write — src/a.py:3',
+  '- [P2] Assert that the caller owns the row — src/a.py:3',
+  '- [P2] Assert authorization in the handler — src/a.py:3',
+  "- [P2] Assert the caller's permissions in the handler — src/a.py:3",
+  '- [P2] Add a null test for the handler — src/a.py:3\n  A null row ends the worker.',
+  '- [P2] Test accounts bypass MFA — src/auth.ts:12\n  They sign in with a password alone.',
+  '- [P2] Add a test for the retry — src/a.py:3\n  The retry never ends in the latest contest.',
+  '- [P2] Add a test for the retry — src/a.py:3\n  The retry never ends.\nNo test covers it.',
+  // a mark that could join a second problem, whatever it joins
+  '- [P2] Add a test for the 10:30 run — src/a.py:3',
+  '- [P2] Add a test for python:3.12 — src/a.py:3',
+  '- [P2] **Add a test for the empty input** — src/a.py:3',
+  '- [P2] Test that `parse()` is called — src/a.py:3',
+  '- [P2] Test the -O flag — src/a.py:3',
+  "- [P2] Test the callers' tokens — src/a.py:3",
+  '- [P2] Add missing authorization check tests for the login — src/a.ts:3',
+  '- [P2] Add a test for the run also fix the token — src/a.py:3',
+  '- [P2] Add a test for the null row and a guard for empty files — src/a.py:3',
+  // a name in backticks is not the word it looks like
+  '- [P2] `test` job skips pull requests from forks — ci.yml:3',
+  '- [P2] Add `test` for the release branch — ci.yml:3',
+  '- [P2] `assert` guards the tenant delete — src/a.py:3',
+  '- [P2] Test `the` credentials are accepted in production — src/a.py:3',
+  '- [P2] Add validation and/or tests for expired tokens — src/a.py:3',
+  '- [P2] Add validation/unit tests for expired tokens — src/a.py:3',
+  '- [P2] Add validation alongside tests for expired tokens — src/a.py:3',
+  '- [P2] Add a missing\ttest for the loop — src/a.py:3',
+  '- [P2] Add a test for the retry, which never ends — src/a.py:3',
+  '- [P2] Add a test for the retry; utf8:3 leaks the token — src/a.py:3',
+  '- [P2] Test open and close — src/a.py:3',
+  `- [P2] Test ${'a'.repeat(96)} — src/a.py:3`,
+  '- [P2] Add a null test to the handler — src/a.py:3',
+  '- [P2] Add a test for the run and always reject missing tokens — src/a.py:3',
+  // markup or an odd blank hides no word
+  '- [P2] Test tokens **are** accepted in production — src/auth.ts:12',
+  '- [P2] Test tokens _are_ accepted in production — src/auth.ts:12',
+  '- [P2] Test `tokens` `are` accepted in production — src/auth.ts:12',
+  '- [P2] **Test** tokens ~~are~~ accepted in production — src/auth.ts:12',
+  '- [P2] Test tokens\u00a0are accepted in production — src/auth.ts:12',
+  '- [P2] Add a **check** _to_ test for expired tokens — src/auth.ts:12',
+  '- [P2] Add a test for the run; `src/b.py`:4 leaks the token — src/a.py:3',
+  // a mark or a joining word before the test: code comes first
+  '- [P2] Test — the retry never ends — src/a.py:3',
+  '- [P2] Add validation — tests for the flag — src/a.ts:3',
+  '- [P2] Add validation: tests for the flag — src/a.ts:3',
+  '- [P2] Add validation; test for the flag — src/a.ts:3',
+  '- [P2] Add validation. Test for the flag — src/a.ts:3',
+  '- [P2] Add a check to test for expired tokens — src/a.ts:3',
+  '- [P2] Add cleanup between tests — tests/conftest.py:12',
+  '- [P2] Add RLS coverage for the invoices table — db/a.sql:3',
+  // a fix joined to the request
+  '- [P2] Add a test for the run and **reject missing tokens** — src/a.py:3',
+  '- [P2] Add a test for the run and reject missing tokens — src/a.py:3',
+  '- [P2] Add a test for the run—fix the parser — src/a.py:3',
+  '- [P2] Add a test for the run -- fix the parser — src/a.py:3',
+  '- [P2] Add a test for the run,fix the parser — src/a.py:3',
+  '- [P2] Add a test for the run (fix the parser) — src/a.py:3',
+  '- [P2] Add a test for the run (and fix the parser) — src/a.py:3',
+  '- [P2] Add a test for the run and/or fix the parser — src/a.py:3',
+  '- [P2] Add a test for the run and fix: the parser — src/a.py:3',
+  '- [P2] Add a test for the run; regressions: it never ends — src/a.py:3',
+  // Test or Assert opens a statement here
+  '- [P2] Test credentials are accepted in production — src/auth.ts:12',
+  '- [P2] Assert statements are stripped under -O, skipping validation — src/v.py:9',
+  '- [P2] Test never runs in CI — tests/test_a.py:12',
+  "- [P2] Test doesn't reach the error path — tests/test_a.py:12",
+  '- [P2] Assert is stripped under -O — src/v.py:9',
+  '- [P2] Test accounts can bypass MFA — src/auth.ts:12',
+  '- [P2] Test tenant admin accounts have write access — src/auth.ts:12',
+  '- [P2] Test tokens is revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens are revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens was revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens were revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens has revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens have revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens had revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens do revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens does revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens did revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens can revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens could revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens may revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens might revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens must revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens should revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens will revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens would revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens cannot revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens never revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens still revoked at logout — src/auth.ts:12',
+  '- [P2] Test tokens not revoked at logout — src/auth.ts:12',
+  "- [P2] Test tokens isn't revoked at logout — src/auth.ts:12",
+  "- [P2] Test tokens can't revoked at logout — src/auth.ts:12",
+  "- [P2] Test tokens won't revoked at logout — src/auth.ts:12",
+  // a backtick inside a word splits it
+  '- [P2] Test tokens won`t expire — src/auth.ts:12',
+  '- [P2] Test tokens don`t expire — src/auth.ts:12',
+  '- [P2] Test tokens won``t expire — src/auth.ts:12',
+  '- [P2] Test tokens can\u2019t be revoked — src/auth.ts:12',
+  // a place in the title can be a second problem's
+  '- [P2] Add a test for the run; app.py:4 leaks the token — src/a.py:3',
+  '- [P2] Add a test for the run; bin/run:4 leaks the token — src/a.py:3',
+  '- [P2] Add a test for the run — Makefile:3 leaks the token — src/a.py:3',
+  '- [P2] Add a test for the run; Makefile:3 leaks the token — src/a.py:3',
+  '- [P2] Add a test for the run; .dockerignore:4 ships the key — src/a.py:3',
+  '- [P2] Add a test for the run; lib/utf8:4 leaks the token — src/a.py:3',
+  '- [P2] Add a test for the run; song.mp3:4 leaks the token — src/a.py:3',
+  '- [P2] Add a test for the run — step2:4 leaks the token — src/a.py:3',
+  '- [P2] Add a test for the run, [P1] the retry never ends — src/a.py:3',
+  '- [P2] Add a test for the run, regression: the retry never ends — src/a.py:3',
+  '- [P2] Add a test for the run, verdict: regression in the retry — src/a.py:3',
   // a title that opens like a request can still report a defect, so only a [P2] is advice
   '- [P1] Test credentials are accepted in production — src/auth.ts:12',
   '- [P1] Add a test for the retry path — src/retry.py:12-20',
@@ -832,7 +992,7 @@ const NOT_TEST_REQUESTS = [
   '- [P2] Close the file — tests/a.py:3 — src/b.py:3',
   // the explanation is not the title
   '- [P2] Validate the signature first — src/a.py:1-2\n  No test covers this, so add one.',
-];
+].map(explained);
 
 test('a Codex [P2] item whose title asks for tests is advisory; its record keeps the priority', () => {
   for (const line of TEST_REQUESTS) {
@@ -893,6 +1053,49 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     'P1\uFE0F\u20E3 The retry loop never stops.',
     '- Close the file on the error path — src/b.py:3-4',
     '- The retry loop never stops.',
+    '\u2022 The retry loop never stops.',
+    '--- The retry loop never stops.',
+    '(iii) The retry loop never stops.',
+    '**1.** The retry loop never stops.',
+    '**1**. The retry loop never stops.',
+    'xviii. The retry loop never stops.',
+    '1.2. The retry loop never stops.',
+    '(#2) The retry loop never stops.',
+    '4: The retry loop never stops.',
+    '(1). The retry loop never stops.',
+    '1a) The retry loop never stops.',
+    '1234567890. The retry loop never stops.',
+    '(**1**) The retry loop never stops.',
+    '(**a**) The retry loop never stops.',
+    '[__2__] The retry loop never stops.',
+    '**(**3**)** The retry loop never stops.',
+    '`(4)`. The retry loop never stops.',
+    '(_iv_). The retry loop never stops.',
+    'aa) The retry loop never stops.',
+    '(ab) The retry loop never stops.',
+    'ac. The retry loop never stops.',
+    '(first) The retry loop never stops.',
+    '[first] The retry loop never stops.',
+    '(**first**) The retry loop never stops.',
+    '(1): The retry loop never stops.',
+    '**1** The retry loop never stops.',
+    '__12__ The retry loop never stops.',
+    '**A** The retry loop never stops.',
+    '1\uFE0F\u20E3 The retry loop never stops.',
+    '**2\u20E3** The retry loop never stops.',
+    'one) The retry loop never stops.',
+    'dccclxxxviii. The retry loop never stops.',
+    '-> The retry loop never stops.',
+    '=> The retry loop never stops.',
+    '**•** The retry loop never stops.',
+    '`-` The retry loop never stops.',
+    '### 1. The retry loop never stops.',
+    'regression : the retry loop never stops.',
+    'Regressions: the retry loop never stops.',
+    '  `src/b.py:3` leaks the token.',
+    '  **`src/b.py:3`** leaks the token.',
+    '  `src/b.py`:3 leaks the token.',
+    '  (src/b.py:34) leaks the token.',
     '  * The retry loop never stops.',
     '\t+\tThe retry loop never stops.',
     '1. The retry loop never stops.',
@@ -900,7 +1103,7 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     '• The retry loop never stops.',
     '> - The retry loop never stops.',
     '- [P3] Rename the helper',
-    '- [P2]\n  Add a rollback test — src/c.py:4',
+    '- [P2]\n  Add a rollback test — src/c.py:4\n  No test covers it.',
     'The file opened at src/b.py:3 is never closed.',
     'x:12 never closes the file.',
     '- [P3] One regression: the retry loop never stops — src/a.py:3',
@@ -920,6 +1123,12 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     '- [P3] Rename the helper — src/u.py:1',
     '  The loop at src/retry.py:14 runs three times.',
     '  Nothing reads p1_count, max_p2, p2sh or STAGE_P0_END.',
+    '  Now: the loop runs three times.',
+    '  **Now** the loop runs three times.',
+    '  **A loop** runs three times.',
+    '  3 loops run.',
+    '  `n` loops run.',
+    '  (implementation) The loop runs three times.',
     '> The retry loop is new.',
     'The retry looks right, but it has no regression test.',
     '**Verdict**: **regression**',
@@ -2340,6 +2549,31 @@ test("a Codex item's explanation is the run's own result's, whatever a comment w
   }
 });
 
+test("whether a [P2] blocks is the run's own result's to say, whatever explanation a comment with its marker gives it, or an earlier gate run recorded", () => {
+  // the explanation decides it: one that says test makes this title a test request
+  const review = (why) => `- [P2] Assert the row is locked — src/app.py:40-42\n  ${why}\nVERDICT: REGRESSION`;
+  const problem = review('Two workers write it at once.');
+  const request = review('Two workers write it at once, and no test covers it.');
+  const lanes = (codex) => ({ claude: claudeReviewed(), codex });
+  for (const [own, other, blocking] of [
+    [problem, request, true],
+    [request, problem, false],
+  ]) {
+    const early = decide(input({ posted: markedComment(other), lanes: lanes({ state: 'running' }) }));
+    assert.deepEqual(early.ledger.findings.map((f) => [f.id, f.blocking]), [['codex:902.1:0', !blocking]]);
+    const cases = {
+      'a comment posted before the run': { posted: [...markedComment(other), ...markedComment(own)] },
+      "the run's comment, edited": { posted: markedComment(other) },
+      'recorded before the run ended': { posted: markedComment(other), ledger: early.ledger },
+    };
+    for (const [name, over] of Object.entries(cases)) {
+      const out = decide(input({ ...over, lanes: lanes(codexReviewed(own)) }));
+      assert.deepEqual(out.ledger.findings.map((f) => [f.id, f.blocking]), [['codex:902.1:0', blocking]], name);
+      assert.equal(out.conclusion, blocking ? 'failure' : 'success', name);
+    }
+  }
+});
+
 test('decide makes a lone VERDICT: REGRESSION on the current head an open finding carrying the review', () => {
   const out = decide(input({ lanes: { claude: claudeReviewed(), codex: codexReviewed('Some prose.\nVERDICT: REGRESSION', 904) } }));
   assert.deepEqual(out.ledger.findings, [
@@ -2567,18 +2801,21 @@ test('a Claude finding blocks at [P0], at [P1] and with no severity; at [P2] and
   }
 });
 
-test("a Claude finding's severity changes nothing for Codex: a [P2] defect still blocks, and a test request's title is Codex's alone", () => {
-  const make = (lane, text) => [{ id: `${lane}:1`, lane, prio: 2, where: 'src/a.py:3', text, first_head: B }];
-  for (const [lane, text, blocks] of [
-    ['codex', 'Close the file — src/a.py:3', true],
-    ['codex', 'Add a test for the retry path — src/a.py:3', false],
-    ['claude', '[P2] Close the file.', false],
+test("a Claude finding's severity changes nothing for Codex: a [P2] defect still blocks, and only Codex's test requests are read as such", () => {
+  const make = (lane, text, detail) => [{ id: `${lane}:1`, lane, prio: 2, where: 'src/a.py:3', text, detail, first_head: B }];
+  for (const [lane, text, detail, blocks] of [
+    ['codex', 'Close the file — src/a.py:3', 'Nothing tests it.', true],
+    ['codex', 'Add a test for the retry path — src/a.py:3', 'Nothing tests it.', false],
+    // an explanation that never says test, or none, makes it a finding
+    ['codex', 'Add a test for the retry path — src/a.py:3', 'It loops for ever.', true],
+    ['codex', 'Add a test for the retry path — src/a.py:3', undefined, true],
+    ['claude', '[P2] Close the file.', undefined, false],
   ]) {
-    assert.equal(decide(input({ posted: make(lane, text) })).ledger.findings[0].blocking, blocks, `${lane} ${text}`);
+    assert.equal(decide(input({ posted: make(lane, text, detail) })).ledger.findings[0].blocking, blocks, `${lane} ${text}`);
   }
   // a [P1] title that reads as a test request blocks in either lane
   for (const lane of ['claude', 'codex']) {
-    const posted = [{ id: `${lane}:1`, lane, prio: 1, where: 'src/a.py:3', text: 'Add a test for the retry path — src/a.py:3', first_head: B }];
+    const posted = [{ id: `${lane}:1`, lane, prio: 1, where: 'src/a.py:3', text: 'Add a test for the retry path — src/a.py:3', detail: 'Nothing tests it.', first_head: B }];
     assert.equal(decide(input({ posted })).ledger.findings[0].blocking, true, lane);
   }
 });
