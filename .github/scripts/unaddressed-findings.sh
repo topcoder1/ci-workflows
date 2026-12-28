@@ -584,8 +584,9 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # `.`, `/`, `_` or `-` inside a word, read without its backticks and with one blank
 # between words. Any other mark could join a second problem or a fix, so it makes
 # the title a finding, and so does a backtick inside a word (`won` and `t` round one
-# are no verb any more). Of about 1,090 real requests 5 had one, and the longest title
-# had 67 characters. The words, none of them the name of something in backticks, are:
+# are no verb any more). Of about 1,090 real requests 5 had such a mark, none of them a
+# backtick inside a word, and the longest title had 67 characters. The words, none of
+# them the name of something in backticks, are:
 #   * Test or Assert, then anything but a statement. A STATEMENT_VERB with at most
 #     three words before it makes one (`Test credentials are accepted in
 #     production`, `Test never runs in CI`), unless `the`, `that`, `when` or the
@@ -629,12 +630,12 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # FINDING_RE, the widest test here, and a [P0]-[P2], `regression:` or the
 # verdict in any markup (a name like `p1_count` is no [P1]); a place in the code
 # at the margin, or opening an indented line; and any list item, quoted or not,
-# whatever its mark (`-`, `•`, `->`, `1.`, `(a)`, `### iv:`, bold or not), if a blank
-# follows it: Codex prints each finding as one, and the [Pn] in it is the model's
-# to write. A problem told with none of these goes unseen beside a test request, in
-# plain prose, in HTML or with its place further on in an indented line: it can't be
-# told from the summary that opens every review, or from the request's own
-# explanation.
+# whatever its mark (`-`, `•`, `->`, `1.`, `(a)`, `### iv:`, bold or not, or just a
+# bold `1`), if a blank follows it: Codex prints each finding as one, and the [Pn] in
+# it is the model's to write. A problem told with none of these goes unseen beside a
+# test request, in plain prose, in HTML or with its place further on in an indented
+# line: it can't be told from the summary that opens every review, or from the
+# request's own explanation.
 #
 # If anything shows, the comment is judged WHOLE, by the tests below, never by
 # what was left of it: a clean phrase about another axis cancels a mid-line
@@ -645,9 +646,10 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     place, and an item with no place it can read, or its title on a line of
 #     its own, keeps its tag;
 #   * a test request with another mark in its title (`the 10:30 run`, `parse()`,
-#     bold), or with one of those signs beside it: a list in its explanation, a time
-#     at the margin, `No P1/P2 issues found.` It asks for a test and holds all the
-#     same, which is the safe way to be wrong;
+#     bold, a plural `s` right after a backtick), or with one of those signs beside
+#     it: a list in its explanation, a line that only opens like an item (`UI: `,
+#     `(optional) `), a time at the margin, `No P1/P2 issues found.` It asks for a
+#     test and holds all the same, which is the safe way to be wrong;
 #   * a test request worded like a statement (`Test expired tokens are refused`: 2 of
 #     about 790 real titles) or like a fix (`Test create and delete`), or whose
 #     explanation doesn't say test, for the same reason;
@@ -678,7 +680,7 @@ VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]
 PROBLEM_SIGN_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regressions?[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression'
 TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|^assert.*[^[:alnum:]](before|prior|$ACCESS_WORD)([^[:alnum:]]|\$)|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
 # shellcheck disable=SC2016
-OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`([#]{0,8}(([0-9][[:alnum:].-]{0,8}|[0-9]+|[a-z]{1,2}[0-9]{0,3}|[ivxlcdm]{2,15})[*_`]*[]).:]|[[:alnum:]]{1,9}[*_`]*[])])[]).:*_`]{0,8})[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
+OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`([#]{0,8}(([0-9][[:alnum:].-]{0,8}|[0-9]+|[a-z]{1,2}[0-9]{0,3}|[ivxlcdm]{2,15})[*_`]*[]).:]|[[:alnum:]]{1,9}[*_`]*[])])[]).:*_`]{0,8}|[*_]{1,8}([0-9]+|[a-z])[*_]{1,8}|[*_]{0,8}[0-9]\x{FE0F}?\x{20E3}[*_]{0,8})[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -968,7 +970,7 @@ check_pr() {
     # Whether the title of an item asks for a test and nothing else.
     def words: split(" ") | map(select(. != "")) | join(" ");
     def asks: .prio == "2"
-      and (.title | contains("`") and test("[[:alnum:]]`[[:alnum:]]") | not) and (.title | split("`")
+      and (.title | contains("`") and test("[[:alnum:]]`+[[:alnum:]]") | not) and (.title | split("`")
       | (join(" ") | words | length <= 100 and test($twords; "i") and (test($tother; "i") | not))
         # Again with each name in backticks as an x: `test` may be a job, no request.
         and (to_entries | map(if .key % 2 == 1 then "x" else .value end) | join("") | words
