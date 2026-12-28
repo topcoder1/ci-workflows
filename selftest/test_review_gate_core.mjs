@@ -1036,6 +1036,8 @@ test('a problem a review tells beside the findings it lists is a finding of its 
     '- [P0] Close the file — src/a.py:1\n  It stays open.',
     '- [P1] Close the file — src/a.py:1',
     '- [P2] Close the file — src/a.py:1',
+    '- [P2]\n  Close the file — src/a.py:1',
+    '- [P1]\nClose the file — src/a.py:1\n\n- [P1]\nClose the file — src/a.py:1',
     'regression: src/a.py:3 - drops the flag',
     '- regression: src/a.py:3 - drops the flag; regression: src/a.py:9 - drops the other',
   ]) {

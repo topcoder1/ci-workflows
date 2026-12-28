@@ -315,19 +315,24 @@ export function parseCodexItems(text) {
 
 // What a review says besides the findings it lists: the review without the lines of its [P0]-[P2]
 // items and without its regression findings (what else their lines say stays), each [P3] item cut
-// to its title, and without VERDICT: REGRESSION where that ends a line. A [P3] item with no place,
-// or any with its text on a line of its own, is no line Codex prints, and stays whole.
+// to its title, and without VERDICT: REGRESSION where that ends a line. Codex prints an item on
+// one line with its place, so a [P3] without one, or a [P3] or test request with its text on a
+// line of its own, stays whole; one that blocks goes in any form, as it holds by itself.
 function besides(body, items) {
   const listed = new Set(items.filter((item) => item.prio <= 2).map((item) => item.raw));
-  const lines = body.split('\n').map((line) => {
+  const blocking = new Set(items.filter((item) => item.prio <= 2 && !isTestRequest(item)).map((item) => item.raw));
+  const rest = body.replace(CODEX_ITEM, (item, indent, prio, beside, under, next) =>
+    blocking.has((under ?? next ?? '').trim()) ? '' : item
+  );
+  const lines = rest.split('\n').map((line) => {
     const tag = line.match(ITEM_START)?.[0] ?? '';
     const raw = line.slice(tag.length).trim();
     const prio = Number(tag.at(-2));
     if (prio <= 2 && listed.has(raw)) return '';
     const parts = line.split(';');
     if (parts.some((part) => markedParts(part).some(tellsRegression))) {
-      const rest = parts.filter((part) => markedParts(part).length === 0);
-      return rest.join(';').replace(VERDICT_ENDS_LINE, '');
+      const unmarked = parts.filter((part) => markedParts(part).length === 0);
+      return unmarked.join(';').replace(VERDICT_ENDS_LINE, '');
     }
     return (prio === 3 && raw.match(LOCATION)?.[1]) || line.replace(VERDICT_ENDS_LINE, '');
   });
