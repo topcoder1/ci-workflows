@@ -2449,7 +2449,7 @@ test('a re-check result for another head, lane or finding changes nothing', () =
 
 // What the summary says while a finding is held.
 const LET_GO =
-  "To let one finding go, topcoder1 posts the line that ends its row as a comment on the pull request, with nothing before it and, if wanted, a reason after it. An edited comment, or one an app posts for him, doesn't count. The gate's next run reads it: within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back from the gate's next run on; a pass stands until then.";
+  "To let one finding go, topcoder1 posts the line that ends its row as a comment on the pull request, with nothing before it and, if wanted, a reason after it. An edited or hidden comment, or one an app posts for him, doesn't count. The gate's next run reads it: as a rule within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back from the gate's next run on; a pass stands until then.";
 
 test('the summary lists every finding: open, advisory P3 and closed with its commit and evidence', () => {
   const l = ledger([
@@ -3089,6 +3089,9 @@ test('a pass that rests on an acceptance says so in its title; one that would pa
   const small = { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_small') };
   const out = decide(input({ ledger: ledger([one]), accepted: [accept(one)], lanes: small }));
   assert.deepEqual(verdict(out), { conclusion: 'success', title: 'skipped by design: Codex: cost_gate_small; 1 finding accepted by topcoder1' });
+  const bot = { claude: skipped('claude', 'bot_pr'), codex: { state: 'none' } };
+  const dep = decide(input({ depBotOnly: true, ledger: ledger([one]), accepted: [accept(one)], lanes: bot }));
+  assert.deepEqual(verdict(dep), { conclusion: 'success', title: 'skipped by design: dependency bot; 1 finding accepted by topcoder1' });
   for (const f of [
     finding({ prio: 2, blocking: false, first_head: B }),
     finding({ state: 'closed', closed_head: B, evidence: 'fixed', rechecks: 1, last_rechecked_head: B }),
@@ -3119,7 +3122,7 @@ test('an accepted finding still counts as the one its review wrote and claimed',
   assert.deepEqual(verdict(out), CLEARED);
 });
 
-test("the summary gives, in its own row, the line that accepts each finding still held, and who accepted one, when, by which comment and why", () => {
+test("the summary gives, in its own row, the line that accepts each finding still held, and who accepted one, by which comment and why", () => {
   const all = [
     finding({ id: 'claude:1', first_head: B }),
     finding({ id: 'claude:2', first_head: B }),
@@ -3132,13 +3135,26 @@ test("the summary gives, in its own row, the line that accepts each finding stil
   assert.deepEqual(got.map((cells) => [cells[0], cells[5]]), [
     ['open', `\`/accept-finding claude:1 ${fingerprint(all[0])}\``],
     ['capped after 5 re-checks', `\`/accept-finding codex:902.1:0 ${fingerprint(all[3])}\``],
-    ['accepted by topcoder1', 'comment 5001, 2026-12-10T17:30:00Z: a known limit \\| \\<b>see\\</b>'],
+    ['accepted by topcoder1', 'comment 5001: a known limit \\| \\<b>see\\</b>'],
     ['advisory', ''],
     ['closed at bbbbbbb', 'gone'],
   ]);
   // a table row keeps its six cells, which a report outside this repository reads
   for (const cells of got) assert.equal(cells.join(' | ').replace(/\\\|/g, '').split('|').length, 6, cells.join(' | '));
-  assert.equal(rows([accept(all[1], { reason: '' })])[2][5], 'comment 5001, 2026-12-10T17:30:00Z: no reason given');
+  assert.equal(rows([accept(all[1], { reason: '' })])[2][5], 'comment 5001: no reason given');
+});
+
+test("another finding's accept line, quoted plainly in a finding's words, doesn't show as one that works; a path keeps its slash", () => {
+  const [one, two] = [finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:2', first_head: B })];
+  const line = `/accept-finding ${two.id} ${fingerprint(two)}`;
+  for (const said of [line, `//${line}`, line.toUpperCase()]) {
+    const f = { ...one, text: `A typo. To accept it: \`${said}\``, where: said };
+    const out = decide(input({ ledger: ledger([f, two]) }));
+    assert.deepEqual(out.summary.match(/\/accept-finding \S+/gi), [`/accept-finding ${f.id}`, `/accept-finding ${two.id}`], said);
+  }
+  const path = 'scripts/accept-finding.mjs:12';
+  const [row] = decide(input({ ledger: ledger([{ ...one, where: path, text: `${path} is wrong` }]) })).summary.split('\n').filter((line) => line.startsWith('| open'));
+  assert.deepEqual(row.split(' | ').slice(3, 5), [path, `${path} is wrong`]);
 });
 
 test('how to accept a finding is told only while one is held, and no line is offered for an id the gate would not make', () => {
@@ -3157,11 +3173,17 @@ test('how to accept a finding is told only while one is held, and no line is off
 
 test('with more findings than rows, the held ones come first, each with its line, and the summary keeps its record', () => {
   const many = Array.from({ length: 60 }, (_, i) => finding({ id: `claude:${i + 1}`, first_head: B, text: `Finding ${i + 1}: ${'é'.repeat(300)}` }));
-  const out = decide(input({ ledger: ledger(many), accepted: many.slice(0, 5).map((f) => accept(f, { reason: 'é'.repeat(500) })) }));
-  assert.deepEqual(acceptLines(out.summary), many.slice(5, 55).map((f) => `\`/accept-finding ${f.id} ${fingerprint(f)}\``));
-  assert.match(out.summary, /\n10 more finding\(s\) are in the ledger\.\n/);
-  assert.deepEqual(readReviews(out.summary), out.reviews);
-  assert.ok(Buffer.byteLength(out.summary) < 65535, String(Buffer.byteLength(out.summary)));
+  // few accepted, then nearly all, whose long reasons are cut as the findings' texts are
+  for (const [n, held] of [
+    [5, many.slice(5, 55)],
+    [55, many.slice(55)],
+  ]) {
+    const out = decide(input({ ledger: ledger(many), accepted: many.slice(0, n).map((f) => accept(f, { reason: 'é'.repeat(500) })) }));
+    assert.deepEqual(acceptLines(out.summary), held.map((f) => `\`/accept-finding ${f.id} ${fingerprint(f)}\``));
+    assert.match(out.summary, /\n10 more finding\(s\) are in the ledger\.\n/);
+    assert.deepEqual(readReviews(out.summary), out.reviews, String(n));
+    assert.ok(Buffer.byteLength(out.summary) < 65535, String(Buffer.byteLength(out.summary)));
+  }
 });
 
 test('a ledger whose acceptance is not one is refused, never read as accepted', () => {

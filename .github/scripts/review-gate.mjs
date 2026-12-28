@@ -1231,11 +1231,11 @@ function isReviewComment(c) {
 }
 
 // The findings the owner accepted, oldest comment first, each by a comment of his own on the pull
-// request: written by his account, unchanged since, and not posted for him by a GitHub app, which
-// is how a Claude session in the cloud comments. A session on his computer posts with his own
-// token, which GitHub shows as him: a guard on the computer refuses that one, not the gate. Its
-// two times must be the same: none of 217 of his comments had the second between them that
-// `untouched` allows a review's.
+// request: written by his account, neither edited nor hidden since, and not posted for him by a
+// GitHub app, which is how a Claude session in the cloud comments. A session on his computer
+// posts with his own token, which GitHub shows as him: a guard on the computer refuses that one,
+// not the gate. A comment's two times must be the same: none of 217 of his had the second
+// between them that `untouched` allows a review's.
 function acceptances(comments) {
   return comments
     .filter((c) => c.user?.login === OWNER && c.performed_via_github_app === null && c.updated_at === c.created_at)

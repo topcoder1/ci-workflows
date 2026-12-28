@@ -786,6 +786,9 @@ export function decide(input) {
   if (problem) throw new Error(`decide: ${problem}`);
   const facts = laneFacts(input, findings);
   let { conclusion, title, due } = judge(input, findings, recheckFailed, facts);
+  // A pass that rests on an acceptance says so, whichever rule passes it.
+  const waived = findings.filter((f) => f.blocking && f.state !== 'closed' && f.accepted).length;
+  if (conclusion === 'success' && waived > 0) title += `; ${waived} finding${waived > 1 ? 's' : ''} accepted by ${OWNER}`;
   // Every workflow with `checks: write` posts its check runs as GitHub Actions, the app the
   // required check names, so a PR that adds or changes a workflow, or an action one runs, can
   // post a `review-gate` of its own, and a green one can't be told from the gate's. Such a PR
@@ -948,12 +951,9 @@ function judge(input, findings, recheckFailed, facts) {
     return result('failure', `open findings: ${open.length}${open.some((f) => f.split) ? ' (re-check split)' : ''}`);
   }
 
-  // A pass that rests on an acceptance says so.
-  const waived = findings.filter((f) => f.blocking && f.state !== 'closed' && f.accepted).length;
-  const but = waived > 0 ? `; ${waived} finding${waived > 1 ? 's' : ''} accepted by ${OWNER}` : '';
   const skips = LANES.filter((lane) => byDesign[lane] !== null).map((lane) => `${LANE_NAME[lane]}: ${byDesign[lane]}`);
-  if (skips.length > 0) return result('success', `skipped by design: ${skips.join('; ')}${but}`);
-  return result('success', `clean: both reviews cleared ${head.slice(0, 7)}${but}`);
+  if (skips.length > 0) return result('success', `skipped by design: ${skips.join('; ')}`);
+  return result('success', `clean: both reviews cleared ${head.slice(0, 7)}`);
 }
 
 // A reason as a title shows it: 'no reason' when there is none.
@@ -1221,7 +1221,7 @@ function summarize(title, findings, reviews) {
   if (rows.some(held)) {
     lines.push(
       '',
-      `To let one finding go, ${OWNER} posts the line that ends its row as a comment on the pull request, with nothing before it and, if wanted, a reason after it. An edited comment, or one an app posts for him, doesn't count. The gate's next run reads it: within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back from the gate's next run on; a pass stands until then.`
+      `To let one finding go, ${OWNER} posts the line that ends its row as a comment on the pull request, with nothing before it and, if wanted, a reason after it. An edited or hidden comment, or one an app posts for him, doesn't count. The gate's next run reads it: as a rule within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back from the gate's next run on; a pass stands until then.`
     );
   }
   return `${lines.join('\n')}${record}`;
@@ -1234,10 +1234,10 @@ function held(f) {
 
 // The last cell of a finding's row: the line that accepts one still held, offered only for an id
 // shaped like the gate's own, so no other text goes in unescaped; for an accepted one, the
-// comment that let it go, when and why; a closed one's evidence.
+// comment that let it go and why (the ledger has when); a closed one's evidence.
 function lastCell(f) {
   if (held(f)) return /^[a-z]+:[\w.:]+$/.test(f.id) ? `\`/accept-finding ${f.id} ${fingerprint(f)}\`` : '';
-  if (f.blocking && f.state !== 'closed') return cell(`comment ${f.accepted.comment}, ${f.accepted.at}: ${f.accepted.reason || 'no reason given'}`, 160);
+  if (f.blocking && f.state !== 'closed') return cell(`comment ${f.accepted.comment}: ${f.accepted.reason || 'no reason given'}`, 160);
   return cell(f.evidence ?? '', 160);
 }
 
@@ -1253,8 +1253,12 @@ function stateText(f) {
 // One table cell on one line, cut, with `\` and `<` escaped (escapeSummary), then `|`: a
 // finding's text must not split the row, open an HTML tag or comment that hides the rest of
 // the summary, or lose a backslash. `|` comes last, so its escape's backslash isn't doubled.
+// A line that accepts a finding, quoted plainly, loses its slash, so it can't pass for the row's
+// own and let another finding go in this one's place; one dressed in Markdown or an HTML entity
+// still can.
 function cell(text, limit) {
-  return escapeSummary(clip(text.replace(/\s+/g, ' ').trim(), limit)).replace(/\|/g, '\\|');
+  const line = text.replace(/\s+/g, ' ').trim().replace(/\/+(?=accept-finding )/gi, '');
+  return escapeSummary(clip(line, limit)).replace(/\|/g, '\\|');
 }
 
 // --- the rules file ---------------------------------------------------------------------
