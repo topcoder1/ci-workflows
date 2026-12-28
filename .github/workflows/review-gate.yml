@@ -42,16 +42,18 @@ name: Review Gate
 # paid answers go unused, its findings stay due, and a later run pays to re-check them
 # again. It never closes a finding.
 #
-# A new head whose own patch is the earlier head's (a merge from the base branch, or a rebase
-# that changed nothing) carries on from it. While a review lane's own run there has not ended,
-# or was cancelled, the gate goes by the newest run of the lane that ended on an earlier head
-# with the same patch: where that run left a review, it is carried over, and the check's title
-# and summary name that head. The earlier heads it looks at are the push's `before`, the one
-# the finished run that started the gate was on, and the ones the ledger says the lanes last
-# ended on. Such a head uses up none of a finding's five re-checks, and what was closed before
-# the carried reviews stays closed. The two patches are compared through GitHub, each from
-# where it left the base branch (review-gate.mjs, samePatch), and a comparison that fails or
-# can't tell counts as a change. Any other read that fails holds the head, as ever.
+# A new head whose own patch is the earlier head's (a merge from the base branch, or a
+# rebase that changed nothing) carries on from it. While a review lane's own run there has
+# not ended, or was cancelled, the gate goes by the last run of the lane it knows to have
+# ended. Where that run left a review of the same patch, the review is carried over: the
+# summary, and the title of a pass, name the head it was made at. Otherwise the gate waits;
+# nothing older counts. It looks for such a run on the push's `before`, on the head of the
+# finished run that started the gate, and where its ledger last saw each lane end. A finding
+# raised or re-checked on the same patch is not re-checked again, so a merge uses up none of
+# its five re-checks; one closed before the carried reviews, or on the same patch, stays
+# closed. The two patches are compared through GitHub, each from where it left the base
+# branch (review-gate.mjs, samePatch), and whatever GitHub's answer can't tell counts as a
+# change.
 #
 # compute and apply ask for exactly what the caller template grants its one job, and the
 # re-check jobs for less; a reusable job asking for more fails the whole run at startup.
@@ -103,12 +105,13 @@ name: Review Gate
 #   posted it, and every workflow's job token posts as github-actions[bot]: a workflow that
 #   can write pull request comments (no `checks: write` needed) and runs code an attacker
 #   controls can post one with a Codex run's marker before the run's own. Where the gate
-#   reads that run's result, on the head the run reviewed, the result's findings replace the
-#   comment's at their places, text and explanation included. The comment's findings stand
-#   in for the run's on later heads, and a finding of the run's they hide is not re-checked,
-#   when the pull request left that head before any gate run read the result, or when a gate
-#   run that read the comments before the run finished wrote the head after one that read
-#   the result and a push followed before the gate's next run there. Where the ledger cut
+#   reads that run's result, on the head the run reviewed or one its review is carried to,
+#   the result's findings replace the comment's at their places, text and explanation
+#   included. The comment's findings stand in for the run's on other heads, and a finding of
+#   the run's they hide is not re-checked, when the pull request left that head before any
+#   gate run read the result, or when a gate run that read the comments before the run
+#   finished wrote the head after one that read the result and a push followed before the
+#   gate's next run there. Where the ledger cut
 #   an explanation to fit its check run, the first comment whose item has the finding's
 #   text line and an explanation longer than the ledger's, beginning with the part kept,
 #   supplies the rest (all of it, for one cut to nothing), and the re-check reads it: a
@@ -148,10 +151,12 @@ name: Review Gate
 #   request budget. Otherwise a held pull request can wait several sweeps
 #   (each gates at most 40 of the 100 newest open pull requests, from a place that moves
 #   every three hours), and one older than those 100 waits for an event of its own, such as
-#   a push or a review lane finishing. Three reads differ: a failed read of the run that
+#   a push or a review lane finishing. Four reads differ: a failed read of the run that
 #   posted a lost-findings comment fails the head as a lane error, and an unread Codex
 #   caller or dependency-bot commit list takes the stricter answer (no path filter; no
-#   dependency bot's pull request). A read that fails before the listing (the gate's own
+#   dependency bot's pull request), as does a failed comparison of the pull request's patch at
+#   two heads (another patch, and no review carried), unless a closed finding would open again
+#   on it: that holds the head. A read that fails before the listing (the gate's own
 #   scripts, fetched whole or not at all; the pull requests to gate, a sweep's open list or
 #   a commit's; the pull request, its base branch's rules, the head's checks) writes
 #   nothing, as the gate can't yet tell which pull requests it gates, whether it is on, or
@@ -227,20 +232,26 @@ name: Review Gate
 # - Where a head has an earlier one's patch, the gate goes on from the earlier one:
 #   - A review carried over says nothing of how the patch works with what the base branch
 #     brought in: the lanes' own runs there do, and the gate can pass before they finish.
-#   - An open finding is not re-checked there, so one that the base branch itself settles stays
-#     open until a push changes the pull request's own patch, or the owner accepts it.
-#   - A file's mode is not in GitHub's comparison: a push that only makes a file the pull request
-#     changes executable, or turns one it adds into a symbolic link, reads as the same patch.
-#   - A lane's run that ended on another head than those the gate looks at goes unseen: one on a
-#     head between two pushes, when the caller's queue replaced the gate run its end started.
-#   - These count as a change even where nothing changed: a merge that touched lines next to the
-#     pull request's own, or a file it renamed, deleted or added too; in a file both changed,
-#     text that could stand for other bytes (`^` before a capital or one of `@[\]_?`, as gh writes
-#     a control character, and U+FFFD); and 300 files or more, in the pull request or in what the
-#     base branch brought in.
-#   - Until both lanes have ended on such a head, gating it takes about twice the requests (see
-#     the budget comment in review-gate.mjs), so where every push to the base branch is merged
-#     into many open pull requests, the hour's limit is reached sooner.
+#   - An open finding raised or re-checked on that patch is not re-checked, so one that the
+#     base branch itself settles stays open until a push changes the patch, or the owner
+#     accepts it. One that a re-check closed for what the base branch brought in stays closed
+#     if the base branch takes that back.
+#   - A file's mode is not in GitHub's comparison: a push that only makes a file the pull
+#     request changes executable, or turns one it adds into a symbolic link, reads as the same
+#     patch.
+#   - A lane's run that ended where the gate never looked goes unseen, and an older review can
+#     be carried past it: one whose gate run the caller's queue replaced, on a head that no
+#     later gate run read either. And where a lane has several runs, the one created last
+#     counts: an older one started again on an earlier head, which then ends badly, doesn't.
+#   - These count as a change even where nothing changed: a merge that touched lines next to
+#     the pull request's own; in a file both changed, one the pull request renamed, deleted or
+#     added, one GitHub gives no patch for (binary, or too large), and text that could stand
+#     for other bytes (`^` before a capital or one of `@[\]^_?`, as gh writes a control
+#     character, and U+FFFD); and 300 files or more, in the pull request or in what the base
+#     branch brought in.
+#   - Such a head can take about twice the requests to gate (see the budget comment in
+#     review-gate.mjs), so where every push to the base branch is merged into many open pull
+#     requests, the hour's limit is reached sooner.
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
@@ -324,7 +335,7 @@ name: Review Gate
 #   it to a protected branch; by mistake, when a pull request is moved off a branch that holds
 #   commits nobody reviewed. A fork's pull request never passes on reviews here. A push to the
 #   pull request, or closing and reopening it, runs both lanes on the new diff, and the gate
-#   waits for them: a review made against another base is not carried over.
+#   waits for them: a review made against a base branch of another name is not carried over.
 # - A gate run reads each base branch's rules and the Codex caller's path filter once, so a
 #   sweep can write a success under rules changed since it read them: the re-read before a
 #   success checks only the pull request's head, draft flag and base.

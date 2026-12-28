@@ -3753,18 +3753,24 @@ test('a head with the same patch is no other head for a re-check, and an unknown
   assert.deepEqual([out.ledger.findings[0].state, out.ledger.findings[0].closed_head], ['closed', B]);
 });
 
-test('a ledger keeps the head where each lane was last seen to end, through a merge of ledgers and a lane still running', () => {
-  const older = { ...ledger([], { updated_at: '2026-12-10T10:00:00Z' }), lanes: { claude: A, codex: A } };
-  const newer = { ...ledger([], { updated_at: '2026-12-10T11:00:00Z' }), lanes: { codex: B } };
-  assert.deepEqual(mergeLedgers([newer, older]).lanes, { claude: A, codex: B });
+test('a ledger keeps the newest run each lane was seen to end, through a merge of ledgers and a lane still running', () => {
+  const [first, second, third] = [{ head: A, run: 901 }, { head: A, run: 902 }, { head: B, run: 905 }];
+  const older = { ...ledger([], { updated_at: '2026-12-10T10:00:00Z' }), lanes: { claude: first, codex: second } };
+  const newer = { ...ledger([], { updated_at: '2026-12-10T11:00:00Z' }), lanes: { codex: third } };
+  assert.deepEqual(mergeLedgers([newer, older]).lanes, { claude: first, codex: third });
   assert.equal('lanes' in mergeLedgers([ledger([])]), false, 'one written before they were kept has none');
-  for (const codex of [{ ...codexReviewed(), ended: B }, { state: 'unreadable', ended: B }, { state: 'running', ended: B }]) {
+  // newest by the run's number, whichever ledger was written last, and whichever head the gate reads now
+  const late = { ...older, updated_at: '2026-12-10T12:00:00Z' };
+  assert.deepEqual(mergeLedgers([newer, late]).lanes, { claude: first, codex: third });
+  const back = decide(input({ ledger: { ...older, lanes: { claude: first, codex: third } }, lanes: { claude: { state: 'running' }, codex: { ...codexReviewed(), ended: second } } }));
+  assert.deepEqual(back.ledger.lanes, { claude: first, codex: third });
+  for (const codex of [{ ...codexReviewed(), ended: third }, { state: 'unreadable', ended: third }, { state: 'running', ended: third }]) {
     const out = decide(input({ ledger: older, lanes: { claude: { state: 'running' }, codex } }));
-    assert.deepEqual(out.ledger.lanes, { claude: A, codex: B }, codex.state);
-    assert.deepEqual(readLedger(writeLedger(out.ledger)).lanes, { claude: A, codex: B });
+    assert.deepEqual(out.ledger.lanes, { claude: first, codex: third }, codex.state);
+    assert.deepEqual(readLedger(writeLedger(out.ledger)).lanes, { claude: first, codex: third });
   }
-  for (const lanes of [null, 'x', { claude: 3 }]) {
-    assert.throws(() => readLedger(writeLedger({ ...older, lanes })), /lanes does not name heads/, JSON.stringify(lanes));
+  for (const lanes of [null, 'x', { claude: 3 }, { claude: null }, { claude: A }, { codex: { head: A } }, { codex: { head: 3, run: 902 } }, { codex: { head: A, run: '902' } }]) {
+    assert.throws(() => readLedger(writeLedger({ ...older, lanes })), /lanes does not name runs/, JSON.stringify(lanes));
   }
 });
 

@@ -582,9 +582,10 @@ function ledgerProblem(l) {
   if (typeof l.updated_at !== 'string') return 'updated_at is not a string';
   if (!Array.isArray(l.findings)) return 'findings is not a list';
   // absent in a ledger written before results were carried to a head with the same patch
-  const heads = l.lanes === undefined ? {} : l.lanes;
-  if (!heads || typeof heads !== 'object' || !LANES.every((lane) => heads[lane] === undefined || typeof heads[lane] === 'string')) {
-    return 'lanes does not name heads';
+  const runs = l.lanes === undefined ? {} : l.lanes;
+  const isRun = (r) => typeof r?.head === 'string' && isRunNumber(r.run);
+  if (!runs || typeof runs !== 'object' || !LANES.every((lane) => runs[lane] === undefined || isRun(runs[lane]))) {
+    return 'lanes does not name runs';
   }
   return findingsProblem(l.findings);
 }
@@ -627,9 +628,9 @@ function isAcceptance(a) {
 }
 
 // The union of one PR's ledgers by finding id. An id in several takes its entry from
-// the ledger with the latest `updated_at`; no id is ever dropped. Each lane's head (`lanes`,
-// where the gate last saw a run of it end) is the latest one's that names it. Callers pass
-// only the ledgers of one PR (a commit can head two PRs).
+// the ledger with the latest `updated_at`; no id is ever dropped. Of each lane's runs the ledgers
+// name (`lanes`: the newest one the gate saw end, its number and head), the newest is kept.
+// Callers pass only the ledgers of one PR (a commit can head two PRs).
 export function mergeLedgers(ls) {
   if (ls.length === 0) throw new Error('mergeLedgers: no ledgers to merge');
   if (ls.some((l) => l.pr !== ls[0].pr)) throw new Error('mergeLedgers: the ledgers are of different PRs');
@@ -655,8 +656,16 @@ export function mergeLedgers(ls) {
     }
   }
   const latest = byAge[byAge.length - 1];
-  const lanes = Object.assign({}, ...byAge.map((l) => l.lanes));
+  const lanes = newestRuns(byAge.map((l) => l.lanes));
   return { v: 1, pr: latest.pr, updated_at: latest.updated_at, ...(Object.keys(lanes).length > 0 && { lanes }), findings };
+}
+
+// Each lane's newest run among those named: the one with the highest number, whichever ledger was
+// written last and whichever head the gate reads now (a push can go back to an earlier one).
+function newestRuns(named) {
+  const lanes = {};
+  for (const runs of named) for (const lane of LANES) if (runs?.[lane] && !(lanes[lane]?.run > runs[lane].run)) lanes[lane] = runs[lane];
+  return lanes;
 }
 
 // Whether a finding can hold the pull request: it blocks, and nobody accepted it.
@@ -846,8 +855,8 @@ export function decide(input) {
   // dropped. The gate takes a comment for the Codex lane's by its author,
   // github-actions[bot], as which every workflow's job token posts, so a comment carrying
   // the run's marker may be another workflow's, posted before the run's own, or the run's
-  // own edited since; the result is written only by the run. So on the head the run reviewed,
-  // once a gate run holds the run's result, a comment can only add findings, never hide or
+  // own edited since; the result is written only by the run. So on a head that goes by the run's
+  // review, once a gate run holds the run's result, a comment can only add findings, never hide or
   // reword the run's; elsewhere a comment's findings can stand in for the run's
   // (review-gate.yml's known limits).
   const record = (f, own = false) => {
@@ -920,10 +929,10 @@ export function decide(input) {
     title = `shadow, would be ${conclusion ?? 'pending'}: ${title}`;
     conclusion = 'success';
   }
-  // Where each lane's newest run that ended did, whatever it left: a later head with the same
-  // patch looks there, so a run that failed is never passed over for an older review.
-  const lanes = { ...input.ledger.lanes };
-  for (const lane of LANES) if (input.lanes[lane]?.ended !== undefined) lanes[lane] = input.lanes[lane].ended;
+  // Each lane's newest run that ended, whatever it left: a later head with the same patch looks
+  // there, and carries nothing older (review-gate.mjs, carriedLanes).
+  const ended = Object.fromEntries(LANES.map((lane) => [lane, input.lanes[lane]?.ended]));
+  const lanes = newestRuns([input.ledger.lanes, ended]);
   const told = LANES.filter((lane) => input.lanes[lane]?.head !== undefined).map(
     (lane) =>
       `${LANE_NAME[lane]}'s review is carried over from ${input.lanes[lane].head.slice(0, 7)}: this pull request's own changes are the same there.`
