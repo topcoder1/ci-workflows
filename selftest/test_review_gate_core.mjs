@@ -1776,9 +1776,11 @@ test('reopenDropped reopens a finding closed at a non-ancestor and keeps one clo
     asked.push(sha);
     return sha === A;
   });
-  assert.deepEqual(out, ledger([kept, finding({ id: 'claude:2', rechecks: 3, last_rechecked_head: C })]));
+  assert.deepEqual(out, ledger([kept, finding({ id: 'claude:2', rechecks: 3, last_rechecked_head: null })]));
   assert.deepEqual(asked, [A, C]);
   assert.equal(isDue(out.findings[1], B), true);
+  // due even where the patch is the one it was last re-checked on: what closed it there is gone
+  assert.equal(isDue(out.findings[1], B, (sha) => sha === C), true);
 });
 
 test('reopenDropped reopens a closed finding with no closing commit, without asking about it', () => {
@@ -1788,14 +1790,14 @@ test('reopenDropped reopens a closed finding with no closing commit, without ask
     asked.push(sha);
     return true;
   });
-  assert.deepEqual(out, ledger([finding({ rechecks: 1, last_rechecked_head: A })]));
+  assert.deepEqual(out, ledger([finding({ rechecks: 1, last_rechecked_head: null })]));
   assert.deepEqual(asked, []);
 });
 
 test('a finding closed at its fifth re-check, then dropped by a force-push, comes back capped', () => {
   const closedAtFifth = finding({ state: 'closed', closed_head: C, evidence: 'ok', rechecks: 5, last_rechecked_head: C });
   const out = reopenDropped(ledger([closedAtFifth]), () => false);
-  assert.deepEqual(out, ledger([finding({ state: 'capped', rechecks: 5, last_rechecked_head: C })]));
+  assert.deepEqual(out, ledger([finding({ state: 'capped', rechecks: 5, last_rechecked_head: null })]));
   assert.equal(isDue(out.findings[0], B), false);
   assert.deepEqual(verdict(decide(input({ ledger: out }))), {
     conclusion: 'failure',

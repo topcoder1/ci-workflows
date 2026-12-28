@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -340,8 +340,11 @@ const syncEvent = (before, after, number = 7) => JSON.parse(fixture('event-synch
 const runEvent = (run, numbers = [7]) => ({ action: 'completed', workflow_run: { ...run, pull_requests: numbers.map((number) => ({ number })) }, repository: { full_name: REPO, default_branch: 'main' } });
 const sweepEvent = () => ({ schedule: '41 */3 * * *', repository: { full_name: REPO, default_branch: 'main' } });
 
+// A new folder, removed with the rest when the tests end: they make about two thousand.
+const SCRATCH = mkdtempSync(join(tmpdir(), 'review-gate-io-'));
+process.on('exit', () => rmSync(SCRATCH, { recursive: true, force: true }));
 function scratch() {
-  return mkdtempSync(join(tmpdir(), 'review-gate-io-'));
+  return mkdtempSync(join(SCRATCH, 'w-'));
 }
 
 // `now`: the gate run's own clock, which stamps the ledgers it writes.
@@ -4887,6 +4890,60 @@ test('a push back to an earlier head forgets no later run that failed', () => {
   assert.deepEqual(required(w, MERGE[1]), pending('waiting: Codex review'));
 });
 
+test('ledgers gathered from a pull request that was force-pushed carry no review: a dropped one may have named a newer run', () => {
+  // A is rebased to R1, where Codex fails; main is merged in, and that push's gate run is
+  // replaced by the one of a second rebase, R2, which drops the merge and R1 with it
+  const [R1, M, R2] = MERGE;
+  const w = mergedWorld({ heads: [R1, M, R2] });
+  gate(w, { event: syncEvent(D, A) });
+  w.compare[`${A}...${R1}`] = 'diverged';
+  w.commits[7] = [commit(R1)];
+  w.forcePushed[7] = [A];
+  push(w, A, R1);
+  gate(w, { event: runEvent(ended(w, R1, 'codex', 'failure')) });
+  for (const lane of ['claude', 'codex']) ended(w, M, lane, 'cancelled');
+  w.commits[7] = [commit(R2)];
+  w.forcePushed[7] = [A, M];
+  push(w, M, R2);
+  assert.deepEqual(required(w, R2), pending('waiting: Claude review'));
+});
+
+test('a push back to an older base reads the newer head for what it is: the same patch', () => {
+  const back = (w) => {
+    for (let i = 0; i < 3; i += 1) for (let j = 0; j < i; j += 1) w.patches[`${MAIN[i]}...${MAIN[j]}`] = compared(MAIN[j], [], 'behind');
+  };
+  // Codex failed on the second merge, and the gate run that started was replaced by the push's
+  const w = mergedWorld({ heads: MERGE.slice(0, 2) });
+  back(w);
+  gate(w, { event: syncEvent(D, A) });
+  push(w, A, MERGE[0]);
+  push(w, MERGE[0], MERGE[1]);
+  ended(w, MERGE[1], 'codex', 'failure');
+  push(w, MERGE[1], MERGE[0]);
+  assert.deepEqual(required(w, MERGE[0]), pending('waiting: Codex review'));
+  // and a finding closed on a merge stays closed where the merge is undone
+  const closed = finding('claude:41', { first_head: D, state: 'closed', closed_head: MERGE[0], rechecks: 5, last_rechecked_head: MERGE[0], evidence: 'it stops now' });
+  const v = mergedWorld({ heads: MERGE.slice(0, 1) });
+  back(v);
+  gate(v, { event: syncEvent(D, A) });
+  push(v, A, MERGE[0]);
+  const last = atHead(v, MERGE[0]);
+  last.output.text = writeLedger({ ...readLedger(last.output.text), findings: [closed] });
+  v.compare[`${MERGE[0]}...${A}`] = 'behind';
+  push(v, MERGE[0], A);
+  assert.equal(entry(atHead(v, A), 'claude:41').state, 'closed');
+});
+
+test('a comparison of the head that fails is asked once a gate run, however many commits it is held against', () => {
+  const open = [41, 42, 43, 44].map((n, i) => finding(`claude:${n}`, { first_head: hex(0x300 + i), last_rechecked_head: hex(0x310 + i), rechecks: 1 }));
+  const w = mergedWorld({ heads: MERGE.slice(0, 1), ledger: open });
+  gate(w, { event: syncEvent(D, A) });
+  w.fail.push(new RegExp(`compare/main\\.\\.\\.${MERGE[0]}`));
+  const r = push(w, A, MERGE[0]);
+  const asked = r.calls.filter((c) => c.args.join(' ').includes(`compare/main...${MERGE[0]}`));
+  assert.equal(asked.length, 1);
+});
+
 test('a comparison that fails holds a closed finding closed, and the next run goes on', () => {
   // closed at its fifth re-check on the first merge: opened again, it would need Jonathan for good
   const closed = finding('claude:41', { first_head: D, state: 'closed', closed_head: MERGE[0], rechecks: 5, last_rechecked_head: MERGE[0], evidence: 'it stops now' });
@@ -4940,6 +4997,18 @@ test('a fix that is taken back brings the finding back with it', () => {
     push(w, B, C);
     assert.equal(entry(atHead(w, C), id).state, 'open', name);
     assert.notEqual(required(w, C).conclusion, 'success', `${name}: A's reviews never saw the fix`);
+    // the next head puts it back, with B's patch: one more re-check closes the finding again
+    const E = MERGE[4];
+    w.runs[C] = w.runs[C].map((r) => ({ ...r, status: 'completed', conclusion: 'cancelled' }));
+    w.runs[E] = lanesOn(E, 1020);
+    w.patches[`main...${E}`] = compared(MAIN[0], [FIXED], 'ahead');
+    for (const sha of [A, B, C]) w.compare[`${sha}...${E}`] = 'ahead';
+    w.commits[7].push(commit(E));
+    writeFileSync(join(rechecks, `recheck-${lane}.json`), JSON.stringify([{ schema: 1, pr: 7, lane, head_sha: E, results: [{ id, runs: [fixed, fixed] }] }]));
+    push(w, C, E, { rechecks });
+    assert.equal(entry(atHead(w, E), id).state, 'closed', name);
+    for (const each of ['claude', 'codex']) gate(w, { event: runEvent(ended(w, E, each, 'success', {})) });
+    assert.deepEqual(required(w, E), done('success', `clean: both reviews cleared ${E.slice(0, 7)}`), name);
   }
 });
 

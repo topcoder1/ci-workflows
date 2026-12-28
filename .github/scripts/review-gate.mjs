@@ -234,25 +234,25 @@ export function main(argv, deps = {}) {
 // leaves room for that. A head where a lane has not ended, or an earlier finding is open, also
 // reads its own patch and that of each earlier head it asks about (samePatch: one comparison
 // each, and one more where the base branch moved between them), and, on each earlier head whose
-// patch is the same, the missing lane's runs and the result it left. Such a head took 17 to 27
-// `gh` calls in the tests' world, where a head that asks about no other took 13. GitHub documents
-// a limit of 1,000 requests an hour for a repository's GITHUB_TOKEN (15,000 under an Enterprise
-// Cloud account), and an event's run never holds back its own pull request: a push to the base
-// branch that is merged into 40 open pull requests costs about 1,000 for the merges' own gate
-// runs, and up to three times that with the runs that each lane's cancelled run starts, less
-// those the caller's queue replaces. The floor is fixed at half the limit, so in an hour already
-// below it each sweep gates only its first pull request, which is never held back: a repo whose
-// other workflows keep the hour below half is swept one pull request at a time. A pull request
-// that shares a head with one already gated is queued as a follow-up, a whole gating: the floor
-// is read before it, and the stop and a sweep's cap cut it like any
-// other. Where the two have one check name, that costs nothing on that head: in enforce mode the
-// gated pull request's shared-head failure is the newest run of the check there, and finish
-// marked failure every other run of the name there that showed none; in shadow mode the check
-// passes everything anyway. Where their bases set different modes, the two checks differ, and
-// the cut one's shows what an earlier gating under its name left there, a pass included, until a
-// later gate run (review-gate.yml's known limits). A budget stop is a clean stop: nothing was
-// held, the due files are written, the run
-// exits 0, and later sweeps gate the rest.
+// patch is the same, the missing lane's runs and the result it left. Such a head took up to about
+// 30 `gh` calls in the tests' world, and 36 with six open findings raised on other heads, where a
+// head that asks about no other took 14. GitHub documents a limit of 1,000 requests an hour for a
+// repository's GITHUB_TOKEN (15,000 under an Enterprise Cloud account), and an event's run never
+// holds back its own pull request: a push to the base branch that is merged into 40 open pull
+// requests costs about 1,000 for the merges' own gate runs, and up to three times that with the
+// runs that each lane's cancelled run starts, less those the caller's queue replaces. The floor
+// is fixed at half the limit, so in an hour already below it each sweep gates only its first pull
+// request, which is never held back: a repo whose other workflows keep the hour below half is
+// swept one pull request at a time. A pull request that shares a head with one already gated is
+// queued as a follow-up, a whole gating: the floor is read before it, and the stop and a sweep's
+// cap cut it like any other. Where the two have one check name, that costs nothing on that head:
+// in enforce mode the gated pull request's shared-head failure is the newest run of the check
+// there, and finish marked failure every other run of the name there that showed none; in shadow
+// mode the check passes everything anyway. Where their bases set different modes, the two checks
+// differ, and the cut one's shows what an earlier gating under its name left there, a pass
+// included, until a later gate run (review-gate.yml's known limits). A budget stop is a clean
+// stop: nothing was held, the due files are written, the run exits 0, and later sweeps gate the
+// rest.
 //
 // Where a sweep starts: the open list is one page of GitHub's 100 newest, so older open pull
 // requests past that page are never swept. Each sweep (a 3-hour slot) starts SWEEP_STEP(n) places
@@ -1597,10 +1597,15 @@ function startingLedger(s) {
   } else if (here.length > 0) {
     return pick(here);
   }
-  const shas = new Set([...commitsOf(s).map((c) => c?.sha), ...forcePushedAway(ctx, number)]);
+  const dropped = forcePushedAway(ctx, number);
+  const shas = new Set([...commitsOf(s).map((c) => c?.sha), ...dropped]);
   shas.delete(head);
   const all = [...shas].filter((sha) => SHA.test(sha ?? '')).flatMap((sha) => ledgersOn(runsOn(sha), number));
-  return all.length > 0 ? pick(all) : blankLedger(number);
+  if (all.length === 0) return blankLedger(number);
+  // What a force-push dropped may have had more commits under it, which none of these are: a ledger
+  // there can name a newer run of a lane than any here, so none is named, and no review is carried
+  // on their word.
+  return pick(dropped.length === 0 ? all : all.map(({ lanes, ...l }) => l));
 }
 
 // The heads force-pushes dropped, as the PR's timeline names them. GitHub's schema gives each
@@ -1671,7 +1676,7 @@ function descends(s, head, sha) {
 // that lists other files than GitHub's own list of the pull request's (s.changed): one GitHub cut,
 // or made with a tag of the base branch's name. A comparison that fails is kept (s.uncompared) for
 // the two askers a wrong no would mislead: a carry (carriedLanes) and a closed finding, which it
-// would open for good (gateHead). Asked once a commit and try.
+// would open (gateHead). Each comparison is asked once a gating.
 function samePatch(s, sha) {
   if (!SHA.test(sha ?? '')) return false;
   s.patches ??= new Map();
@@ -1691,10 +1696,22 @@ function samePatch(s, sha) {
   return s.patches.get(sha);
 }
 
+// The pull request's changes at a commit. A comparison that fails is kept too, as the head's is
+// needed for each commit it is held against.
 function patchAt(s, sha) {
   s.compared ??= new Map();
-  if (!s.compared.has(sha)) s.compared.set(sha, comparison(s.ctx, s.pr.base.ref, sha));
-  return s.compared.get(sha);
+  if (!s.compared.has(sha)) {
+    let got;
+    try {
+      got = { patch: comparison(s.ctx, s.pr.base.ref, sha) };
+    } catch (error) {
+      got = { error };
+    }
+    s.compared.set(sha, got);
+  }
+  const { patch, error } = s.compared.get(sha);
+  if (error !== undefined) throw error;
+  return patch;
 }
 
 // GitHub's comparison of two commits, from their merge base: its `status`, the merge base, and the
@@ -1710,8 +1727,8 @@ function comparison(ctx, from, to) {
   return { status: got.status, base, files: got.files.length < COMPARE_FILES_CAP ? got.files : null };
 }
 
-// Whether two readings of the pull request's patch, `a` on an older base than `b` or on the same,
-// are one patch: the same files changed the same way. A file the base branch left alone in
+// Whether two readings of the pull request's patch, one on an older base than the other or both on
+// the same, are one patch: the same files changed the same way. A file the base branch left alone in
 // between must read the same, byte for byte (its blob is the same). One it changed too can't, so
 // there the hunks must be the same, each moved by exactly what the base branch added or removed
 // above it, none where the base branch changed lines, and none with text that may stand for other
@@ -1721,6 +1738,7 @@ function equalPatches(s, a, b) {
   let moved = [];
   if (a.base !== b.base) {
     const between = comparison(s.ctx, a.base, b.base);
+    if (between.status === 'behind') return equalPatches(s, b, a);
     if (between.status !== 'ahead' || between.files === null) return false;
     moved = between.files;
   }

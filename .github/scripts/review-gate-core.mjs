@@ -728,13 +728,14 @@ export function applyRecheck(f, runs, head, same) {
 // dropped it) is open again, its re-check count kept; one that has had its five
 // re-checks comes back capped, never re-checked a sixth time. For a head that goes by reviews of
 // an earlier one, review-gate.mjs asks of that one (gateHead), and it also takes a commit with
-// the head's own patch as one it descends from.
+// the head's own patch as one it descends from. It is due again even on the patch it was last
+// re-checked on: what closed it is gone, so nothing else would close it there.
 export function reopenDropped(l, descends) {
   return {
     ...l,
     findings: l.findings.map((f) =>
       f.state === 'closed' && (f.closed_head === null || !descends(f.closed_head))
-        ? { ...f, state: f.rechecks >= RECHECK_CAP ? 'capped' : 'open', closed_head: null, evidence: null }
+        ? { ...f, state: f.rechecks >= RECHECK_CAP ? 'capped' : 'open', last_rechecked_head: null, closed_head: null, evidence: null }
         : f
     ),
   };
