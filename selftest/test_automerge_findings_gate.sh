@@ -2168,6 +2168,37 @@ else
   failed=1
 fi
 
+# V36. Codex reviews of more than 20,000 characters in all since the last commit hold unread,
+# those on every page of comments counted together. Each review here only asks for a test.
+# $1 = expected rc, $2 = case name, then one page of comments per argument: the lengths of its
+# reviews, `old:` before one posted before the last commit.
+expect_long() {
+  local want="$1" why="$2" got page
+  shift 2
+  for page in "$@"; do
+    jq -n --arg body "$(codex_says "$ASK@fill@")" --arg sizes "$page" --arg login "$ACTIONS" '
+      ($body | split("@fill@")) as [$top, $foot]
+      | [$sizes | split(" ")[] | ltrimstr("old:") as $n
+         | {created_at: (if $n == . then "2026-01-01T01:00:00Z" else "2020-01-01T00:00:00Z" end), user: {login: $login},
+            body: ($top + " " * (($n | tonumber) - ($top + $foot | length)) + $foot)}]'
+  done > "$FX/issue.json"
+  set +e
+  bash "$CHECKER" --fixture "$FX" o/r 1 >/dev/null 2>&1 < /dev/null; got=$?
+  set -e
+  if [ "$got" -eq "$want" ]; then
+    echo "✓ V36 $why"
+  else
+    echo "✗ V36 $why: expected exit $want, got $got"
+    failed=1
+  fi
+}
+expect_long 0 "20,000 characters in one review are read" 20000
+expect_long 1 "one more, and it holds" 20001
+expect_long 0 "20,000 characters on two pages are read" 10000 10000
+expect_long 1 "one more on the second page, and they hold" 10000 10001
+expect_long 1 "one more on the first page, and they hold" "5000 5001" 10000
+expect_long 0 "a review from before the last commit does not count" "old:15000 10000" 10000
+
 echo
 if [ "$failed" -ne 0 ]; then
   echo "FAILED — see ✗ lines above"
