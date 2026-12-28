@@ -314,10 +314,11 @@ export function parseCodexItems(text) {
 }
 
 // What a review says besides the findings it lists: the review without the lines of its [P0]-[P2]
-// items and without its regression findings (what else their lines say stays), each [P3] item cut
-// to its title, and without VERDICT: REGRESSION where that ends a line. Codex prints an item on
-// one line with its place, so a [P3] without one, or a [P3] or test request with its text on a
-// line of its own, stays whole; one that blocks goes in any form, as it holds by itself.
+// items and without its regression findings (what else their lines say stays, but for a
+// `regression:` part that says there is none), each [P3] item cut to its title, and without
+// VERDICT: REGRESSION where that ends a line. Codex prints an item on one line with its place, so
+// a [P3] without one, or a [P3] or test request with its text on a line of its own, stays whole;
+// one that blocks goes in any form, as it holds by itself.
 function besides(body, items) {
   const listed = new Set(items.filter((item) => item.prio <= 2).map((item) => item.raw));
   const blocking = new Set(items.filter((item) => item.prio <= 2 && !isTestRequest(item)).map((item) => item.raw));
@@ -330,8 +331,9 @@ function besides(body, items) {
     const prio = Number(tag.at(-2));
     if (prio <= 2 && listed.has(raw)) return '';
     const parts = line.split(';');
-    if (parts.some((part) => markedParts(part).some(tellsRegression))) {
-      const unmarked = parts.filter((part) => markedParts(part).length === 0);
+    const marked = parts.map((part, i) => markedParts(i ? `;${part}` : part)); // as markedParts(line) reads each
+    if (marked.some((found) => found.some(tellsRegression))) {
+      const unmarked = parts.filter((_, i) => marked[i].length === 0);
       return unmarked.join(';').replace(VERDICT_ENDS_LINE, '');
     }
     return (prio === 3 && raw.match(LOCATION)?.[1]) || line.replace(VERDICT_ENDS_LINE, '');
@@ -1272,10 +1274,10 @@ export function escapeSummary(text) {
 }
 
 // The title, the reviews record in words, a count of the findings by severity, then a table of
-// them: blocking ones still open first, each with why and the line that accepts it, then accepted ones,
-// then advisory ones, then closed ones with their commit and evidence; then how to accept one; last,
-// the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
-// summary stays under the check-run output limit unless nearly that many rows have cells full
+// them: blocking ones still open first, each with its explanation, if any, and the line that
+// accepts it, then accepted ones, then advisory ones, then closed ones with their commit and
+// evidence; then how to accept one; last, the record whole (writeReviews). At most SUMMARY_ROWS
+// rows, each cell cut, so the summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
 // loses the record, which a reader then takes as none. The title is escaped as a cell is
 // (escapeSummary): a path it quotes must not open an HTML tag or comment that hides the rest
@@ -1326,10 +1328,10 @@ function held(f) {
 
 // What a held finding's row says after its first line, as its owner decides from the row whether to
 // accept it: how Codex explains it, which alone can be why it blocks (isTestRequest); for one made
-// from a review that tells more than it lists (codexFindings), that the row can't say what.
+// from what a review shows besides its list (codexFindings), that the row can't say what.
 function why(f) {
   if (!held(f)) return '';
-  if (f.id.endsWith(':v')) return ' — why: its review tells of a problem that no other row names, so read it whole before accepting this';
+  if (f.id.endsWith(':v')) return ' — why: its review may tell of a problem that no other row names, so read it whole before accepting this';
   const said = cell(f.detail ?? '', 160);
   return said && ` — why: ${said}`;
 }

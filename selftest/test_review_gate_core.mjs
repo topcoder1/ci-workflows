@@ -1063,6 +1063,11 @@ test('the rest of a line that holds a regression finding is read for another pro
     assert.equal(parsed.regression.length, 1, line);
     assert.equal(parsed.verdict_regression, other, line);
   }
+  // a part after a `;` that parseCodexItems records no finding for stays, however it is marked
+  for (const mark of ['-\u00a0', '- ', '\u00a0- ']) {
+    const parsed = parseCodexItems(`${TEST_REQUESTS[0]}\n\nThe loop is new; ${mark}regression: src/a.py:3 drops the flag\n\nVERDICT: REGRESSION`);
+    assert.equal(codexBlocking(parsed), 1, JSON.stringify(mark));
+  }
   // a line that only says there is none still counts as a sign beside a test request
   assert.equal(parseCodexItems(`${TEST_REQUESTS[0]}\nregression: none`).verdict_regression, true);
 });
@@ -2631,7 +2636,7 @@ test('decide makes a lone VERDICT: REGRESSION on the current head an open findin
   // the summary row shows the verdict line
   assert.ok(
     out.summary.includes(
-      '| open | Codex | — |  | VERDICT: REGRESSION — why: its review tells of a problem that no other row names, so read it whole before accepting this | `/accept-finding codex:904.1:v 3355dc6f964b` |'
+      '| open | Codex | — |  | VERDICT: REGRESSION — why: its review may tell of a problem that no other row names, so read it whole before accepting this | `/accept-finding codex:904.1:v 3355dc6f964b` |'
     ),
     out.summary
   );
@@ -3414,7 +3419,7 @@ test('accepting the one finding a review lists leaves the check red while the re
   assert.deepEqual([asked.id, other.id], ['codex:904.1:0', 'codex:904.1:v']);
   const one = decide(world([accept(asked)]));
   assert.deepEqual(verdict(one), { conclusion: 'failure', title: 'open findings: 1' });
-  assert.match(one.summary, /\| VERDICT: REGRESSION — why: its review tells of a problem that no other row names, so read it whole before accepting this \|/);
+  assert.match(one.summary, /\| VERDICT: REGRESSION — why: its review may tell of a problem that no other row names, so read it whole before accepting this \|/);
   assert.equal(decide(world([accept(asked), accept(other)])).conclusion, 'success');
 });
 
