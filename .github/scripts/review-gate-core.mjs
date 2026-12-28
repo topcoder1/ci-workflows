@@ -130,8 +130,10 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // missing tests and the rule is applied afterwards. The place never counts (a defect in a test
 // file is a defect), and an item with no place the gate can read still blocks. A `regression:`
 // line is no item and always blocks. unaddressed-findings.sh reads all of this the same way, but
-// holds Codex reviews of more than 20,000 characters in all unread, to answer in time (V30, V32
-// and V35 in selftest/test_automerge_findings_gate.sh hold the two together).
+// holds Codex reviews of more than 20,000 characters in all unread, to answer in time, and reads
+// an explanation whole. This gate keeps DETAIL_LIMIT characters of one, so a request that says
+// test only after those blocks here alone; the longest explanation of 3,206 had 493 (V30, V32 and
+// V35 in selftest/test_automerge_findings_gate.sh hold the two together).
 const STATEMENT_VERB =
   '(?:(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(?:n?[^a-z \\t]t)?|cannot|won[^a-z \\t]t|never|still|not)';
 const FIX_VERB =

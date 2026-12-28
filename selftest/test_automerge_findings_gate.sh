@@ -1967,6 +1967,17 @@ done <<'WHY'
 0|\n  `test_delete` never reads the owner.
 0|\n\tNo test covers it.
 WHY
+# But for a long one, on purpose: the gate keeps 2,000 characters of an explanation, and a word
+# for a test further on is not among them, so it blocks what this check, which reads on, passes.
+for long in "0 1900" "1 2000"; do
+  both_read "- [P2] Assert the row is gone after the delete — src/a.py:3
+  $(printf '%*s' "${long#* }" '' | tr ' ' x)
+  No test covers it."
+  if [ "$got" != 0 ] || [ "$gate" != "${long% *}" ]; then
+    echo "✗ V35 test after ${long#* } characters: expected 0 here and ${long% *} at the review gate, got $got and $gate"
+    v35_fail=1
+  fi
+done
 if [ "$v35_fail" -eq 0 ]; then
   echo "✓ V35 this check and the review gate read an explanation alike"
 else
