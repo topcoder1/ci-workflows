@@ -39,6 +39,7 @@ import pytest
 import yaml
 
 from selftest.test_codex_review_base_project_config import Checkout as CodexCheckout
+from selftest.test_review_lanes_secret_redaction import failed_inline_comment
 from selftest.test_review_lanes_secret_redaction import install as install_redactor
 from selftest.test_review_lanes_submodule_ignore import (
     SUBMODULE_LANES,
@@ -398,6 +399,46 @@ def test_without_the_filter_the_transcript_is_obeyed(name, tmp_path):
 
 # ---------------------------------------------------------------------------
 # Names and settings the pull request chooses.
+
+
+# The lost-findings guard logs each inline comment that failed to post: Claude's text, written
+# after reading the pull request.
+FAILED_COMMENTS = {
+    "a comment": {},
+    "an input that is a string": {"given": "\r" + "\r".join(HOSTILE_LINES)},
+    "a field of another name": {
+        "given": {"path": "a.py", "line": 1, "body": "x", "\n".join(HOSTILE_LINES): "y"}
+    },
+    "a path": {"given": {"path": "\n".join(HOSTILE_LINES), "line": 1, "body": "x"}},
+}
+
+
+@pytest.mark.parametrize("case", FAILED_COMMENTS)
+def test_a_comment_that_failed_to_post_is_not_obeyed(case, tmp_path):
+    harness = failed_inline_comment(
+        tmp_path, "\r\n".join(HOSTILE_LINES), **FAILED_COMMENTS[case]
+    )
+    log = harness.logs[-1]
+    assert names(log) == []
+    counted = "inline-comment calls=1 (errored=1)" in log
+    shown = "inline comment failed to post: " in log and MARK in log
+    assert counted
+    assert shown == (case in ("a comment", "a path"))
+
+
+def test_a_guard_that_logs_a_failed_comment_as_it_came_is_caught(tmp_path):
+    script = shipped_step(
+        "claude-review.yml",
+        "review",
+        "Lost-findings guard (summary claim vs inline comments posted)",
+    )["run"]
+    filtered = ' | gsub("##\\\\["; "#?[")'
+    assert script.count(filtered) == 1, "the filter moved; update the mutation"
+    mutant = script.replace(filtered, "")
+    harness = failed_inline_comment(
+        tmp_path, "\r\n".join(HOSTILE_LINES), guard_script=mutant
+    )
+    assert names(harness.logs[-1]) != []
 
 
 @pytest.mark.parametrize("lane", sorted(SUBMODULE_LANES), ids=lambda lane: lane[0])

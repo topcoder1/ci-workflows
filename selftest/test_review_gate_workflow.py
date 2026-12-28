@@ -1330,27 +1330,37 @@ def upload_settings(lane_name):
     }
 
 
-def test_the_claude_lane_publishes_last_and_only_with_a_mode():
+def test_the_claude_lane_reads_the_mode_before_its_review_and_publishes_last_and_only_with_a_mode():
     steps = lane(CLAUDE_LANE)["jobs"]["review"]["steps"]
     names = [s.get("name") for s in steps]
-    assert names[-4:] == [
+    assert names[-3:] == [
         "Check what the review posted for credentials",
-        MODE_STEP,
         RESULT_STEP,
         UPLOAD_STEP,
     ]
-    mode, result, upload = steps[-3:]
+    # Read before the review, whose prompt depends on it, and before the start mark, so the time
+    # it takes is none of the review's.
+    at = names.index(MODE_STEP)
+    assert names[at : at + 3] == [
+        MODE_STEP,
+        "Record review start (lost-findings guard anchor)",
+        "Claude Code Review",
+    ]
+    mode = steps[at]
+    result, upload = steps[-2:]
+    # always(): a failed step before it is still a lane result, an error one.
     assert mode["id"] == "gate_mode" and mode["if"] == "${{ always() }}"
     for s in (result, upload):
         assert s["if"] == CLAUDE_GATE_ON, s["name"]
-    for s in steps[-3:]:
+    for s in (mode, result, upload):
         assert s["continue-on-error"] is True, s["name"]
     assert result["id"] == "gate_result"
     assert upload["uses"] == "actions/upload-artifact@v7"
     assert upload["with"] == upload_settings("claude")
-    # The review itself runs as it did: no step before these reads the mode.
-    for s in steps[:-3]:
-        assert "gate_mode" not in json.dumps(s), s.get("name")
+    # Of the other steps, only the review's prompt reads the mode, once (SEVERITY_ASK).
+    for s in steps[:-2]:
+        want = 1 if s.get("id") == "claude" else 0
+        assert json.dumps({k: v for k, v in s.items() if k != "id"}).count("gate_mode") == want, s.get("name")
     assert result["env"] == {
         "JOB_STATUS": "${{ job.status }}",
         "BOT_SKIPPED": "${{ steps.bot_check.outputs.skipped }}",
@@ -1370,6 +1380,68 @@ def test_the_claude_lane_publishes_last_and_only_with_a_mode():
         "BASE_REF": "${{ github.event.pull_request.base.ref }}",
         "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
     }
+
+
+# Where the gate is on, the review's prompt asks for each finding's severity, which the gate reads
+# back (review-gate-core.mjs, claudePrio). With no mode the expression is '', so the prompt is
+# byte for byte the one a repository without the gate always had.
+SEVERITY_ASK = "${{ steps.gate_mode.outputs.mode != '' && env.REVIEW_SEVERITY || '' }}"
+
+
+SEVERITIES = (
+    "Start every inline comment with the finding's severity, one of these four\n"
+    "tags, with nothing before it:\n"
+    "[P0] loses or corrupts data, opens a security hole, leaks a secret, or\n"
+    "breaks the main use for everyone.\n"
+    "[P1] a real bug that people or calling code will meet in ordinary use; it\n"
+    "should be fixed before this PR merges.\n"
+    "[P2] a real problem that can wait: a bug that takes unusual input or rare\n"
+    "timing to reach, or missing test coverage.\n"
+    "[P3] a minor point.\n"
+    "The tag never decides whether you post a finding: post everything you would\n"
+    "have posted without it. Between two tags, use the more severe. One finding\n"
+    "per comment. Leave the tags out of your final message.\n"
+    "\n"
+)
+
+
+def test_the_claude_prompt_asks_for_severities_only_where_the_gate_is_on():
+    job = lane(CLAUDE_LANE)["jobs"]["review"]
+    prompt = next(s for s in job["steps"] if s.get("id") == "claude")["with"]["prompt"]
+    before, after = prompt.split(SEVERITY_ASK)
+    assert before.endswith('Still skip style, naming and generic "consider" suggestions.\n\n')
+    assert after.startswith("Never repeat a credential from the diff")
+    for tag in ("[P0]", "[P1]", "[P2]", "[P3]", "severity"):
+        assert tag not in before + after, tag
+    ask = job["env"]["REVIEW_SEVERITY"]
+    # Whole: what each severity means decides what holds a merge. It ends in a blank line, so the
+    # prompt's next paragraph stays one of its own.
+    assert ask == SEVERITIES
+    # Nothing in it is an expression, and no other step or job reads it.
+    assert "${{" not in ask
+    assert (LANE_WORKFLOWS / CLAUDE_LANE).read_text().count("env.REVIEW_SEVERITY") == 1
+
+
+def test_the_gate_reads_each_severity_the_claude_prompt_asks_for():
+    ask = lane(CLAUDE_LANE)["jobs"]["review"]["env"]["REVIEW_SEVERITY"]
+    tags = re.findall(r"^\[P\d\]", ask, re.M)
+    core = (SCRIPTS_DIR / "review-gate-core.mjs").as_uri()
+    done = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            f"import {{ claudePrio }} from {json.dumps(core)};"
+            "process.stdout.write(JSON.stringify(process.argv.slice(1).map(claudePrio)));",
+            *[f"{tag} the retry never stops" for tag in tags],
+            "the retry never stops",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(done.stdout) == [0, 1, 2, 3, None]
 
 
 def test_the_codex_lane_reads_the_mode_and_earlier_reviews_before_its_cost_gate():
@@ -1513,7 +1585,7 @@ def test_the_claude_jobs_review_gate_steps_fit_in_what_its_review_step_leaves():
     review = next(s for s in job["steps"] if s.get("id") == "claude")
     assert (job["timeout-minutes"], review["timeout-minutes"]) == (40, 30)
     limits = [lane_step(job, n)["timeout-minutes"] for n in (MODE_STEP, RESULT_STEP, UPLOAD_STEP)]
-    before_review = 5  # checkout, diff, install, caller check, redactor, start mark
+    before_review = 5  # checkout, diff, install, caller check, redactor, start mark: all but the mode
     assert sum(limits) + before_review <= job["timeout-minutes"] - review["timeout-minutes"]
 
 
@@ -1706,6 +1778,7 @@ def test_comments_step_that_cannot_read_leaves_no_file_and_fails_nothing(tmp_pat
 
 # Claude's result step, with the scripts the mode step fetched (this repository's).
 
+INLINE_TOOL = "mcp__github_inline_comment__create_inline_comment"
 CLAUDE_REVIEWED = {
     "JOB_STATUS": "success",
     "BOT_SKIPPED": "",
@@ -1719,7 +1792,7 @@ CLAUDE_REVIEWED = {
 }
 
 
-def claude_result(tmp_path, summary, **extra):
+def claude_result(tmp_path, summary, comments=(), **extra):
     summary_file = tmp_path / "summary.md"
     if summary is not None:
         summary_file.write_text(summary)
@@ -1728,6 +1801,10 @@ def claude_result(tmp_path, summary, **extra):
         json.dumps(
             [
                 {"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"},
+                *[
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": INLINE_TOOL, "input": {"body": b}}]}}
+                    for b in comments
+                ],
                 {"type": "result", "subtype": "success", "is_error": False, "result": summary or ""},
             ]
         )
@@ -1771,9 +1848,11 @@ BOT_SKIP = {"BOT_SKIPPED": "true", "REVIEW_OUTCOME": "skipped", "REVIEWED": "", 
 @pytest.mark.parametrize(
     "summary, extra, want",
     [
-        ("Flagged 2 issues inline — see comments.\n", {}, ("reviewed", {"claimed_count": 2, **SONNET})),
-        ("No issues found. Diff is small and contained.\n", {}, ("reviewed", {"claimed_count": 0, **SONNET})),
+        ("Flagged 2 issues inline — see comments.\n", {}, ("reviewed", {"claimed_count": 2, "wrote_blocking": False, **SONNET})),
+        ("No issues found. Diff is small and contained.\n", {}, ("reviewed", {"claimed_count": 0, "wrote_blocking": False, **SONNET})),
         ("Skipped: changes are docs-only / out of review scope.\n", {}, ("skipped", {"skip_reason": "docs_only", **SONNET})),
+        ("Flagged 2 low-severity issues inline: see comments.\n", {}, ("reviewed", {"claimed_count": 2, "wrote_blocking": False, **SONNET})),
+        ("The fix is correct.\n\nNo issues found.\n", {}, ("error", SONNET)),
         (None, BOT_SKIP, ("skipped", {"skip_reason": "bot_pr"})),
         ("LGTM\n", {}, ("error", SONNET)),
         ("", {}, ("error", SONNET)),
@@ -1793,10 +1872,20 @@ def test_claude_result_step_writes_the_lane_result(tmp_path, summary, extra, wan
     assert found == lane_result("claude", outcome, **fields)
 
 
-def test_claude_result_step_never_takes_the_model_from_a_transcript_it_cannot_read(tmp_path):
-    proc, found = claude_result(tmp_path, "No issues found.\n", EXECUTION_FILE=str(tmp_path / "missing.json"))
+@pytest.mark.parametrize("comments, wrote", [(["[P2] a", "[P3] b"], False), (["[P2] a", "[P1] b"], True), (["a"], True)])
+def test_claude_result_step_says_whether_the_review_wrote_a_finding_that_blocks(tmp_path, comments, wrote):
+    proc, found = claude_result(tmp_path, "Flagged 1 issue inline.\n", comments)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert found == lane_result("claude", "reviewed", claimed_count=0)
+    assert found == lane_result("claude", "reviewed", claimed_count=1, wrote_blocking=wrote, **SONNET)
+    # The tool is the one the review is given.
+    assert INLINE_TOOL in next(s for s in lane(CLAUDE_LANE)["jobs"]["review"]["steps"] if s.get("id") == "claude")["with"]["claude_args"]
+
+
+def test_claude_result_step_writes_no_result_for_a_review_whose_transcript_it_cannot_read(tmp_path):
+    # The gate then holds the pull request: "left no readable result; re-run it".
+    proc, found = claude_result(tmp_path, "No issues found.\n", EXECUTION_FILE=str(tmp_path / "missing.json"))
+    assert proc.returncode == 1 and found is None
+    assert "::error::review gate: could not write this run's lane result" in proc.stdout
 
 
 # Codex's result step: it fetches the lane script itself, as the comment job fetches its other script.

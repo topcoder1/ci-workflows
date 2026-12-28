@@ -338,6 +338,131 @@ test('claim: the first line may carry markdown emphasis, a quote mark or a CRLF'
   });
 });
 
+// Claude at times says what it checked first and gives its one-line summary after it. Read from
+// there, one of the five real reviews that read as clean had said it skipped most of the change.
+// So a summary after the first line stays an error: that costs a re-run, a wrong pass a review.
+test('claim: a summary after the first line is an error, whether or not it reads as clean', async () => {
+  const { claudeClaim } = await lane();
+  for (const text of [
+    'The fix is correct and I found no bugs in it. I did not run the tests.\n\nNo issues found.',
+    'I read about half of the diff.\n\nNo issues found in the portion reviewed; review incomplete for the rest.',
+    'One bug: `a.py:12` drops the error.\n\nNo issues found other than the one above.',
+    '### Logic\n\n`retry()` in `a.py` drops the error.\n\n### SQL safety\n\nNo issues found.',
+    'I traced both callers.\n\nFlagged 2 issues inline — see comments.',
+    'The diff changes only docs.\n\nSkipped: changes are docs-only / out of review scope.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'error' }, JSON.stringify(text));
+  }
+});
+
+test('claim: "flagged N" may say what kind of issue, in the words real reviews use', async () => {
+  const { claudeClaim } = await lane();
+  for (const [text, count] of [
+    ['Flagged 2 low-severity issues inline: the new rule contradicts another.', 2],
+    ['Flagged 1 low-impact issue inline: a second take-back gets no comment.', 1],
+    ['Flagged 1 moderate-confidence issue inline: a redirect may be recorded.', 1],
+    ['Flagged 2 minor issues inline in `a.py`.', 2],
+    ['Flagged 2 inline issues. I read the test code but did not run it.', 2],
+    ['Flagged 2 inline comments on `tests/test_a.py`.', 2],
+    ['Flagged 3 minor inline findings.', 3],
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'reviewed', claimed_count: count }, text);
+  }
+  for (const text of [
+    // zero of one kind says nothing of the other kinds
+    'Flagged 0 low-severity issues inline.',
+    // the number is not how many findings there are
+    'Flagged 1 of 3 issues inline; the other two comments were refused.',
+    'Flagged 1 of three inline issues.',
+    'Flagged 1 critical and two minor issues inline.',
+    'Flagged 1 minor and 2 low-severity issues inline.',
+    'Flagged 2 dozen issues inline.',
+    'Flagged 1 file with three issues inline.',
+    'Flagged 2 files that I could not read, so there may be other issues.',
+    // the noun belongs to another clause or sentence, or is another word
+    'Flagged 2. The other issues are style.',
+    'Flagged 2 minor, and no other issues.',
+    'Flagged 2 minor issuers that the change adds.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'error' }, text);
+  }
+});
+
+// Two minor findings no longer hold a pull request, so a count that leaves out a serious one, or
+// a summary that calls serious what its comment tags as minor, can't be read as a whole review.
+test('claim: a summary that counts more issues further on, or calls one high-severity, is an error', async () => {
+  const { claudeClaim } = await lane();
+  for (const text of [
+    'Flagged 1 minor issue and 2 high-severity issues inline.',
+    'Flagged 1 issue and 2 high-severity issues inline.',
+    'Flagged 2 minor issues inline, plus one serious bug outside the diff.',
+    'Flagged 1 low-severity issue inline and another in the summary: and another high-severity issue.',
+    'Flagged 1 issue inline (and a serious problem that has no line in the diff).',
+    'Flagged 0 issues and 2 bugs.',
+    'Flagged 1 high-severity issue inline.',
+    'Flagged 1 high-impact issue inline.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'error' }, text);
+  }
+  for (const text of [
+    'Flagged 2 issues inline: a race and a leak in the retry.',
+    'Flagged 2 issues inline, and I ran no tests.',
+    'Flagged 2 high-confidence issues inline.',
+    'Flagged 2 medium-severity issues inline.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'reviewed', claimed_count: 2 }, text);
+  }
+});
+
+// Every word the check for a second count knows, one by one, so none can drop out unseen.
+test('claim: a second count is seen in each of its wordings', async () => {
+  const { claudeClaim } = await lane();
+  const error = (text) => assert.deepEqual(claudeClaim(text), { outcome: 'error' }, text);
+  for (const lead of [' and ', ' plus ', ', ', '; ', ' (']) {
+    for (const number of ['2', '12', 'one', 'two', 'three', 'four', 'five', 'another']) {
+      error(`Flagged 1 issue inline${lead}${number} high-severity problem.`);
+    }
+  }
+  const nouns = ['issue', 'issues', 'bug', 'bugs', 'finding', 'findings', 'problem', 'problems'];
+  for (const noun of [...nouns, 'comment', 'comments', 'one', 'ones', 'more', 'other', 'others']) {
+    error(`Flagged 1 issue inline and 2 ${noun}.`);
+    error(`Flagged 2 minor comments and 1 very serious ${noun} inline.`);
+  }
+  for (const article of ['a', 'an']) {
+    for (const noun of ['issue', 'bug', 'finding', 'problem', 'comment', 'one']) {
+      error(`Flagged 1 issue inline and ${article} ${noun}.`);
+      error(`Flagged 1 issue inline, plus ${article} urgent data-loss ${noun}.`);
+    }
+  }
+  error('Flagged 1 issue inline AND 2 High-Severity Bugs.');
+});
+
+// One line can't tell these from a second count, so they cost a re-run, never a wrong pass.
+test('claim: a breakdown of the same issues, or a list that ends in a counted noun, is an error too', async () => {
+  const { claudeClaim } = await lane();
+  for (const text of [
+    'Flagged 3 issues inline: 1 medium-severity and 2 low-severity issues.',
+    'Flagged 2 issues inline: a missing test and a docstring problem.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'error' }, text);
+  }
+});
+
+test('claim: prose after the count that counts nothing leaves the claim as it is', async () => {
+  const { claudeClaim } = await lane();
+  for (const text of [
+    // three words before the noun
+    'Flagged 2 issues inline: a race and a lock hiding the bug.',
+    'Flagged 2 issues inline: a leak and one lock hiding the bug.',
+    'Flagged 2 issues inline: a race and a more subtle leak.',
+    'Flagged 2 issues inline in 2 comments.', // no "and" or comma before the number
+    'Flagged 2 issues inline (moderate confidence), and the comments say how to fix them.',
+    'Flagged 2 issues inline: `a.py` drops the error, `b.py` retries 3 times.',
+  ]) {
+    assert.deepEqual(claudeClaim(text), { outcome: 'reviewed', claimed_count: 2 }, text);
+  }
+});
+
 test('claim: any other summary, or none, is an error', async () => {
   const { claudeClaim } = await lane();
   for (const text of [
@@ -516,6 +641,56 @@ test("result: each lane's skips, and no other", async () => {
     'docs_only',
   ]);
   assert.equal(reviewedWithReason.code, 2);
+});
+
+const INLINE = 'mcp__github_inline_comment__create_inline_comment';
+const call = (body, name = INLINE) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'x', name, input: { body } }] } });
+const denied = (body, name = INLINE) => ({ type: 'result', permission_denials: [{ tool_name: name, tool_input: { body } }] });
+
+async function wrote(entries, args = ['--outcome', 'reviewed', '--claimed-count', '0']) {
+  const file = join(mkdtempSync(join(tmpdir(), 'lane-')), 'transcript.json');
+  writeFileSync(file, typeof entries === 'string' ? entries : JSON.stringify(entries));
+  return result(['--lane', 'claude', ...args, '--transcript-file', file]);
+}
+
+test("result: a Claude review says whether the review wrote a finding that blocks, from its transcript's inline comments, posted or not", async () => {
+  const init = { type: 'system', subtype: 'init', model: 'm' };
+  // the answer to a call that ran and failed, as one at a line GitHub refuses does
+  const failed = { type: 'user', message: { content: [{ type: 'tool_result', is_error: true, tool_use_id: 'x' }] } };
+  for (const [entries, want] of [
+    [[], false],
+    [[init, call('[P2] a'), call('**[P3]** b')], false],
+    [[init, call('[P2] a'), call('[P1] b'), failed], true],
+    [[call('[P0] a')], true],
+    [[call('[P2] a\n\nAlso [P1] b')], true],
+    [[call('a finding with no severity')], true],
+    [[denied('[P1] a')], true],
+    [[denied('[P2] a')], false],
+    // no comment of the review's: another tool, a blank body, or none
+    [[call('[P1] a', 'Read'), denied('[P1] a', 'Bash'), call(' \n'), call(undefined), call(7)], false],
+    // shapes a transcript doesn't have are no comment
+    [[null, 7, 'x', { type: 'assistant' }, { type: 'assistant', message: { content: 'text' } }, { type: 'result', permission_denials: 'x' }], false],
+  ]) {
+    const r = await wrote(entries);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.json.wrote_blocking, want, JSON.stringify(entries));
+  }
+});
+
+test('result: a transcript that does not read is refused, and it goes with a Claude review only', async () => {
+  for (const text of ['', '{', '{}', 'null']) {
+    const r = await wrote(text);
+    assert.equal(r.code, 2, text);
+    assert.equal(r.json, null);
+  }
+  const gone = await result(['--lane', 'claude', '--outcome', 'reviewed', '--claimed-count', '0', '--transcript-file', '/nowhere/x']);
+  assert.equal(gone.code, 2);
+  for (const args of [['--outcome', 'error'], ['--outcome', 'skipped', '--skip-reason', 'docs_only']]) {
+    assert.equal((await wrote([], args)).code, 2, args.join(' '));
+  }
+  // with no transcript given, the result doesn't say
+  const none = await result(['--lane', 'claude', '--outcome', 'reviewed', '--claimed-count', '0']);
+  assert.ok(!('wrote_blocking' in none.json));
 });
 
 test('result: an error carries no count and no verdict', async () => {

@@ -101,12 +101,16 @@ LANES = {
         },
         # allowed_bots: the bots whose pull requests the review runs on.
         "inputs": INPUTS | {"allowed_bots"},
-        # The CLI version the install step pins (test_claude_lanes_cli_pin.py).
-        "env": {"CLAUDE_CODE_VERSION"},
+        # The CLI version the install step pins (test_claude_lanes_cli_pin.py),
+        # and the paragraph the prompt adds where the review gate is on, text no
+        # program reads as a setting (test_review_gate_workflow.py pins it).
+        "env": {"CLAUDE_CODE_VERSION", "REVIEW_SEVERITY"},
         # The review gate's scripts: a directory made for this run under
         # RUNNER_TEMP, for the step that writes the lane result. No variable
-        # the CLI reads, written after the Claude step has run: the gate's
-        # steps are the job's last (test_review_gate_workflow.py).
+        # the CLI reads. It is written before the Claude step, whose prompt
+        # needs the gate's mode, so the CLI sees the path: the model has no
+        # tool here that could change a file there (allowed_tools above, and
+        # --permission-mode default refuses every edit it isn't given).
         "github_env": {'echo "REVIEW_GATE_SCRIPTS=$dir" >> "$GITHUB_ENV"'},
         "local_actions": set(),
     },
