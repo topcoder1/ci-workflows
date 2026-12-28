@@ -2087,6 +2087,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
@@ -2160,7 +2161,7 @@ jobs:
             outcome=(--outcome error)
           fi
           if ! node "$dir/review-gate-lane.mjs" result --out "${RUNNER_TEMP}/review-gate/lane-result.json" --lane codex \
-            --repo "$REPO" --pr "$PR" --head-sha "$HEAD_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --repo "$REPO" --pr "$PR" --head-sha "$HEAD_SHA" --base-ref "$BASE_REF" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
             "${outcome[@]}" < /dev/null; then
             echo "::error::review gate: could not write this run's lane result; the review gate holds the pull request until a run publishes one (re-run all jobs)."
             exit 1

@@ -230,11 +230,17 @@ export function main(argv, deps = {}) {
 // pages and tries). A pull request's gating is never cut midway, and a head that gathers ledgers
 // (startingLedger) reads the check runs on each of the pull request's commits, up to 250, and on
 // each head a force-push dropped, one paginated read each: the floor at half the hour's limit
-// leaves room for that. A head with a lane unfinished, or an earlier finding open, also reads
-// its own patch and that of each earlier head it asks about (samePatch): one comparison each,
-// and one more where the base branch moved between them. The floor is fixed at half the limit,
-// so in an hour already below it each sweep gates only its first pull request, which is never
-// held back: a repo whose other workflows keep the hour below half is swept one pull request at
+// leaves room for that. A head where a lane has not ended, or an earlier finding is open, also
+// reads its own patch and that of each earlier head it asks about (samePatch: one comparison
+// each, and one more where the base branch moved between them), and, on each earlier head whose
+// patch is the same, the missing lane's runs and the result it left. Such a head took 24 to 27
+// `gh` calls in the tests' world, where a head that asks about no other took 13. GitHub
+// documents a limit of 1,000 requests an hour for a repository's GITHUB_TOKEN (15,000 under an
+// Enterprise Cloud account), and an event's run never holds back its own pull request: a push to
+// the base branch that is merged into 40 open pull requests costs about 1,000 at once. The floor
+// is fixed at half the limit, so in an hour already below it each sweep gates only its first
+// pull request, which is never held back: a repo whose other workflows keep the hour below half
+// is swept one pull request at
 // a time. A pull request that shares a head with one already gated is queued as a follow-up, a
 // whole gating: the floor is read before it, and the stop and a sweep's cap cut it like any
 // other. Where the two have one check name, that costs nothing on that head: in enforce mode the
@@ -636,13 +642,17 @@ function gateHead(s) {
     return hold(s, READ_FAILED, e);
   }
   if (input.result) return finish(s, input.result, true);
-  // A finding closed at a commit the head doesn't descend from opens again. A compare that
-  // fails holds the head instead: read as not descending, it would reopen a closed finding,
-  // and reopening one closed at its fifth re-check caps it.
-  const checked = new Map();
+  // A finding stays closed where the reviews the gate goes by came after what closed it: on each
+  // head a review is carried from, else on the head itself. So a push that takes a fix back, and
+  // with it gets the reviews from before the fix, opens the finding again. It also stays closed
+  // where it was closed on the head's own patch. A compare that fails holds the head instead:
+  // read as not descending, it would reopen a closed finding, and reopening one closed at its
+  // fifth re-check caps it.
+  const from = [...new Set(LANES.flatMap((lane) => input.lanes[lane].head ?? []))];
+  const reviewed = from.length > 0 ? from : [s.head];
   let ledger;
   try {
-    ledger = reopenDropped(start, (sha) => descends(s, checked, sha) || samePatch(s, sha));
+    ledger = reopenDropped(start, (sha) => reviewed.every((head) => descends(s, head, sha)) || samePatch(s, sha));
   } catch (e) {
     return hold(s, READ_FAILED, e);
   }
@@ -825,6 +835,7 @@ function gateInput(s, start) {
   const { ctx, pr, number, head } = s;
   const files = changedFiles(ctx, number);
   if (files.problem) return { result: own(s, 'failure', files.problem) };
+  s.changed = new Set(files.paths);
   const paths = [...files.paths, ...files.sources];
   const cls = classify(ctx, s.rules, paths);
   if (cls.problem) {
@@ -1112,7 +1123,7 @@ function commitsOf(s) {
 // skipped, or its newest run when every one did (the comment in the loop says why). Each page
 // is an object with a list of runs, each a workflow run as the gate reads one (isWorkflowRun);
 // zero pages (see pages) or an answer of another shape is a failed read.
-function laneStates(s, head) {
+function laneStates(s, head, wanted = LANES) {
   const { ctx } = s;
   const runs = pages(ctx, `repos/${ctx.repo}/actions/runs?head_sha=${head}&event=pull_request&per_page=100`).flatMap(
     (p) => {
@@ -1125,7 +1136,7 @@ function laneStates(s, head) {
   );
   const newest = (list) => list.reduce((n, r) => (n === null || r.id > n.id ? r : n), null);
   const lanes = {};
-  for (const lane of LANES) {
+  for (const lane of wanted) {
     const path = ctx.config[`${lane}_workflow`];
     const mine = runs.filter((r) => r?.path === path && r.event === 'pull_request' && r.head_sha === head);
     // A run whose every job skipped reviewed nothing. A pull request taken from draft to ready
@@ -1134,7 +1145,7 @@ function laneStates(s, head) {
     // the other), and it can take the higher id (seen on a fleet pull request). The lane reads its
     // newest run that did not end skipped, and its newest run only when every one did.
     const run = newest(mine.filter((r) => r.conclusion !== 'skipped')) ?? newest(mine);
-    lanes[lane] = run === null ? { state: 'none' } : laneState(s, lane, run, head);
+    lanes[lane] = run === null ? { state: 'none' } : { runId: run.id, ...laneState(s, lane, run, head) };
   }
   return lanes;
 }
@@ -1196,28 +1207,41 @@ function laneState(s, lane, run, head) {
   }
 }
 
-// The head's lanes, where one with no result of its own there takes the newest one it left on an
-// earlier head with the same patch: after a merge from the base branch, or a rebase, the review
-// of the pull request's own changes still stands. A result on the head itself always counts
-// instead. The earlier heads are the one the event names (a push's `before`, a finished run's) and
-// the one the ledger says the lane's last result was made on. A `bot_pr` skip stays where it was
-// made: it speaks of the commits, which a merge adds to. `head` names where a carried result was
-// made, `here` what the lane has done on the head itself, which the reviews record gives.
+// The head's lanes, where one that has not ended there takes the newest review it left on an
+// earlier head with the same patch: after a merge from the base branch, or a rebase, the review of
+// the pull request's own changes still stands. A run cancelled on the head, or whose every job
+// skipped, has said nothing. One that ended any other way counts there, whatever it left: a lane
+// that found something it could not post fails on purpose, or leaves no result. So it is on the
+// earlier heads: past the newest run that ended, no older review counts. Those heads are the one
+// the event names (a push's `before`, a finished run's) and the ones the ledger names (`ended`,
+// where the gate last saw each lane end), so a run that ended on another head, which no gate run
+// saw, goes unseen. Only a review is carried: a skip speaks of the commits or the rules, and the
+// lane's own run is quick to say it again. And only one made against the base branch the pull
+// request goes into now: one retargeted since was reviewed on another diff. `head` names where a
+// carried review was made, `here` what the lane has done on the head itself, which the reviews
+// record gives.
 function carriedLanes(s, lanes, start) {
-  const named = [s.ctx.event.before, s.ctx.event.workflow_run?.head_sha];
-  const there = new Map();
-  const out = { ...lanes };
-  for (const lane of LANES) {
-    if (lanes[lane].state === 'done') continue;
-    for (const head of new Set([...named, start.lanes?.[lane]])) {
-      if (!SHA.test(head ?? '') || head === s.head || !samePatch(s, head)) continue;
-      if (!there.has(head)) there.set(head, laneStates(s, head));
-      const earlier = there.get(head)[lane];
-      if (earlier.state !== 'done' || earlier.result.skip_reason === 'bot_pr') continue;
-      if (out[lane].head === undefined || earlier.runId > out[lane].runId) out[lane] = { ...earlier, head, here: lanes[lane] };
+  const saidNothing = (l) => ['none', 'running'].includes(l.state) || (l.state === 'error' && ['cancelled', 'skipped'].includes(l.conclusion));
+  const missing = LANES.filter((lane) => saidNothing(lanes[lane]));
+  const heads = new Set([s.ctx.event.before, s.ctx.event.workflow_run?.head_sha, ...missing.map((lane) => start.lanes?.[lane])]);
+  const newest = {};
+  for (const head of heads) {
+    if (missing.length === 0 || head === s.head || !samePatch(s, head)) continue;
+    const there = laneStates(s, head, missing);
+    for (const lane of missing) {
+      if (saidNothing(there[lane]) || there[lane].runId < newest[lane]?.runId) continue;
+      newest[lane] = { ...there[lane], head };
     }
   }
-  return out;
+  const carries = (l) => l.state === 'done' && l.result.outcome === 'reviewed' && l.result.base_ref === s.pr.base.ref;
+  const now = (lane) => {
+    const here = lanes[lane];
+    if (!missing.includes(lane)) return { ...here, ended: s.head };
+    const last = newest[lane];
+    if (last === undefined) return here;
+    return carries(last) ? { ...last, ended: last.head, here } : { ...here, ended: last.head };
+  };
+  return Object.fromEntries(LANES.map((lane) => [lane, now(lane)]));
 }
 
 // What the done Claude run found: its review comments on this head made while it ran (to
@@ -1588,26 +1612,28 @@ function forcePushedAway(ctx, number) {
   return nodes.map((n) => n.beforeCommit.oid);
 }
 
-// Whether the head descends from `sha`: the head itself does; else GitHub's compare says
+// Whether commit `head` descends from `sha`: `sha` itself does; else GitHub's compare says
 // `ahead` or `identical`, where `behind` and `diverged` say it doesn't and any other answer is a
 // failed read. A commit GitHub can't find or compare (404, 422) counts as not descending; any
 // other failure throws, and nothing is kept of it for a later call.
-function descends(s, checked, sha) {
-  if (sha === s.head) return true;
+function descends(s, head, sha) {
+  if (sha === head) return true;
   if (!SHA.test(sha ?? '')) return false;
-  if (!checked.has(sha)) {
+  s.descents ??= new Map();
+  const pair = `${sha}...${head}`;
+  if (!s.descents.has(pair)) {
     let status = null;
     try {
-      status = s.ctx.gh(['api', `repos/${s.ctx.repo}/compare/${sha}...${s.head}`, '--jq', '.status']).trim();
+      status = s.ctx.gh(['api', `repos/${s.ctx.repo}/compare/${pair}`, '--jq', '.status']).trim();
     } catch (e) {
       if (e.status !== 404 && e.status !== 422) throw e;
     }
     if (status !== null && !['ahead', 'identical', 'behind', 'diverged'].includes(status)) {
-      throw new Error(`the comparison of ${sha.slice(0, 7)} with the head came back unread`);
+      throw new Error(`the comparison of ${sha.slice(0, 7)} with ${head.slice(0, 7)} came back unread`);
     }
-    checked.set(sha, status === 'ahead' || status === 'identical');
+    s.descents.set(pair, status === 'ahead' || status === 'identical');
   }
-  return checked.get(sha);
+  return s.descents.get(pair);
 }
 
 // --- the pull request's own patch ---------------------------------------------------------
@@ -1615,13 +1641,18 @@ function descends(s, checked, sha) {
 // Whether the pull request's own changes at commit `sha` are the head's: each commit is compared
 // with the base branch from where it left it, so what a merge from the base branch brings in is in
 // neither. Any doubt is a no, an answer that can't be read included: the head then counts as
-// changed, both lanes review it, and open findings are re-checked. Asked once a commit and try.
+// changed, both lanes review it, and open findings are re-checked. So is a comparison of the head
+// that lists other files than GitHub's own list of the pull request's (s.changed): one GitHub cut,
+// or made with a tag of the base branch's name. Asked once a commit and try.
 function samePatch(s, sha) {
+  if (!SHA.test(sha ?? '')) return false;
   s.patches ??= new Map();
   if (!s.patches.has(sha)) {
     let same = false;
     try {
-      same = equalPatches(s, patchAt(s, sha), patchAt(s, s.head));
+      const own = patchAt(s, s.head);
+      const whole = own.files?.length === s.changed.size && own.files.every((f) => s.changed.has(f.filename));
+      same = whole && equalPatches(s, patchAt(s, sha), own);
     } catch (e) {
       const heads = `${sha.slice(0, 7)} and ${s.head.slice(0, 7)}`;
       s.ctx.log(`PR #${s.number}: could not compare its changes at ${heads}, so the head counts as changed: ${e.message}`);
@@ -1654,7 +1685,8 @@ function comparison(ctx, from, to) {
 // are one patch: the same files changed the same way. A file the base branch left alone in
 // between must read the same, byte for byte (its blob is the same). One it changed too can't, so
 // there the hunks must be the same, each moved by exactly what the base branch added or removed
-// above it, and none where the base branch changed lines.
+// above it, none where the base branch changed lines, and none with text that may stand for other
+// bytes (ALIKE).
 function equalPatches(s, a, b) {
   if (a.files === null || b.files === null || a.files.length !== b.files.length) return false;
   let moved = [];
@@ -1675,9 +1707,14 @@ function equalPatches(s, a, b) {
   });
 }
 
+// What two different bytes can both read as: gh writes a control character in caret notation, the
+// text `^A` for the byte 1, and GitHub's JSON can hold no byte that isn't UTF-8.
+const ALIKE = /\^[@-_?]|\uFFFD/;
+
 function equalHunks(a, b, main) {
   if (a === null || b === null || main === null || a.length !== b.length) return false;
   return a.every((h, i) => {
+    if (ALIKE.test(h.body)) return false;
     if (main.some((m) => m.from < h.from + h.lines && h.from < m.from + m.lines)) return false;
     const shift = main.filter((m) => m.from < h.from).reduce((n, m) => n + m.grew, 0);
     return b[i].from === h.from + shift && b[i].body === h.body;

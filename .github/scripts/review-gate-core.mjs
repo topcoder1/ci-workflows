@@ -23,7 +23,8 @@
 // pending or failure, never success.
 //
 // decide also gives `reviews` (reviewsOf): what each review lane did on the head it judged,
-// read as the rules read the lanes (laneFacts), and the gate's own result before shadow mode
+// read as the rules read the lanes (laneFacts), but for a review carried from an earlier head,
+// which the rules go by and the record leaves out, and the gate's own result before shadow mode
 // makes it a pass. The summary says it in words on its third line and ends with it whole: the
 // line REVIEWS_MARKER, then its JSON on one line in a json fence (writeReviews), which
 // readReviews reads back, refusing any other shape. The marker is an HTML comment, so it
@@ -627,7 +628,7 @@ function isAcceptance(a) {
 
 // The union of one PR's ledgers by finding id. An id in several takes its entry from
 // the ledger with the latest `updated_at`; no id is ever dropped. Each lane's head (`lanes`,
-// where the result the gate last used was made) is the latest one's that names it. Callers pass
+// where the gate last saw a run of it end) is the latest one's that names it. Callers pass
 // only the ledgers of one PR (a commit can head two PRs).
 export function mergeLedgers(ls) {
   if (ls.length === 0) throw new Error('mergeLedgers: no ledgers to merge');
@@ -673,8 +674,9 @@ function fingerprint(f) {
 
 // Due for a re-check at `head`: open, holding, raised at another head (an unknown
 // head counts as earlier) and not yet re-checked at this one. A head where the pull request's
-// own patch is the same (`same`, asked only when the answer turns on it) is no other head: a
-// merge from the base branch leaves nothing new to check, and uses up no re-check.
+// own patch is the same (`same`, asked only when the answer turns on it) is no other head:
+// nothing of the pull request's own has changed since, so a merge from the base branch uses up no
+// re-check, even where what it brought in settles the finding (review-gate.yml's known limits).
 export function isDue(f, head, same = () => false) {
   const here = (sha) => sha === head || (sha !== null && same(sha));
   return f.state === 'open' && holds(f) && !here(f.first_head) && !here(f.last_rechecked_head);
@@ -715,8 +717,9 @@ export function applyRecheck(f, runs, head, same) {
 
 // A finding closed at a commit the current head doesn't descend from (a force-push
 // dropped it) is open again, its re-check count kept; one that has had its five
-// re-checks comes back capped, never re-checked a sixth time. review-gate.mjs also takes a
-// commit with the head's own patch (a rebase) as one it descends from.
+// re-checks comes back capped, never re-checked a sixth time. For a head that goes by reviews of
+// an earlier one, review-gate.mjs asks of that one (gateHead), and it also takes a commit with
+// the head's own patch as one it descends from.
 export function reopenDropped(l, descends) {
   return {
     ...l,
@@ -897,10 +900,6 @@ export function decide(input) {
   // A pass that rests on an acceptance says so, whichever rule passes it.
   const waived = findings.filter((f) => f.blocking && f.state !== 'closed' && f.accepted).length;
   if (conclusion === 'success' && waived > 0) title += `; ${waived} finding${waived > 1 ? 's' : ''} accepted by ${OWNER}`;
-  // So does one that rests on a review of an earlier head, where the pull request's patch is the same.
-  const carried = LANES.filter((lane) => input.lanes[lane]?.head !== undefined);
-  const from = (lane) => input.lanes[lane].head.slice(0, 7);
-  if (conclusion === 'success' && carried.length > 0) title += `; carried over: ${carried.map((lane) => `${LANE_NAME[lane]} from ${from(lane)}`).join(', ')}`;
   // Every workflow with `checks: write` posts its check runs as GitHub Actions, the app the
   // required check names, so a PR that adds or changes a workflow, or an action one runs, can
   // post a `review-gate` of its own, and a green one can't be told from the gate's. Such a PR
@@ -921,16 +920,22 @@ export function decide(input) {
     title = `shadow, would be ${conclusion ?? 'pending'}: ${title}`;
     conclusion = 'success';
   }
+  // Where each lane's newest run that ended did, whatever it left: a later head with the same
+  // patch looks there, so a run that failed is never passed over for an older review.
   const lanes = { ...input.ledger.lanes };
-  for (const lane of LANES) if (input.lanes[lane]?.state === 'done') lanes[lane] = input.lanes[lane].head ?? head;
-  const told = carried.map((lane) => `${LANE_NAME[lane]}'s review is carried over from ${from(lane)}: this pull request's own changes are the same there.`);
+  for (const lane of LANES) if (input.lanes[lane]?.ended !== undefined) lanes[lane] = input.lanes[lane].ended;
+  const told = LANES.filter((lane) => input.lanes[lane]?.head !== undefined).map(
+    (lane) =>
+      `${LANE_NAME[lane]}'s review is carried over from ${input.lanes[lane].head.slice(0, 7)}: this pull request's own changes are the same there.`
+  );
   const summary = summarize(title, findings, reviews, told);
   return { conclusion, title, summary, ledger: { ...input.ledger, lanes, findings }, due, reviews };
 }
 
 // What each lane did on this PR's head, as the rules read it: judge's rules and the reviews
 // record (reviewsOf) read the lanes through this one reading, so the record never says more
-// than the rules saw. It says less where a review is carried over (decide).
+// than the rules saw. Where a review is carried from an earlier head, the record reads the lane as
+// it stands on this one instead (decide).
 function laneFacts(input, findings) {
   const head = input.headSha;
   const pr = input.ledger.pr;
@@ -1069,9 +1074,17 @@ function judge(input, findings, recheckFailed, facts) {
     return result('failure', `open findings: ${open.length}${open.some((f) => f.split) ? ' (re-check split)' : ''}`);
   }
 
+  // A pass that rests on a review of an earlier head with the same patch names that head, and
+  // never says the review was of this one.
+  const at = (lane) => (lanes[lane].head ?? head).slice(0, 7);
+  const carried = LANES.filter((lane) => lanes[lane]?.head !== undefined);
   const skips = LANES.filter((lane) => byDesign[lane] !== null).map((lane) => `${LANE_NAME[lane]}: ${byDesign[lane]}`);
-  if (skips.length > 0) return result('success', `skipped by design: ${skips.join('; ')}`);
-  return result('success', `clean: both reviews cleared ${head.slice(0, 7)}`);
+  if (skips.length > 0) {
+    const others = carried.map((lane) => `${LANE_NAME[lane]}'s review is of this patch at ${at(lane)}`);
+    return result('success', `skipped by design: ${[...skips, ...others].join('; ')}`);
+  }
+  if (carried.length === 0) return result('success', `clean: both reviews cleared ${head.slice(0, 7)}`);
+  return result('success', `clean: both reviews cleared this patch (Claude at ${at('claude')}, Codex at ${at('codex')})`);
 }
 
 // A reason as a title shows it: 'no reason' when there is none.

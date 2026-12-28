@@ -546,6 +546,12 @@ test('result: a Claude review, with integers where the gate compares integers', 
   for (const key of ['pr', 'run_id', 'run_attempt', 'claimed_count']) assert.equal(typeof r.json[key], 'number', key);
 });
 
+test('result: names the base branch the review was made against, when told it', async () => {
+  const args = ['--lane', 'claude', '--outcome', 'reviewed', '--claimed-count', '0'];
+  assert.equal((await result([...args, '--base-ref', 'release/1.x'])).json.base_ref, 'release/1.x');
+  assert.equal('base_ref' in (await result(args)).json, false, 'a caller that says none leaves none');
+});
+
 test('result: "No issues found" is a review of 0, and the count is never left out', async () => {
   const r = await result(['--lane', 'claude', '--outcome', 'reviewed', '--claimed-count', '0']);
   assert.equal(r.json.claimed_count, 0);

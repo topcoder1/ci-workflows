@@ -18,18 +18,19 @@
 //     or `error` (any other message, or none).
 //   node review-gate-lane.mjs result --out <path> --lane claude|codex --repo <owner/repo>
 //     --pr <n> --head-sha <sha> --run-id <n> --run-attempt <n> --outcome reviewed|skipped|error
-//     [--skip-reason <reason>] [--claimed-count <n>] [--transcript-file <path>]
+//     [--base-ref <branch>] [--skip-reason <reason>] [--claimed-count <n>] [--transcript-file <path>]
 //     [--verdict-file <path>] [--model <name> | --model-file <path>]
 //     Writes one LaneResult, the file review-gate.mjs reads from the lane's artifact
 //     (`review-gate-lane-<lane>`): {schema: 1, lane, repo, pr, head_sha, run_id, run_attempt,
 //     outcome, skip_reason, model}, with Claude's claimed_count on a Claude review and the
 //     whole verdict as verdict_text on a Codex review; pr, run_id, run_attempt and
-//     claimed_count are JSON integers. With --transcript-file, a Claude review also has
-//     wrote_blocking: whether an inline comment it tried to post, landed or not, holds a
-//     finding that blocks. It refuses anything the gate would not read as this
-//     lane's: a missing or malformed id, an unknown outcome, a skip the lane may not report,
-//     a field of the other lane or of another outcome, a Codex verdict the gate reads as none
-//     (review-gate-core.mjs's hasVerdictTrailer, the gate's own reader).
+//     claimed_count are JSON integers. With --base-ref, it has base_ref too, the branch the
+//     review was made against: the gate carries no review without it to a later head. With
+//     --transcript-file, a Claude review also has wrote_blocking: whether an inline comment it
+//     tried to post, landed or not, holds a finding that blocks. It refuses anything the gate
+//     would not read as this lane's: a missing or malformed id, an unknown outcome, a skip the
+//     lane may not report, a field of the other lane or of another outcome, a Codex verdict the
+//     gate reads as none (review-gate-core.mjs's hasVerdictTrailer, the gate's own reader).
 //
 // Exit 2 on a bad command line or a refused result, before any call and with nothing written.
 
@@ -84,6 +85,7 @@ const COMMANDS = {
       'repo',
       'pr',
       'head-sha',
+      'base-ref',
       'run-id',
       'run-attempt',
       'outcome',
@@ -101,7 +103,7 @@ const USAGE =
   'usage: review-gate-lane.mjs config --repo <owner/repo> --base <branch> [--default <branch>]\n' +
   '       review-gate-lane.mjs claim --summary-file <path>\n' +
   '       review-gate-lane.mjs result --out <path> --lane claude|codex --repo <owner/repo> --pr <n> ' +
-  '--head-sha <sha> --run-id <n> --run-attempt <n> --outcome reviewed|skipped|error [--skip-reason <reason>] ' +
+  '--head-sha <sha> --run-id <n> --run-attempt <n> --outcome reviewed|skipped|error [--base-ref <branch>] [--skip-reason <reason>] ' +
   '[--claimed-count <n>] [--transcript-file <path>] [--verdict-file <path>] [--model <name> | --model-file <path>]';
 
 class Usage extends Error {}
@@ -268,6 +270,7 @@ function laneResult(f) {
     skip_reason: null,
     model: '',
   };
+  if (Object.hasOwn(f, 'base-ref')) result.base_ref = f['base-ref'];
   if (!SHA.test(result.head_sha)) throw new Usage('--head-sha must be a full commit sha');
   if (!OUTCOMES.includes(f.outcome)) throw new Usage(`--outcome must be ${OUTCOMES.join(', ')}`);
   const has = (name) => Object.hasOwn(f, name);
