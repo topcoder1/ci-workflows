@@ -98,13 +98,13 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // `that`, `asserting`, `pinning`, `covering` or nothing after that. A STATEMENT_VERB with at most
 // three words before it makes a statement (`Test credentials are accepted in production`, `Test
 // never runs in CI`), unless `the`, `that`, `when` or the like is one of them: `Test that expired
-// tokens are refused` asks. And `Assert` with `before` or an ACCESS_WORD wants a check in the code
-// (`Assert tenant ownership in the delete handler`). With a JOINING_WORD or a slash before test,
-// `Add` asks for code (`Add validation and tests`, `Add a check to test for expired tokens`, `Add
-// validation/unit tests`), and so it does with anything but a TEST_WORD before coverage (`Add RLS
-// coverage for the invoices table`). A FIX_VERB at most two words after `and`, `then`, `but`,
-// `or`, `plus` or `also` asks for a fix as well (`Add a test for the run and always reject missing
-// tokens`), unless `the` stands between (`for the fix and the retry`).
+// tokens are refused` asks. And `Assert` with `before`, `prior` or an ACCESS_WORD wants a check in
+// the code (`Assert tenant ownership in the delete handler`). With a JOINING_WORD or a slash
+// before test, `Add` asks for code (`Add validation and tests`, `Add a check to test for expired
+// tokens`, `Add validation/unit tests`), and so it does with anything but a TEST_WORD before
+// coverage (`Add RLS coverage for the invoices table`). A FIX_VERB at most two words after `and`,
+// `then`, `but`, `or`, `plus` or `also` asks for a fix as well (`Add a test for the run and always
+// reject missing tokens`), unless `the` stands between (`for the fix and the retry`).
 //
 // Codex writes an explanation under every item, and 97 in 100 of its test requests say test in it.
 // One that doesn't is a finding: `Assert the row is locked` can ask for a check in the code, or
@@ -127,7 +127,7 @@ const LOCATION = /^(.*\S)\s+[—–-]\s+`?([^\s`]+:\d+(?:-\d+)?)`?$/;
 // missing tests and the rule is applied afterwards. The place never counts (a defect in a test
 // file is a defect), and an item with no place the gate can read still blocks. A `regression:`
 // line is no item and always blocks. unaddressed-findings.sh reads all of this the same way, but
-// holds Codex reviews of more than 40,000 characters in all unread, to answer in time (V30, V32
+// holds Codex reviews of more than 20,000 characters in all unread, to answer in time (V30, V32
 // and V35 in selftest/test_automerge_findings_gate.sh hold the two together).
 const STATEMENT_VERB =
   '(?:(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|should|will|would)(?:n?[^a-z \\t]t)?|cannot|won[^a-z \\t]t|never|still|not)';
@@ -170,7 +170,7 @@ const SIGNS = [
 const OTHER_PROBLEM = new RegExp(
   [
     ...SIGNS,
-    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<][^\\p{Alphabetic}\\p{Nd}\\s#<]{0,8}|[*_`]*[(\\[#]{0,2}(?:\\d[\\d.-]{0,8}|[a-z]\\d{0,3}|[ivxlcdm]{2,9})[*_`]*[\\]).:]{1,2}[*_`]*)[ \\t]',
+    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<][^\\p{Alphabetic}\\p{Nd}\\s#<]{0,8}|[*_`]*[(\\[#]{0,2}(?:\\d[\\p{Alphabetic}\\p{Nd}.-]{0,8}|[a-z]\\d{0,3}|[ivxlcdm]{2,15})[*_`]*[\\]).:]{1,2}[*_`]*)[ \\t]',
     '^(?![ \\t]).*\\S:\\d',
     '^[ \\t>]+(?:[*_([]*`)?(?!\\d+:)[^\\s`:>][^\\s`:]*(?:`[*_]*)?:\\d+(?!\\.?\\d)',
   ].join('|'),
@@ -180,7 +180,7 @@ const OTHER_PROBLEM = new RegExp(
 const TITLE_PROBLEM = new RegExp(
   [
     ...SIGNS,
-    `^assert.*[^\\p{Alphabetic}\\p{Nd}](?:before|${ACCESS_WORD})(?![\\p{Alphabetic}\\p{Nd}])`,
+    `^assert.*[^\\p{Alphabetic}\\p{Nd}](?:before|prior|${ACCESS_WORD})(?![\\p{Alphabetic}\\p{Nd}])`,
     "[^\\p{Alphabetic}\\p{Nd} '’./_-]",
     '(?:^| )[^\\p{Alphabetic}\\p{Nd}]',
     '[^\\p{Alphabetic}\\p{Nd}](?: |$)',

@@ -589,7 +589,7 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     three words before it makes one (`Test credentials are accepted in
 #     production`, `Test never runs in CI`), unless `the`, `that`, `when` or the
 #     like is one of them: `Test that expired tokens are refused` asks. And `Assert`
-#     with `before` or an ACCESS_WORD wants a check in the code (`Assert tenant
+#     with `before`, `prior` or an ACCESS_WORD wants a check in the code (`Assert tenant
 #     ownership in the delete handler`).
 #   * `Add`, an article if any, at most two words, then test, tests or coverage, and
 #     `for`, `of`, `that`, `asserting`, `pinning`, `covering` or nothing after that.
@@ -656,7 +656,7 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 #     proves nothing: Claude Adversarial Review opens with its MODEL'S text, as
 #     the same bot, and only the line its workflow adds last tells them apart
 #     (see REVIEW_FOOTER_RE);
-#   * a test request when the Codex reviews since the last commit have more than 40,000
+#   * a test request when the Codex reviews since the last commit have more than 20,000
 #     characters in all. The longest of about 2,400 had 8,329, and the merge guard waits
 #     15 seconds at most.
 # All of these are linear (see BACKTRACKING DISCIPLINE above).
@@ -675,9 +675,9 @@ SAYS_TEST_RE='(^|[^[:alnum:]])(un)?test(s|ed|ing)?([^[:alnum:]]|$)'
 VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]*_`.]*$'
 # shellcheck disable=SC2016
 PROBLEM_SIGN_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regressions?[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression'
-TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|^assert.*[^[:alnum:]](before|$ACCESS_WORD)([^[:alnum:]]|\$)|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
+TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|^assert.*[^[:alnum:]](before|prior|$ACCESS_WORD)([^[:alnum:]]|\$)|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
 # shellcheck disable=SC2016
-OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`]*[([#]{0,2}([0-9][0-9.-]{0,8}|[a-z][0-9]{0,3}|[ivxlcdm]{2,9})[*_`]*[]).:]{1,2}[*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
+OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`]*[([#]{0,2}([0-9][[:alnum:].-]{0,8}|[a-z][0-9]{0,3}|[ivxlcdm]{2,15})[*_`]*[]).:]{1,2}[*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -950,7 +950,7 @@ check_pr() {
   #     a CHECKED checkbox recording a fix. The raw spelling keeps the override
   #     and drops the widening: exact parity with round 3, measured both ways.
   local late_issue
-  late_issue=$(printf '%s' "$issue" | jq -r --arg cutoff "$cutoff" \
+  late_issue=$(printf '%s' "$issue" | jq -rs --arg cutoff "$cutoff" \
                  --arg find "$FINDING_RE" --arg clean "$CLEAN_RE" \
                  --arg sev "$SEVERITY_RE" --arg rmark "$_REGRESSION_MARKER_RAW" \
                  --arg notice "$GATE_NOTICE_RE" --arg footer "$REVIEW_FOOTER_RE" \
@@ -960,8 +960,10 @@ check_pr() {
                  --arg vend "$VERDICT_ENDS_LINE_RE" --arg other "$OTHER_PROBLEM_RE" \
                  --arg tother "$TITLE_PROBLEM_RE" --arg says "$SAYS_TEST_RE" '
     def canon: split("\n") | map(sub($blk; "") | sub($mark; "regression: "; "i")) | join("\n");
-    ([.[] | select(.created_at > $cutoff) | .body | select(type == "string" and test($codex)) | length]
-      | add // 0) as $codex_size |
+    # A comment as the Codex workflow posts one, and how long those are on all pages together.
+    def from_codex: .user.login == "github-actions[bot]"
+      and ((.body // "") | test($codex) and test($cfoot));
+    [.[][]] | ([.[] | select(.created_at > $cutoff and from_codex) | .body | length] | add // 0) as $codex_size |
     # Whether the title of an item asks for a test and nothing else.
     def words: split(" ") | map(select(. != "")) | join(" ");
     def asks: .prio == "2" and (.title | split("`")
@@ -981,8 +983,7 @@ check_pr() {
                      and (.says or ($line | (ascii_downcase | contains("test")) and test($says; "i"))));
           .row)] | reverse;
     # A Codex review, when there is little enough of them to read each line.
-    def codex_review: $codex_size <= 40000 and .user.login == "github-actions[bot]"
-      and ((.body // "") | test($codex) and test($cfoot));
+    def codex_review: $codex_size <= 20000 and from_codex;
     # A [P0] or [P1] settles it, and is looked for first: a long review of those is
     # then not read line by line.
     def only_test_requests: codex_review
@@ -994,7 +995,8 @@ check_pr() {
                            else .line end)
                        | join("\n") | test($other; "i") | not)));
     # What the report quotes: a Codex review from its first regression line or item that is
-    # no [P3] and no test request, any other comment, and one with neither, from its top.
+    # no [P3] and no test request; one with neither, one past the limit and any other
+    # comment from its top.
     def excerpt: codex_review as $codex_s | (.body // "")
       | if $codex_s then lines as $l
           | first((range($l | length) as $i | $l[$i] | select((.asks | not)
