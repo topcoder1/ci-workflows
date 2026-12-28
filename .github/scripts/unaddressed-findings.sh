@@ -677,7 +677,7 @@ VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]
 PROBLEM_SIGN_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regressions?[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression'
 TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|^assert.*[^[:alnum:]](before|prior|$ACCESS_WORD)([^[:alnum:]]|\$)|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
 # shellcheck disable=SC2016
-OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`]*[([#]{0,2}([0-9][[:alnum:].-]{0,8}|[a-z][0-9]{0,3}|[ivxlcdm]{2,15})[*_`]*[]).:]{1,2}[*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
+OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`]*[([#]{0,2}([0-9][[:alnum:].-]{0,8}|[0-9]+|[a-z][0-9]{0,3}|[ivxlcdm]{2,15})[*_`]*[]).:]{1,2}[*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`

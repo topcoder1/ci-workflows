@@ -802,6 +802,10 @@ const NOT_TEST_REQUESTS = [
   '- [P2] Assert the row is locked — src/a.py:3\n  Two workers write it.',
   // an assertion about access, or before something, is a check the code lacks
   '- [P2] Assert tenant ownership before the delete — src/a.py:3',
+  ...[
+    'access', 'auth', 'authn', 'authz', 'authenticated', 'authentication', 'authorized', 'authorization',
+    'owns', 'owner', 'owners', 'ownership', 'permission', 'permissions', 'role', 'roles', 'tenant', 'tenants',
+  ].map((word) => `- [P2] Assert the ${word} in the handler — src/a.py:3`),
   '- [P2] Assert the row is locked before the write — src/a.py:3',
   '- [P2] Assert the row is locked prior to the write — src/a.py:3',
   '- [P2] Assert that the caller owns the row — src/a.py:3',
@@ -1055,6 +1059,7 @@ test('VERDICT: REGRESSION over test requests blocks when the review shows any ot
     '4: The retry loop never stops.',
     '(1). The retry loop never stops.',
     '1a) The retry loop never stops.',
+    '1234567890. The retry loop never stops.',
     'dccclxxxviii. The retry loop never stops.',
     '-> The retry loop never stops.',
     '=> The retry loop never stops.',

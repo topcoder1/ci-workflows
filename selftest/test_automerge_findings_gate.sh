@@ -2000,6 +2000,7 @@ done <<'BESIDE'
 1|4: The retry loop never stops.
 1|(1). The retry loop never stops.
 1|1a) The retry loop never stops.
+1|1234567890. The retry loop never stops.
 1|dccclxxxviii. The retry loop never stops.
 1|-> The retry loop never stops.
 1|=> The retry loop never stops.
