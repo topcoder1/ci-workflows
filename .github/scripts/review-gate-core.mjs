@@ -167,10 +167,10 @@ const SAYS_TEST = /(?<![\p{Alphabetic}\p{Nd}])(?:un)?test(?:s|ed|ing)?(?![\p{Alp
 // issues`, `regression:`, the verdict, a list item, quoted or not, whatever its mark (`-`, `•`,
 // `->`, `1.`, `(a)`, `### iv:`, bold or not) if a blank follows it, or a place in the code at the
 // margin or opening an indented line. Codex prints each finding as a list item, and the [Pn] in it
-// is the model's to write, so an item without one counts too. In what a review says besides its
-// test requests, a sign means that they are not all it reports. A problem told with none of these
-// goes unseen beside a test request, in plain prose, in HTML or with its place further on in an
-// indented line: it can't be told from the summary that opens every review, or from the request's
+// is the model's to write, so an item without one counts too. In what a review says besides the
+// findings it lists, a sign means that they are not all it reports. A problem told with none of
+// these goes unseen beside a listed finding, in plain prose, in HTML or with its place further on in
+// an indented line: it can't be told from the summary that opens every review, or from the finding's
 // own explanation.
 const SIGNS = [
   '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]s?_*(?![\\p{Alphabetic}\\p{Nd}_])',
@@ -271,10 +271,11 @@ const PLACE = /^[^\s`]+:\d+(?:-\d+)?$/;
 
 // Codex's output read into items ([P0]-[P3]), regression findings and the verdict.
 // `verdict_regression` is true when the review reports a problem that nothing listed accounts
-// for. That needs a review that lists no regression finding and no [P0]-[P2] item but test
-// requests. Without a test request it must say `VERDICT: REGRESSION`, its backticks, asterisks
-// and underscores read as blanks, as the trailer check reads them; with one it must show
-// OTHER_PROBLEM besides, whatever its verdict. `verdict_line` is the line holding that verdict,
+// for. A review that lists no regression finding and no [P0]-[P2] item must say `VERDICT:
+// REGRESSION`, its backticks, asterisks and underscores read as blanks, as the trailer check reads
+// them. One that lists any must show OTHER_PROBLEM besides, whatever its verdict: each listed
+// finding can be accepted or closed by itself, so a problem beside them needs an entry of its own,
+// or it would go with them unseen. `verdict_line` is the line holding that verdict,
 // as written ('' when there is none). The lane prints its review twice over, so a repeated item
 // or regression finding counts once. An item is named by its text line (`raw`); its explanation
 // (`detail`) rides along and never changes which item it is.
@@ -294,7 +295,7 @@ export function parseCodexItems(text) {
   const seenLines = new Set();
   for (const line of body.split('\n')) {
     for (const part of markedParts(line)) {
-      if (saysNone(part.slice('regression:'.length))) continue;
+      if (!tellsRegression(part)) continue;
       const words = part.split(/\s+/).join(' ');
       if (seenLines.has(words)) continue;
       seenLines.add(words);
@@ -303,26 +304,31 @@ export function parseCodexItems(text) {
   }
   // one blank for each mark, so the match's place is the same in the body
   const verdict = body.replace(/[`*_]/g, ' ').match(VERDICT_REGRESSION);
-  const asks = items.some(isTestRequest);
-  const listed = regression.length > 0 || items.some((item) => item.prio <= 2 && !isTestRequest(item));
+  const listed = regression.length > 0 || items.some((item) => item.prio <= 2);
   return {
     items,
     regression,
-    verdict_regression: !listed && (asks ? OTHER_PROBLEM.test(besides(body, items)) : verdict !== null),
+    verdict_regression: listed ? OTHER_PROBLEM.test(besides(body, items)) : verdict !== null,
     verdict_line: verdict ? lineAround(body, verdict.index, verdict[0].length) : '',
   };
 }
 
-// What a review says besides its test requests: the review without their lines, each [P3] item
-// cut to its title, and without VERDICT: REGRESSION where that ends a line. An item with
-// no place, or its text on a line of its own, is no line Codex prints, and stays whole.
+// What a review says besides the findings it lists: the review without the lines of its [P0]-[P2]
+// items and without its regression findings (what else their lines say stays), each [P3] item cut
+// to its title, and without VERDICT: REGRESSION where that ends a line. A [P3] item with no place,
+// or any with its text on a line of its own, is no line Codex prints, and stays whole.
 function besides(body, items) {
-  const asks = new Set(items.filter(isTestRequest).map((item) => item.raw));
+  const listed = new Set(items.filter((item) => item.prio <= 2).map((item) => item.raw));
   const lines = body.split('\n').map((line) => {
     const tag = line.match(ITEM_START)?.[0] ?? '';
     const raw = line.slice(tag.length).trim();
     const prio = Number(tag.at(-2));
-    if (prio === 2 && asks.has(raw)) return '';
+    if (prio <= 2 && listed.has(raw)) return '';
+    const parts = line.split(';');
+    if (parts.some((part) => markedParts(part).some(tellsRegression))) {
+      const rest = parts.filter((part) => markedParts(part).length === 0);
+      return rest.join(';').replace(VERDICT_ENDS_LINE, '');
+    }
     return (prio === 3 && raw.match(LOCATION)?.[1]) || line.replace(VERDICT_ENDS_LINE, '');
   });
   return lines.join('\n');
@@ -384,6 +390,11 @@ function markedParts(line) {
     .split(';')
     .map((piece) => piece.trimStart().replace(BLOCK_PREFIX, '').replace(MARKER_CANON, 'regression: ').trimEnd())
     .filter((part) => part.startsWith('regression:'));
+}
+
+// Whether a marked part is a regression finding: its description doesn't say there is none.
+function tellsRegression(part) {
+  return !saysNone(part.slice('regression:'.length));
 }
 
 // A regression finding's description says there is none: it is empty; or, lowercased
@@ -1256,7 +1267,7 @@ export function escapeSummary(text) {
 }
 
 // The title, the reviews record in words, a count of the findings by severity, then a table of
-// them: blocking ones still open first, each with the line that accepts it, then accepted ones,
+// them: blocking ones still open first, each with why and the line that accepts it, then accepted ones,
 // then advisory ones, then closed ones with their commit and evidence; then how to accept one; last,
 // the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
 // summary stays under the check-run output limit unless nearly that many rows have cells full
@@ -1288,7 +1299,7 @@ function summarize(title, findings, reviews) {
       LANE_NAME[f.lane] ?? f.lane,
       f.prio === null ? '—' : `P${f.prio}`,
       cell(f.where, 100),
-      cell(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160),
+      cell(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160) + why(f),
       lastCell(f),
     ];
     lines.push(`| ${cells.join(' | ')} |`);
@@ -1306,6 +1317,16 @@ function summarize(title, findings, reviews) {
 // Whether a finding still holds the pull request.
 function held(f) {
   return holds(f) && f.state !== 'closed';
+}
+
+// What a held finding's row says after its first line, as its owner decides from the row whether to
+// accept it: how Codex explains it, which alone can be why it blocks (isTestRequest); for one made
+// from a review that tells more than it lists (codexFindings), that the row can't say what.
+function why(f) {
+  if (!held(f)) return '';
+  if (f.id.endsWith(':v')) return ' — why: its review tells of a problem that no other row names, so read it whole before accepting this';
+  const said = cell(f.detail ?? '', 160);
+  return said && ` — why: ${said}`;
 }
 
 // The last cell of a finding's row: the line that accepts one still held, offered only for an id

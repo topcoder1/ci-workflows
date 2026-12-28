@@ -1026,6 +1026,45 @@ test('a test request hides nothing beside it: another item, a regression line', 
   assert.deepEqual(codexFindings(line, 'codex:902.1', B).map((f) => f.blocking), [false, true]);
 });
 
+// A review that lists one finding and tells of a second problem on a line of its own, untagged.
+const UNLISTED = '- The session token is never revoked at logout — src/auth.py:40\n  Anyone holding an old token stays signed in.';
+
+test('a problem a review tells beside the findings it lists is a finding of its own, whatever holds the listed ones', () => {
+  for (const listed of [
+    '- [P2] Add a test for the retry path — src/retry.py:12-20\n  Nothing exercises the new loop, so a break there goes unseen.',
+    TEST_REQUESTS[0],
+    '- [P0] Close the file — src/a.py:1\n  It stays open.',
+    '- [P1] Close the file — src/a.py:1',
+    '- [P2] Close the file — src/a.py:1',
+    'regression: src/a.py:3 - drops the flag',
+    '- regression: src/a.py:3 - drops the flag; regression: src/a.py:9 - drops the other',
+  ]) {
+    for (const end of ['VERDICT: REGRESSION', 'VERDICT: CLEAN']) {
+      const alone = parseCodexItems(`Codex read the change.\n\n${listed}\n\n${end}`);
+      assert.equal(alone.verdict_regression, false, `alone: ${listed} ${end}`);
+      const both = parseCodexItems(`Codex read the change.\n\n${listed}\n\n${UNLISTED}\n\n${end}`);
+      assert.equal(both.verdict_regression, true, `${listed} ${end}`);
+      assert.equal(codexBlocking(both), codexBlocking(alone) + 1, `${listed} ${end}`);
+      assert.equal(codexFindings(both, 'codex:902.1', B).at(-1).id, 'codex:902.1:v');
+    }
+  }
+});
+
+test('the rest of a line that holds a regression finding is read for another problem too', () => {
+  for (const [line, other] of [
+    ['regression: src/a.py:3 - drops the flag; callers break', false],
+    ['regression: src/a.py:3 - drops the flag; [P1] the token is never revoked', true],
+    ['- The token is never revoked; regression: src/a.py:3 - drops the flag', true],
+    ['regression: src/a.py:3 - drops the flag\nregression: none; [P1] the token is never revoked', true],
+  ]) {
+    const parsed = parseCodexItems(`${line}\n\nVERDICT: REGRESSION`);
+    assert.equal(parsed.regression.length, 1, line);
+    assert.equal(parsed.verdict_regression, other, line);
+  }
+  // a line that only says there is none still counts as a sign beside a test request
+  assert.equal(parseCodexItems(`${TEST_REQUESTS[0]}\nregression: none`).verdict_regression, true);
+});
+
 test('VERDICT: REGRESSION over test requests alone is theirs, and blocks nothing; over a [P3] or nothing it blocks', () => {
   const asks = parseCodexItems(`${TEST_REQUESTS[0]}\n${TEST_REQUESTS[1]}\n\nVERDICT: REGRESSION`);
   assert.equal(asks.verdict_regression, false);
@@ -2588,7 +2627,12 @@ test('decide makes a lone VERDICT: REGRESSION on the current head an open findin
   ]);
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
   // the summary row shows the verdict line
-  assert.ok(out.summary.includes('| open | Codex | — |  | VERDICT: REGRESSION | `/accept-finding codex:904.1:v 3355dc6f964b` |'), out.summary);
+  assert.ok(
+    out.summary.includes(
+      '| open | Codex | — |  | VERDICT: REGRESSION — why: its review tells of a problem that no other row names, so read it whole before accepting this | `/accept-finding codex:904.1:v 3355dc6f964b` |'
+    ),
+    out.summary
+  );
 });
 
 test('decide refuses a posted finding it cannot record, rather than return a ledger it cannot read back', () => {
@@ -3359,6 +3403,46 @@ test('an accepted finding still counts as the one its review wrote and claimed',
   assert.deepEqual(verdict(out), CLEARED);
 });
 
+test('accepting the one finding a review lists leaves the check red while the review tells of another problem', () => {
+  const body = `- [P2] Add a test for the retry path — src/retry.py:12-20\n  Nothing exercises the new loop, so a break there goes unseen.\n\n${UNLISTED}\n\nVERDICT: REGRESSION`;
+  const world = (accepted) => input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(body, 904) }, accepted });
+  const before = decide(world([]));
+  assert.deepEqual(verdict(before), { conclusion: 'failure', title: 'open findings: 2' });
+  const [asked, other] = before.ledger.findings;
+  assert.deepEqual([asked.id, other.id], ['codex:904.1:0', 'codex:904.1:v']);
+  const one = decide(world([accept(asked)]));
+  assert.deepEqual(verdict(one), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.match(one.summary, /\| VERDICT: REGRESSION — why: its review tells of a problem that no other row names, so read it whole before accepting this \|/);
+  assert.equal(decide(world([accept(asked), accept(other)])).conclusion, 'success');
+});
+
+test('a [P2] that only its explanation holds: its row says why, its line accepts it, and new words from the run take that back', () => {
+  const body = (why) => `- [P2] Add a test for the retry path — src/retry.py:12-20\n  ${why}\n\nVERDICT: REGRESSION`;
+  const never = 'The loop never stops: a 4xx reply is sent again for ever.';
+  const world = (why, accepted, over = {}) => input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(body(why), 904) }, accepted, ...over });
+  const before = decide(world(never, []));
+  assert.deepEqual(verdict(before), { conclusion: 'failure', title: 'open findings: 1' });
+  const [f] = before.ledger.findings;
+  const row = `| open | Codex | P2 | src/retry.py:12-20 | Add a test for the retry path — src/retry.py:12-20 — why: ${never} | \`/accept-finding codex:904.1:0 ${fingerprint(f)}\` |`;
+  assert.ok(before.summary.includes(row), before.summary);
+  const yes = accept(f);
+  const passed = decide(world(never, [yes]));
+  assert.equal(passed.conclusion, 'success');
+  // the ledger holds the acceptance; the run's own result now tells another problem in that place
+  const changed = decide(world('Every token is accepted, valid or not.', [yes], { ledger: passed.ledger }));
+  assert.deepEqual(verdict(changed), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.equal('accepted' in changed.ledger.findings[0], false);
+});
+
+test('a row says why only while its finding is held, on one cut line', () => {
+  const long = codexFinding({ first_head: B, detail: `First, | a pipe.\n\n${'é'.repeat(300)}` });
+  const row = (over, accepted = []) => decide(input({ ledger: ledger([{ ...long, ...over }]), accepted })).summary.split('\n').find((line) => line.includes(long.where));
+  const why = row({}).match(/ — why: (.*?) \| `\/accept-finding /)[1];
+  assert.match(why, /^First, \\\| a pipe\. é+…$/);
+  assert.ok([...why].length <= 162, String([...why].length));
+  for (const now of [row({}, [accept(long)]), row({ state: 'closed', closed_head: B }), row({ prio: 3, blocking: false }), row({ detail: '' })]) assert.doesNotMatch(now, /why:/);
+});
+
 test("the summary gives, in its own row, the line that accepts each finding still held, and who accepted one, by which comment and why", () => {
   const all = [
     finding({ id: 'claude:1', first_head: B }),
@@ -3409,7 +3493,9 @@ test('how to accept a finding is told only while one is held, and no line is off
 });
 
 test('with more findings than rows, the held ones come first, each with its line, and the summary keeps its record', () => {
-  const many = Array.from({ length: 60 }, (_, i) => finding({ id: `claude:${i + 1}`, first_head: B, text: `Finding ${i + 1}: ${'é'.repeat(300)}` }));
+  const many = Array.from({ length: 60 }, (_, i) =>
+    finding({ id: `claude:${i + 1}`, first_head: B, text: `Finding ${i + 1}: ${'é'.repeat(300)}`, detail: 'é'.repeat(300) })
+  );
   // few accepted, then nearly all, whose long reasons are cut as the findings' texts are
   for (const [n, held] of [
     [5, many.slice(5, 55)],
