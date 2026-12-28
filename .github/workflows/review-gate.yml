@@ -50,10 +50,11 @@ name: Review Gate
 # Otherwise nothing older counts, and the head shows what its own run did. The gate looks
 # for such a run on the push's `before`, on the head of the finished run that started the
 # gate, and where its ledger last saw each lane end. A finding raised or re-checked on the
-# same patch is not re-checked again, so a merge uses up none of its five re-checks; one
-# closed before the carried reviews, or on the same patch, stays closed. The two patches are
-# compared through GitHub, each from where it left the base branch (review-gate.mjs,
-# samePatch); where the comparison fails or was cut short, they count as different.
+# same patch is not re-checked again, unless it was closed and has opened since, so a merge
+# uses up none of its five re-checks; one closed before the carried reviews, or on the same
+# patch, stays closed. The two patches are compared through GitHub, each from where it left
+# the base branch (review-gate.mjs, samePatch); where the comparison fails or was cut short,
+# they count as different.
 #
 # compute and apply ask for exactly what the caller template grants its one job, and the
 # re-check jobs for less; a reusable job asking for more fails the whole run at startup.
@@ -157,10 +158,10 @@ name: Review Gate
 #   dependency bot's pull request), as does a failed comparison of the pull request's patch
 #   at two heads (another patch, and no review carried), unless a closed finding would open
 #   again on it: that holds the head, for as long as GitHub fails that comparison, but for a
-#   commit GitHub says it doesn't have (404 or 422), where the finding opens and is due a
-#   re-check. A read that fails before the listing (the gate's own
-#   scripts, fetched whole or not at all; the pull requests to gate, a sweep's open list or
-#   a commit's; the pull request, its base branch's rules, the head's checks) writes
+#   commit GitHub says it doesn't have (404 or 422), where the finding opens again. A read
+#   that fails before the listing (the gate's own scripts, fetched whole or not at all; the
+#   pull requests to gate, a sweep's open list or a commit's; the pull request, its base
+#   branch's rules, the head's checks) writes
 #   nothing, as the gate can't yet tell which pull requests it gates, whether it is on, or
 #   under which name: the gate run fails, and each head keeps what it shows, a pass
 #   included, until the gate's next run. A gate run the job's 20-minute limit stops writes
@@ -180,13 +181,14 @@ name: Review Gate
 #   pull request, failing that lane.
 # - A head starts from its own ledger, merged on a push's run with the ledger on the push's
 #   `before`; a head with neither gathers the ledgers on the pull request's commits and on
-#   heads a force-push dropped. That misses what a gate run wrote on an earlier head after
-#   a later one had its ledger (a sweep racing a push); a push back whose synchronize run
-#   the caller's queue replaced, or found the head already written by another gate run (a
-#   sweep, or an event's run that read the pull request after the push), or whose `before`
-#   GitHub no longer resolves (the head then goes on from its own ledger), or that came
-#   through a commit no gate run wrote; and, on a pull request of more than 250 commits,
-#   the newest commits' ledgers (GitHub lists the first 250). Findings posted as comments
+#   heads a force-push dropped. That misses what a gate run wrote on an earlier head after a
+#   later one had its ledger (a sweep racing a push); a push back whose synchronize run the
+#   caller's queue replaced, or found the head already written by another gate run (a sweep,
+#   or an event's run that read the pull request after the push), or whose `before` GitHub
+#   no longer resolves (the head then goes on from its own ledger), or that came through a
+#   commit no gate run wrote; the ledger on a commit under a head a force-push dropped
+#   (GitHub names only the head); and, on a pull request of more than 250 commits, the
+#   newest commits' ledgers (GitHub lists the first 250). Findings posted as comments
 #   are read on every run, so most of what is missed reopens findings and restarts re-check
 #   counts; a finding recorded only from a lane's result, or whose comment was edited or
 #   deleted since, can be lost. Gathering reads the check runs on each of those commits and
@@ -234,19 +236,19 @@ name: Review Gate
 # - Where a head has an earlier one's patch, the gate goes on from the earlier one:
 #   - A review carried over says nothing of how the patch works with what the base branch
 #     brought in: the lanes' own runs there do, and the gate can pass before they finish.
-#   - An open finding raised or re-checked on that patch is not re-checked, so one that the
-#     base branch itself settles stays open until a push changes the patch, or the owner
-#     accepts it. One that a re-check closed for what the base branch brought in stays closed
-#     if the base branch takes that back.
+#   - An open finding raised or re-checked on that patch is not re-checked, unless it was
+#     closed and has opened since, so one that the base branch itself settles stays open until
+#     a push changes the patch, or the owner accepts it. One that a re-check closed for what
+#     the base branch brought in stays closed if the base branch takes that back.
 #   - A file's mode is not in GitHub's comparison: a push that only makes a file the pull
 #     request changes executable, or turns one it adds into a symbolic link, reads as the same
 #     patch.
 #   - A lane's run that failed can go unseen, and an older review be carried past it: one that
 #     no gate run read, as the caller's queue replaced the one its end started, on a head that
-#     no later one looked at; one that only a gate run which then held on a failed read saw;
-#     and one named only in a ledger the gate misses (see the ledgers above). And where a lane
-#     has several runs, the one created last counts: an older one started again on an earlier
-#     head, which then ends badly, doesn't.
+#     no later one looked at or could compare; one that only a gate run which then held on a
+#     failed read saw; and one named only in a ledger the gate misses (see the ledgers above).
+#     And where a lane has several runs, the one created last counts: an older one started
+#     again on an earlier head, which then ends badly, doesn't.
 #   - These count as a change even where nothing changed: a merge that touched lines next to
 #     the pull request's own; in a file both changed, one the pull request renamed, deleted or
 #     added, one GitHub gives no patch for (binary, or too large), and text that could stand

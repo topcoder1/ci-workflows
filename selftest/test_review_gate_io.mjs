@@ -4890,7 +4890,7 @@ test('a push back to an earlier head forgets no later run that failed', () => {
   assert.deepEqual(required(w, MERGE[1]), pending('waiting: Codex review'));
 });
 
-test('ledgers gathered from a pull request that was force-pushed carry no review: a dropped one may have named a newer run', () => {
+test('ledgers gathered where a dropped head has none carry no review: one under it may have named a newer run', () => {
   // A is rebased to R1, where Codex fails; main is merged in, and that push's gate run is
   // replaced by the one of a second rebase, R2, which drops the merge and R1 with it
   const [R1, M, R2] = MERGE;
@@ -4906,6 +4906,40 @@ test('ledgers gathered from a pull request that was force-pushed carry no review
   w.forcePushed[7] = [A, M];
   push(w, M, R2);
   assert.deepEqual(required(w, R2), pending('waiting: Claude review'));
+});
+
+test('ledgers gathered after an old force-push still name a run that failed', () => {
+  // Claude still reviews A, in a run no push cancels, when main is merged in twice and Codex fails
+  // on the first merge; the report of Claude's run then replaces the second merge's gate run
+  const OLDER = hex(0x5a0);
+  for (const ledgers of [[checkRun(3900, 'review-gate', OLDER, ledgerText([]))], []]) {
+    const w = mergedWorld({ heads: MERGE.slice(0, 2) });
+    w.forcePushed[7] = [OLDER];
+    w.checkRuns[OLDER] = ledgers;
+    Object.assign(w.runs[A][0], { status: 'in_progress', conclusion: null });
+    gate(w, { event: syncEvent(OLDER, A) });
+    push(w, A, MERGE[0]);
+    gate(w, { event: runEvent(ended(w, MERGE[0], 'codex', 'failure')) });
+    ended(w, MERGE[0], 'claude', 'cancelled');
+    w.prs[7] = pr(7, MERGE[1]);
+    gate(w, { event: runEvent(Object.assign(w.runs[A][0], { status: 'completed', conclusion: 'success' })) });
+    assert.deepEqual(required(w, MERGE[1]), pending('waiting: Codex review'), `the dropped head's ledgers: ${ledgers.length}`);
+  }
+});
+
+test('an old force-push whose head has its ledger costs later merges no review', () => {
+  const OLDER = hex(0x5a0);
+  const w = mergedWorld({ heads: MERGE.slice(0, 3) });
+  w.forcePushed[7] = [OLDER];
+  w.checkRuns[OLDER] = [checkRun(3900, 'review-gate', OLDER, ledgerText([]))];
+  gate(w, { event: syncEvent(OLDER, A) });
+  push(w, A, MERGE[0]);
+  // the report of the first merge's cancelled run replaces the second merge's gate run
+  w.prs[7] = pr(7, MERGE[1]);
+  gate(w, { event: runEvent(ended(w, MERGE[0], 'codex', 'cancelled')) });
+  assert.deepEqual(required(w, MERGE[1]), BOTH_CARRIED);
+  push(w, MERGE[1], MERGE[2]);
+  assert.deepEqual(required(w, MERGE[2]), BOTH_CARRIED);
 });
 
 test('a push back to an older base reads the newer head for what it is: the same patch', () => {
@@ -4934,14 +4968,18 @@ test('a push back to an older base reads the newer head for what it is: the same
   assert.equal(entry(atHead(v, A), 'claude:41').state, 'closed');
 });
 
-test('a comparison of the head that fails is asked once a gate run, however many commits it is held against', () => {
+test('a comparison that fails is asked once a gate run, however many commits it is held against', () => {
   const open = [41, 42, 43, 44].map((n, i) => finding(`claude:${n}`, { first_head: hex(0x300 + i), last_rechecked_head: hex(0x310 + i), rechecks: 1 }));
   const w = mergedWorld({ heads: MERGE.slice(0, 1), ledger: open });
   gate(w, { event: syncEvent(D, A) });
-  w.fail.push(new RegExp(`compare/main\\.\\.\\.${MERGE[0]}`));
-  const r = push(w, A, MERGE[0]);
-  const asked = r.calls.filter((c) => c.args.join(' ').includes(`compare/main...${MERGE[0]}`));
-  assert.equal(asked.length, 1);
+  for (const f of open) w.patches[`main...${f.first_head}`] = compared(MAIN[0], [OWN_CHANGE]);
+  // the head's own, then the one of the two bases
+  for (const pair of [`main...${MERGE[0]}`, `${MAIN[0]}...${MAIN[1]}`]) {
+    w.fail = [{ test: (line) => line.includes(`compare/${pair}`) }];
+    w.checkRuns[MERGE[0]] = [];
+    const r = push(w, A, MERGE[0]);
+    assert.equal(r.calls.filter((c) => c.args.join(' ').includes(`compare/${pair}`)).length, 1, pair);
+  }
 });
 
 test('a comparison that fails holds a closed finding closed, and the next run goes on', () => {
