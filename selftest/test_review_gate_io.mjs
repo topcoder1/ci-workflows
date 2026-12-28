@@ -925,46 +925,61 @@ test('a recovered finding has no severity, whatever its text says: it lost its l
 
 const OWN = { performed_via_github_app: null, updated_at: '2026-12-10T17:05:00Z' };
 
-test("the owner's own comment accepts one finding by its id, in his words, and the check passes", () => {
+// A pull request with one Claude finding, claude:61, and the line its gate's summary gives to accept it.
+function heldWorld() {
+  const w = cleanWorld();
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
+  w.reviewComments[7] = [reviewComment(61)];
+  return w;
+}
+const acceptLine = (w) => onlyWrite(gate(w)).body.output.summary.match(/`(\/accept-finding claude:61 [0-9a-f]{12})`/)[1];
+const LET_GO = done('success', 'clean: both reviews cleared bbbbbbb; 1 finding accepted by topcoder1');
+
+test("the owner's own comment, the line copied from the summary, accepts one finding in his words, and the check passes", () => {
+  const line = acceptLine(heldWorld());
   for (const [body, reason] of [
-    ['/accept-finding claude:61', ''],
-    ['/accept-finding claude:61 a known limit | see the docs', 'a known limit | see the docs'],
-    ['/accept-finding claude:61\r\n\r\nA known limit.\r\n', 'A known limit.'],
+    [line, ''],
+    [`${line} a known limit | see the docs`, 'a known limit | see the docs'],
+    [`${line}\r\n\r\nA known limit.\r\n`, 'A known limit.'],
+    [`${line} ${'x'.repeat(600)}`, 'x'.repeat(500)],
   ]) {
-    const w = cleanWorld();
-    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
-    w.reviewComments[7] = [reviewComment(61)];
+    const w = heldWorld();
     w.issueComments[7] = [comment(81, 'topcoder1', body, OWN)];
     const write = onlyWrite(gate(w));
-    assert.deepEqual(verdict(write.body), done('success', 'clean: both reviews cleared bbbbbbb'), body);
+    assert.deepEqual(verdict(write.body), LET_GO, body);
     assert.deepEqual(entry(write.body, 'claude:61').accepted, { by: 'topcoder1', at: '2026-12-10T17:05:00Z', comment: 81, reason }, body);
   }
 });
 
 test('no other comment accepts a finding: another author, one an app posted, an edited one, or other words', () => {
-  const line = '/accept-finding claude:61';
+  const line = acceptLine(heldWorld());
+  const said = line.split(' ')[2];
   for (const [name, c] of [
     ['another person', comment(81, 'someone', line, OWN)],
     ['a bot', comment(81, 'github-actions[bot]', line, OWN)],
     ['the login in another case', comment(81, 'TopCoder1', line, OWN)],
     ['an app acting for him', comment(81, 'topcoder1', line, { ...OWN, performed_via_github_app: { slug: 'claude' } })],
     ['no word on an app', comment(81, 'topcoder1', line, { updated_at: OWN.updated_at })],
-    ['edited', comment(81, 'topcoder1', line, { ...OWN, updated_at: '2026-12-10T17:05:02Z' })],
+    ['edited', comment(81, 'topcoder1', line, { ...OWN, updated_at: '2026-12-10T17:09:00Z' })],
+    ['edited within a second', comment(81, 'topcoder1', line, { ...OWN, updated_at: '2026-12-10T17:05:01Z' })],
     ['no time of a last change', comment(81, 'topcoder1', line, { ...OWN, updated_at: undefined })],
     ['a deleted account', { ...comment(81, 'x', line, OWN), user: null }],
     ['text before it', comment(81, 'topcoder1', `Fine: ${line}`, OWN)],
     ['a blank before it', comment(81, 'topcoder1', ` ${line}`, OWN)],
     ['a quote', comment(81, 'topcoder1', `> ${line}`, OWN)],
     ['on a later line', comment(81, 'topcoder1', `ok\n${line}`, OWN)],
-    ['another finding', comment(81, 'topcoder1', '/accept-finding claude:62', OWN)],
-    ['part of an id', comment(81, 'topcoder1', '/accept-finding claude:6', OWN)],
-    ['a list', comment(81, 'topcoder1', '/accept-finding claude:61,claude:62', OWN)],
+    ['another finding', comment(81, 'topcoder1', `/accept-finding claude:62 ${said}`, OWN)],
+    ['part of an id', comment(81, 'topcoder1', `/accept-finding claude:6 ${said}`, OWN)],
+    ['a list', comment(81, 'topcoder1', `/accept-finding claude:61,claude:62 ${said}`, OWN)],
+    ['the id alone', comment(81, 'topcoder1', '/accept-finding claude:61', OWN)],
+    ['the id and a reason', comment(81, 'topcoder1', '/accept-finding claude:61 a known limit', OWN)],
+    ['part of the fingerprint', comment(81, 'topcoder1', line.slice(0, -1), OWN)],
+    ['more than the fingerprint', comment(81, 'topcoder1', `${line}0`, OWN)],
+    ["another finding's fingerprint", comment(81, 'topcoder1', `/accept-finding claude:61 ${'0'.repeat(12)}`, OWN)],
     ['no id', comment(81, 'topcoder1', '/accept-finding', OWN)],
-    ['no blank', comment(81, 'topcoder1', '/accept-findings claude:61', OWN)],
+    ['no blank', comment(81, 'topcoder1', line.replace('finding', 'findings'), OWN)],
   ]) {
-    const w = cleanWorld();
-    w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
-    w.reviewComments[7] = [reviewComment(61)];
+    const w = heldWorld();
     w.issueComments[7] = [c];
     const write = onlyWrite(gate(w));
     assert.deepEqual(verdict(write.body), done('failure', 'open findings: 1'), name);
@@ -973,20 +988,23 @@ test('no other comment accepts a finding: another author, one an app posted, an 
 });
 
 test('a review comment or a reply never accepts a finding, though it is his', () => {
-  const w = cleanWorld();
-  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
-  const his = { user: { login: 'topcoder1' }, body: '/accept-finding claude:61', ...OWN };
+  const w = heldWorld();
+  const his = { user: { login: 'topcoder1' }, body: acceptLine(w), ...OWN };
   w.reviewComments[7] = [reviewComment(61), reviewComment(62, his), reviewComment(63, { ...his, in_reply_to_id: 61 })];
   assert.deepEqual(verdict(onlyWrite(gate(w)).body), done('failure', 'open findings: 1'));
 });
 
 test('a finding accepted at one head stays accepted at the next, and is never sent to a re-check', () => {
-  const w = cleanWorld();
-  w.issueComments[7] = [comment(81, 'topcoder1', '/accept-finding claude:61', OWN)];
-  w.checkRuns[A] = [checkRun(501, 'review-gate', A, ledgerText([finding('claude:61')]))];
-  w.commits[7] = [commit(A), commit(B)];
+  const next = () => {
+    const w = cleanWorld();
+    w.checkRuns[A] = [checkRun(501, 'review-gate', A, ledgerText([finding('claude:61')]))];
+    w.commits[7] = [commit(A), commit(B)];
+    return w;
+  };
+  const w = next();
+  w.issueComments[7] = [comment(81, 'topcoder1', acceptLine(next()), OWN)];
   const write = onlyWrite(gate(w));
-  assert.deepEqual(verdict(write.body), done('success', 'clean: both reviews cleared bbbbbbb'));
+  assert.deepEqual(verdict(write.body), LET_GO);
   const f = entry(write.body, 'claude:61');
   assert.deepEqual([f.state, f.rechecks, f.accepted.comment], ['open', 0, 81]);
 });

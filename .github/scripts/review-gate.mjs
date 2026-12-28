@@ -122,9 +122,9 @@ const LOST_CLOSING = [
 ];
 // A Claude run found the comments it made on its head from its start to 2 minutes past its end.
 const FOUND_GRACE_MS = 2 * 60 * 1000;
-// The owner's comment that accepts one finding: this line first, naming the finding's id as the
-// gate's summary gives it, then any reason.
-const ACCEPT = /^\/accept-finding ([a-z]+:[^\s,]+)(?:\s+([\s\S]*))?$/;
+// The owner's comment that accepts one finding: this line first, with the finding's id and
+// fingerprint as the gate's summary gives them, then any reason.
+const ACCEPT = /^\/accept-finding (\S+) ([0-9a-f]{12})(?:\s+([\s\S]*))?$/;
 // One try of a gh call, at most (makeGh). A page answers in well under a second, and a listing of
 // 3,000 changed files, the most GitHub lists, is 30 pages; three tries and the 15 s of waits
 // between them come to about 6 minutes for one call. The job's 20 minutes (review-gate.yml)
@@ -1233,13 +1233,15 @@ function isReviewComment(c) {
 // The findings the owner accepted, oldest comment first, each by a comment of his own on the pull
 // request: written by his account, unchanged since, and not posted for him by a GitHub app, which
 // is how a Claude session in the cloud comments. A session on his computer posts with his own
-// token, which GitHub shows as him: a guard on the computer refuses that one, not the gate.
+// token, which GitHub shows as him: a guard on the computer refuses that one, not the gate. Its
+// two times must be the same: none of 217 of his comments had the second between them that
+// `untouched` allows a review's.
 function acceptances(comments) {
   return comments
-    .filter((c) => c.user?.login === OWNER && c.performed_via_github_app === null && untouched(c))
+    .filter((c) => c.user?.login === OWNER && c.performed_via_github_app === null && c.updated_at === c.created_at)
     .flatMap((c) => {
-      const [, id, reason] = String(c.body ?? '').match(ACCEPT) ?? [];
-      return id ? [{ id, by: OWNER, at: c.created_at, comment: c.id, reason: (reason ?? '').trim().slice(0, 500) }] : [];
+      const [, id, fingerprint, reason] = String(c.body ?? '').match(ACCEPT) ?? [];
+      return id ? [{ id, fingerprint, by: OWNER, at: c.created_at, comment: c.id, reason: (reason ?? '').trim().slice(0, 500) }] : [];
     })
     .sort((a, b) => a.comment - b.comment);
 }

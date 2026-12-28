@@ -48,6 +48,8 @@
 // the file, and puts process.emitWarning back before it returns; wholeFile decodes with
 // Node's Buffer.
 
+import { createHash } from 'node:crypto';
+
 export const LEDGER_MARKER = '<!-- review-gate-ledger v1 -->';
 // The line before the reviews record at the end of a decided result's summary (writeReviews):
 // an HTML comment, so no line of text a summary quotes can be it (escapeSummary).
@@ -560,6 +562,14 @@ function holds(f) {
   return f.blocking === true && f.accepted === undefined;
 }
 
+// A short print of what a finding says. An id can come to name another finding: a Codex one is only
+// a place in a review, and the run's own result replaces what a comment put there (decide). So an
+// acceptance gives the finding's fingerprint beside its id, and stands only while both match.
+function fingerprint(f) {
+  const said = [f.prio, f.where, f.first_head, f.text, f.detail ?? ''];
+  return createHash('sha256').update(JSON.stringify(said)).digest('hex').slice(0, 12);
+}
+
 // Due for a re-check at `head`: open, holding, raised at another head (an unknown
 // head counts as earlier) and not yet re-checked at this one.
 export function isDue(f, head) {
@@ -751,9 +761,10 @@ export function decide(input) {
     const prefix = `codex:${codex.runId}.${codex.runAttempt}`;
     for (const f of codexFindings(parseCodexItems(review), prefix, head, review)) record(f, true);
   }
-  for (const { id, ...acceptance } of input.accepted ?? []) {
+  for (const { id, fingerprint: said, ...acceptance } of input.accepted ?? []) {
     const i = at.get(id);
-    if (i !== undefined) findings[i] = { ...findings[i], accepted: findings[i].accepted ?? acceptance };
+    if (i === undefined || findings[i].accepted || said !== fingerprint(findings[i])) continue;
+    findings[i] = { ...findings[i], accepted: acceptance };
   }
   const recheckFailed = new Set();
   for (const lane of LANES) {
@@ -937,9 +948,12 @@ function judge(input, findings, recheckFailed, facts) {
     return result('failure', `open findings: ${open.length}${open.some((f) => f.split) ? ' (re-check split)' : ''}`);
   }
 
+  // A pass that rests on an acceptance says so.
+  const waived = findings.filter((f) => f.blocking && f.state !== 'closed' && f.accepted).length;
+  const but = waived > 0 ? `; ${waived} finding${waived > 1 ? 's' : ''} accepted by ${OWNER}` : '';
   const skips = LANES.filter((lane) => byDesign[lane] !== null).map((lane) => `${LANE_NAME[lane]}: ${byDesign[lane]}`);
-  if (skips.length > 0) return result('success', `skipped by design: ${skips.join('; ')}`);
-  return result('success', `clean: both reviews cleared ${head.slice(0, 7)}`);
+  if (skips.length > 0) return result('success', `skipped by design: ${skips.join('; ')}${but}`);
+  return result('success', `clean: both reviews cleared ${head.slice(0, 7)}${but}`);
 }
 
 // A reason as a title shows it: 'no reason' when there is none.
@@ -1166,9 +1180,9 @@ export function escapeSummary(text) {
 }
 
 // The title, the reviews record in words, a count of the findings by severity, then a table of
-// them: blocking ones still open first, then accepted ones, then advisory ones, then closed ones
-// with their commit and evidence; then the comment that accepts each one still held; last, the
-// record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, and as many comments, so the
+// them: blocking ones still open first, each with the line that accepts it, then accepted ones,
+// then advisory ones, then closed ones with their commit and evidence; then how to accept one; last,
+// the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
 // summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
 // loses the record, which a reader then takes as none. The title is escaped as a cell is
@@ -1199,21 +1213,32 @@ function summarize(title, findings, reviews) {
       f.prio === null ? '—' : `P${f.prio}`,
       cell(f.where, 100),
       cell(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160),
-      cell(f.evidence ?? '', 160),
+      lastCell(f),
     ];
     lines.push(`| ${cells.join(' | ')} |`);
   }
   if (rows.length > SUMMARY_ROWS) lines.push('', `${rows.length - SUMMARY_ROWS} more finding(s) are in the ledger.`);
-  const held = rows.filter((f) => holds(f) && f.state !== 'closed');
-  if (held.length > 0) {
+  if (rows.some(held)) {
     lines.push(
       '',
-      `To let one finding go, ${OWNER} comments its line on the pull request, with nothing before it and, if wanted, a reason after it. The gate's next run reads it: within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back.`,
-      '',
-      ...held.slice(0, SUMMARY_ROWS).map((f) => `- \`/accept-finding ${f.id}\``)
+      `To let one finding go, ${OWNER} posts the line that ends its row as a comment on the pull request, with nothing before it and, if wanted, a reason after it. An edited comment, or one an app posts for him, doesn't count. The gate's next run reads it: within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back from the gate's next run on; a pass stands until then.`
     );
   }
   return `${lines.join('\n')}${record}`;
+}
+
+// Whether a finding still holds the pull request.
+function held(f) {
+  return holds(f) && f.state !== 'closed';
+}
+
+// The last cell of a finding's row: the line that accepts one still held, offered only for an id
+// shaped like the gate's own, so no other text goes in unescaped; for an accepted one, the
+// comment that let it go, when and why; a closed one's evidence.
+function lastCell(f) {
+  if (held(f)) return /^[a-z]+:[\w.:]+$/.test(f.id) ? `\`/accept-finding ${f.id} ${fingerprint(f)}\`` : '';
+  if (f.blocking && f.state !== 'closed') return cell(`comment ${f.accepted.comment}, ${f.accepted.at}: ${f.accepted.reason || 'no reason given'}`, 160);
+  return cell(f.evidence ?? '', 160);
 }
 
 function stateText(f) {
@@ -1235,7 +1260,7 @@ function cell(text, limit) {
 // --- the rules file ---------------------------------------------------------------------
 
 // What a .github/risk-paths.yml means to the gate, judged as classify.mjs judges the file.
-// The caller passes yaml's parseDocument, so this file imports nothing.
+// The caller passes yaml's parseDocument, so this file imports no package.
 //   {kind: 'broken', problem}: a file the gate refuses. problem is 'carriage return' (one
 //     outside a CRLF line ending, which yaml reads as text and other readers as a line
 //     break, so the file means different rules to each); 'error' with yaml's error `code`
