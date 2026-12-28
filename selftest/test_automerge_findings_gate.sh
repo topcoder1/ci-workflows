@@ -1932,6 +1932,7 @@ done <<'ITEMS'
 1|- [P2] Test tokens isn't revoked at logout — src/auth.ts:12
 1|- [P2] Test tokens can't revoked at logout — src/auth.ts:12
 1|- [P2] Test tokens won't revoked at logout — src/auth.ts:12
+1|- [P2] Test tokens won`t expire — src/auth.ts:12
 1|- [P2] Test tokens can’t be revoked — src/auth.ts:12
 1|- [P2] Add a test for the retry path — src/a.py:1 - [P1] Close the file — src/b.py:2
 1|- [P2] Add a test for the retry path — src/a.py:1 - [p1] Close the file — src/b.py:2
@@ -2001,6 +2002,17 @@ done <<'BESIDE'
 1|(1). The retry loop never stops.
 1|1a) The retry loop never stops.
 1|1234567890. The retry loop never stops.
+1|(**1**) The retry loop never stops.
+1|(**a**) The retry loop never stops.
+1|[__2__] The retry loop never stops.
+1|**(**3**)** The retry loop never stops.
+1|`(4)`. The retry loop never stops.
+1|(_iv_). The retry loop never stops.
+1|aa) The retry loop never stops.
+1|(ab) The retry loop never stops.
+1|ac. The retry loop never stops.
+1|(first) The retry loop never stops.
+1|one) The retry loop never stops.
 1|dccclxxxviii. The retry loop never stops.
 1|-> The retry loop never stops.
 1|=> The retry loop never stops.

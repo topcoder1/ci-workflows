@@ -583,7 +583,8 @@ REVIEW_FOOTER_RE='(^|\n)<sub>[^\n]*</sub>[[:space:]]*$'
 # The title is at most 100 characters of plain words: letters and digits, with `'`,
 # `.`, `/`, `_` or `-` inside a word, read without its backticks and with one blank
 # between words. Any other mark could join a second problem or a fix, so it makes
-# the title a finding. Of about 1,090 real requests 5 had one, and the longest title
+# the title a finding, and so does a backtick inside a word (`won` and `t` round one
+# are no verb any more). Of about 1,090 real requests 5 had one, and the longest title
 # had 67 characters. The words, none of them the name of something in backticks, are:
 #   * Test or Assert, then anything but a statement. A STATEMENT_VERB with at most
 #     three words before it makes one (`Test credentials are accepted in
@@ -677,7 +678,7 @@ VERDICT_ENDS_LINE_RE='verdict[[:blank:]*_`]*:[[:blank:]*_`]*regression[[:space:]
 PROBLEM_SIGN_RE="$FINDING_RE"'|(^|[^[:alnum:]_])_*P[012]s?_*([^[:alnum:]_]|$)|regressions?[[:space:]*_`]*:|verdict[[:space:]*_`]*:[[:space:]*_`]*regression'
 TITLE_PROBLEM_RE="$PROBLEM_SIGN_RE|^assert.*[^[:alnum:]](before|prior|$ACCESS_WORD)([^[:alnum:]]|\$)|[^[:alnum:] '’./_-]|(^| )[^[:alnum:]]|[^[:alnum:]]( |\$)| (and(/or)?|then|but|or|plus|also) ((?!the )[^ ]+ ){0,2}$FIX_VERB( |\$)"
 # shellcheck disable=SC2016
-OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`]*[([#]{0,2}([0-9][[:alnum:].-]{0,8}|[0-9]+|[a-z][0-9]{0,3}|[ivxlcdm]{2,15})[*_`]*[]).:]{1,2}[*_`]*)[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
+OTHER_PROBLEM_RE="$PROBLEM_SIGN_RE"'|(^|\n)[ \t>]*(#{1,6}[ \t]+)?([^[:alnum:][:space:]>#<][^[:alnum:][:space:]#<]{0,8}|[*_`([#]{0,8}(([0-9][[:alnum:].-]{0,8}|[0-9]+|[a-z]{1,2}[0-9]{0,3}|[ivxlcdm]{2,15})[*_`]*[]).:]|[[:alnum:]]{1,9}[*_`]*[])])[]).:*_`]{0,8})[ \t]|(^|\n)(?![ \t])[^\n]*[^[:space:]]:[0-9]|(^|\n)[ \t>]+([*_([]*`)?(?![0-9]+:)[^[:space:]`:>][^[:space:]`:]*(`[*_]*)?:[0-9]+(?!\.?[0-9])'
 
 # The "last commit" a finding is measured against must be a commit that could
 # plausibly ANSWER it — i.e. one carrying the author's changes. `auto-update-branch`
@@ -966,7 +967,8 @@ check_pr() {
     [.[][]] | ([.[] | select(.created_at > $cutoff and from_codex) | .body | length] | add // 0) as $codex_size |
     # Whether the title of an item asks for a test and nothing else.
     def words: split(" ") | map(select(. != "")) | join(" ");
-    def asks: .prio == "2" and (.title | split("`")
+    def asks: .prio == "2"
+      and (.title | contains("`") and test("[[:alnum:]]`[[:alnum:]]") | not) and (.title | split("`")
       | (join(" ") | words | length <= 100 and test($twords; "i") and (test($tother; "i") | not))
         # Again with each name in backticks as an x: `test` may be a job, no request.
         and (to_entries | map(if .key % 2 == 1 then "x" else .value end) | join("") | words

@@ -170,7 +170,7 @@ const SIGNS = [
 const OTHER_PROBLEM = new RegExp(
   [
     ...SIGNS,
-    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<][^\\p{Alphabetic}\\p{Nd}\\s#<]{0,8}|[*_`]*[(\\[#]{0,2}(?:\\d[\\p{Alphabetic}\\p{Nd}.-]{0,8}|\\d+|[a-z]\\d{0,3}|[ivxlcdm]{2,15})[*_`]*[\\]).:]{1,2}[*_`]*)[ \\t]',
+    '^[ \\t>]*(?:#{1,6}[ \\t]+)?(?:[^\\p{Alphabetic}\\p{Nd}\\s>#<][^\\p{Alphabetic}\\p{Nd}\\s#<]{0,8}|[*_`(\\[#]{0,8}(?:(?:\\d[\\p{Alphabetic}\\p{Nd}.-]{0,8}|\\d+|[a-z]{1,2}\\d{0,3}|[ivxlcdm]{2,15})[*_`]*[\\]).:]|[\\p{Alphabetic}\\p{Nd}]{1,9}[*_`]*[\\])])[\\]).:*_`]{0,8})[ \\t]',
     '^(?![ \\t]).*\\S:\\d',
     '^[ \\t>]+(?:[*_([]*`)?(?!\\d+:)[^\\s`:>][^\\s`:]*(?:`[*_]*)?:\\d+(?!\\.?\\d)',
   ].join('|'),
@@ -415,6 +415,8 @@ function lineAround(body, start, length) {
 function isTestRequest({ prio, raw, detail }) {
   const title = raw.match(LOCATION)?.[1];
   if (prio !== 2 || title === undefined || !SAYS_TEST.test(detail)) return false;
+  // a backtick inside a word splits it: `won` and `t` round one are no verb any more
+  if (/[\p{Alphabetic}\p{Nd}]`[\p{Alphabetic}\p{Nd}]/u.test(title)) return false;
   const asWords = (parts) => parts.join('').split(' ').filter(Boolean).join(' ');
   const parts = title.split('`');
   const words = asWords(parts.map((part) => `${part} `));
