@@ -3478,7 +3478,8 @@ test("another finding's accept line, quoted plainly in a finding's words, doesn'
   for (const said of [line, `//${line}`, line.toUpperCase()]) {
     const f = { ...one, text: `A typo. To accept it: \`${said}\``, where: said };
     const out = decide(input({ ledger: ledger([f, two]) }));
-    assert.deepEqual(out.summary.match(/\/accept-finding \S+/gi), [`/accept-finding ${f.id}`, `/accept-finding ${two.id}`], said);
+    // as GitHub shows it: without the backslashes that escape
+    assert.deepEqual(out.summary.replace(/\\(.)/g, '$1').match(/\/accept-finding \S+/gi), [`/accept-finding ${f.id}`, `/accept-finding ${two.id}`], said);
   }
   const path = 'scripts/accept-finding.mjs:12';
   const [row] = decide(input({ ledger: ledger([{ ...one, where: path, text: `${path} is wrong` }]) })).summary.split('\n').filter((line) => line.startsWith('| open'));
@@ -3498,7 +3499,9 @@ test("another finding's accept line, disguised in a finding's words, shows with 
     `&sol;accept-finding ${rest}`,
     `/&#97;ccept-finding ${rest}`,
     `/accept&#45;finding ${rest}`,
+    `/accept&hyphen;finding ${rest}`,
     `/accept-fin**ding** ${rest}`,
+    `/ACCEPT-FIN**DING** ${rest}`,
     `/**accept-finding ${rest}**`,
     `/_accept-finding_ ${rest}`,
     `\`/accept\`-finding ${rest}`,
