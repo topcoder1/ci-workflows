@@ -3745,10 +3745,15 @@ test('a head with the same patch is no other head for a re-check, and an unknown
     [{ first_head: A, last_rechecked_head: A }, true],
     [{ first_head: null }, true],
     [{ first_head: null, last_rechecked_head: C }, false],
+    // closed once and open again (reopenDropped), which nothing but a re-check can settle
+    [{ first_head: C, rechecks: 1 }, true],
+    [{ first_head: C, rechecks: 2, last_rechecked_head: C }, false],
   ]) {
     assert.equal(isDue(finding(over), B, same), due, JSON.stringify(over));
     assert.equal(isDue(finding(over), B), true, 'told of no other head with the patch, it is due');
   }
+  // never at the very head that raised it
+  assert.equal(isDue(finding({ first_head: B, rechecks: 1 }), B, same), false);
   const closing = [run('fixed'), run('fixed')];
   const l = ledger([finding({ first_head: A })]);
   const out = decide(input({ ledger: l, samePatch: same, rechecks: { claude: recheck('claude', C, [{ id: 'claude:101', runs: closing }]) } }));

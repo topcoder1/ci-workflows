@@ -44,15 +44,17 @@ name: Review Gate
 #
 # A new head whose own patch is the earlier head's (a merge from the base branch, or a
 # rebase that changed nothing) carries on from it. While a review lane's own run there has
-# not ended, was cancelled or skipped every job, the gate goes by the last run of the lane
-# it knows to have ended. Where that run left a review of the same patch, the review is
+# not ended, was cancelled (as GitHub also calls a run whose job hit its time limit) or
+# skipped every job, the gate goes by the last run of the lane it knows to have ended
+# otherwise. Where that run left a review of the same patch, the review is
 # carried over: the summary, and the title of a pass, name the head it was made at.
 # Otherwise nothing older counts, and the head shows what its own run did. The gate looks
 # for such a run on the push's `before`, on the head of the finished run that started the
 # gate, and where its ledger last saw each lane end. A finding raised or re-checked on the
 # same patch is not re-checked again, unless it was closed and has opened since, so a merge
-# uses up none of its five re-checks; one closed before the carried reviews, or on the same
-# patch, stays closed. The two patches are compared through GitHub, each from where it left
+# uses up none of its five re-checks; one closed on the same patch stays closed, and so does
+# one closed before the carried reviews, while they count (see the known limits for what a
+# rebase does after). The two patches are compared through GitHub, each from where it left
 # the base branch (review-gate.mjs, samePatch); where the comparison fails or was cut short,
 # they count as different.
 #
@@ -235,18 +237,26 @@ name: Review Gate
 #   - The gate says nothing of a comment it refuses: the finding stays listed as open.
 # - Where a head has an earlier one's patch, the gate goes on from the earlier one:
 #   - A review carried over says nothing of how the patch works with what the base branch
-#     brought in: the lanes' own runs there do, and the gate can pass before they finish.
+#     brought in: the lanes' own runs there do, and the gate can pass before they finish, or
+#     where none starts, as on a merge pushed with a workflow's own token.
 #   - An open finding raised or re-checked on that patch is not re-checked, unless it was
 #     closed and has opened since, so one that the base branch itself settles stays open until
 #     a push changes the patch, or the owner accepts it. One that a re-check closed for what
 #     the base branch brought in stays closed if the base branch takes that back.
+#   - After a rebase that changed nothing, a finding closed on a commit the rebase dropped,
+#     where the patch was another one, stays closed only while a review is carried over. Once
+#     both lanes' own runs have ended there it opens again and is re-checked, so a head that
+#     passed waits again. One that has had its five re-checks is not, and needs the owner. So
+#     does such a one whose fix is taken back, even once the fix is there again.
 #   - A file's mode is not in GitHub's comparison: a push that only makes a file the pull
 #     request changes executable, or turns one it adds into a symbolic link, reads as the same
 #     patch.
 #   - A lane's run that failed can go unseen, and an older review be carried past it: one that
 #     no gate run read, as the caller's queue replaced the one its end started, on a head that
-#     no later one looked at or could compare; one that only a gate run which then held on a
-#     failed read saw; and one named only in a ledger the gate misses (see the ledgers above).
+#     no later one looked at or could compare; one that ended when the pull request had
+#     already moved on to another patch, which a later push takes back; one that only a gate
+#     run which then held on a failed read saw; and one named only in a ledger the gate misses
+#     (see the ledgers above).
 #     And where a lane has several runs, the one created last counts: an older one started
 #     again on an earlier head, which then ends badly, doesn't.
 #   - These count as a change even where nothing changed: a merge that touched lines next to
@@ -255,6 +265,9 @@ name: Review Gate
 #     for other bytes (`^` before a capital or one of `@[\]^_?`, as gh writes a control
 #     character, and U+FFFD); and 300 files or more, in the pull request or in what the base
 #     branch brought in.
+#   - A base branch rewritten under its own name goes unseen: where it dropped a commit the
+#     pull request holds, that commit is among the pull request's changes at both heads, and a
+#     review made before then, which never saw it there, is carried over.
 #   - Such a head can take about twice the requests to gate (see the budget comment in
 #     review-gate.mjs), so where every push to the base branch is merged into many open pull
 #     requests, the hour's limit is reached sooner.

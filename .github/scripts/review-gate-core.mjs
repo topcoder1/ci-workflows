@@ -14,10 +14,11 @@
 // (isTestRequest). A Claude finding's severity is the one it opens with (claudePrio). A [P3], a
 // Claude [P2] and a test request never block; the summary lists them, and counts the findings by
 // severity, those with none too. An earlier blocking finding is re-checked once per new head
-// (never at the head that raised it, nor at one where the pull request's own patch is the same:
-// isDue) and closes only when both re-check runs say `fixed` or `obsolete`. A finding the
-// repositories' owner accepted (review-gate.mjs, acceptances) stays recorded, with who, when,
-// which comment and why, and holds nothing while that comment stands.
+// (never at the head that raised it, nor at one where the pull request's own patch is the same,
+// unless it was closed and has opened since: isDue) and closes only when both re-check runs say
+// `fixed` or `obsolete`. A finding the repositories' owner accepted (review-gate.mjs,
+// acceptances) stays recorded, with who, when, which comment and why, and holds nothing while
+// that comment stands.
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
@@ -686,9 +687,13 @@ function fingerprint(f) {
 // own patch is the same (`same`, asked only when the answer turns on it) is no other head:
 // nothing of the pull request's own has changed since, so a merge from the base branch uses up no
 // re-check, even where what it brought in settles the finding (review-gate.yml's known limits).
+// One that was closed and is open again (reopenDropped) is due even on the patch it was raised on:
+// a re-check has answered since, and no other would come before the patch changes.
 export function isDue(f, head, same = () => false) {
   const here = (sha) => sha === head || (sha !== null && same(sha));
-  return f.state === 'open' && holds(f) && !here(f.first_head) && !here(f.last_rechecked_head);
+  const reopened = f.rechecks > 0 && f.last_rechecked_head === null;
+  const raisedHere = reopened ? f.first_head === head : here(f.first_head);
+  return f.state === 'open' && holds(f) && !raisedHere && !here(f.last_rechecked_head);
 }
 
 // One re-check (two independent runs) of a finding at `head`. A finding not due there
@@ -728,8 +733,8 @@ export function applyRecheck(f, runs, head, same) {
 // dropped it) is open again, its re-check count kept; one that has had its five
 // re-checks comes back capped, never re-checked a sixth time. For a head that goes by reviews of
 // an earlier one, review-gate.mjs asks of that one (gateHead), and it also takes a commit with
-// the head's own patch as one it descends from. It is due again even on the patch it was last
-// re-checked on: what closed it is gone, so nothing else would close it there.
+// the head's own patch as one it descends from. It is due again even on the patch it was raised or
+// last re-checked on (isDue): what closed it is gone, so nothing else would close it there.
 export function reopenDropped(l, descends) {
   return {
     ...l,

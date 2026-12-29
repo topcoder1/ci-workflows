@@ -5002,6 +5002,17 @@ test('a comparison that fails holds a closed finding closed, and the next run go
   assert.equal(entry(atHead(w, MERGE[1]), 'claude:41').state, 'closed');
 });
 
+test("a comparison whose answer can't be read holds the head, and opens no closed finding", () => {
+  const closed = finding('claude:41', { first_head: D, state: 'closed', closed_head: D, rechecks: 5, last_rechecked_head: D, evidence: 'it stops now' });
+  const w = mergedWorld({ heads: [], ledger: [closed] });
+  w.compare[`${D}...${A}`] = 'sideways';
+  assert.equal(gate(w, { event: syncEvent(D, A) }).code, 1);
+  assert.deepEqual(required(w, A), pending(READ_FAILED));
+  w.compare[`${D}...${A}`] = 'ahead';
+  gate(w, { event: sweepEvent() });
+  assert.equal(required(w, A).conclusion, 'success');
+});
+
 test('a fix that is taken back brings the finding back with it', () => {
   const FIXED = changed('src/app.py', '@@ -10,3 +10,5 @@ def run():\n a\n+b\n+fixed\n c\n d', { sha: hex(0x911) });
   const fixed = { status: 'fixed', evidence: 'src/app.py:12 stops' };
@@ -5032,18 +5043,31 @@ test('a fix that is taken back brings the finding back with it', () => {
     w.compare[`${A}...${C}`] = 'ahead';
     w.compare[`${B}...${A}`] = 'behind';
     w.commits[7].push(commit(C));
-    push(w, B, C);
-    assert.equal(entry(atHead(w, C), id).state, 'open', name);
-    assert.notEqual(required(w, C).conclusion, 'success', `${name}: A's reviews never saw the fix`);
+    const r = push(w, B, C, { dueOut: scratch() });
+    assert.deepEqual(required(w, C), pending('waiting: re-check of 1 earlier finding(s)'), `${name}: A's reviews never saw the fix`);
+    assert.match(r.stdout, new RegExp(`recheck_${lane}=true`), name);
+    // that re-check finds it unfixed, and a merge from main after it uses up no other
+    const still = { status: 'not_fixed', evidence: 'src/app.py:12 loops' };
+    const answer = (head, runs) => writeFileSync(join(rechecks, `recheck-${lane}.json`), JSON.stringify([{ schema: 1, pr: 7, lane, head_sha: head, results: [{ id, runs }] }]));
+    answer(C, [still, still]);
+    gate(w, { event: syncEvent(B, C), rechecks });
+    const { rechecks: used } = entry(atHead(w, C), id);
+    const F = MERGE[3];
+    w.runs[F] = lanesOn(F, 1015);
+    w.patches[`main...${F}`] = compared(MAIN[0], [OWN_CHANGE], 'ahead');
+    for (const sha of [A, B, C]) w.compare[`${sha}...${F}`] = 'ahead';
+    w.commits[7].push(commit(F));
+    push(w, C, F, { dueOut: scratch() });
+    assert.deepEqual([required(w, F), entry(atHead(w, F), id).rechecks], [done('failure', 'open findings: 1'), used], name);
     // the next head puts it back, with B's patch: one more re-check closes the finding again
     const E = MERGE[4];
-    w.runs[C] = w.runs[C].map((r) => ({ ...r, status: 'completed', conclusion: 'cancelled' }));
+    for (const sha of [C, F]) w.runs[sha] = w.runs[sha].map((run) => ({ ...run, status: 'completed', conclusion: 'cancelled' }));
     w.runs[E] = lanesOn(E, 1020);
     w.patches[`main...${E}`] = compared(MAIN[0], [FIXED], 'ahead');
-    for (const sha of [A, B, C]) w.compare[`${sha}...${E}`] = 'ahead';
+    for (const sha of [A, B, C, F]) w.compare[`${sha}...${E}`] = 'ahead';
     w.commits[7].push(commit(E));
-    writeFileSync(join(rechecks, `recheck-${lane}.json`), JSON.stringify([{ schema: 1, pr: 7, lane, head_sha: E, results: [{ id, runs: [fixed, fixed] }] }]));
-    push(w, C, E, { rechecks });
+    answer(E, [fixed, fixed]);
+    push(w, F, E, { rechecks });
     assert.equal(entry(atHead(w, E), id).state, 'closed', name);
     for (const each of ['claude', 'codex']) gate(w, { event: runEvent(ended(w, E, each, 'success', {})) });
     assert.deepEqual(required(w, E), done('success', `clean: both reviews cleared ${E.slice(0, 7)}`), name);
@@ -5063,6 +5087,9 @@ test('a rebase that changes nothing reopens no finding closed before the head it
   w.compare[`${Z}...${MERGE[0]}`] = 'diverged';
   push(w, A, MERGE[0]);
   assert.deepEqual(required(w, MERGE[0]), BOTH_CARRIED);
+  // until the reviews are the head's own, as on any head that dropped Z (review-gate.yml's known limits)
+  for (const lane of ['claude', 'codex']) gate(w, { event: runEvent(ended(w, MERGE[0], lane, 'success', {})) });
+  assert.deepEqual(required(w, MERGE[0]), done('failure', 'needs Jonathan: 1 finding(s) disputed or re-checked 5 times'));
 });
 
 test('a review made against another base branch, or one that names none, is not carried', () => {
@@ -5161,6 +5188,25 @@ test('the same patch where main changed the same file too is told by its lines, 
   }
 });
 
+test('one file or one hunk that changed among others that did not makes another patch', () => {
+  const second = (line, sha) => changed('src/b.py', `@@ -1,2 +1,3 @@\n x\n+${line}\n y`, { sha: hex(sha) });
+  const hunksAt = (from, line, sha) =>
+    changed('src/app.py', `@@ -${from},3 +${from},4 @@\n a\n+b\n c\n d\n@@ -${from + 50},2 +${from + 51},3 @@\n x\n+${line}\n y`, { sha: hex(sha) });
+  const waits = pending('waiting: Claude review');
+  for (const [name, first, own, moved, title] of [
+    ['the second of two files', [OWN_CHANGE, second('safe()', 0x940)], [OWN_CHANGE, second('unsafe()', 0x941)], ELSEWHERE, waits],
+    ['the first of two files', [second('safe()', 0x940), OWN_CHANGE], [second('unsafe()', 0x941), OWN_CHANGE], ELSEWHERE, waits],
+    ['neither file', [OWN_CHANGE, second('safe()', 0x940)], [OWN_CHANGE, second('safe()', 0x940)], ELSEWHERE, BOTH_CARRIED],
+    ['one of two hunks in a file main changed too', [hunksAt(10, 'safe()', 0x950)], [hunksAt(15, 'unsafe()', 0x951)], ABOVE, waits],
+    ['neither hunk', [hunksAt(10, 'safe()', 0x950)], [hunksAt(15, 'safe()', 0x951)], ABOVE, BOTH_CARRIED],
+  ]) {
+    const w = mergedWorld({ heads: [MERGE[0]], first, own: () => own, moved: [moved] });
+    gate(w, { event: syncEvent(D, A) });
+    push(w, A, MERGE[0]);
+    assert.deepEqual(required(w, MERGE[0]), title, name);
+  }
+});
+
 test('a file whose changes GitHub gives no way to compare counts as changed, though both readings are alike', () => {
   const renamed = { ...OWN_CHANGE, filename: 'src/new.py', previous_filename: 'src/app.py', status: 'renamed' };
   const onEmpty = changed('src/app.py', '@@ -0,0 +1 @@\n+b');
@@ -5183,6 +5229,8 @@ test('a patch that cannot be compared counts as changed, and holds nothing else 
     ['no files in it', (w) => delete w.patches[`main...${A}`].files],
     ['a file with no name', (w) => delete w.patches[`main...${MERGE[0]}`].files[0].filename],
     ['no merge base', (w) => (w.patches[`main...${MERGE[0]}`].merge_base_commit = null)],
+    ['no merge base at either head', (w) => [A, MERGE[0]].forEach((sha) => (w.patches[`main...${sha}`].merge_base_commit = null))],
+    ['a file that says nothing of its blob, at either head', (w) => [A, MERGE[0]].forEach((sha) => (w.patches[`main...${sha}`].files = [{ ...OWN_CHANGE, sha: undefined }]))],
   ]) {
     const w = mergedWorld({ heads: [MERGE[0]], own: () => [{ ...OWN_CHANGE }], ledger: [finding('claude:41', { first_head: A })] });
     gate(w, { event: syncEvent(D, A) });
