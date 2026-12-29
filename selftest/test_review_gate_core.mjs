@@ -1207,7 +1207,7 @@ test('decide passes a pull request whose only Codex findings are test requests, 
     assert.deepEqual(out.due, { claude: [], codex: [] });
     assert.equal(out.ledger.findings.length, 1);
     assert.equal(out.ledger.findings[0].blocking, false);
-    assert.match(out.summary, /\| advisory \| Codex \| P2 \| src\/retry\.py:12-20 \|/);
+    assert.match(out.summary, /\| advisory \| Codex \| P2 \| ` src\/retry\.py:12-20 ` \|/);
   }
   const real = review.replace('Add a test for the retry path', 'Stop the retry loop');
   assert.equal(decide(input({ lanes: { ...lanes, codex: codexReviewed(real) } })).conclusion, 'failure');
@@ -2425,7 +2425,7 @@ test('a PR that changes other workflow or action files never passes: a would-be 
     conclusion: 'failure',
     title: 'needs Jonathan: changes workflow files (".github/workflows/new.yml"); clean: both reviews cleared bbbbbbb',
   });
-  assert.ok(out.summary.startsWith(`${out.title}\n`), out.summary);
+  assert.ok(out.summary.startsWith(`\` ${out.title} \`\n`), out.summary);
   // the path comes from the pull request, so it is JSON-quoted
   assert.deepEqual(verdict(judged({ workflowFilesChanged: ['.github/actions/a "b"/*x*.yml'] })), {
     conclusion: 'failure',
@@ -2636,7 +2636,7 @@ test('decide makes a lone VERDICT: REGRESSION on the current head an open findin
   // the summary row shows the verdict line
   assert.ok(
     out.summary.includes(
-      '| open | Codex | — |  | VERDICT: REGRESSION — why: its review may tell of a problem that no other row names, so read it whole before accepting this | `/accept-finding codex:904.1:v 3355dc6f964b` |'
+      '| open | Codex | — |  | ` VERDICT: REGRESSION — why: its review may tell of a problem that no other row names, so read it whole before accepting this ` | `/accept-finding codex:904.1:v 3355dc6f964b` |'
     ),
     out.summary
   );
@@ -2747,7 +2747,7 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
   assert.equal(
     listed.summary,
     [
-      'open findings: 2 (re-check split)',
+      '` open findings: 2 (re-check split) `',
       '',
       'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
       '',
@@ -2755,10 +2755,10 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
       '',
       '| State | Lane | Priority | Where | Finding | Evidence |',
       '| --- | --- | --- | --- | --- | --- |',
-      '| open | Claude | — | src/app.py:12 | First line. | `/accept-finding claude:101 9932452e3ccf` |',
-      '| open, re-checked 2, split | Codex | P1 | src/app.py:40-42 | Stop retrying on a 4xx reply — src/app.py:40-42 | `/accept-finding codex:902.1:0 8ab5293fe903` |',
-      '| advisory | Codex | P3 | src/u.py:1-1 | Rename the helper \\| \\<b>now\\</b> |  |',
-      '| closed at bbbbbbb | Claude | — | src/app.py:12 | The retry loop never stops on a 4xx reply. | returns on a 4xx reply |',
+      '| open | Claude | — | ` src/app.py:12 ` | ` First line. ` | `/accept-finding claude:101 9932452e3ccf` |',
+      '| open, re-checked 2, split | Codex | P1 | ` src/app.py:40-42 ` | ` Stop retrying on a 4xx reply — src/app.py:40-42 ` | `/accept-finding codex:902.1:0 8ab5293fe903` |',
+      '| advisory | Codex | P3 | ` src/u.py:1-1 ` | ` Rename the helper \\| \\<b>now\\</b> ` |  |',
+      '| closed at bbbbbbb | Claude | — | ` src/app.py:12 ` | ` The retry loop never stops on a 4xx reply. ` | ` returns on a 4xx reply ` |',
       '',
       LET_GO,
       '',
@@ -2768,7 +2768,7 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
   const clean = decide(input());
   assert.equal(
     clean.summary,
-    `clean: both reviews cleared bbbbbbb\n\nReviews on bbbbbbb: Claude reviewed; Codex reviewed.\n\nNo findings recorded on this PR.\n\n${writeReviews(clean.reviews)}`
+    `\` clean: both reviews cleared bbbbbbb \`\n\nReviews on bbbbbbb: Claude reviewed; Codex reviewed.\n\nNo findings recorded on this PR.\n\n${writeReviews(clean.reviews)}`
   );
 });
 
@@ -2904,7 +2904,7 @@ test('the summary counts the findings by severity, those with none too', () => {
   ]);
   const lines = decide(input({ ledger: l })).summary.split('\n');
   assert.deepEqual(lines.slice(0, 6), [
-    'open findings: 2',
+    '` open findings: 2 `',
     '',
     'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
     '',
@@ -3138,7 +3138,7 @@ test('the summary says the record in words under the title and ends with it whol
   assert.equal(
     out.summary,
     [
-      'clean: both reviews cleared bbbbbbb',
+      '` clean: both reviews cleared bbbbbbb `',
       '',
       'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
       '',
@@ -3419,7 +3419,7 @@ test('accepting the one finding a review lists leaves the check red while the re
   assert.deepEqual([asked.id, other.id], ['codex:904.1:0', 'codex:904.1:v']);
   const one = decide(world([accept(asked)]));
   assert.deepEqual(verdict(one), { conclusion: 'failure', title: 'open findings: 1' });
-  assert.match(one.summary, /\| VERDICT: REGRESSION — why: its review may tell of a problem that no other row names, so read it whole before accepting this \|/);
+  assert.match(one.summary, /\| ` VERDICT: REGRESSION — why: its review may tell of a problem that no other row names, so read it whole before accepting this ` \|/);
   assert.equal(decide(world([accept(asked), accept(other)])).conclusion, 'success');
 });
 
@@ -3430,7 +3430,7 @@ test('a [P2] that only its explanation holds: its row says why, its line accepts
   const before = decide(world(never, []));
   assert.deepEqual(verdict(before), { conclusion: 'failure', title: 'open findings: 1' });
   const [f] = before.ledger.findings;
-  const row = `| open | Codex | P2 | src/retry.py:12-20 | Add a test for the retry path — src/retry.py:12-20 — why: ${never} | \`/accept-finding codex:904.1:0 ${fingerprint(f)}\` |`;
+  const row = `| open | Codex | P2 | \` src/retry.py:12-20 \` | \` Add a test for the retry path — src/retry.py:12-20 — why: ${never} \` | \`/accept-finding codex:904.1:0 ${fingerprint(f)}\` |`;
   assert.ok(before.summary.includes(row), before.summary);
   const yes = accept(f);
   const passed = decide(world(never, [yes]));
@@ -3444,7 +3444,7 @@ test('a [P2] that only its explanation holds: its row says why, its line accepts
 test('a row says why only while its finding is held, on one cut line', () => {
   const long = codexFinding({ first_head: B, detail: `First, | a pipe.\n\n${'é'.repeat(300)}` });
   const row = (over, accepted = []) => decide(input({ ledger: ledger([{ ...long, ...over }]), accepted })).summary.split('\n').find((line) => line.includes(long.where));
-  const why = row({}).match(/ — why: (.*?) \| `\/accept-finding /)[1];
+  const why = row({}).match(/ — why: (.*?) ` \| `\/accept-finding /)[1];
   assert.match(why, /^First, \\\| a pipe\. é+…$/);
   assert.ok([...why].length <= 162, String([...why].length));
   for (const now of [row({}, [accept(long)]), row({ state: 'closed', closed_head: B }), row({ prio: 3, blocking: false }), row({ detail: '' })]) assert.doesNotMatch(now, /why:/);
@@ -3463,13 +3463,13 @@ test("the summary gives, in its own row, the line that accepts each finding stil
   assert.deepEqual(got.map((cells) => [cells[0], cells[5]]), [
     ['open', `\`/accept-finding claude:1 ${fingerprint(all[0])}\``],
     ['capped after 5 re-checks', `\`/accept-finding codex:902.1:0 ${fingerprint(all[3])}\``],
-    ['accepted by topcoder1', 'comment 5001: a known limit \\| \\<b>see\\</b>'],
+    ['accepted by topcoder1', '` comment 5001: a known limit \\| \\<b>see\\</b> `'],
     ['advisory', ''],
-    ['closed at bbbbbbb', 'gone'],
+    ['closed at bbbbbbb', '` gone `'],
   ]);
   // a table row keeps its six cells, which a report outside this repository reads
   for (const cells of got) assert.equal(cells.join(' | ').replace(/\\\|/g, '').split('|').length, 6, cells.join(' | '));
-  assert.equal(rows([accept(all[1], { reason: '' })])[2][5], 'comment 5001: no reason given');
+  assert.equal(rows([accept(all[1], { reason: '' })])[2][5], '` comment 5001: no reason given `');
 });
 
 test("another finding's accept line, quoted plainly in a finding's words, doesn't show as one that works; a path keeps its slash", () => {
@@ -3485,10 +3485,12 @@ test("another finding's accept line, quoted plainly in a finding's words, doesn'
   assert.deepEqual(row.split(' | ').slice(3, 5), [`\` ${path} \``, `\` ${path} is wrong \``]);
 });
 
-// The text of a cell that is one code span, in which GitHub finds no Markdown, entity, link or math.
+// The text in a code span that is the whole of a cell or line. GitHub reads nothing in it as
+// Markdown, an entity, an address, math or a tag; it ends at the first run of backticks as long
+// as its own, and takes none over 80 (checked with its renderer, 2026-12-29).
 const inCode = (cell) => {
   const [, fence, text] = cell.match(/^(`+) (.*) \1$/) ?? assert.fail(cell);
-  assert.ok(!(text.match(/`+/g) ?? []).includes(fence), cell);
+  assert.ok(fence.length <= 80 && !(text.match(/`+/g) ?? []).includes(fence), cell);
   return text.replace(/\\([\\<|])/g, '$1');
 };
 
@@ -3499,25 +3501,18 @@ test("another finding's accept line, disguised in a finding's words, shows with 
     const row = decide(input({ ledger: ledger([{ ...one, ...over }, two]) })).summary.split('\n').find((line) => line.includes(one.id));
     return row.match(/^\| open \| Codex \| P1 \| (.*?) \| (.*) \| `\/accept-finding codex:/).slice(1);
   };
-  // GitHub would show each as the words of an accept line, and most as one that works
+  // outside a code span GitHub shows the words of an accept line for each but the last two, which
+  // open a tag
   const disguised = [
     `&#47;accept-finding ${rest}`,
-    `&#x2F;accept-finding ${rest}`,
-    `&sol;accept-finding ${rest}`,
-    `/&#97;ccept-finding ${rest}`,
-    `/accept&#45;finding ${rest}`,
-    `/accept&hyphen;finding ${rest}`,
     `/accept-fin**ding** ${rest}`,
-    `/ACCEPT-FIN**DING** ${rest}`,
-    `/**accept-finding ${rest}**`,
-    `/_accept-finding_ ${rest}`,
     `\`/accept\`-finding ${rest}`,
     `\`\`a\`\` | \\| \\ < **/accept**-finding ${rest}`,
     `/accept-[fin](https://example.com/a(b)c "t")ding ${rest}`,
-    `https://github.com/o/r/commit/%2Faccept%2dfinding%20${rest}`,
-    `https://github.com/o/r/compare/a...%2Faccept%2Dfinding ${rest}`,
-    `$\\text{/accept-finding\\ ${rest}}$`,
+    `https://github.com/o/r/commit/%2Faccept%2Dfinding%20${rest}`,
     `$\\text{/accept-f\\U{69}nding\\ ${rest}}$`,
+    'See https://example.com/a</td>/accept-',
+    `www.example.com/a</td>finding ${rest}`,
   ];
   for (const said of disguised) {
     const [where, finds] = shown({ where: said, text: said, detail: said });
@@ -3527,6 +3522,7 @@ test("another finding's accept line, disguised in a finding's words, shows with 
   // the first line and the explanation share a cell: what one opens, the other could close
   for (const [text, detail] of [
     ['a ` b', `&#47;accept-finding ${rest}`],
+    [`&#47;accept-finding ${rest}`, '`'.repeat(80)],
     [`$\\text{/accept-finding\\ ${rest}`, 'x}$'],
   ]) {
     assert.equal(inCode(shown({ text, detail })[1]), `${text} — why: ${detail}`);
@@ -3534,16 +3530,22 @@ test("another finding's accept line, disguised in a finding's words, shows with 
 });
 
 test("a path in the summary's first line shows as written, whatever GitHub could make of it", () => {
-  const path = '.github/workflows/$\\text{a}$&#47;b.yml';
-  const out = decide(input({ workflowFilesChanged: [path], ledger: ledger([]) }));
-  assert.equal(out.title, `needs Jonathan: changes workflow files (${JSON.stringify(path)}); clean: both reviews cleared bbbbbbb`);
-  assert.equal(inCode(out.summary.split('\n')[0]), out.title);
-});
-
-test("a finding's words keep their Markdown where nothing in them can show as other words", () => {
-  const said = 'Quote `"dir"` && [P2] *both* arms of a[0] (1 & 2); R&D';
-  const f = finding({ first_head: B, text: said });
-  assert.ok(decide(input({ ledger: ledger([f]) })).summary.includes(`| ${said} |`));
+  const first = (path) => {
+    const out = decide(input({ workflowFilesChanged: [path], ledger: ledger([]) }));
+    assert.equal(out.title, `needs Jonathan: changes workflow files (${JSON.stringify(path)}); clean: both reviews cleared bbbbbbb`);
+    return [inCode(out.summary.split('\n')[0]), out.title];
+  };
+  for (const path of ['.github/workflows/$\\text{a}$&#47;b.yml', '.github/workflows/www.a.b/c<details>.yml', `.github/workflows/${'`'.repeat(80)}&#47;.yml`]) {
+    const [shown, title] = first(path);
+    assert.equal(shown, title);
+  }
+  // a plain accept line loses its slash
+  const [bare, title] = first('.github/workflows/accept-finding claude:2 3355dc6f964b .yml');
+  assert.equal(bare, title.replace('/accept-finding', 'accept-finding'));
+  // backticks in runs of every length up to 80 leave no fence GitHub takes
+  const runs = Array.from({ length: 80 }, (_, i) => '`'.repeat(i + 1)).join('.');
+  const [quotes, full] = first(`.github/workflows/${runs}&#47;.yml`);
+  assert.equal(quotes, full.replaceAll('`', "'"));
 });
 
 test('how to accept a finding is told only while one is held, and no line is offered for an id the gate would not make', () => {
@@ -3689,7 +3691,7 @@ test("the summary's first line escapes `<` in a path the title quotes, as a cell
     })
   );
   assert.equal(skip.title, 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/<!-- a -->.yml" is always-review');
-  assert.equal(firstLine(skip), 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/\\<!-- a -->.yml" is always-review');
+  assert.equal(firstLine(skip), '` needs Jonathan: Codex skips this pull request (not run for class standard) but "config/\\<!-- a -->.yml" is always-review `');
   assert.equal(
     skip.summary,
     `${firstLine(skip)}\n\nReviews on bbbbbbb: Claude reviewed; Codex skipped by design (not run for class standard).\n\nNo findings recorded on this PR.\n\n${writeReviews(skip.reviews)}`
@@ -3698,17 +3700,17 @@ test("the summary's first line escapes `<` in a path the title quotes, as a cell
   const closed = finding({ state: 'closed', closed_head: B, evidence: 'returns on a 4xx reply', rechecks: 1, last_rechecked_head: B });
   const changed = decide(input({ workflowFilesChanged: ['.github/workflows/<!--x.yml'], ledger: ledger([closed]) }));
   assert.equal(changed.title, 'needs Jonathan: changes workflow files (".github/workflows/<!--x.yml"); clean: both reviews cleared bbbbbbb');
-  assert.equal(firstLine(changed), 'needs Jonathan: changes workflow files (".github/workflows/\\<!--x.yml"); clean: both reviews cleared bbbbbbb');
+  assert.equal(firstLine(changed), '` needs Jonathan: changes workflow files (".github/workflows/\\<!--x.yml"); clean: both reviews cleared bbbbbbb `');
   assert.ok(changed.summary.includes('\n| closed at bbbbbbb | Claude |'), changed.summary);
 });
 
-test('a summary escapes each backslash as it escapes `<`, so text it quotes keeps its backslashes and opens no tag: in a cell and on the first line', () => {
+test('a summary escapes each backslash as it escapes `<`, so no `<` it quotes is a raw one: in a cell and on the first line', () => {
   const BS = String.fromCharCode(92);
   // a `<` after an even run of backslashes, none included, which Markdown reads raw
   const rawLt = /(?<!\\)(?:\\\\)*</;
   // a finding's text, in its cell
   const cellOut = decide(input({ ledger: ledger([finding({ text: `Close it ${BS}<details>hidden`, first_head: B })]) }));
-  assert.ok(cellOut.summary.includes(`| Close it ${BS.repeat(3)}<details>hidden |`), cellOut.summary);
+  assert.ok(cellOut.summary.includes(`| \` Close it ${BS.repeat(3)}<details>hidden \` |`), cellOut.summary);
   assert.doesNotMatch(lessMarker(cellOut.summary), rawLt);
   // a path the title quotes as JSON, which doubles its backslash; the first line escapes each
   // backslash and the `<` again
@@ -3721,6 +3723,6 @@ test('a summary escapes each backslash as it escapes `<`, so text it quotes keep
   );
   const said = (quoted) => `needs Jonathan: Codex skips this pull request (not run for class standard) but "${quoted}" is always-review`;
   assert.equal(skip.title, said(`config/${BS.repeat(2)}<a>.yml`));
-  assert.equal(skip.summary.split('\n')[0], said(`config/${BS.repeat(5)}<a>.yml`));
+  assert.equal(skip.summary.split('\n')[0], `\` ${said(`config/${BS.repeat(5)}<a>.yml`)} \``);
   assert.doesNotMatch(lessMarker(skip.summary), rawLt);
 });

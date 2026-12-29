@@ -1048,7 +1048,7 @@ test('only the full marker, as the last line of a Codex review comment by github
 test("(k) the summary ends with the gate scripts commit and the gate run's link; nothing rests on details_url, which GitHub ignores on these runs", () => {
   const write = onlyWrite(gate(cleanWorld()));
   assert.ok(write.body.output.summary.endsWith(`\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`), write.body.output.summary);
-  assert.ok(write.body.output.summary.startsWith('clean: both reviews cleared bbbbbbb\n'));
+  assert.ok(write.body.output.summary.startsWith('` clean: both reviews cleared bbbbbbb `\n'));
   assert.equal('details_url' in write.body, false);
 });
 
@@ -2659,7 +2659,7 @@ test('a title with a long path list is cut to 255 characters; the summary keeps 
   assert.ok(Buffer.byteLength(title) <= 255, `${Buffer.byteLength(title)} bytes`);
   assert.ok(title.endsWith('…'));
   assert.ok(full.startsWith(title.slice(0, -1)));
-  assert.equal(summary.split('\n')[0], full);
+  assert.equal(summary.split('\n')[0], `\` ${full} \``);
   assert.equal(write.body.conclusion, 'failure');
 });
 

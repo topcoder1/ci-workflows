@@ -1262,13 +1262,13 @@ export function isIssueComment(c) {
   return (c.body === undefined || typeof c.body === 'string') && typeof c.created_at === 'string';
 }
 
-// Text a check run's summary quotes, with each `\` and `<` escaped by a backslash, in one
-// pass. Outside a code span, Markdown reads `\\` as a backslash and `\<` as a `<`, so no
-// backslash in the text is lost, and no `<` in it opens an HTML tag or comment that hides
-// the rest of the summary. Escaping `<` alone isn't enough: a backslash before it would
-// escape the added one instead, leaving the `<` raw. review-gate.mjs escapes the summaries
-// it makes itself with it too (own). It is also what keeps quoted text from making the reviews
-// record's marker line, which starts with `<` (REVIEWS_MARKER).
+// Text a check run's summary quotes, with each `\` and `<` escaped by a backslash, in one pass,
+// so that no `<` in it is raw: a backslash before one would escape the added one instead. That
+// keeps quoted text from making the reviews record's marker line, which starts with `<`
+// (REVIEWS_MARKER), and, in Markdown, from opening an HTML tag or comment that hides the rest of
+// the summary, but for one in a bare web address: GitHub takes the backslash into its link. So
+// what a decided summary quotes goes in a code span as well (code), where both show. The
+// summaries review-gate.mjs makes itself (own) have this alone.
 export function escapeSummary(text) {
   return text.replace(/[\\<]/g, '\\$&');
 }
@@ -1279,10 +1279,10 @@ export function escapeSummary(text) {
 // evidence; then how to accept one; last, the record whole (writeReviews). At most SUMMARY_ROWS
 // rows, each cell cut, so the summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
-// loses the record, which a reader then takes as none. The title is quoted as a cell is, for the
-// path it can hold. The title itself (output.title) stays as written.
+// loses the record, which a reader then takes as none. The title goes in a code span as a cell
+// does, uncut, for the path it can hold. The title itself (output.title) stays as written.
 function summarize(title, findings, reviews) {
-  const heading = quoted(title);
+  const heading = code(oneLine(title, Infinity));
   const record = `\n\n${writeReviews(reviews)}`;
   if (findings.length === 0) return `${heading}\n\n${reviewsLine(reviews)}\n\nNo findings recorded on this PR.${record}`;
   const rank = (f) => (!f.blocking ? 2 : f.state === 'closed' ? 3 : f.accepted ? 1 : 0);
@@ -1305,7 +1305,7 @@ function summarize(title, findings, reviews) {
       LANE_NAME[f.lane] ?? f.lane,
       f.prio === null ? '—' : `P${f.prio}`,
       cell(f.where, 100),
-      quoted(oneLine(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160) + why(f)),
+      cell(oneLine(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160) + why(f), Infinity),
       lastCell(f),
     ];
     lines.push(`| ${cells.join(' | ')} |`);
@@ -1353,32 +1353,28 @@ function stateText(f) {
   return ['open', ...notes.filter(Boolean)].join(', ');
 }
 
-// One table cell of quoted text.
+// One table cell of quoted text, on one line, cut. A `|` in it must not split the row.
 function cell(text, limit) {
-  return quoted(oneLine(text, limit));
+  return code(oneLine(text, limit)).replace(/\|/g, '\\|');
 }
 
-// Quoted text on one line, cut. A line that accepts a finding loses its slash.
+// A line that accepts a finding, quoted plainly, loses its slash: it can't be copied for the
+// row's own and let another finding go in this one's place.
 function oneLine(text, limit) {
   return clip(text.replace(/\s+/g, ' ').trim().replace(/\/+(?=accept-finding )/gi, ''), limit);
 }
 
-// Text GitHub can show as other words than it is written in: an entity, a link, math, or an
-// address with a `%` code, which GitHub decodes where it shortens a link of its own.
-const OTHER_WORDS = /&#?\w+;|\]\(|\$|%[0-9a-f]{2}/i;
-
-// A quoted line, with `\` and `<` escaped (escapeSummary), then `|`: a finding's text must not
-// split its row, open an HTML tag or comment that hides the rest of the summary, or lose a
-// backslash. `|` comes last, so its escape's backslash isn't doubled. Nor may it show a line that
-// accepts another finding, to be copied for the row's own: text of OTHER_WORDS, or with that
-// command's letters whatever stands between them, goes in a code span, which GitHub shows as
-// written, but for the escapes' own backslashes. A whole cell goes through here at once: a
-// backtick or `$` in one part would pair with one in the next.
-function quoted(line) {
-  const escaped = escapeSummary(line).replace(/\|/g, '\\|');
-  if (!OTHER_WORDS.test(line) && !/acceptfinding/i.test(line.replace(/[^a-z]/gi, ''))) return escaped;
-  const fence = '`'.repeat(1 + Math.max(0, ...(line.match(/`+/g) ?? []).map((run) => run.length)));
-  return `${fence} ${escaped} ${fence}`;
+// Quoted text in a code span, where GitHub reads no Markdown, entity, address, math or tag, any
+// of which could show such a line without spelling it here, or hide the rest of the summary. It
+// shows as written, but for escapeSummary's backslashes. A span ends at the first run of
+// backticks as long as its own, so its is one the text doesn't have; GitHub takes none over 80,
+// which only a path in a title could need, and that one's backticks become quotes.
+function code(line) {
+  if (line === '') return '';
+  const runs = new Set(line.match(/`+/g));
+  let fence = '`';
+  while (runs.has(fence)) fence += '`';
+  return fence.length > 80 ? code(line.replace(/`/g, "'")) : `${fence} ${escapeSummary(line)} ${fence}`;
 }
 
 // --- the rules file ---------------------------------------------------------------------
