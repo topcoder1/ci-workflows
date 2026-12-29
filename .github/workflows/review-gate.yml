@@ -50,8 +50,8 @@ name: Review Gate
 # carried over: the summary, and the title of a pass, name the head it was made at.
 # Otherwise nothing older counts, and the head shows what its own run did. The gate looks
 # for such a run on the push's `before`, on the head of the finished run that started the
-# gate, and where its ledger last saw each lane end. A finding raised or re-checked on the
-# same patch is not re-checked again, unless it was closed and has opened since, so a merge
+# gate, and where its ledger last saw each lane end. A finding raised or last re-checked on
+# the same patch is not re-checked again, unless it was closed and has opened since, so a merge
 # uses up none of its five re-checks; one closed on the same patch stays closed, and so does
 # one closed before the carried reviews, while they count (see the known limits for what a
 # rebase does after). The two patches are compared through GitHub, each from where it left
@@ -238,27 +238,36 @@ name: Review Gate
 # - Where a head has an earlier one's patch, the gate goes on from the earlier one:
 #   - A review carried over says nothing of how the patch works with what the base branch
 #     brought in: the lanes' own runs there do, and the gate can pass before they finish, or
-#     where none starts, as on a merge pushed with a workflow's own token.
-#   - An open finding raised or re-checked on that patch is not re-checked, unless it was
+#     where none starts, as on a merge whose message holds `[skip ci]`. GitHub holds the runs
+#     of a merge pushed with a workflow's own token until someone approves them. The gate
+#     takes those for runs that ended badly, so nothing is carried there, nor past them until
+#     a newer run ends.
+#   - An open finding raised or last re-checked on that patch is not re-checked, unless it was
 #     closed and has opened since, so one that the base branch itself settles stays open until
 #     a push changes the patch, or the owner accepts it. One that a re-check closed for what
 #     the base branch brought in stays closed if the base branch takes that back.
+#   - A closed finding whose problem a later push on top brings back stays closed, as on any
+#     head, and that push's own reviews have to find it. It opens again only where the push
+#     restores exactly a version reviewed before the fix, and the fix's own reviews haven't
+#     all ended.
 #   - After a rebase that changed nothing, a finding closed on a commit the rebase dropped,
 #     where the patch was another one, stays closed only while a review is carried over. Once
-#     both lanes' own runs have ended there it opens again and is re-checked, so a head that
+#     the lanes' own runs there have ended it opens again and is re-checked, so a head that
 #     passed waits again. One that has had its five re-checks is not, and needs the owner. So
-#     does such a one whose fix is taken back, even once the fix is there again.
+#     does such a one that opens again because its fix was taken back, even once the fix is
+#     there again.
 #   - A file's mode is not in GitHub's comparison: a push that only makes a file the pull
 #     request changes executable, or turns one it adds into a symbolic link, reads as the same
 #     patch.
-#   - A lane's run that failed can go unseen, and an older review be carried past it: one that
-#     no gate run read, as the caller's queue replaced the one its end started, on a head that
-#     no later one looked at or could compare; one that ended when the pull request had
-#     already moved on to another patch, which a later push takes back; one that only a gate
-#     run which then held on a failed read saw; and one named only in a ledger the gate misses
-#     (see the ledgers above).
-#     And where a lane has several runs, the one created last counts: an older one started
-#     again on an earlier head, which then ends badly, doesn't.
+#   - A lane's run that failed can go unseen, and an older review be carried past it: one that no
+#     gate run read, as the caller's queue replaced the one its end started, on a head that no
+#     later one looked at or could compare; one that ended on another head while the pull
+#     request's own head already had an ended run of that lane, as after a push back to an
+#     earlier head; one that ended when the pull request had already moved on to another patch,
+#     which a later push takes back; one that only a gate run which then held on a failed read
+#     saw; and one named only in a ledger the gate misses (see the ledgers above). And where a
+#     lane has several runs, the one created last counts: an older one started again on an
+#     earlier head, which then ends badly, doesn't.
 #   - These count as a change even where nothing changed: a merge that touched lines next to
 #     the pull request's own; in a file both changed, one the pull request renamed, deleted or
 #     added, one GitHub gives no patch for (binary, or too large), and text that could stand
