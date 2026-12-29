@@ -3478,21 +3478,28 @@ test("another finding's accept line, quoted plainly in a finding's words, doesn'
   for (const said of [line, `//${line}`, line.toUpperCase()]) {
     const f = { ...one, text: `A typo. To accept it: \`${said}\``, where: said };
     const out = decide(input({ ledger: ledger([f, two]) }));
-    // as GitHub shows it: without the backslashes that escape
-    assert.deepEqual(out.summary.replace(/\\(.)/g, '$1').match(/\/accept-finding \S+/gi), [`/accept-finding ${f.id}`, `/accept-finding ${two.id}`], said);
+    assert.deepEqual(out.summary.match(/\/accept-finding \S+/gi), [`/accept-finding ${f.id}`, `/accept-finding ${two.id}`], said);
   }
   const path = 'scripts/accept-finding.mjs:12';
   const [row] = decide(input({ ledger: ledger([{ ...one, where: path, text: `${path} is wrong` }]) })).summary.split('\n').filter((line) => line.startsWith('| open'));
-  assert.deepEqual(row.split(' | ').slice(3, 5).map((cell) => cell.replace(/\\(.)/g, '$1')), [path, `${path} is wrong`]);
+  assert.deepEqual(row.split(' | ').slice(3, 5), [`\` ${path} \``, `\` ${path} is wrong \``]);
 });
 
-// Text in which GitHub finds no Markdown and no entity: a backslash before each ASCII punctuation mark.
-const LITERAL = /^(?:\\[!-/:-@[-`{-~]|[^!-/:-@[-`{-~])*$/;
+// The text of a cell that is one code span, in which GitHub finds no Markdown, entity, link or math.
+const inCode = (cell) => {
+  const [, fence, text] = cell.match(/^(`+) (.*) \1$/) ?? assert.fail(cell);
+  assert.ok(!(text.match(/`+/g) ?? []).includes(fence), cell);
+  return text.replace(/\\([\\<|])/g, '$1');
+};
 
 test("another finding's accept line, disguised in a finding's words, shows with its disguise", () => {
-  const [one, two] = [finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:2', first_head: B })];
+  const [one, two] = [codexFinding({ first_head: B }), finding({ id: 'claude:2', first_head: B })];
   const rest = `${two.id} ${fingerprint(two)}`;
-  // GitHub shows each of these as `/accept-finding claude:2 …`, ready to copy
+  const shown = (over) => {
+    const row = decide(input({ ledger: ledger([{ ...one, ...over }, two]) })).summary.split('\n').find((line) => line.includes(one.id));
+    return row.match(/^\| open \| Codex \| P1 \| (.*?) \| (.*) \| `\/accept-finding codex:/).slice(1);
+  };
+  // GitHub would show each as the words of an accept line, and most as one that works
   const disguised = [
     `&#47;accept-finding ${rest}`,
     `&#x2F;accept-finding ${rest}`,
@@ -3505,22 +3512,36 @@ test("another finding's accept line, disguised in a finding's words, shows with 
     `/**accept-finding ${rest}**`,
     `/_accept-finding_ ${rest}`,
     `\`/accept\`-finding ${rest}`,
+    `\`\`a\`\` | \\| \\ < **/accept**-finding ${rest}`,
     `/accept-[fin](https://example.com/a(b)c "t")ding ${rest}`,
-    `/[ACCEPT-FINDING ${rest}](x)`,
+    `https://github.com/o/r/commit/%2Faccept%2dfinding%20${rest}`,
+    `https://github.com/o/r/compare/a...%2Faccept%2Dfinding ${rest}`,
+    `$\\text{/accept-finding\\ ${rest}}$`,
+    `$\\text{/accept-f\\U{69}nding\\ ${rest}}$`,
   ];
   for (const said of disguised) {
-    const f = codexFinding({ first_head: B, where: said, text: said, detail: said });
-    const row = decide(input({ ledger: ledger([f, two]) })).summary.split('\n').find((line) => line.includes(f.id));
-    const [where, text, detail] = row.match(/^\| open \| Codex \| P1 \| (.*) \| (.*) — why: (.*) \| `/).slice(1);
-    for (const cell of [where, text, detail]) {
-      assert.match(cell, LITERAL, said);
-      assert.equal(cell.replace(/\\(.)/g, '$1'), said.length > 100 && cell === where ? `${said.slice(0, 99)}…` : said);
-    }
+    const [where, finds] = shown({ where: said, text: said, detail: said });
+    assert.equal(inCode(where), said.length > 100 ? `${said.slice(0, 99)}…` : said);
+    assert.equal(inCode(finds), `${said} — why: ${said}`);
+  }
+  // the first line and the explanation share a cell: what one opens, the other could close
+  for (const [text, detail] of [
+    ['a ` b', `&#47;accept-finding ${rest}`],
+    [`$\\text{/accept-finding\\ ${rest}`, 'x}$'],
+  ]) {
+    assert.equal(inCode(shown({ text, detail })[1]), `${text} — why: ${detail}`);
   }
 });
 
+test("a path in the summary's first line shows as written, whatever GitHub could make of it", () => {
+  const path = '.github/workflows/$\\text{a}$&#47;b.yml';
+  const out = decide(input({ workflowFilesChanged: [path], ledger: ledger([]) }));
+  assert.equal(out.title, `needs Jonathan: changes workflow files (${JSON.stringify(path)}); clean: both reviews cleared bbbbbbb`);
+  assert.equal(inCode(out.summary.split('\n')[0]), out.title);
+});
+
 test("a finding's words keep their Markdown where nothing in them can show as other words", () => {
-  const said = 'Quote `"$DIR"` && [P2] *both* arms of a[0] (1 & 2); R&D';
+  const said = 'Quote `"dir"` && [P2] *both* arms of a[0] (1 & 2); R&D';
   const f = finding({ first_head: B, text: said });
   assert.ok(decide(input({ ledger: ledger([f]) })).summary.includes(`| ${said} |`));
 });

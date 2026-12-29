@@ -1279,11 +1279,10 @@ export function escapeSummary(text) {
 // evidence; then how to accept one; last, the record whole (writeReviews). At most SUMMARY_ROWS
 // rows, each cell cut, so the summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
-// loses the record, which a reader then takes as none. The title is escaped as a cell is
-// (escapeSummary): a path it quotes must not open an HTML tag or comment that hides the rest
-// of the summary, nor lose a backslash. The title itself (output.title) stays as written.
+// loses the record, which a reader then takes as none. The title is quoted as a cell is, for the
+// path it can hold. The title itself (output.title) stays as written.
 function summarize(title, findings, reviews) {
-  const heading = escapeSummary(title);
+  const heading = quoted(title);
   const record = `\n\n${writeReviews(reviews)}`;
   if (findings.length === 0) return `${heading}\n\n${reviewsLine(reviews)}\n\nNo findings recorded on this PR.${record}`;
   const rank = (f) => (!f.blocking ? 2 : f.state === 'closed' ? 3 : f.accepted ? 1 : 0);
@@ -1306,7 +1305,7 @@ function summarize(title, findings, reviews) {
       LANE_NAME[f.lane] ?? f.lane,
       f.prio === null ? '—' : `P${f.prio}`,
       cell(f.where, 100),
-      cell(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160) + why(f),
+      quoted(oneLine(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160) + why(f)),
       lastCell(f),
     ];
     lines.push(`| ${cells.join(' | ')} |`);
@@ -1332,7 +1331,7 @@ function held(f) {
 function why(f) {
   if (!held(f)) return '';
   if (f.id.endsWith(':v')) return ' — why: its review may tell of a problem that no other row names, so read it whole before accepting this';
-  const said = cell(f.detail ?? '', 160);
+  const said = oneLine(f.detail ?? '', 160);
   return said && ` — why: ${said}`;
 }
 
@@ -1354,17 +1353,32 @@ function stateText(f) {
   return ['open', ...notes.filter(Boolean)].join(', ');
 }
 
-// One table cell on one line, cut, with `\` and `<` escaped (escapeSummary), then `|`: a
-// finding's text must not split the row, open an HTML tag or comment that hides the rest of
-// the summary, or lose a backslash. `|` comes last, so its escape's backslash isn't doubled.
-// Nor may it show a line that accepts another finding, to be copied for the row's own: one
-// quoted plainly loses its slash, and text GitHub could show as other words than it is written
-// in (an entity, a link, or the command's letters with anything between them) has each
-// punctuation mark escaped, so it shows as written.
+// One table cell of quoted text.
 function cell(text, limit) {
-  const line = clip(text.replace(/\s+/g, ' ').trim().replace(/\/+(?=accept-finding )/gi, ''), limit);
-  const disguised = /&#?\w+;|\]\(/.test(line) || /acceptfinding/i.test(line.replace(/[^a-z]/gi, ''));
-  return disguised ? line.replace(/[!-/:-@[-`{-~]/g, '\\$&') : escapeSummary(line).replace(/\|/g, '\\|');
+  return quoted(oneLine(text, limit));
+}
+
+// Quoted text on one line, cut. A line that accepts a finding loses its slash.
+function oneLine(text, limit) {
+  return clip(text.replace(/\s+/g, ' ').trim().replace(/\/+(?=accept-finding )/gi, ''), limit);
+}
+
+// Text GitHub can show as other words than it is written in: an entity, a link, math, or an
+// address with a `%` code, which GitHub decodes where it shortens a link of its own.
+const OTHER_WORDS = /&#?\w+;|\]\(|\$|%[0-9a-f]{2}/i;
+
+// A quoted line, with `\` and `<` escaped (escapeSummary), then `|`: a finding's text must not
+// split its row, open an HTML tag or comment that hides the rest of the summary, or lose a
+// backslash. `|` comes last, so its escape's backslash isn't doubled. Nor may it show a line that
+// accepts another finding, to be copied for the row's own: text of OTHER_WORDS, or with that
+// command's letters whatever stands between them, goes in a code span, which GitHub shows as
+// written, but for the escapes' own backslashes. A whole cell goes through here at once: a
+// backtick or `$` in one part would pair with one in the next.
+function quoted(line) {
+  const escaped = escapeSummary(line).replace(/\|/g, '\\|');
+  if (!OTHER_WORDS.test(line) && !/acceptfinding/i.test(line.replace(/[^a-z]/gi, ''))) return escaped;
+  const fence = '`'.repeat(1 + Math.max(0, ...(line.match(/`+/g) ?? []).map((run) => run.length)));
+  return `${fence} ${escaped} ${fence}`;
 }
 
 // --- the rules file ---------------------------------------------------------------------
