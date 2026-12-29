@@ -3748,6 +3748,8 @@ test('a head with the same patch is no other head for a re-check, and an unknown
     // closed once and open again (reopenDropped), which nothing but a re-check can settle
     [{ first_head: C, rechecks: 1 }, true],
     [{ first_head: C, rechecks: 2, last_rechecked_head: C }, false],
+    // re-checked on another patch and never closed: back on the patch it was raised on, it stands
+    [{ first_head: C, rechecks: 1, last_rechecked_head: A }, false],
   ]) {
     assert.equal(isDue(finding(over), B, same), due, JSON.stringify(over));
     assert.equal(isDue(finding(over), B), true, 'told of no other head with the patch, it is due');
