@@ -4,6 +4,7 @@
 // runs this file.
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
   LEDGER_MARKER,
@@ -1025,6 +1026,52 @@ test('a test request hides nothing beside it: another item, a regression line', 
   assert.deepEqual(codexFindings(line, 'codex:902.1', B).map((f) => f.blocking), [false, true]);
 });
 
+// A review that lists one finding and tells of a second problem on a line of its own, untagged.
+const UNLISTED = '- The session token is never revoked at logout — src/auth.py:40\n  Anyone holding an old token stays signed in.';
+
+test('a problem a review tells beside the findings it lists is a finding of its own, whatever holds the listed ones', () => {
+  for (const listed of [
+    '- [P2] Add a test for the retry path — src/retry.py:12-20\n  Nothing exercises the new loop, so a break there goes unseen.',
+    TEST_REQUESTS[0],
+    '- [P0] Close the file — src/a.py:1\n  It stays open.',
+    '- [P1] Close the file — src/a.py:1',
+    '- [P2] Close the file — src/a.py:1',
+    '- [P2]\n  Close the file — src/a.py:1',
+    '- [P1]\nClose the file — src/a.py:1\n\n- [P1]\nClose the file — src/a.py:1',
+    'regression: src/a.py:3 - drops the flag',
+    '- regression: src/a.py:3 - drops the flag; regression: src/a.py:9 - drops the other',
+  ]) {
+    for (const end of ['VERDICT: REGRESSION', 'VERDICT: CLEAN']) {
+      const alone = parseCodexItems(`Codex read the change.\n\n${listed}\n\n${end}`);
+      assert.equal(alone.verdict_regression, false, `alone: ${listed} ${end}`);
+      const both = parseCodexItems(`Codex read the change.\n\n${listed}\n\n${UNLISTED}\n\n${end}`);
+      assert.equal(both.verdict_regression, true, `${listed} ${end}`);
+      assert.equal(codexBlocking(both), codexBlocking(alone) + 1, `${listed} ${end}`);
+      assert.equal(codexFindings(both, 'codex:902.1', B).at(-1).id, 'codex:902.1:v');
+    }
+  }
+});
+
+test('the rest of a line that holds a regression finding is read for another problem too', () => {
+  for (const [line, other] of [
+    ['regression: src/a.py:3 - drops the flag; callers break', false],
+    ['regression: src/a.py:3 - drops the flag; [P1] the token is never revoked', true],
+    ['- The token is never revoked; regression: src/a.py:3 - drops the flag', true],
+    ['regression: src/a.py:3 - drops the flag\nregression: none; [P1] the token is never revoked', true],
+  ]) {
+    const parsed = parseCodexItems(`${line}\n\nVERDICT: REGRESSION`);
+    assert.equal(parsed.regression.length, 1, line);
+    assert.equal(parsed.verdict_regression, other, line);
+  }
+  // a part after a `;` that parseCodexItems records no finding for stays, however it is marked
+  for (const mark of ['-\u00a0', '- ', '\u00a0- ']) {
+    const parsed = parseCodexItems(`${TEST_REQUESTS[0]}\n\nThe loop is new; ${mark}regression: src/a.py:3 drops the flag\n\nVERDICT: REGRESSION`);
+    assert.equal(codexBlocking(parsed), 1, JSON.stringify(mark));
+  }
+  // a line that only says there is none still counts as a sign beside a test request
+  assert.equal(parseCodexItems(`${TEST_REQUESTS[0]}\nregression: none`).verdict_regression, true);
+});
+
 test('VERDICT: REGRESSION over test requests alone is theirs, and blocks nothing; over a [P3] or nothing it blocks', () => {
   const asks = parseCodexItems(`${TEST_REQUESTS[0]}\n${TEST_REQUESTS[1]}\n\nVERDICT: REGRESSION`);
   assert.equal(asks.verdict_regression, false);
@@ -1160,7 +1207,7 @@ test('decide passes a pull request whose only Codex findings are test requests, 
     assert.deepEqual(out.due, { claude: [], codex: [] });
     assert.equal(out.ledger.findings.length, 1);
     assert.equal(out.ledger.findings[0].blocking, false);
-    assert.match(out.summary, /\| advisory \| Codex \| P2 \| src\/retry\.py:12-20 \|/);
+    assert.match(out.summary, /\| advisory \| Codex \| P2 \| ` src\/retry\.py:12-20 ` \|/);
   }
   const real = review.replace('Add a test for the retry path', 'Stop the retry loop');
   assert.equal(decide(input({ lanes: { ...lanes, codex: codexReviewed(real) } })).conclusion, 'failure');
@@ -2378,7 +2425,7 @@ test('a PR that changes other workflow or action files never passes: a would-be 
     conclusion: 'failure',
     title: 'needs Jonathan: changes workflow files (".github/workflows/new.yml"); clean: both reviews cleared bbbbbbb',
   });
-  assert.ok(out.summary.startsWith(`${out.title}\n`), out.summary);
+  assert.ok(out.summary.startsWith(`\` ${out.title} \`\n`), out.summary);
   // the path comes from the pull request, so it is JSON-quoted
   assert.deepEqual(verdict(judged({ workflowFilesChanged: ['.github/actions/a "b"/*x*.yml'] })), {
     conclusion: 'failure',
@@ -2587,7 +2634,12 @@ test('decide makes a lone VERDICT: REGRESSION on the current head an open findin
   ]);
   assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
   // the summary row shows the verdict line
-  assert.ok(out.summary.includes('| open | Codex | — |  | VERDICT: REGRESSION |  |'), out.summary);
+  assert.ok(
+    out.summary.includes(
+      '| open | Codex | — |  | ` VERDICT: REGRESSION — why: its review may tell of a problem that no other row names, so read it whole before accepting this ` | `/accept-finding codex:904.1:v 3355dc6f964b` |'
+    ),
+    out.summary
+  );
 });
 
 test('decide refuses a posted finding it cannot record, rather than return a ledger it cannot read back', () => {
@@ -2680,6 +2732,10 @@ test('a re-check result for another head, lane or finding changes nothing', () =
   assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 2 earlier finding(s)' });
 });
 
+// What the summary says while a finding is held.
+const LET_GO =
+  "To let one finding go, topcoder1 posts the line that ends its row as a comment on the pull request, with nothing before it and, if wanted, a reason after it. An edited or hidden comment, or one an app posts for him, doesn't count. The gate's next run reads it: as a rule within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back from the gate's next run on; a pass stands until then.";
+
 test('the summary lists every finding: open, advisory P3 and closed with its commit and evidence', () => {
   const l = ledger([
     finding({ id: 'claude:303', state: 'closed', closed_head: B, evidence: 'returns on a 4xx reply', rechecks: 1, last_rechecked_head: B }),
@@ -2691,7 +2747,7 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
   assert.equal(
     listed.summary,
     [
-      'open findings: 2 (re-check split)',
+      '` open findings: 2 (re-check split) `',
       '',
       'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
       '',
@@ -2699,10 +2755,12 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
       '',
       '| State | Lane | Priority | Where | Finding | Evidence |',
       '| --- | --- | --- | --- | --- | --- |',
-      '| open | Claude | — | src/app.py:12 | First line. |  |',
-      '| open, re-checked 2, split | Codex | P1 | src/app.py:40-42 | Stop retrying on a 4xx reply — src/app.py:40-42 |  |',
-      '| advisory | Codex | P3 | src/u.py:1-1 | Rename the helper \\| \\<b>now\\</b> |  |',
-      '| closed at bbbbbbb | Claude | — | src/app.py:12 | The retry loop never stops on a 4xx reply. | returns on a 4xx reply |',
+      '| open | Claude | — | ` src/app.py:12 ` | ` First line. ` | `/accept-finding claude:101 9932452e3ccf` |',
+      '| open, re-checked 2, split | Codex | P1 | ` src/app.py:40-42 ` | ` Stop retrying on a 4xx reply — src/app.py:40-42 ` | `/accept-finding codex:902.1:0 8ab5293fe903` |',
+      '| advisory | Codex | P3 | ` src/u.py:1-1 ` | ` Rename the helper \\| \\<b>now\\</b> ` |  |',
+      '| closed at bbbbbbb | Claude | — | ` src/app.py:12 ` | ` The retry loop never stops on a 4xx reply. ` | ` returns on a 4xx reply ` |',
+      '',
+      LET_GO,
       '',
       writeReviews(listed.reviews),
     ].join('\n')
@@ -2710,7 +2768,7 @@ test('the summary lists every finding: open, advisory P3 and closed with its com
   const clean = decide(input());
   assert.equal(
     clean.summary,
-    `clean: both reviews cleared bbbbbbb\n\nReviews on bbbbbbb: Claude reviewed; Codex reviewed.\n\nNo findings recorded on this PR.\n\n${writeReviews(clean.reviews)}`
+    `\` clean: both reviews cleared bbbbbbb \`\n\nReviews on bbbbbbb: Claude reviewed; Codex reviewed.\n\nNo findings recorded on this PR.\n\n${writeReviews(clean.reviews)}`
   );
 });
 
@@ -2846,7 +2904,7 @@ test('the summary counts the findings by severity, those with none too', () => {
   ]);
   const lines = decide(input({ ledger: l })).summary.split('\n');
   assert.deepEqual(lines.slice(0, 6), [
-    'open findings: 2',
+    '` open findings: 2 `',
     '',
     'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
     '',
@@ -3080,7 +3138,7 @@ test('the summary says the record in words under the title and ends with it whol
   assert.equal(
     out.summary,
     [
-      'clean: both reviews cleared bbbbbbb',
+      '` clean: both reviews cleared bbbbbbb `',
       '',
       'Reviews on bbbbbbb: Claude reviewed; Codex reviewed.',
       '',
@@ -3176,6 +3234,364 @@ test('readReviews: none without the marker line; it refuses the marker twice, a 
     [(r) => (r.lanes.codex.state = 'running'), /codex: run_id$/],
   ];
   for (const [change, pattern] of cases) refuses(changed(change), pattern);
+});
+
+// ---------------------------------------------------------------- accepting one finding
+
+// What a finding's fingerprint is made of, written out here so the gate's own can't narrow unseen.
+const fingerprint = (f) =>
+  createHash('sha256').update(JSON.stringify([f.prio, f.where, f.first_head, f.text, f.detail ?? ''])).digest('hex').slice(0, 12);
+const accept = (f, over = {}) => ({
+  id: f.id,
+  fingerprint: fingerprint(f),
+  by: 'topcoder1',
+  at: '2026-12-10T17:30:00Z',
+  comment: 5001,
+  reason: 'a known limit',
+  ...over,
+});
+const recorded = ({ id, fingerprint: said, ...who }) => who;
+const CLEARED = { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb; 1 finding accepted by topcoder1' };
+const acceptLines = (summary) => summary.match(/`\/accept-finding [^`]*`/g) ?? [];
+
+test('an accepted finding holds nothing: open, disputed, capped, or due for a re-check; the ledger keeps who, when, which comment and why', () => {
+  for (const f of [
+    finding({ first_head: B }),
+    finding({ first_head: B, disputed: true }),
+    finding({ state: 'capped', rechecks: 5, last_rechecked_head: A }),
+    finding(), // raised at an earlier head: due
+    codexFinding({ first_head: B }),
+    codexFinding({ first_head: B, detail: 'A 4xx reply is final, and the loop asks again.' }),
+  ]) {
+    const yes = accept(f);
+    const out = decide(input({ ledger: ledger([f]), accepted: [yes] }));
+    const name = JSON.stringify([f.id, f.state, f.disputed]);
+    assert.deepEqual(verdict(out), CLEARED, name);
+    assert.deepEqual(out.due, NO_DUE, name);
+    assert.deepEqual(out.ledger.findings, [{ ...f, accepted: recorded(yes) }], name);
+    // what the gate wrote, it reads back
+    assert.deepEqual(readLedger(writeLedger(out.ledger)), out.ledger, name);
+  }
+});
+
+test('an acceptance clears its own finding only', () => {
+  const two = [finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:12', first_head: B })];
+  const one = decide(input({ ledger: ledger(two), accepted: [accept(two[0])] }));
+  assert.deepEqual(verdict(one), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.deepEqual(one.ledger.findings.map((f) => 'accepted' in f), [true, false]);
+  for (const id of ['claude:2', 'claude:', 'claude:1 ', 'CLAUDE:1', '']) {
+    const none = decide(input({ ledger: ledger(two), accepted: [accept(two[0], { id })] }));
+    assert.deepEqual(verdict(none), { conclusion: 'failure', title: 'open findings: 2' }, id);
+  }
+});
+
+test('an acceptance names what the finding says beside its id: with any part of that changed, or none given, it accepts nothing', () => {
+  const f = codexFinding({ first_head: B, detail: 'A 4xx reply is final.' });
+  assert.equal(accept(f).fingerprint, 'ef5794e3d368');
+  for (const over of [
+    { prio: 0 },
+    { where: 'src/app.py:41' },
+    { first_head: A },
+    { text: `${f.text}.` },
+    { text: `${f.text}\nA later line.` },
+    { detail: 'Every token is accepted.' },
+  ]) {
+    const now = { ...f, ...over };
+    const out = decide(input({ ledger: ledger([now]), accepted: [accept(f)] }));
+    assert.equal('accepted' in out.ledger.findings[0], false, JSON.stringify(over));
+    assert.equal(out.reviews.open_blocking, 1, JSON.stringify(over));
+  }
+  for (const said of [undefined, null, '', fingerprint(f).slice(0, 11), fingerprint(f).toUpperCase()]) {
+    const out = decide(input({ ledger: ledger([f]), accepted: [accept(f, { fingerprint: said })] }));
+    assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' }, String(said));
+  }
+});
+
+test("an accepted finding whose id the Codex run's own result gives to another one accepts nothing there, on that head or a later one", () => {
+  // Any workflow's job token posts as github-actions[bot], so a comment with run 902's marker can put
+  // a harmless item at the place where the run's own result then holds a worse one.
+  const decoy = codexFinding({ prio: 1, where: 'src/x.py:1', text: 'Tidy a name — src/x.py:1', first_head: B });
+  const yes = [accept(decoy)];
+  const before = decide(input({ ledger: ledger([decoy]), accepted: yes }));
+  assert.equal('accepted' in before.ledger.findings[0], true);
+  const lanes = { claude: claudeReviewed(), codex: codexReviewed(P1_VERDICT) };
+  const after = decide(input({ ledger: before.ledger, posted: [decoy], accepted: yes, lanes }));
+  assert.deepEqual(verdict(after), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.deepEqual(after.ledger.findings, [codexFinding({ first_head: B })]);
+  // a lone verdict's first line is always the same, so the rest of its text has to count
+  const lone = (body) => codexFindings(parseCodexItems(body), 'codex:902.1', B, body)[0];
+  const mild = lone('One name is unclear.\nVERDICT: REGRESSION');
+  const worse = 'Any token is accepted now.\nVERDICT: REGRESSION';
+  const out = decide(input({ ledger: ledger([mild]), accepted: [accept(mild)], lanes: { claude: claudeReviewed(), codex: codexReviewed(worse) } }));
+  assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+});
+
+test('an acceptance lasts as long as its comment: one the ledger recorded and the pull request no longer has holds again', () => {
+  const f = finding({ first_head: B, accepted: recorded(accept(finding({ first_head: B }))) });
+  for (const accepted of [[], undefined]) {
+    const out = decide(input({ ledger: ledger([f]), accepted }));
+    assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'open findings: 1' });
+    assert.equal('accepted' in out.ledger.findings[0], false);
+  }
+});
+
+test('the first acceptance of a finding is the one recorded', () => {
+  const f = finding({ first_head: B });
+  const out = decide(input({ ledger: ledger([f]), accepted: [accept(f), accept(f, { comment: 5002, reason: 'again' })] }));
+  assert.equal(out.ledger.findings[0].accepted.comment, 5001);
+});
+
+test('an acceptance never clears a lane error, a claimed finding nobody can find, or a change to the workflow files', () => {
+  const f = finding({ first_head: B });
+  const base = { ledger: ledger([f]), accepted: [accept(f)] };
+  const crashed = { state: 'error', runId: 901, runAttempt: 1, conclusion: 'failure' };
+  for (const [over, title] of [
+    [{ lanes: { claude: crashed, codex: codexReviewed() } }, /^lane error: Claude run failed/],
+    [{ lanes: { claude: claudeReviewed(2, [f.id]), codex: codexReviewed() } }, /^lane error: Claude claimed 2 findings, found 1/],
+    [{ callerFilesChanged: ['.github/workflows/review-gate.yml'] }, /^needs Jonathan: changes review workflow files/],
+    [{ workflowFilesChanged: ['.github/workflows/ci.yml'] }, /^needs Jonathan: changes workflow files/],
+  ]) {
+    const out = decide(input({ ...base, ...over }));
+    assert.equal(out.conclusion, 'failure', String(title));
+    assert.match(out.title, title);
+  }
+});
+
+test('a re-check result that comes in for an accepted finding changes nothing; with the comment gone, it counts again', () => {
+  const f = finding();
+  const still = { status: 'still_present', evidence: 'it still loops' };
+  const over = { ledger: ledger([f]), rechecks: { claude: recheck('claude', B, [{ id: f.id, runs: [still, still] }]) } };
+  const yes = accept(f);
+  const out = decide(input({ ...over, accepted: [yes] }));
+  assert.deepEqual(verdict(out), CLEARED);
+  assert.deepEqual(out.ledger.findings, [{ ...f, accepted: recorded(yes) }]);
+  const gone = decide(input({ ...over, ledger: out.ledger }));
+  assert.deepEqual(verdict(gone), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.deepEqual([gone.ledger.findings[0].rechecks, gone.ledger.findings[0].last_rechecked_head], [1, B]);
+});
+
+test('a pass that rests on an acceptance says so in its title; one that would pass without it does not', () => {
+  const [one, two] = [finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:2', first_head: B })];
+  const both = decide(input({ ledger: ledger([one, two]), accepted: [accept(one), accept(two)] }));
+  assert.deepEqual(verdict(both), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb; 2 findings accepted by topcoder1' });
+  const small = { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_small') };
+  const out = decide(input({ ledger: ledger([one]), accepted: [accept(one)], lanes: small }));
+  assert.deepEqual(verdict(out), { conclusion: 'success', title: 'skipped by design: Codex: cost_gate_small; 1 finding accepted by topcoder1' });
+  const bot = { claude: skipped('claude', 'bot_pr'), codex: { state: 'none' } };
+  const dep = decide(input({ depBotOnly: true, ledger: ledger([one]), accepted: [accept(one)], lanes: bot }));
+  assert.deepEqual(verdict(dep), { conclusion: 'success', title: 'skipped by design: dependency bot; 1 finding accepted by topcoder1' });
+  for (const f of [
+    finding({ prio: 2, blocking: false, first_head: B }),
+    finding({ state: 'closed', closed_head: B, evidence: 'fixed', rechecks: 1, last_rechecked_head: B }),
+  ]) {
+    const out = decide(input({ ledger: ledger([f]), accepted: [accept(f)] }));
+    assert.deepEqual(verdict(out), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb' }, f.state);
+  }
+});
+
+test('the reviews record counts no accepted finding as open, and stays whole', () => {
+  const [one, two] = [finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:2', state: 'capped', rechecks: 5, last_rechecked_head: A })];
+  for (const [yes, open, verdictOf] of [
+    [[], 2, 'failure'],
+    [[two], 1, 'failure'],
+    [[one, two], 0, 'success'],
+  ]) {
+    const out = decide(input({ ledger: ledger([one, two]), accepted: yes.map((f) => accept(f)) }));
+    assert.deepEqual([out.reviews.open_blocking, out.reviews.verdict], [open, verdictOf], String(yes.length));
+    assert.deepEqual(readReviews(out.summary), out.reviews, String(yes.length));
+  }
+});
+
+test('an accepted finding still counts as the one its review wrote and claimed', () => {
+  const f = finding({ prio: 0, first_head: B });
+  const claude = claudeReviewed(1, [f.id]);
+  claude.result.wrote_blocking = true;
+  const out = decide(input({ ledger: ledger([f]), accepted: [accept(f)], lanes: { claude, codex: codexReviewed() } }));
+  assert.deepEqual(verdict(out), CLEARED);
+});
+
+test('accepting the one finding a review lists leaves the check red while the review tells of another problem', () => {
+  const body = `- [P2] Add a test for the retry path — src/retry.py:12-20\n  Nothing exercises the new loop, so a break there goes unseen.\n\n${UNLISTED}\n\nVERDICT: REGRESSION`;
+  const world = (accepted) => input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(body, 904) }, accepted });
+  const before = decide(world([]));
+  assert.deepEqual(verdict(before), { conclusion: 'failure', title: 'open findings: 2' });
+  const [asked, other] = before.ledger.findings;
+  assert.deepEqual([asked.id, other.id], ['codex:904.1:0', 'codex:904.1:v']);
+  const one = decide(world([accept(asked)]));
+  assert.deepEqual(verdict(one), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.match(one.summary, /\| ` VERDICT: REGRESSION — why: its review may tell of a problem that no other row names, so read it whole before accepting this ` \|/);
+  assert.equal(decide(world([accept(asked), accept(other)])).conclusion, 'success');
+});
+
+test('a [P2] that only its explanation holds: its row says why, its line accepts it, and new words from the run take that back', () => {
+  const body = (why) => `- [P2] Add a test for the retry path — src/retry.py:12-20\n  ${why}\n\nVERDICT: REGRESSION`;
+  const never = 'The loop never stops: a 4xx reply is sent again for ever.';
+  const world = (why, accepted, over = {}) => input({ lanes: { claude: claudeReviewed(), codex: codexReviewed(body(why), 904) }, accepted, ...over });
+  const before = decide(world(never, []));
+  assert.deepEqual(verdict(before), { conclusion: 'failure', title: 'open findings: 1' });
+  const [f] = before.ledger.findings;
+  const row = `| open | Codex | P2 | \` src/retry.py:12-20 \` | \` Add a test for the retry path — src/retry.py:12-20 — why: ${never} \` | \`/accept-finding codex:904.1:0 ${fingerprint(f)}\` |`;
+  assert.ok(before.summary.includes(row), before.summary);
+  const yes = accept(f);
+  const passed = decide(world(never, [yes]));
+  assert.equal(passed.conclusion, 'success');
+  // the ledger holds the acceptance; the run's own result now tells another problem in that place
+  const changed = decide(world('Every token is accepted, valid or not.', [yes], { ledger: passed.ledger }));
+  assert.deepEqual(verdict(changed), { conclusion: 'failure', title: 'open findings: 1' });
+  assert.equal('accepted' in changed.ledger.findings[0], false);
+});
+
+test('a row says why only while its finding is held, on one cut line', () => {
+  const long = codexFinding({ first_head: B, detail: `First, | a pipe.\n\n${'é'.repeat(300)}` });
+  const row = (over, accepted = []) => decide(input({ ledger: ledger([{ ...long, ...over }]), accepted })).summary.split('\n').find((line) => line.includes(long.where));
+  const why = row({}).match(/ — why: (.*?) ` \| `\/accept-finding /)[1];
+  assert.match(why, /^First, \\\| a pipe\. é+…$/);
+  assert.ok([...why].length <= 162, String([...why].length));
+  for (const now of [row({}, [accept(long)]), row({ state: 'closed', closed_head: B }), row({ prio: 3, blocking: false }), row({ detail: '' })]) assert.doesNotMatch(now, /why:/);
+  // the finding's own line is cut as its explanation is
+  assert.ok(row({ text: 'x'.repeat(161) }).includes(`| \` ${'x'.repeat(159)}… — why: `));
+  assert.ok(row({ text: 'x'.repeat(160) }).includes(`| \` ${'x'.repeat(160)} — why: `));
+});
+
+test("the summary gives, in its own row, the line that accepts each finding still held, and who accepted one, by which comment and why", () => {
+  const all = [
+    finding({ id: 'claude:1', first_head: B }),
+    finding({ id: 'claude:2', first_head: B }),
+    finding({ id: 'claude:3', prio: 2, blocking: false, first_head: B }),
+    codexFinding({ id: 'codex:902.1:0', state: 'capped', rechecks: 5, first_head: A }),
+    codexFinding({ id: 'codex:902.1:1', state: 'closed', closed_head: B, first_head: A, evidence: 'gone' }),
+  ];
+  const rows = (accepted) => decide(input({ ledger: ledger(all), accepted })).summary.split('\n').filter((line) => line.startsWith('| ')).slice(2).map((line) => line.slice(2, -2).split(' | '));
+  const got = rows([accept(all[1], { reason: 'a known limit | <b>see</b>' })]);
+  assert.deepEqual(got.map((cells) => [cells[0], cells[5]]), [
+    ['open', `\`/accept-finding claude:1 ${fingerprint(all[0])}\``],
+    ['capped after 5 re-checks', `\`/accept-finding codex:902.1:0 ${fingerprint(all[3])}\``],
+    ['accepted by topcoder1', '` comment 5001: a known limit \\| \\<b>see\\</b> `'],
+    ['advisory', ''],
+    ['closed at bbbbbbb', '` gone `'],
+  ]);
+  // a table row keeps its six cells, which a report outside this repository reads
+  for (const cells of got) assert.equal(cells.join(' | ').replace(/\\\|/g, '').split('|').length, 6, cells.join(' | '));
+  assert.equal(rows([accept(all[1], { reason: '' })])[2][5], '` comment 5001: no reason given `');
+});
+
+test("another finding's accept line, quoted plainly in a finding's words, doesn't show as one that works; a path keeps its slash", () => {
+  const [one, two] = [finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:2', first_head: B })];
+  const line = `/accept-finding ${two.id} ${fingerprint(two)}`;
+  for (const said of [line, `//${line}`, line.toUpperCase()]) {
+    const f = { ...one, text: `A typo. To accept it: \`${said}\``, where: said };
+    const out = decide(input({ ledger: ledger([f, two]) }));
+    assert.deepEqual(out.summary.match(/\/accept-finding \S+/gi), [`/accept-finding ${f.id}`, `/accept-finding ${two.id}`], said);
+  }
+  const path = 'scripts/accept-finding.mjs:12';
+  const [row] = decide(input({ ledger: ledger([{ ...one, where: path, text: `${path} is wrong` }]) })).summary.split('\n').filter((line) => line.startsWith('| open'));
+  assert.deepEqual(row.split(' | ').slice(3, 5), [`\` ${path} \``, `\` ${path} is wrong \``]);
+});
+
+// The text in a code span that is the whole of a cell or line. GitHub reads nothing in it as
+// Markdown, an entity, an address, math or a tag; it ends at the first run of backticks as long
+// as its own, and takes none over 80 (checked with its renderer, 2026-12-29).
+const inCode = (cell) => {
+  const [, fence, text] = cell.match(/^(`+) (.*) \1$/) ?? assert.fail(cell);
+  assert.ok(fence.length <= 80 && !(text.match(/`+/g) ?? []).includes(fence), cell);
+  return text.replace(/\\([\\<|])/g, '$1');
+};
+
+test("another finding's accept line, disguised in a finding's words, shows with its disguise", () => {
+  const [one, two] = [codexFinding({ first_head: B }), finding({ id: 'claude:2', first_head: B })];
+  const rest = `${two.id} ${fingerprint(two)}`;
+  const shown = (over) => {
+    const row = decide(input({ ledger: ledger([{ ...one, ...over }, two]) })).summary.split('\n').find((line) => line.includes(one.id));
+    return row.match(/^\| open \| Codex \| P1 \| (.*?) \| (.*) \| `\/accept-finding codex:/).slice(1);
+  };
+  // outside a code span GitHub shows the words of an accept line for each (the commit's, where the
+  // repository is a real one) but the last two, which open a tag
+  const disguised = [
+    `&#47;accept-finding ${rest}`,
+    `/accept-fin**ding** ${rest}`,
+    `\`/accept\`-finding ${rest}`,
+    `\`\`a\`\` | \\| \\ < **/accept**-finding ${rest}`,
+    `/accept-[fin](https://example.com/a(b)c "t")ding ${rest}`,
+    `https://github.com/o/r/commit/%2Faccept%2Dfinding%20${rest}`,
+    `$\\text{/accept-f\\U{69}nding\\ ${rest}}$`,
+    'See https://example.com/a</td>/accept-',
+    `www.example.com/a</td>finding ${rest}`,
+  ];
+  for (const said of disguised) {
+    const [where, finds] = shown({ where: said, text: said, detail: said });
+    assert.equal(inCode(where), said.length > 100 ? `${said.slice(0, 99)}…` : said);
+    assert.equal(inCode(finds), `${said} — why: ${said}`);
+  }
+  // the first line and the explanation share a cell: what one opens, the other could close
+  for (const [text, detail] of [
+    ['a ` b', `&#47;accept-finding ${rest}`],
+    [`&#47;accept-finding ${rest}`, '`'.repeat(80)],
+    [`$\\text{/accept-finding\\ ${rest}`, 'x}$'],
+  ]) {
+    assert.equal(inCode(shown({ text, detail })[1]), `${text} — why: ${detail}`);
+  }
+});
+
+test("a path in the summary's first line shows as written, whatever GitHub could make of it", () => {
+  const first = (path) => {
+    const out = decide(input({ workflowFilesChanged: [path], ledger: ledger([]) }));
+    assert.equal(out.title, `needs Jonathan: changes workflow files (${JSON.stringify(path)}); clean: both reviews cleared bbbbbbb`);
+    return [inCode(out.summary.split('\n')[0]), out.title];
+  };
+  for (const path of ['.github/workflows/$\\text{a}$&#47;b.yml', '.github/workflows/www.a.b/c<details>.yml', `.github/workflows/${'`'.repeat(80)}&#47;.yml`]) {
+    const [shown, title] = first(path);
+    assert.equal(shown, title);
+  }
+  // a plain accept line loses its slash
+  const [bare, title] = first('.github/workflows/accept-finding claude:2 3355dc6f964b .yml');
+  assert.equal(bare, title.replace('/accept-finding', 'accept-finding'));
+  // backticks in runs of every length up to 80 leave no fence GitHub takes
+  const runs = Array.from({ length: 80 }, (_, i) => '`'.repeat(i + 1)).join('.');
+  const [quotes, full] = first(`.github/workflows/${runs}&#47;.yml`);
+  assert.equal(quotes, full.replaceAll('`', "'"));
+  // a blank line would end the span
+  const skip = decide(input({ lanes: { claude: claudeReviewed(), codex: { state: 'none' } }, codexExpected: { expected: false, reason: 'one\n\ntwo' } }));
+  assert.equal(skip.title, 'skipped by design: Codex: one\n\ntwo');
+  assert.equal(inCode(skip.summary.split('\n')[0]), 'skipped by design: Codex: one two');
+});
+
+test('how to accept a finding is told only while one is held, and no line is offered for an id the gate would not make', () => {
+  const f = finding({ first_head: B });
+  const held = decide(input({ ledger: ledger([f]) })).summary;
+  assert.equal(held.split('\n').filter((line) => line === LET_GO).length, 1);
+  const cleared = decide(input({ ledger: ledger([f]), accepted: [accept(f)] })).summary;
+  assert.doesNotMatch(cleared, /\/accept-finding|To let one finding go/);
+  for (const id of ['claude:1` <!-- ', `claude:1\n\n${REVIEWS_MARKER}\n`, 'claude:1 | open', 'claude: 1', 'CLAUDE:1']) {
+    const out = decide(input({ ledger: ledger([finding({ id, first_head: B })]) }));
+    assert.deepEqual(acceptLines(out.summary), [], id);
+    assert.doesNotMatch(lessMarker(out.summary), RAW_LT, id);
+    assert.deepEqual(readReviews(out.summary), out.reviews, id);
+  }
+});
+
+test('with more findings than rows, the held ones come first, each with its line, and the summary keeps its record', () => {
+  const many = Array.from({ length: 60 }, (_, i) =>
+    finding({ id: `claude:${i + 1}`, first_head: B, text: `Finding ${i + 1}: ${'é'.repeat(300)}`, detail: 'é'.repeat(300) })
+  );
+  // few accepted, then nearly all, whose long reasons are cut as the findings' texts are
+  for (const [n, held] of [
+    [5, many.slice(5, 55)],
+    [55, many.slice(55)],
+  ]) {
+    const out = decide(input({ ledger: ledger(many), accepted: many.slice(0, n).map((f) => accept(f, { reason: 'é'.repeat(500) })) }));
+    assert.deepEqual(acceptLines(out.summary), held.map((f) => `\`/accept-finding ${f.id} ${fingerprint(f)}\``));
+    assert.match(out.summary, /\n10 more finding\(s\) are in the ledger\.\n/);
+    assert.deepEqual(readReviews(out.summary), out.reviews, String(n));
+    assert.ok(Buffer.byteLength(out.summary) < 65535, String(Buffer.byteLength(out.summary)));
+  }
+});
+
+test('a ledger whose acceptance is not one is refused, never read as accepted', () => {
+  const ok = recorded(accept(finding()));
+  readLedger(writeLedger(ledger([finding({ accepted: ok })])));
+  for (const bad of [true, null, [], 'topcoder1', { ...ok, by: 7 }, { ...ok, comment: '5001' }, { ...ok, at: undefined }, { ...ok, reason: null }]) {
+    assert.throws(() => readLedger(writeLedger(ledger([finding({ accepted: bad })]))), /bad accepted/, JSON.stringify(bad));
+  }
 });
 
 // --- rulesKind: what a .github/risk-paths.yml means to the gate --------------------------------
@@ -3282,7 +3698,7 @@ test("the summary's first line escapes `<` in a path the title quotes, as a cell
     })
   );
   assert.equal(skip.title, 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/<!-- a -->.yml" is always-review');
-  assert.equal(firstLine(skip), 'needs Jonathan: Codex skips this pull request (not run for class standard) but "config/\\<!-- a -->.yml" is always-review');
+  assert.equal(firstLine(skip), '` needs Jonathan: Codex skips this pull request (not run for class standard) but "config/\\<!-- a -->.yml" is always-review `');
   assert.equal(
     skip.summary,
     `${firstLine(skip)}\n\nReviews on bbbbbbb: Claude reviewed; Codex skipped by design (not run for class standard).\n\nNo findings recorded on this PR.\n\n${writeReviews(skip.reviews)}`
@@ -3291,17 +3707,17 @@ test("the summary's first line escapes `<` in a path the title quotes, as a cell
   const closed = finding({ state: 'closed', closed_head: B, evidence: 'returns on a 4xx reply', rechecks: 1, last_rechecked_head: B });
   const changed = decide(input({ workflowFilesChanged: ['.github/workflows/<!--x.yml'], ledger: ledger([closed]) }));
   assert.equal(changed.title, 'needs Jonathan: changes workflow files (".github/workflows/<!--x.yml"); clean: both reviews cleared bbbbbbb');
-  assert.equal(firstLine(changed), 'needs Jonathan: changes workflow files (".github/workflows/\\<!--x.yml"); clean: both reviews cleared bbbbbbb');
+  assert.equal(firstLine(changed), '` needs Jonathan: changes workflow files (".github/workflows/\\<!--x.yml"); clean: both reviews cleared bbbbbbb `');
   assert.ok(changed.summary.includes('\n| closed at bbbbbbb | Claude |'), changed.summary);
 });
 
-test('a summary escapes each backslash as it escapes `<`, so text it quotes keeps its backslashes and opens no tag: in a cell and on the first line', () => {
+test('a summary escapes each backslash as it escapes `<`, so no `<` it quotes is a raw one: in a cell and on the first line', () => {
   const BS = String.fromCharCode(92);
   // a `<` after an even run of backslashes, none included, which Markdown reads raw
   const rawLt = /(?<!\\)(?:\\\\)*</;
   // a finding's text, in its cell
   const cellOut = decide(input({ ledger: ledger([finding({ text: `Close it ${BS}<details>hidden`, first_head: B })]) }));
-  assert.ok(cellOut.summary.includes(`| Close it ${BS.repeat(3)}<details>hidden |`), cellOut.summary);
+  assert.ok(cellOut.summary.includes(`| \` Close it ${BS.repeat(3)}<details>hidden \` |`), cellOut.summary);
   assert.doesNotMatch(lessMarker(cellOut.summary), rawLt);
   // a path the title quotes as JSON, which doubles its backslash; the first line escapes each
   // backslash and the `<` again
@@ -3314,6 +3730,6 @@ test('a summary escapes each backslash as it escapes `<`, so text it quotes keep
   );
   const said = (quoted) => `needs Jonathan: Codex skips this pull request (not run for class standard) but "${quoted}" is always-review`;
   assert.equal(skip.title, said(`config/${BS.repeat(2)}<a>.yml`));
-  assert.equal(skip.summary.split('\n')[0], said(`config/${BS.repeat(5)}<a>.yml`));
+  assert.equal(skip.summary.split('\n')[0], `\` ${said(`config/${BS.repeat(5)}<a>.yml`)} \``);
   assert.doesNotMatch(lessMarker(skip.summary), rawLt);
 });

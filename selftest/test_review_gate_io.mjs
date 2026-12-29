@@ -923,6 +923,92 @@ test('a recovered finding has no severity, whatever its text says: it lost its l
   assert.deepEqual(verdict(write.body), done('failure', 'open findings: 2'));
 });
 
+const OWN = { performed_via_github_app: null, updated_at: '2026-12-10T17:05:00Z' };
+
+// A pull request with one Claude finding, claude:61, and the line its gate's summary gives to accept it.
+function heldWorld() {
+  const w = cleanWorld();
+  w.artifacts['901/review-gate-lane-claude'] = laneResult('claude', B, { claimed_count: 1 });
+  w.reviewComments[7] = [reviewComment(61)];
+  return w;
+}
+const acceptLine = (w) => onlyWrite(gate(w)).body.output.summary.match(/`(\/accept-finding claude:61 [0-9a-f]{12})`/)[1];
+const LET_GO = done('success', 'clean: both reviews cleared bbbbbbb; 1 finding accepted by topcoder1');
+
+test("the owner's own comment, the line copied from the summary, accepts one finding in his words, and the check passes", () => {
+  const line = acceptLine(heldWorld());
+  for (const [body, reason] of [
+    [line, ''],
+    [`${line} a known limit | see the docs`, 'a known limit | see the docs'],
+    [`${line}\r\n\r\nA known limit.\r\n`, 'A known limit.'],
+    [`${line} ${'x'.repeat(600)}`, 'x'.repeat(500)],
+  ]) {
+    const w = heldWorld();
+    w.issueComments[7] = [comment(81, 'topcoder1', body, OWN)];
+    const write = onlyWrite(gate(w));
+    assert.deepEqual(verdict(write.body), LET_GO, body);
+    assert.deepEqual(entry(write.body, 'claude:61').accepted, { by: 'topcoder1', at: '2026-12-10T17:05:00Z', comment: 81, reason }, body);
+  }
+});
+
+test('no other comment accepts a finding: another author, one an app posted, an edited one, or other words', () => {
+  const line = acceptLine(heldWorld());
+  const said = line.split(' ')[2];
+  for (const [name, c] of [
+    ['another person', comment(81, 'someone', line, OWN)],
+    ['a bot', comment(81, 'github-actions[bot]', line, OWN)],
+    ['the login in another case', comment(81, 'TopCoder1', line, OWN)],
+    ['an app acting for him', comment(81, 'topcoder1', line, { ...OWN, performed_via_github_app: { slug: 'claude' } })],
+    ['no word on an app', comment(81, 'topcoder1', line, { updated_at: OWN.updated_at })],
+    ['edited, or hidden, which GitHub dates alike', comment(81, 'topcoder1', line, { ...OWN, updated_at: '2026-12-10T17:09:00Z' })],
+    ['edited within a second', comment(81, 'topcoder1', line, { ...OWN, updated_at: '2026-12-10T17:05:01Z' })],
+    ['no time of a last change', comment(81, 'topcoder1', line, { ...OWN, updated_at: undefined })],
+    ['a deleted account', { ...comment(81, 'x', line, OWN), user: null }],
+    ['text before it', comment(81, 'topcoder1', `Fine: ${line}`, OWN)],
+    ['a blank before it', comment(81, 'topcoder1', ` ${line}`, OWN)],
+    ['a quote', comment(81, 'topcoder1', `> ${line}`, OWN)],
+    ['on a later line', comment(81, 'topcoder1', `ok\n${line}`, OWN)],
+    ['another finding', comment(81, 'topcoder1', `/accept-finding claude:62 ${said}`, OWN)],
+    ['part of an id', comment(81, 'topcoder1', `/accept-finding claude:6 ${said}`, OWN)],
+    ['a list', comment(81, 'topcoder1', `/accept-finding claude:61,claude:62 ${said}`, OWN)],
+    ['the id alone', comment(81, 'topcoder1', '/accept-finding claude:61', OWN)],
+    ['the id and a reason', comment(81, 'topcoder1', '/accept-finding claude:61 a known limit', OWN)],
+    ['part of the fingerprint', comment(81, 'topcoder1', line.slice(0, -1), OWN)],
+    ['more than the fingerprint', comment(81, 'topcoder1', `${line}0`, OWN)],
+    ["another finding's fingerprint", comment(81, 'topcoder1', `/accept-finding claude:61 ${'0'.repeat(12)}`, OWN)],
+    ['no id', comment(81, 'topcoder1', '/accept-finding', OWN)],
+    ['no blank', comment(81, 'topcoder1', line.replace('finding', 'findings'), OWN)],
+  ]) {
+    const w = heldWorld();
+    w.issueComments[7] = [c];
+    const write = onlyWrite(gate(w));
+    assert.deepEqual(verdict(write.body), done('failure', 'open findings: 1'), name);
+    assert.equal('accepted' in entry(write.body, 'claude:61'), false, name);
+  }
+});
+
+test('a review comment or a reply never accepts a finding, though it is his', () => {
+  const w = heldWorld();
+  const his = { user: { login: 'topcoder1' }, body: acceptLine(w), ...OWN };
+  w.reviewComments[7] = [reviewComment(61), reviewComment(62, his), reviewComment(63, { ...his, in_reply_to_id: 61 })];
+  assert.deepEqual(verdict(onlyWrite(gate(w)).body), done('failure', 'open findings: 1'));
+});
+
+test('a finding accepted at one head stays accepted at the next, and is never sent to a re-check', () => {
+  const next = () => {
+    const w = cleanWorld();
+    w.checkRuns[A] = [checkRun(501, 'review-gate', A, ledgerText([finding('claude:61')]))];
+    w.commits[7] = [commit(A), commit(B)];
+    return w;
+  };
+  const w = next();
+  w.issueComments[7] = [comment(81, 'topcoder1', acceptLine(next()), OWN)];
+  const write = onlyWrite(gate(w));
+  assert.deepEqual(verdict(write.body), LET_GO);
+  const f = entry(write.body, 'claude:61');
+  assert.deepEqual([f.state, f.rechecks, f.accepted.comment], ['open', 0, 81]);
+});
+
 test("(j) an unmarked Codex [P1] comment on a PR with no ledger stays open, so a clean review alone doesn't pass it", () => {
   const w = cleanWorld();
   w.issueComments[7] = [comment(81, 'github-actions[bot]', fixture('codex-review-p1.md'))];
@@ -962,7 +1048,7 @@ test('only the full marker, as the last line of a Codex review comment by github
 test("(k) the summary ends with the gate scripts commit and the gate run's link; nothing rests on details_url, which GitHub ignores on these runs", () => {
   const write = onlyWrite(gate(cleanWorld()));
   assert.ok(write.body.output.summary.endsWith(`\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`), write.body.output.summary);
-  assert.ok(write.body.output.summary.startsWith('clean: both reviews cleared bbbbbbb\n'));
+  assert.ok(write.body.output.summary.startsWith('` clean: both reviews cleared bbbbbbb `\n'));
   assert.equal('details_url' in write.body, false);
 });
 
@@ -2573,7 +2659,7 @@ test('a title with a long path list is cut to 255 characters; the summary keeps 
   assert.ok(Buffer.byteLength(title) <= 255, `${Buffer.byteLength(title)} bytes`);
   assert.ok(title.endsWith('…'));
   assert.ok(full.startsWith(title.slice(0, -1)));
-  assert.equal(summary.split('\n')[0], full);
+  assert.equal(summary.split('\n')[0], `\` ${full} \``);
   assert.equal(write.body.conclusion, 'failure');
 });
 
@@ -2585,6 +2671,21 @@ test("a summary over 65,535 characters is cut and still ends with the scripts co
   assert.ok(Buffer.byteLength(title) <= 255);
   assert.ok(Buffer.byteLength(summary) <= 65535, `${Buffer.byteLength(summary)} bytes`);
   assert.ok(summary.endsWith(`…\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`));
+});
+
+test('a summary cut to fit ends at a whole row, so no code span in it is left open', () => {
+  for (const size of [154, 156, 158, 160]) {
+    const w = cleanWorld();
+    const wide = '€'.repeat(size);
+    const open = Array.from({ length: 50 }, (_, i) => finding(`codex:902.1:${i}`, { lane: 'codex', where: wide, text: wide, detail: wide, first_head: B }));
+    w.checkRuns[B] = [checkRun(861, 'review-gate', B, ledgerText(open))];
+    const { summary } = onlyWrite(gate(w)).body.output;
+    assert.ok(Buffer.byteLength(summary) <= 65535, `${size}: ${Buffer.byteLength(summary)} bytes`);
+    const rows = summary.split('\n').filter((line) => line.startsWith('| open'));
+    assert.ok(rows.length > 30, `${size}: ${rows.length} rows`);
+    for (const row of rows) assert.match(row, /^(?:\| [^|]* ){6}\|$/, `${size}`);
+    assert.ok(summary.endsWith(`|\n…\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`), `${size}: ${summary.slice(-200)}`);
+  }
 });
 
 test('Claude found: its own run\'s comments on this head, from its start to two minutes past its end', () => {

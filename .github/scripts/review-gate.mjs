@@ -57,6 +57,7 @@ import { isAlias, isMap, isScalar, isSeq, minimatch, parseDocument } from './cla
 import {
   CLASSES,
   DETAIL_LIMIT,
+  OWNER,
   claudePrio,
   codexFindings,
   cutDetail,
@@ -121,6 +122,9 @@ const LOST_CLOSING = [
 ];
 // A Claude run found the comments it made on its head from its start to 2 minutes past its end.
 const FOUND_GRACE_MS = 2 * 60 * 1000;
+// The owner's comment that accepts one finding: this line first, with the finding's id and
+// fingerprint as the gate's summary gives them, then any reason.
+const ACCEPT = /^\/accept-finding (\S+) ([0-9a-f]{12})(?:\s+([\s\S]*))?$/;
 // One try of a gh call, at most (makeGh). A page answers in well under a second, and a listing of
 // 3,000 changed files, the most GitHub lists, is 30 pages; three tries and the 15 s of waits
 // between them come to about 6 minutes for one call. The job's 20 minutes (review-gate.yml)
@@ -828,7 +832,7 @@ function gateInput(s) {
   const inWorkflowDir = (p) => WORKFLOW_DIRS.some((dir) => p === dir || p.startsWith(`${dir}/`));
   const workflowFiles = paths.filter((p) => inWorkflowDir(p) && !watched.includes(p));
   const lanes = laneStates(s);
-  const posted = postedFindings(s);
+  const { posted, comments } = postedFindings(s);
   const { run: _claudeRun, ...claude } = withFound(lanes.claude, posted, head);
   const { run: _codexRun, ...codex } = lanes.codex;
   return {
@@ -842,6 +846,7 @@ function gateInput(s) {
     codexExpected: codexExpected(ctx, pr, cls.name, paths),
     alwaysReviewHit: alwaysReviewHits(s.rules.data, paths),
     posted: posted.map((p) => p.finding),
+    accepted: acceptances(comments),
     lanes: { claude, codex },
     rechecks: { claude: recheckFor(ctx, 'claude', number), codex: recheckFor(ctx, 'codex', number) },
   };
@@ -1225,7 +1230,24 @@ function isReviewComment(c) {
   );
 }
 
-// Every finding the lanes ever posted on the PR, oldest comment first.
+// The findings the owner accepted, oldest comment first, each by a comment of his own on the pull
+// request: written by his account, neither edited nor hidden since, and not posted for him by a
+// GitHub app, which is how a Claude session in the cloud comments. A session on his computer
+// posts with his own token, which GitHub shows as him: a guard on the computer refuses that one,
+// not the gate. A comment's two times must be the same: none of 217 of his had the second
+// between them that `untouched` allows a review's. GitHub's reference doesn't say that hiding a
+// comment moves the later one; it had for each of 14 hidden, unedited ones looked at (2026-12-29).
+function acceptances(comments) {
+  return comments
+    .filter((c) => c.user?.login === OWNER && c.performed_via_github_app === null && c.updated_at === c.created_at)
+    .flatMap((c) => {
+      const [, id, fingerprint, reason] = String(c.body ?? '').match(ACCEPT) ?? [];
+      return id ? [{ id, fingerprint, by: OWNER, at: c.created_at, comment: c.id, reason: (reason ?? '').trim().slice(0, 500) }] : [];
+    })
+    .sort((a, b) => a.comment - b.comment);
+}
+
+// Every finding the lanes ever posted on the PR, oldest comment first, and the PR's comments.
 function postedFindings(s) {
   const { ctx, number } = s;
   const entries = [];
@@ -1250,7 +1272,8 @@ function postedFindings(s) {
     ]);
   }
   const issueComments = `repos/${ctx.repo}/issues/${number}/comments?per_page=100`;
-  for (const c of commentsOf(ctx, number, 'comments', issueComments, isIssueComment)) {
+  const comments = commentsOf(ctx, number, 'comments', issueComments, isIssueComment);
+  for (const c of comments) {
     const body = String(c?.body ?? '').replace(/\r\n?/g, '\n');
     const opening = body.trimStart();
     if (c?.user?.login === CODEX_AUTHOR && opening.split('\n', 1)[0].trimEnd() === CODEX_HEADER) {
@@ -1263,7 +1286,8 @@ function postedFindings(s) {
     }
   }
   const kinds = ['review', 'codex', 'lost'];
-  return entries.sort((x, y) => x.at - y.at || kinds.indexOf(x.kind) - kinds.indexOf(y.kind) || x.cid - y.cid);
+  const posted = entries.sort((x, y) => x.at - y.at || kinds.indexOf(x.kind) - kinds.indexOf(y.kind) || x.cid - y.cid);
+  return { posted, comments };
 }
 
 // A review comment's place: `path:line`, `path:first-last`, or the path alone.
@@ -1568,7 +1592,8 @@ function stamp(l) {
 // alike, escapes each `\` and `<` (escapeSummary), as the core's summaries do, so what it
 // quotes (a base branch's name, its rules' value, classify.mjs's and GitHub's error text, a
 // ledger's problem) loses no backslash and opens no HTML tag or comment that hides the rest of
-// it. The title (output.title) is plain text, as written.
+// it, but for a `<` in a bare web address (escapeSummary). The title (output.title) is plain
+// text, as written.
 function own(s, conclusion, title, detail = '') {
   const shadow = s.mode === 'shadow';
   const shown = shadow ? `shadow, would be ${conclusion ?? 'pending'}: ${title}` : title;
@@ -1651,7 +1676,7 @@ function finish(s, result, keep, due) {
     }
   }
   const tail = `\n\ngate scripts: ${ctx.scriptsSha.slice(0, 7)}; gate run: ${ctx.runUrl}`;
-  const shown = (title, summary) => ({ title: cut(title, TITLE_LIMIT), summary: cut(summary, OUTPUT_LIMIT - bytes(tail)) + tail });
+  const shown = (title, summary) => ({ title: cut(title, TITLE_LIMIT), summary: cutLines(summary, OUTPUT_LIMIT - bytes(tail)) + tail });
   const output = shown(result.title, result.summary);
   const superseded = shown(SUPERSEDED, `${SUPERSEDED}\n\n${SUPERSEDED_WHY}`);
   const pending = result.conclusion === null;
@@ -1766,6 +1791,13 @@ function cut(text, limit) {
     out += ch;
   }
   return `${out}…`;
+}
+
+// The same, ending at a whole line: a code span the cut left open would let GitHub read the text
+// in it as Markdown. A first line too long by itself goes; the title has its start.
+function cutLines(text, limit) {
+  const kept = cut(text, limit);
+  return kept === text ? text : `${kept.slice(0, kept.lastIndexOf('\n') + 1)}…`;
 }
 
 function bytes(text) {

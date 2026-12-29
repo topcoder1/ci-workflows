@@ -15,7 +15,8 @@
 // Claude [P2] and a test request never block; the summary lists them, and counts the findings by
 // severity, those with none too. An earlier blocking finding is re-checked once per new head
 // (never at the head that raised it) and closes only when both re-check runs say `fixed` or
-// `obsolete`.
+// `obsolete`. A finding the repositories' owner accepted (review-gate.mjs, acceptances) stays
+// recorded, with who, when, which comment and why, and holds nothing while that comment stands.
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
@@ -47,6 +48,8 @@
 // the file, and puts process.emitWarning back before it returns; wholeFile decodes with
 // Node's Buffer.
 
+import { createHash } from 'node:crypto';
+
 export const LEDGER_MARKER = '<!-- review-gate-ledger v1 -->';
 // The line before the reviews record at the end of a decided result's summary (writeReviews):
 // an HTML comment, so no line of text a summary quotes can be it (escapeSummary).
@@ -58,6 +61,9 @@ const TEXT_LIMIT = 1500;
 const EVIDENCE_LIMIT = 500;
 const RECHECK_CAP = 5;
 const SUMMARY_ROWS = 50;
+
+// The one person whose word clears a finding (review-gate.mjs, acceptances).
+export const OWNER = 'topcoder1';
 
 const LANES = ['claude', 'codex'];
 const LANE_NAME = { claude: 'Claude', codex: 'Codex' };
@@ -161,10 +167,10 @@ const SAYS_TEST = /(?<![\p{Alphabetic}\p{Nd}])(?:un)?test(?:s|ed|ing)?(?![\p{Alp
 // issues`, `regression:`, the verdict, a list item, quoted or not, whatever its mark (`-`, `•`,
 // `->`, `1.`, `(a)`, `### iv:`, bold or not) if a blank follows it, or a place in the code at the
 // margin or opening an indented line. Codex prints each finding as a list item, and the [Pn] in it
-// is the model's to write, so an item without one counts too. In what a review says besides its
-// test requests, a sign means that they are not all it reports. A problem told with none of these
-// goes unseen beside a test request, in plain prose, in HTML or with its place further on in an
-// indented line: it can't be told from the summary that opens every review, or from the request's
+// is the model's to write, so an item without one counts too. In what a review says besides the
+// findings it lists, a sign means that they are not all it reports. A problem told with none of
+// these goes unseen beside a listed finding, in plain prose, in HTML or with its place further on in
+// an indented line: it can't be told from the summary that opens every review, or from the finding's
 // own explanation.
 const SIGNS = [
   '(?<![\\p{Alphabetic}\\p{Nd}_])_*P[012]s?_*(?![\\p{Alphabetic}\\p{Nd}_])',
@@ -265,10 +271,11 @@ const PLACE = /^[^\s`]+:\d+(?:-\d+)?$/;
 
 // Codex's output read into items ([P0]-[P3]), regression findings and the verdict.
 // `verdict_regression` is true when the review reports a problem that nothing listed accounts
-// for. That needs a review that lists no regression finding and no [P0]-[P2] item but test
-// requests. Without a test request it must say `VERDICT: REGRESSION`, its backticks, asterisks
-// and underscores read as blanks, as the trailer check reads them; with one it must show
-// OTHER_PROBLEM besides, whatever its verdict. `verdict_line` is the line holding that verdict,
+// for. A review that lists no regression finding and no [P0]-[P2] item must say `VERDICT:
+// REGRESSION`, its backticks, asterisks and underscores read as blanks, as the trailer check reads
+// them. One that lists any must show OTHER_PROBLEM besides, whatever its verdict: each listed
+// finding can be accepted or closed by itself, so a problem beside them needs an entry of its own,
+// or it would go with them unseen. `verdict_line` is the line holding that verdict,
 // as written ('' when there is none). The lane prints its review twice over, so a repeated item
 // or regression finding counts once. An item is named by its text line (`raw`); its explanation
 // (`detail`) rides along and never changes which item it is.
@@ -288,7 +295,7 @@ export function parseCodexItems(text) {
   const seenLines = new Set();
   for (const line of body.split('\n')) {
     for (const part of markedParts(line)) {
-      if (saysNone(part.slice('regression:'.length))) continue;
+      if (!tellsRegression(part)) continue;
       const words = part.split(/\s+/).join(' ');
       if (seenLines.has(words)) continue;
       seenLines.add(words);
@@ -297,26 +304,38 @@ export function parseCodexItems(text) {
   }
   // one blank for each mark, so the match's place is the same in the body
   const verdict = body.replace(/[`*_]/g, ' ').match(VERDICT_REGRESSION);
-  const asks = items.some(isTestRequest);
-  const listed = regression.length > 0 || items.some((item) => item.prio <= 2 && !isTestRequest(item));
+  const listed = regression.length > 0 || items.some((item) => item.prio <= 2);
   return {
     items,
     regression,
-    verdict_regression: !listed && (asks ? OTHER_PROBLEM.test(besides(body, items)) : verdict !== null),
+    verdict_regression: listed ? OTHER_PROBLEM.test(besides(body, items)) : verdict !== null,
     verdict_line: verdict ? lineAround(body, verdict.index, verdict[0].length) : '',
   };
 }
 
-// What a review says besides its test requests: the review without their lines, each [P3] item
-// cut to its title, and without VERDICT: REGRESSION where that ends a line. An item with
-// no place, or its text on a line of its own, is no line Codex prints, and stays whole.
+// What a review says besides the findings it lists: the review without the lines of its [P0]-[P2]
+// items and without its regression findings (what else their lines say stays, but for a
+// `regression:` part that says there is none), each [P3] item cut to its title, and without
+// VERDICT: REGRESSION where that ends a line. Codex prints an item on one line with its place, so
+// a [P3] without one, or a [P3] or test request with its text on a line of its own, stays whole;
+// one that blocks goes in any form, as it holds by itself.
 function besides(body, items) {
-  const asks = new Set(items.filter(isTestRequest).map((item) => item.raw));
-  const lines = body.split('\n').map((line) => {
+  const listed = new Set(items.filter((item) => item.prio <= 2).map((item) => item.raw));
+  const blocking = new Set(items.filter((item) => item.prio <= 2 && !isTestRequest(item)).map((item) => item.raw));
+  const rest = body.replace(CODEX_ITEM, (item, indent, prio, beside, under, next) =>
+    blocking.has((under ?? next ?? '').trim()) ? '' : item
+  );
+  const lines = rest.split('\n').map((line) => {
     const tag = line.match(ITEM_START)?.[0] ?? '';
     const raw = line.slice(tag.length).trim();
     const prio = Number(tag.at(-2));
-    if (prio === 2 && asks.has(raw)) return '';
+    if (prio <= 2 && listed.has(raw)) return '';
+    const parts = line.split(';');
+    const marked = parts.map((part, i) => markedParts(i ? `;${part}` : part)); // as markedParts(line) reads each
+    if (marked.some((found) => found.some(tellsRegression))) {
+      const unmarked = parts.filter((_, i) => marked[i].length === 0);
+      return unmarked.join(';').replace(VERDICT_ENDS_LINE, '');
+    }
     return (prio === 3 && raw.match(LOCATION)?.[1]) || line.replace(VERDICT_ENDS_LINE, '');
   });
   return lines.join('\n');
@@ -378,6 +397,11 @@ function markedParts(line) {
     .split(';')
     .map((piece) => piece.trimStart().replace(BLOCK_PREFIX, '').replace(MARKER_CANON, 'regression: ').trimEnd())
     .filter((part) => part.startsWith('regression:'));
+}
+
+// Whether a marked part is a regression finding: its description doesn't say there is none.
+function tellsRegression(part) {
+  return !saysNone(part.slice('regression:'.length));
 }
 
 // A regression finding's description says there is none: it is empty; or, lowercased
@@ -586,7 +610,13 @@ function badField(f) {
   for (const key of ['first_head', 'last_rechecked_head', 'closed_head', 'evidence']) {
     if (f[key] !== null && typeof f[key] !== 'string') return key;
   }
+  // set only on a finding its owner accepted (decide)
+  if (f.accepted !== undefined && !isAcceptance(f.accepted)) return 'accepted';
   return null;
+}
+
+function isAcceptance(a) {
+  return Number.isInteger(a?.comment) && ['by', 'at', 'reason'].every((key) => typeof a[key] === 'string');
 }
 
 // The union of one PR's ledgers by finding id. An id in several takes its entry from
@@ -620,10 +650,23 @@ export function mergeLedgers(ls) {
   return { v: 1, pr: latest.pr, updated_at: latest.updated_at, findings };
 }
 
-// Due for a re-check at `head`: open, blocking, raised at another head (an unknown
+// Whether a finding can hold the pull request: it blocks, and nobody accepted it.
+function holds(f) {
+  return f.blocking === true && f.accepted === undefined;
+}
+
+// A short print of what a finding says. An id can come to name another finding: a Codex one is only
+// a place in a review, and the run's own result replaces what a comment put there (decide). So an
+// acceptance gives the finding's fingerprint beside its id, and stands only while both match.
+function fingerprint(f) {
+  const said = [f.prio, f.where, f.first_head, f.text, f.detail ?? ''];
+  return createHash('sha256').update(JSON.stringify(said)).digest('hex').slice(0, 12);
+}
+
+// Due for a re-check at `head`: open, holding, raised at another head (an unknown
 // head counts as earlier) and not yet re-checked at this one.
 export function isDue(f, head) {
-  return f.state === 'open' && f.blocking === true && f.first_head !== head && f.last_rechecked_head !== head;
+  return f.state === 'open' && holds(f) && f.first_head !== head && f.last_rechecked_head !== head;
 }
 
 // One re-check (two independent runs) of a finding at `head`. A finding not due there
@@ -765,7 +808,9 @@ export function decide(input) {
   if (!Array.isArray(input.workflowFilesChanged)) throw new Error('decide: workflowFilesChanged is not a list');
   const head = input.headSha;
   const pr = input.ledger.pr;
-  const findings = input.ledger.findings.map((f) => ({ ...f }));
+  // Whether a finding is accepted is read afresh, never taken from the ledger, so deleting or
+  // editing the comment takes the acceptance back.
+  const findings = input.ledger.findings.map(({ accepted, ...f }) => f);
   const at = new Map(findings.map((f, i) => [f.id, i]));
   // A finding already recorded keeps its identity and state. A posted finding never replaces
   // or rewords a recorded one, so an edit neither drops nor rewords a recorded finding. It
@@ -810,6 +855,11 @@ export function decide(input) {
     const prefix = `codex:${codex.runId}.${codex.runAttempt}`;
     for (const f of codexFindings(parseCodexItems(review), prefix, head, review)) record(f, true);
   }
+  for (const { id, fingerprint: said, ...acceptance } of input.accepted ?? []) {
+    const i = at.get(id);
+    if (i === undefined || findings[i].accepted || said !== fingerprint(findings[i])) continue;
+    findings[i] = { ...findings[i], accepted: acceptance };
+  }
   const recheckFailed = new Set();
   for (const lane of LANES) {
     const result = input.rechecks?.[lane];
@@ -830,6 +880,9 @@ export function decide(input) {
   if (problem) throw new Error(`decide: ${problem}`);
   const facts = laneFacts(input, findings);
   let { conclusion, title, due } = judge(input, findings, recheckFailed, facts);
+  // A pass that rests on an acceptance says so, whichever rule passes it.
+  const waived = findings.filter((f) => f.blocking && f.state !== 'closed' && f.accepted).length;
+  if (conclusion === 'success' && waived > 0) title += `; ${waived} finding${waived > 1 ? 's' : ''} accepted by ${OWNER}`;
   // Every workflow with `checks: write` posts its check runs as GitHub Actions, the app the
   // required check names, so a PR that adds or changes a workflow, or an action one runs, can
   // post a `review-gate` of its own, and a green one can't be told from the gate's. Such a PR
@@ -916,7 +969,7 @@ function judge(input, findings, recheckFailed, facts) {
   }
   // Rule 3: a dependency-bot PR passes at once, so a clean one doesn't wait on lanes that
   // get no secrets; on an always-review path, or with a finding open, it goes on.
-  const blocking = findings.filter((f) => f.blocking === true);
+  const blocking = findings.filter(holds);
   const hits = input.alwaysReviewHit;
   if (input.depBotOnly && hits.length === 0 && blocking.every((f) => f.state === 'closed')) {
     return result('success', 'skipped by design: dependency bot');
@@ -1020,8 +1073,8 @@ function reviewsOf(input, facts, conclusion, findings) {
     mode: input.mode === 'shadow' ? 'shadow' : 'enforce',
     verdict: conclusion === 'success' || conclusion === 'failure' ? conclusion : 'pending',
     risk_class: facts.riskClass,
-    // blocking findings still open, or capped at their fifth re-check
-    open_blocking: findings.filter((f) => f.blocking === true && ['open', 'capped'].includes(f.state)).length,
+    // blocking findings nobody accepted that are still open, or capped at their fifth re-check
+    open_blocking: findings.filter((f) => holds(f) && ['open', 'capped'].includes(f.state)).length,
     lanes: { claude: laneEntry('claude', input, facts, head), codex: laneEntry('codex', input, facts, head) },
   };
 }
@@ -1209,30 +1262,30 @@ export function isIssueComment(c) {
   return (c.body === undefined || typeof c.body === 'string') && typeof c.created_at === 'string';
 }
 
-// Text a check run's summary quotes, with each `\` and `<` escaped by a backslash, in one
-// pass. Outside a code span, Markdown reads `\\` as a backslash and `\<` as a `<`, so no
-// backslash in the text is lost, and no `<` in it opens an HTML tag or comment that hides
-// the rest of the summary. Escaping `<` alone isn't enough: a backslash before it would
-// escape the added one instead, leaving the `<` raw. review-gate.mjs escapes the summaries
-// it makes itself with it too (own). It is also what keeps quoted text from making the reviews
-// record's marker line, which starts with `<` (REVIEWS_MARKER).
+// Text a check run's summary quotes, with each `\` and `<` escaped by a backslash, in one pass,
+// so that no `<` in it is raw: a backslash before one would escape the added one instead. That
+// keeps quoted text from making the reviews record's marker line, which starts with `<`
+// (REVIEWS_MARKER), and, in Markdown, from opening an HTML tag or comment that hides the rest of
+// the summary, but for one in a bare web address: GitHub takes the backslash into its link. So
+// what a decided summary quotes goes in a code span as well (code), where both show. The
+// summaries review-gate.mjs makes itself (own) have this alone.
 export function escapeSummary(text) {
   return text.replace(/[\\<]/g, '\\$&');
 }
 
 // The title, the reviews record in words, a count of the findings by severity, then a table of
-// them: blocking ones still open first, then advisory ones, then closed ones with their commit and evidence;
-// last, the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the
-// summary stays under the check-run output limit unless nearly that many rows have cells full
+// them: blocking ones still open first, each with its explanation, if any, and the line that
+// accepts it, then accepted ones, then advisory ones, then closed ones with their commit and
+// evidence; then how to accept one; last, the record whole (writeReviews). At most SUMMARY_ROWS
+// rows, each cell cut, so the summary stays under the check-run output limit unless nearly that many rows have cells full
 // of multi-byte text, or the title is very long; a summary review-gate.mjs still has to cut
-// loses the record, which a reader then takes as none. The title is escaped as a cell is
-// (escapeSummary): a path it quotes must not open an HTML tag or comment that hides the rest
-// of the summary, nor lose a backslash. The title itself (output.title) stays as written.
+// loses the record, which a reader then takes as none. The title goes in a code span as a cell
+// does, uncut, for the path it can hold. The title itself (output.title) stays as written.
 function summarize(title, findings, reviews) {
-  const heading = escapeSummary(title);
+  const heading = code(oneLine(title, Infinity));
   const record = `\n\n${writeReviews(reviews)}`;
   if (findings.length === 0) return `${heading}\n\n${reviewsLine(reviews)}\n\nNo findings recorded on this PR.${record}`;
-  const rank = (f) => (!f.blocking ? 1 : f.state === 'closed' ? 2 : 0);
+  const rank = (f) => (!f.blocking ? 2 : f.state === 'closed' ? 3 : f.accepted ? 1 : 0);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
   const count = (prio) => findings.filter((f) => f.prio === prio).length;
   const counts = [0, 1, 2, 3].map((prio) => `${count(prio)} P${prio}`).join(', ');
@@ -1252,34 +1305,82 @@ function summarize(title, findings, reviews) {
       LANE_NAME[f.lane] ?? f.lane,
       f.prio === null ? '—' : `P${f.prio}`,
       cell(f.where, 100),
-      cell(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160),
-      cell(f.evidence ?? '', 160),
+      cell(oneLine(f.text.split('\n').map((line) => line.trim()).find(Boolean) ?? '', 160) + why(f), Infinity),
+      lastCell(f),
     ];
     lines.push(`| ${cells.join(' | ')} |`);
   }
   if (rows.length > SUMMARY_ROWS) lines.push('', `${rows.length - SUMMARY_ROWS} more finding(s) are in the ledger.`);
+  if (rows.some(held)) {
+    lines.push(
+      '',
+      `To let one finding go, ${OWNER} posts the line that ends its row as a comment on the pull request, with nothing before it and, if wanted, a reason after it. An edited or hidden comment, or one an app posts for him, doesn't count. The gate's next run reads it: as a rule within three hours, or at once after an edit to the pull request's description. Deleting the comment takes it back from the gate's next run on; a pass stands until then.`
+    );
+  }
   return `${lines.join('\n')}${record}`;
+}
+
+// Whether a finding still holds the pull request.
+function held(f) {
+  return holds(f) && f.state !== 'closed';
+}
+
+// What a held finding's row says after its first line, as its owner decides from the row whether to
+// accept it: how Codex explains it, which alone can be why it blocks (isTestRequest); for one made
+// from what a review shows besides its list (codexFindings), that the row can't say what.
+function why(f) {
+  if (!held(f)) return '';
+  if (f.id.endsWith(':v')) return ' — why: its review may tell of a problem that no other row names, so read it whole before accepting this';
+  const said = oneLine(f.detail ?? '', 160);
+  return said && ` — why: ${said}`;
+}
+
+// The last cell of a finding's row: the line that accepts one still held, offered only for an id
+// shaped like the gate's own, so no other text goes in unescaped; for an accepted one, the
+// comment that let it go and why (the ledger has when); a closed one's evidence.
+function lastCell(f) {
+  if (held(f)) return /^[a-z]+:[\w.:]+$/.test(f.id) ? `\`/accept-finding ${f.id} ${fingerprint(f)}\`` : '';
+  if (f.blocking && f.state !== 'closed') return cell(`comment ${f.accepted.comment}: ${f.accepted.reason || 'no reason given'}`, 160);
+  return cell(f.evidence ?? '', 160);
 }
 
 function stateText(f) {
   if (!f.blocking) return 'advisory';
   if (f.state === 'closed') return `closed at ${(f.closed_head ?? '').slice(0, 7)}`;
+  if (f.accepted) return `accepted by ${f.accepted.by}`;
   if (f.state === 'capped') return `capped after ${f.rechecks} re-checks`;
   const notes = [f.rechecks > 0 && `re-checked ${f.rechecks}`, f.split && 'split', f.disputed && 'disputed'];
   return ['open', ...notes.filter(Boolean)].join(', ');
 }
 
-// One table cell on one line, cut, with `\` and `<` escaped (escapeSummary), then `|`: a
-// finding's text must not split the row, open an HTML tag or comment that hides the rest of
-// the summary, or lose a backslash. `|` comes last, so its escape's backslash isn't doubled.
+// One table cell of quoted text, on one line, cut. A `|` in it must not split the row.
 function cell(text, limit) {
-  return escapeSummary(clip(text.replace(/\s+/g, ' ').trim(), limit)).replace(/\|/g, '\\|');
+  return code(oneLine(text, limit)).replace(/\|/g, '\\|');
+}
+
+// A line that accepts a finding, quoted plainly, loses its slash: it can't be copied for the
+// row's own and let another finding go in this one's place.
+function oneLine(text, limit) {
+  return clip(text.replace(/\s+/g, ' ').trim().replace(/\/+(?=accept-finding )/gi, ''), limit);
+}
+
+// Quoted text in a code span, where GitHub reads no Markdown, entity, address, math or tag, any
+// of which could show such a line without spelling it here, or hide the rest of the summary. It
+// shows as written, but for escapeSummary's backslashes. A span ends at the first run of
+// backticks as long as its own, so its is one the text doesn't have; GitHub takes none over 80,
+// which only a path in a title could need, and that one's backticks become quotes.
+function code(line) {
+  if (line === '') return '';
+  const runs = new Set(line.match(/`+/g));
+  let fence = '`';
+  while (runs.has(fence)) fence += '`';
+  return fence.length > 80 ? code(line.replace(/`/g, "'")) : `${fence} ${escapeSummary(line)} ${fence}`;
 }
 
 // --- the rules file ---------------------------------------------------------------------
 
 // What a .github/risk-paths.yml means to the gate, judged as classify.mjs judges the file.
-// The caller passes yaml's parseDocument, so this file imports nothing.
+// The caller passes yaml's parseDocument, so this file imports no package.
 //   {kind: 'broken', problem}: a file the gate refuses. problem is 'carriage return' (one
 //     outside a CRLF line ending, which yaml reads as text and other readers as a line
 //     break, so the file means different rules to each); 'error' with yaml's error `code`

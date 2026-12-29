@@ -186,6 +186,33 @@ name: Review Gate
 #   closed, a config error (rules that don't parse, a review_gate other than shadow or
 #   enforce, an empty codex_classes), a command line the script refuses (exit 2), a read
 #   or a write that failed, a failed step, a cancelled run, and the job's time limit).
+# - The repositories' owner accepts one finding with a comment of his own on the pull request:
+#   the line at the end of the finding's row in the check's summary, `/accept-finding <id>
+#   <fingerprint>`, then a reason if he wants (review-gate-core.mjs, OWNER). The summary then
+#   names who, which comment and why, the ledger also when, and a passing title counts them. Five
+#   limits:
+#   - GitHub shows a comment posted as him as his, whoever wrote it. The gate refuses one posted
+#     through a GitHub App, and can't tell the other ways apart: anything that holds a token or a
+#     sign-in of his, such as an AI session on his computer, of whatever tool, that runs `gh` or
+#     uses his browser, another machine or service, or a workflow that can read a secret holding
+#     his token, which a pull request can add and take out again; and a reply to one of his GitHub
+#     notification emails, which whoever has that email can send. Turn the gate on only where a
+#     guard refuses his computer's sessions, and keep a token of his out of the repository's
+#     secrets, or know that whoever can push a workflow there can accept a finding.
+#   - The gate's next run reads the comment: no comment starts one, so it takes effect at the next
+#     sweep that gates the pull request (as a rule within three hours; see the failed reads
+#     above), or on the pull request's next event, such as an edit to its description. Taking it
+#     back, by deleting the comment, waits for that run too: a pass stands until then, and the pull
+#     request can merge on it.
+#   - An acceptance is of one finding as it read then: the fingerprint is made from its severity,
+#     place, commit, text and explanation, so nothing that comes to hold its id later is accepted
+#     with it. The line changes if the gate later holds the finding in other words, as it can when
+#     it was copied while Codex still ran; the summary then gives the new one. A later review that
+#     raises the same problem again records a new finding, to be fixed or accepted by itself.
+#   - A comment edited or hidden after it was posted accepts nothing: anyone who can write to the
+#     repository can edit it, and GitHub dates both alike. An edit in the second it was posted
+#     can't be told from none.
+#   - The gate says nothing of a comment it refuses: the finding stays listed as open.
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
