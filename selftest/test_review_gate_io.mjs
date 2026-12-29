@@ -2673,6 +2673,21 @@ test("a summary over 65,535 characters is cut and still ends with the scripts co
   assert.ok(summary.endsWith(`…\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`));
 });
 
+test('a summary cut to fit ends at a whole row, so no code span in it is left open', () => {
+  for (const size of [154, 156, 158, 160]) {
+    const w = cleanWorld();
+    const wide = '€'.repeat(size);
+    const open = Array.from({ length: 50 }, (_, i) => finding(`codex:902.1:${i}`, { lane: 'codex', where: wide, text: wide, detail: wide, first_head: B }));
+    w.checkRuns[B] = [checkRun(861, 'review-gate', B, ledgerText(open))];
+    const { summary } = onlyWrite(gate(w)).body.output;
+    assert.ok(Buffer.byteLength(summary) <= 65535, `${size}: ${Buffer.byteLength(summary)} bytes`);
+    const rows = summary.split('\n').filter((line) => line.startsWith('| open'));
+    assert.ok(rows.length > 30, `${size}: ${rows.length} rows`);
+    for (const row of rows) assert.match(row, /^(?:\| [^|]* ){6}\|$/, `${size}`);
+    assert.ok(summary.endsWith(`|\n…\n\ngate scripts: 1234abc; gate run: ${RUN_URL}`), `${size}: ${summary.slice(-200)}`);
+  }
+});
+
 test('Claude found: its own run\'s comments on this head, from its start to two minutes past its end', () => {
   const claimingOne = (comments, ledger = []) => {
     const w = cleanWorld();

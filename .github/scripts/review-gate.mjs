@@ -1592,7 +1592,8 @@ function stamp(l) {
 // alike, escapes each `\` and `<` (escapeSummary), as the core's summaries do, so what it
 // quotes (a base branch's name, its rules' value, classify.mjs's and GitHub's error text, a
 // ledger's problem) loses no backslash and opens no HTML tag or comment that hides the rest of
-// it. The title (output.title) is plain text, as written.
+// it, but for a `<` in a bare web address (escapeSummary). The title (output.title) is plain
+// text, as written.
 function own(s, conclusion, title, detail = '') {
   const shadow = s.mode === 'shadow';
   const shown = shadow ? `shadow, would be ${conclusion ?? 'pending'}: ${title}` : title;
@@ -1675,7 +1676,7 @@ function finish(s, result, keep, due) {
     }
   }
   const tail = `\n\ngate scripts: ${ctx.scriptsSha.slice(0, 7)}; gate run: ${ctx.runUrl}`;
-  const shown = (title, summary) => ({ title: cut(title, TITLE_LIMIT), summary: cut(summary, OUTPUT_LIMIT - bytes(tail)) + tail });
+  const shown = (title, summary) => ({ title: cut(title, TITLE_LIMIT), summary: cutLines(summary, OUTPUT_LIMIT - bytes(tail)) + tail });
   const output = shown(result.title, result.summary);
   const superseded = shown(SUPERSEDED, `${SUPERSEDED}\n\n${SUPERSEDED_WHY}`);
   const pending = result.conclusion === null;
@@ -1790,6 +1791,13 @@ function cut(text, limit) {
     out += ch;
   }
   return `${out}…`;
+}
+
+// The same, ending at a whole line: a code span the cut left open would let GitHub read the text
+// in it as Markdown. A first line too long by itself goes; the title has its start.
+function cutLines(text, limit) {
+  const kept = cut(text, limit);
+  return kept === text ? text : `${kept.slice(0, kept.lastIndexOf('\n') + 1)}…`;
 }
 
 function bytes(text) {

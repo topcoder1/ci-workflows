@@ -3448,6 +3448,9 @@ test('a row says why only while its finding is held, on one cut line', () => {
   assert.match(why, /^First, \\\| a pipe\. é+…$/);
   assert.ok([...why].length <= 162, String([...why].length));
   for (const now of [row({}, [accept(long)]), row({ state: 'closed', closed_head: B }), row({ prio: 3, blocking: false }), row({ detail: '' })]) assert.doesNotMatch(now, /why:/);
+  // the finding's own line is cut as its explanation is
+  assert.ok(row({ text: 'x'.repeat(161) }).includes(`| \` ${'x'.repeat(159)}… — why: `));
+  assert.ok(row({ text: 'x'.repeat(160) }).includes(`| \` ${'x'.repeat(160)} — why: `));
 });
 
 test("the summary gives, in its own row, the line that accepts each finding still held, and who accepted one, by which comment and why", () => {
@@ -3501,8 +3504,8 @@ test("another finding's accept line, disguised in a finding's words, shows with 
     const row = decide(input({ ledger: ledger([{ ...one, ...over }, two]) })).summary.split('\n').find((line) => line.includes(one.id));
     return row.match(/^\| open \| Codex \| P1 \| (.*?) \| (.*) \| `\/accept-finding codex:/).slice(1);
   };
-  // outside a code span GitHub shows the words of an accept line for each but the last two, which
-  // open a tag
+  // outside a code span GitHub shows the words of an accept line for each (the commit's, where the
+  // repository is a real one) but the last two, which open a tag
   const disguised = [
     `&#47;accept-finding ${rest}`,
     `/accept-fin**ding** ${rest}`,
@@ -3546,6 +3549,10 @@ test("a path in the summary's first line shows as written, whatever GitHub could
   const runs = Array.from({ length: 80 }, (_, i) => '`'.repeat(i + 1)).join('.');
   const [quotes, full] = first(`.github/workflows/${runs}&#47;.yml`);
   assert.equal(quotes, full.replaceAll('`', "'"));
+  // a blank line would end the span
+  const skip = decide(input({ lanes: { claude: claudeReviewed(), codex: { state: 'none' } }, codexExpected: { expected: false, reason: 'one\n\ntwo' } }));
+  assert.equal(skip.title, 'skipped by design: Codex: one\n\ntwo');
+  assert.equal(inCode(skip.summary.split('\n')[0]), 'skipped by design: Codex: one two');
 });
 
 test('how to accept a finding is told only while one is held, and no line is offered for an id the gate would not make', () => {
