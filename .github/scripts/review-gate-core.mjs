@@ -1357,12 +1357,14 @@ function stateText(f) {
 // One table cell on one line, cut, with `\` and `<` escaped (escapeSummary), then `|`: a
 // finding's text must not split the row, open an HTML tag or comment that hides the rest of
 // the summary, or lose a backslash. `|` comes last, so its escape's backslash isn't doubled.
-// A line that accepts a finding, quoted plainly, loses its slash, so it can't pass for the row's
-// own and let another finding go in this one's place; one dressed in Markdown or an HTML entity
-// still can.
+// Nor may it show a line that accepts another finding, to be copied for the row's own: one
+// quoted plainly loses its slash, and text GitHub could show as other words than it is written
+// in (an entity, a link, or the command's letters with anything between them) has each
+// punctuation mark escaped, so it shows as written.
 function cell(text, limit) {
-  const line = text.replace(/\s+/g, ' ').trim().replace(/\/+(?=accept-finding )/gi, '');
-  return escapeSummary(clip(line, limit)).replace(/\|/g, '\\|');
+  const line = clip(text.replace(/\s+/g, ' ').trim().replace(/\/+(?=accept-finding )/gi, ''), limit);
+  const disguised = /&#?\w+;|\]\(/.test(line) || /acceptfinding/i.test(line.replace(/[^a-z]/gi, ''));
+  return disguised ? line.replace(/[!-/:-@[-`{-~]/g, '\\$&') : escapeSummary(line).replace(/\|/g, '\\|');
 }
 
 // --- the rules file ---------------------------------------------------------------------

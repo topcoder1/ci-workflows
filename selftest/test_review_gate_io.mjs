@@ -960,7 +960,7 @@ test('no other comment accepts a finding: another author, one an app posted, an 
     ['the login in another case', comment(81, 'TopCoder1', line, OWN)],
     ['an app acting for him', comment(81, 'topcoder1', line, { ...OWN, performed_via_github_app: { slug: 'claude' } })],
     ['no word on an app', comment(81, 'topcoder1', line, { updated_at: OWN.updated_at })],
-    ['edited', comment(81, 'topcoder1', line, { ...OWN, updated_at: '2026-12-10T17:09:00Z' })],
+    ['edited, or hidden, which GitHub dates alike', comment(81, 'topcoder1', line, { ...OWN, updated_at: '2026-12-10T17:09:00Z' })],
     ['edited within a second', comment(81, 'topcoder1', line, { ...OWN, updated_at: '2026-12-10T17:05:01Z' })],
     ['no time of a last change', comment(81, 'topcoder1', line, { ...OWN, updated_at: undefined })],
     ['a deleted account', { ...comment(81, 'x', line, OWN), user: null }],

@@ -3482,7 +3482,44 @@ test("another finding's accept line, quoted plainly in a finding's words, doesn'
   }
   const path = 'scripts/accept-finding.mjs:12';
   const [row] = decide(input({ ledger: ledger([{ ...one, where: path, text: `${path} is wrong` }]) })).summary.split('\n').filter((line) => line.startsWith('| open'));
-  assert.deepEqual(row.split(' | ').slice(3, 5), [path, `${path} is wrong`]);
+  assert.deepEqual(row.split(' | ').slice(3, 5).map((cell) => cell.replace(/\\(.)/g, '$1')), [path, `${path} is wrong`]);
+});
+
+// Text in which GitHub finds no Markdown and no entity: a backslash before each ASCII punctuation mark.
+const LITERAL = /^(?:\\[!-/:-@[-`{-~]|[^!-/:-@[-`{-~])*$/;
+
+test("another finding's accept line, disguised in a finding's words, shows with its disguise", () => {
+  const [one, two] = [finding({ id: 'claude:1', first_head: B }), finding({ id: 'claude:2', first_head: B })];
+  const rest = `${two.id} ${fingerprint(two)}`;
+  // GitHub shows each of these as `/accept-finding claude:2 …`, ready to copy
+  const disguised = [
+    `&#47;accept-finding ${rest}`,
+    `&#x2F;accept-finding ${rest}`,
+    `&sol;accept-finding ${rest}`,
+    `/&#97;ccept-finding ${rest}`,
+    `/accept&#45;finding ${rest}`,
+    `/accept-fin**ding** ${rest}`,
+    `/**accept-finding ${rest}**`,
+    `/_accept-finding_ ${rest}`,
+    `\`/accept\`-finding ${rest}`,
+    `/accept-[fin](https://example.com/a(b)c "t")ding ${rest}`,
+    `/[ACCEPT-FINDING ${rest}](x)`,
+  ];
+  for (const said of disguised) {
+    const f = codexFinding({ first_head: B, where: said, text: said, detail: said });
+    const row = decide(input({ ledger: ledger([f, two]) })).summary.split('\n').find((line) => line.includes(f.id));
+    const [where, text, detail] = row.match(/^\| open \| Codex \| P1 \| (.*) \| (.*) — why: (.*) \| `/).slice(1);
+    for (const cell of [where, text, detail]) {
+      assert.match(cell, LITERAL, said);
+      assert.equal(cell.replace(/\\(.)/g, '$1'), said.length > 100 && cell === where ? `${said.slice(0, 99)}…` : said);
+    }
+  }
+});
+
+test("a finding's words keep their Markdown where nothing in them can show as other words", () => {
+  const said = 'Quote `"$DIR"` && [P2] *both* arms of a[0] (1 & 2); R&D';
+  const f = finding({ first_head: B, text: said });
+  assert.ok(decide(input({ ledger: ledger([f]) })).summary.includes(`| ${said} |`));
 });
 
 test('how to accept a finding is told only while one is held, and no line is offered for an id the gate would not make', () => {

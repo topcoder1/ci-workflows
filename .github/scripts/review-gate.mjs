@@ -1235,7 +1235,8 @@ function isReviewComment(c) {
 // GitHub app, which is how a Claude session in the cloud comments. A session on his computer
 // posts with his own token, which GitHub shows as him: a guard on the computer refuses that one,
 // not the gate. A comment's two times must be the same: none of 217 of his had the second
-// between them that `untouched` allows a review's.
+// between them that `untouched` allows a review's. GitHub's reference doesn't say that hiding a
+// comment moves the later one; it had for each of 14 hidden, unedited ones looked at (2026-12-29).
 function acceptances(comments) {
   return comments
     .filter((c) => c.user?.login === OWNER && c.performed_via_github_app === null && c.updated_at === c.created_at)
