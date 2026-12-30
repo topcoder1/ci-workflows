@@ -1953,17 +1953,44 @@ test("a line of a file's own never reads as another file's header or hunk", asyn
   }
 });
 
-test('a character that breaks a line or an API may refuse is written out in the diff, from the listing and the whole diff alike', async () => {
-  const hunks = '@@ -0,0 +1,3 @@\n+x\rdiff --git a/f b/f\r@@ -1 +1 @@\r+y\u2028+z\u2029+w\u0085+v\n+\u001b[1m\u0000\u0007\u007f\tend\r\n+caf\u00e9 \u{1f600}\r';
+test('a character that breaks a line or an API may refuse is written out in the diff, and never as its own fix would look', async () => {
+  const raw = '@@ -0,0 +1,4 @@\n+x\rdiff --git a/f b/f\r@@ -1 +1 @@\r+y\u2028+z\u2029+w\u0085+v\v+u\f+t\n+\u001b[1m\u0000\u0007\u007f\tend\r\n+caf\u00e9 \u{1f600}\r\n';
   const written =
-    '@@ -0,0 +1,3 @@\n+x\\u000ddiff --git a/f b/f\\u000d@@ -1 +1 @@\\u000d+y\\u2028+z\\u2029+w\\u0085+v\n+\\u001b[1m\\u0000\\u0007\\u007f\tend\r\n+caf\u00e9 \u{1f600}';
+    '@@ -0,0 +1,4 @@\n+x<U+000D>diff --git a/f b/f<U+000D>@@ -1 +1 @@<U+000D>+y<U+2028>+z<U+2029>+w<U+0085>+v<U+000B>+u<U+000C>+t\n' +
+    '+<U+001B>[1m<U+0000><U+0007><U+007F>\tend\r\n+caf\u00e9 \u{1f600}\r\n';
+  const escapes = '+"\\u001b[1m\\u0000\\r"\r'; // what a file that writes them as escapes holds
   const w = world({
-    files: { 7: [{ filename: 'own.txt', status: 'added', patch: `${hunks}\n+last` }, { filename: 'late.txt', status: 'added' }] },
-    diffs: whole(added('late.txt', `${hunks}\n+last`)),
+    files: { 7: [{ filename: 'own.txt', status: 'added', patch: raw + escapes }, { filename: 'late.txt', status: 'added' }] },
+    diffs: whole(added('late.txt', raw + escapes)),
   });
   const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
   assert.equal(r.code, 0, r.stderr + r.stdout);
-  assert.equal(count(shownDiff(r.requests[0]), `${written}\r\n+last`), 2, JSON.stringify(shownDiff(r.requests[0])));
+  const shown = shownDiff(r.requests[0]);
+  assert.equal(count(shown, written + escapes), 2, JSON.stringify(shown));
+  assert.ok(shown.endsWith(escapes), 'a carriage return at the very end ends its line');
+});
+
+test("a file's own lines that look like a header, before a later hunk, don't stand in for it", async () => {
+  const section =
+    'diff --git a/big.txt b/big.txt\nindex 1111111..2222222 100644\n--- a/big.txt\n+++ b/big.txt\n' +
+    '@@ -1,2 +1,2 @@\n one\n--- a/other.txt\n+++ b/other.txt\n@@ -9 +9 @@\n-two\n+three\n';
+  const w = world({ files: { 7: [{ filename: 'big.txt', status: 'modified' }] }, diffs: whole(section) });
+  const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.equal(`${shownDiff(r.requests[0])}\n`, `diff --git a/big.txt b/big.txt\n${LATE}\n${section}`);
+});
+
+test('the diff is cut at 200 KB as shown, the characters written out included, and only its start is written out', async () => {
+  // Written out whole, the second would be longer than Node's longest string (about 512 MB).
+  for (const pairs of [90 * 1024, 64 * 1024 * 1024]) {
+    const w = world({ files: { 7: [{ filename: 'a.txt', status: 'added', patch: `@@ -0,0 +1 @@\n+${'x\r'.repeat(pairs)}x` }] } });
+    const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const shown = shownDiff(r.requests[0]);
+    assert.equal(Buffer.byteLength(shown), 200 * 1024);
+    assert.ok(!shown.includes('\r'));
+    assert.equal(count(userText(r.requests[0]), 'DIFF TRUNCATED:'), 1);
+  }
 });
 
 test('a whole diff GitHub will not give stops no re-check: the file reads as before, and the log says why', async () => {

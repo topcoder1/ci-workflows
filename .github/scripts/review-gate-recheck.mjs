@@ -504,9 +504,11 @@ function unlistedSections({ gh, repo, log }, { pr, head_sha }, base, files) {
 // The pull request's diff against its base, as GitHub lists it file by file. A file it lists
 // without a patch is named in its place, and its part of the whole diff (`unlisted`) comes after
 // every other file, smallest first, so that the cut at 200 KB takes nothing the list gives to make
-// room for it. A control character or a line separator inside a line is written out (`\u000d`):
+// room for it. A control character or a line separator inside a line is written out (`<U+000D>`):
 // raw, a carriage return could make part of a line read as another file's header, and an API may
-// refuse a NUL. A tab stays, and so does a carriage return that ends its line.
+// refuse a NUL. Written as an escape a language has (`\u000d`), it would look like the fix a finding
+// can ask for. A tab stays, and so does a carriage return that ends its line. Only the start, all
+// that can be shown, is written out, since a large diff full of them would take the job's memory.
 function diffOf(files, unlisted) {
   const parts = [];
   const late = [];
@@ -536,8 +538,10 @@ function diffOf(files, unlisted) {
   }
   parts.push(...late.sort((a, b) => a.length - b.length));
   if (files.length === 0) parts.push('(the pull request changes no files)');
-  const text = parts.join('\n').replace(UNSEEN, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
-  return cut(text, DIFF_LIMIT);
+  const all = parts.join('\n');
+  const code = (c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0');
+  const start = all.slice(0, DIFF_LIMIT).replace(UNSEEN, (c) => `<U+${code(c)}>`);
+  return cut(start + all.slice(DIFF_LIMIT), DIFF_LIMIT);
 }
 
 // The replies to a finding, oldest first, the latest 20: on an inline finding, the replies
