@@ -15,7 +15,8 @@
 //
 // The model's input for one finding: the finding verbatim with its place, and a note when the
 // gate's record cut its text or its explanation; the flagged file at the head (100 KB at most, or FILE
-// DELETED AT HEAD); the whole diff (200 KB at most); and the replies to the finding, the
+// DELETED AT HEAD); the whole diff (200 KB at most; the files whose changes GitHub's list of them
+// leaves out as too large come last, smallest first); and the replies to the finding, the
 // latest 20, each labeled AUTHOR'S CLAIM, 8 KB of each and 64 KB in all counted as the
 // fenced blocks shown, the newest kept first and printed in time order. The instructions are
 // review-gate-recheck-prompt.md, beside this script. Both lanes' models answer in a JSON
@@ -403,7 +404,8 @@ function readPull(ctx, entry) {
     log(`#${n}: its head moved past ${entry.head_sha}; the gate re-checks at the new head`);
     return null;
   }
-  const diff = diffOf(listed(gh, `repos/${repo}/pulls/${n}/files?per_page=100`, isFile));
+  const changed = listed(gh, `repos/${repo}/pulls/${n}/files?per_page=100`, isFile);
+  const diff = diffOf(changed, unlistedHunks(ctx, entry, pull.base.ref, changed));
   const once = (read) => {
     let value;
     return () => (value ??= read());
@@ -464,9 +466,38 @@ function readFileAt(gh, repo, sha, path) {
   return cut(text, FILE_LIMIT);
 }
 
-// The pull request's diff against its base, as GitHub lists it file by file.
-function diffOf(files) {
+// The hunks of the changed files GitHub lists without a `patch`, by the names in their
+// `diff --git` line. It leaves the patch out where it runs to about 100 KB, so a test added to
+// such a file read as missing for good. The comparison's whole diff has them; it is read once, and
+// only when a file has no patch. A line of a file never starts a line of the diff, so only a
+// newline is looked for: a carriage return in a changed line opens no header. A path git quotes
+// there isn't found, and a diff GitHub won't give fails nothing: such a file reads as one without
+// a patch.
+function unlistedHunks({ gh, repo, log }, { pr, head_sha }, base, files) {
+  const hunks = new Map();
+  const without = files.filter((f) => typeof f.patch !== 'string').length;
+  if (without === 0) return hunks;
+  let diff;
+  try {
+    const compare = `repos/${repo}/compare/${encodeURIComponent(base)}...${head_sha}`;
+    diff = gh(['api', compare, '-H', 'Accept: application/vnd.github.diff']);
+  } catch (e) {
+    log(`#${pr}: could not read its whole diff, so ${without} changed file(s) are given without their changes: ${e.message}`);
+    return hunks;
+  }
+  for (const part of `\n${diff}`.split('\ndiff --git ').slice(1)) {
+    const at = part.indexOf('\n@@ ');
+    if (at >= 0) hunks.set(part.slice(0, part.indexOf('\n')), part.slice(at + 1).replace(/\n$/, ''));
+  }
+  return hunks;
+}
+
+// The pull request's diff against its base, as GitHub lists it file by file. A file it lists
+// without a patch is named in its place, and its hunks (`unlisted`) come after every other file,
+// smallest first, so that the cut at 200 KB takes nothing the list gives to make room for them.
+function diffOf(files, unlisted) {
   const parts = [];
+  const late = [];
   if (files.length >= FILES_LISTED) {
     parts.push(
       `NOTE: GitHub lists at most ${FILES_LISTED} files of a pull request; this one changes more, and the rest are not shown.`
@@ -475,17 +506,21 @@ function diffOf(files) {
   for (const f of files) {
     const name = shown(String(f?.filename ?? ''));
     const before = typeof f?.previous_filename === 'string' ? shown(f.previous_filename) : name;
-    parts.push(`diff --git a/${before} b/${name}`);
-    if (f?.status === 'added') parts.push('new file');
-    else if (f?.status === 'removed') parts.push('deleted file');
-    else if (f?.status === 'renamed') parts.push(`rename from ${before}`, `rename to ${name}`);
-    else if (f?.status === 'copied') parts.push(`copy from ${before}`, `copy to ${name}`);
+    const header = [`diff --git a/${before} b/${name}`];
+    if (f?.status === 'added') header.push('new file');
+    else if (f?.status === 'removed') header.push('deleted file');
+    else if (f?.status === 'renamed') header.push(`rename from ${before}`, `rename to ${name}`);
+    else if (f?.status === 'copied') header.push(`copy from ${before}`, `copy to ${name}`);
+    const hunks = typeof f?.patch === 'string' ? undefined : unlisted.get(`a/${before} b/${name}`);
+    if (hunks !== undefined) late.push([...header, hunks].join('\n'));
     parts.push(
-      typeof f?.patch === 'string'
-        ? f.patch
-        : '(GitHub gives no patch for this file: no line changed, a binary file, or a diff too large)'
+      ...header,
+      hunks !== undefined
+        ? "(GitHub's listing gives no patch for this file: its diff follows the other files')"
+        : (f?.patch ?? '(GitHub gives no patch for this file: no line changed, a binary file, or a diff too large)')
     );
   }
+  parts.push(...late.sort((a, b) => a.length - b.length));
   if (files.length === 0) parts.push('(the pull request changes no files)');
   return cut(parts.join('\n'), DIFF_LIMIT);
 }
