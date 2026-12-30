@@ -43,9 +43,10 @@
 // low), means no call of this run would get through: the job fails with nothing written, the
 // gate reports the lane's re-check failed, and its next run retries.
 //
-// Every GitHub read comes before the first model call, so a failed read spends nothing.
+// Every GitHub read comes before the first model call, so a failed read spends nothing. The whole
+// diff is the exception: where GitHub won't give it, the re-check goes on without it, and counts.
 // Exit 0: the results are written. Exit 1: nothing is written (no key, a due file it can't
-// trust, a failed read, the API refused the key or model, or a spend or credit limit).
+// trust, any other failed read, the API refused the key or model, or a spend or credit limit).
 // Exit 2: a bad command line. The key comes from the lane's variable (ANTHROPIC_API_KEY or
 // OPENAI_API_KEY) and is never printed, nor is any API error message, which can echo part
 // of a key; `gh` runs without either key in its environment.
@@ -72,6 +73,7 @@ const DETAIL_LIMIT = 2000;
 // says only what holds for both.
 const TEXT_LIMIT = 1500;
 const RUNS = 2;
+const GH_TIMEOUT_MS = 2 * 60 * 1000;
 const FILE_LIMIT = 100 * 1024;
 const DIFF_LIMIT = 200 * 1024;
 const REPLY_LIMIT = 20;
@@ -405,7 +407,7 @@ function readPull(ctx, entry) {
     return null;
   }
   const changed = listed(gh, `repos/${repo}/pulls/${n}/files?per_page=100`, isFile);
-  const diff = diffOf(changed, unlistedHunks(ctx, entry, pull.base.ref, changed));
+  const diff = diffOf(changed, unlistedSections(ctx, entry, pull.base.sha, changed));
   const once = (read) => {
     let value;
     return () => (value ??= read());
@@ -466,38 +468,42 @@ function readFileAt(gh, repo, sha, path) {
   return cut(text, FILE_LIMIT);
 }
 
-// The hunks of the changed files GitHub lists without a `patch`, by the names in their
-// `diff --git` line. It leaves the patch out where it runs to about 100 KB, so a test added to
-// such a file read as missing for good. The comparison's whole diff has them; it is read once, and
-// only when a file has no patch. A line of a file never starts a line of the diff, so only a
-// newline is looked for: a carriage return in a changed line opens no header. A path git quotes
-// there isn't found, and a diff GitHub won't give fails nothing: such a file reads as one without
-// a patch.
-function unlistedHunks({ gh, repo, log }, { pr, head_sha }, base, files) {
-  const hunks = new Map();
+// The sections of the pull request's whole diff that hold hunks, by the names in their
+// `diff --git` line, for the changed files GitHub lists without a `patch`. It leaves out one of
+// about 100 KB or more, and every one after about 20,000 lines on a page of the listing, so a test
+// added there read as missing for good. The diff is the comparison the listing is made from (its
+// base commit, not the base branch's tip), read once, and only when a file has no patch. One line
+// can name two files (a file turned into a symlink is listed twice, and ` b/` can stand in a
+// name), so a section is kept whole: its hunks are only ever shown under the header git gave them.
+// A line of a file never starts a line of the diff, so only a newline is looked for: a carriage
+// return in a changed line opens no header. A path git quotes there isn't found, and a diff
+// GitHub won't give fails nothing: such a file reads as one without a patch.
+function unlistedSections({ gh, repo, log }, { pr, head_sha }, base, files) {
+  const sections = new Map();
   const without = files.filter((f) => typeof f.patch !== 'string').length;
-  if (without === 0) return hunks;
+  if (without === 0) return sections;
   let diff;
   try {
-    const compare = `repos/${repo}/compare/${encodeURIComponent(base)}...${head_sha}`;
-    diff = gh(['api', compare, '-H', 'Accept: application/vnd.github.diff']);
+    diff = gh(['api', `repos/${repo}/compare/${base}...${head_sha}`, '-H', 'Accept: application/vnd.github.diff']);
   } catch (e) {
-    log(`#${pr}: could not read its whole diff, so ${without} changed file(s) are given without their changes: ${e.message}`);
-    return hunks;
+    log(`#${pr}: could not read its whole diff, so the ${without} file(s) GitHub lists without a patch are only named: ${e.message}`);
+    return sections;
   }
   for (const part of `\n${diff}`.split('\ndiff --git ').slice(1)) {
-    const at = part.indexOf('\n@@ ');
-    if (at >= 0) hunks.set(part.slice(0, part.indexOf('\n')), part.slice(at + 1).replace(/\n$/, ''));
+    if (!part.includes('\n@@ ')) continue;
+    const names = part.slice(0, part.indexOf('\n'));
+    sections.set(names, [...(sections.get(names) ?? []), `diff --git ${part.replace(/\n$/, '')}`]);
   }
-  return hunks;
+  return sections;
 }
 
 // The pull request's diff against its base, as GitHub lists it file by file. A file it lists
-// without a patch is named in its place, and its hunks (`unlisted`) come after every other file,
-// smallest first, so that the cut at 200 KB takes nothing the list gives to make room for them.
+// without a patch is named in its place, and its part of the whole diff (`unlisted`) comes after
+// every other file, smallest first, so that the cut at 200 KB takes nothing the list gives to make
+// room for it.
 function diffOf(files, unlisted) {
   const parts = [];
-  const late = [];
+  const late = new Set();
   if (files.length >= FILES_LISTED) {
     parts.push(
       `NOTE: GitHub lists at most ${FILES_LISTED} files of a pull request; this one changes more, and the rest are not shown.`
@@ -506,21 +512,21 @@ function diffOf(files, unlisted) {
   for (const f of files) {
     const name = shown(String(f?.filename ?? ''));
     const before = typeof f?.previous_filename === 'string' ? shown(f.previous_filename) : name;
-    const header = [`diff --git a/${before} b/${name}`];
-    if (f?.status === 'added') header.push('new file');
-    else if (f?.status === 'removed') header.push('deleted file');
-    else if (f?.status === 'renamed') header.push(`rename from ${before}`, `rename to ${name}`);
-    else if (f?.status === 'copied') header.push(`copy from ${before}`, `copy to ${name}`);
-    const hunks = typeof f?.patch === 'string' ? undefined : unlisted.get(`a/${before} b/${name}`);
-    if (hunks !== undefined) late.push([...header, hunks].join('\n'));
-    parts.push(
-      ...header,
-      hunks !== undefined
-        ? "(GitHub's listing gives no patch for this file: its diff follows the other files')"
-        : (f?.patch ?? '(GitHub gives no patch for this file: no line changed, a binary file, or a diff too large)')
-    );
+    parts.push(`diff --git a/${before} b/${name}`);
+    if (f?.status === 'added') parts.push('new file');
+    else if (f?.status === 'removed') parts.push('deleted file');
+    else if (f?.status === 'renamed') parts.push(`rename from ${before}`, `rename to ${name}`);
+    else if (f?.status === 'copied') parts.push(`copy from ${before}`, `copy to ${name}`);
+    const sections = unlisted.get(`a/${before} b/${name}`);
+    if (typeof f?.patch === 'string') parts.push(f.patch);
+    else if (sections === undefined) {
+      parts.push('(GitHub gives no patch for this file: no line changed, a binary file, or a diff too large)');
+    } else {
+      parts.push("(GitHub's listing gives no patch for this file: its diff follows the other files')");
+      for (const section of sections) late.add(section);
+    }
   }
-  parts.push(...late.sort((a, b) => a.length - b.length));
+  parts.push(...[...late].sort((a, b) => a.length - b.length));
   if (files.length === 0) parts.push('(the pull request changes no files)');
   return cut(parts.join('\n'), DIFF_LIMIT);
 }
@@ -574,9 +580,10 @@ function latest(list) {
     .slice(-REPLY_LIMIT);
 }
 
-// The real `gh`: three tries, 5 s then 10 s apart, as the repo's workflows retry. A 404 or
-// 422 is GitHub's answer, not a failure, so it isn't retried; the error carries its HTTP
-// status. stdin is never read, and gh runs without the model keys in its environment.
+// The real `gh`: three tries, 5 s then 10 s apart, as the repo's workflows retry, each stopped
+// after two minutes, a failure like any other. A 404 or 422 is GitHub's answer, not a failure, so
+// it isn't retried; the error carries its HTTP status. stdin is never read, and gh runs without
+// the model keys in its environment.
 export function makeGh({ run = execFileSync, sleep = sleepMs, env = process.env } = {}) {
   const ghEnv = { ...env };
   for (const name of Object.values(KEY)) delete ghEnv[name];
@@ -587,6 +594,7 @@ export function makeGh({ run = execFileSync, sleep = sleepMs, env = process.env 
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
           maxBuffer: 1 << 30,
+          timeout: GH_TIMEOUT_MS,
           env: ghEnv,
         });
       } catch (e) {

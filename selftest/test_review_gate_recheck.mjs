@@ -102,12 +102,14 @@ const due = (lane, over = {}) => [{ pr: 7, head_sha: B, findings: [finding(FINDI
 
 // --- the in-memory pull request ------------------------------------------------------------
 
+const BASE = 'ba5e'.repeat(10); // the base commit GitHub's listing compares with
+
 function pull(number, head, over = {}) {
   return {
     number,
     state: 'open',
     head: { sha: head },
-    base: { ref: 'main' },
+    base: { ref: 'main', sha: BASE },
     ...over,
   };
 }
@@ -1176,7 +1178,7 @@ const GH_CASES = [
   },
 ];
 
-test('both copies of makeGh retry alike: three tries 5 s then 10 s apart; a 404 or a 422 thrown at once with its status', () => {
+test('both copies of makeGh retry alike: three tries of two minutes at most, 5 s then 10 s apart; a 404 or a 422 thrown at once with its status', () => {
   for (const [copy, make] of [
     ['review-gate.mjs', gate.makeGh],
     ['review-gate-recheck.mjs', makeGh],
@@ -1190,6 +1192,7 @@ test('both copies of makeGh retry alike: three tries 5 s then 10 s apart; a 404 
           tries += 1;
           assert.equal(cmd, 'gh', label);
           assert.deepEqual(opts.stdio, ['ignore', 'pipe', 'pipe'], label);
+          assert.equal(opts.timeout, 120_000, `${label}: a try that stalls is stopped`);
           if (tries <= c.fails) throw Object.assign(new Error('Command failed: gh'), { stderr: c.stderr });
           return '{"ok":true}';
         },
@@ -1753,8 +1756,15 @@ test('the diff is cut at 200 KB with a note, and the flagged file at 100 KB', as
 // gives those hunks in the comparison's whole diff.
 const NO_PATCH = '(GitHub gives no patch for this file: no line changed, a binary file, or a diff too large)';
 const LATE = "(GitHub's listing gives no patch for this file: its diff follows the other files')";
+// One file's section of the whole diff, as git writes it.
 const added = (name, hunks) =>
   `diff --git a/${name} b/${name}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/${name}\n${hunks}\n`;
+const renamed = (before, name, hunks) =>
+  `diff --git a/${before} b/${name}\nsimilarity index ${hunks ? 60 : 100}%\nrename from ${before}\nrename to ${name}\n` +
+  (hunks ? `index 1111111..2222222 100644\n--- a/${before}\n+++ b/${name}\n${hunks}\n` : '');
+const whole = (...sections) => ({ [`${BASE}...${B}`]: sections.join('') });
+// What the model is shown of the pull request's diff, without its fences.
+const shownDiff = (request) => userText(request).split('The whole pull request diff against its base:')[1].match(/^\n+(`{3,})[^\n]*\n([\s\S]*?)\n\1/)[2];
 const compared = (r) => r.calls.filter((c) => c.some((a) => a.includes('/compare/')));
 const APP = { filename: 'src/app.py', status: 'modified', patch: PATCH };
 const APP_DIFF = `diff --git a/src/app.py b/src/app.py\nindex 2222222..3333333 100644\n--- a/src/app.py\n+++ b/src/app.py\n${PATCH}\n`;
@@ -1769,7 +1779,7 @@ test("a file GitHub's listing gives no patch for has its hunks from the whole di
         { filename: 'zoo.py', status: 'removed', patch: '@@ -1 +0,0 @@\n-old' },
       ],
     },
-    diffs: { [`main...${B}`]: `${added('big/test_app.py', hunks)}${APP_DIFF}` },
+    diffs: whole(added('big/test_app.py', hunks), APP_DIFF),
   });
   const dueFile = [{ pr: 7, head_sha: B, findings: [finding('claude:61'), finding('claude:62')] }];
   const r = await recheck({ w, dueFile, answers: ['claude:61', 'claude:61', 'claude:62', 'claude:62'].map((id) => claudeAnswer(verdict(id, 'fixed'))) });
@@ -1784,12 +1794,9 @@ test("a file GitHub's listing gives no patch for has its hunks from the whole di
     'deleted file',
     '@@ -1 +0,0 @@',
     '-old',
-    'diff --git a/big/test_app.py b/big/test_app.py',
-    'new file',
-    hunks,
-    '```',
+    added('big/test_app.py', hunks).trimEnd(),
   ].join('\n');
-  for (const request of r.requests) assert.ok(userText(request).includes(wanted), userText(request));
+  for (const request of r.requests) assert.equal(shownDiff(request), wanted);
   assert.equal(compared(r).length, 1, 'one read, whatever the number of findings');
 });
 
@@ -1799,11 +1806,12 @@ test('no whole diff is read where the listing gives every patch', async () => {
   assert.equal(compared(r).length, 0);
 });
 
-test("the whole diff is read from the pull request's base branch to its due head, its name encoded", async () => {
+test("the whole diff is read from the base commit GitHub's listing compares with, not from the base branch's tip", async () => {
+  // From the tip, a file whose change has reached the base branch another way would be missing.
   const w = world({
-    prs: { 7: pull(7, B, { base: { ref: 'release/1.x#2' } }) },
+    prs: { 7: pull(7, B, { base: { ref: 'release/1.x#2', sha: BASE } }) },
     files: { 7: [{ filename: 'big.py', status: 'added' }] },
-    diffs: { [`release%2F1.x%232...${B}`]: added('big.py', '@@ -0,0 +1 @@\n+big') },
+    diffs: whole(added('big.py', '@@ -0,0 +1 @@\n+big')),
   });
   const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
   assert.equal(r.code, 0, r.stderr + r.stdout);
@@ -1823,18 +1831,16 @@ test('the hunks from the whole diff never push out what the listing gives: small
         { filename: 'z/tiny.py', status: 'added' },
       ],
     },
-    diffs: {
-      [`main...${B}`]: added('a/large.py', large) + added('a/small.py', small) + added('z/own.py', own) + added('z/tiny.py', least),
-    },
+    diffs: whole(added('a/large.py', large), added('a/small.py', small), added('z/own.py', own), added('z/tiny.py', least)),
   });
   const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
   assert.equal(r.code, 0, r.stderr + r.stdout);
   const input = userText(r.requests[0]);
-  const late = [least, 'diff --git a/a/small.py b/a/small.py', 'new file', small, 'diff --git a/a/large.py b/a/large.py', 'new file', large];
-  const from = input.indexOf(late[0]);
+  const late = [added('z/tiny.py', least), added('a/small.py', small), added('a/large.py', large)].join('');
+  const from = input.indexOf('diff --git a/z/tiny.py b/z/tiny.py\nnew file mode');
   assert.ok(input.includes(own) && input.indexOf(own) < from, 'the patch the listing gives, whole and first');
   const shownLate = input.slice(from, input.indexOf('\n```\n', from));
-  assert.ok(late.join('\n').startsWith(shownLate), 'then the rest, smallest first, no line added between them');
+  assert.ok(late.startsWith(shownLate), 'then the rest, smallest first, no line added between them');
   assert.ok(shownLate.includes(`${small}\n`) && shownLate.includes('+lll') && !shownLate.includes(large));
   assert.equal(count(input, LATE), 3, 'each is named in its place');
   assert.match(input, /DIFF TRUNCATED[^\n]*200 KB/);
@@ -1847,33 +1853,73 @@ test('a file with no hunks in the whole diff reads as before: a binary file, a p
         { filename: 'logo@@ 2.png', status: 'modified' },
         { filename: 'new.py', previous_filename: 'old.py', status: 'renamed' },
         { filename: 'caf\u00e9.py', status: 'added' },
+        { filename: 'gone.py', status: 'added', patch: null },
       ],
     },
-    diffs: {
-      [`main...${B}`]:
-        'diff --git a/logo@@ 2.png b/logo@@ 2.png\nindex 1111111..2222222 100644\nBinary files a/logo@@ 2.png and b/logo@@ 2.png differ\n' +
-        'diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n' +
-        'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\nnew file mode 100644\n--- /dev/null\n+++ "b/caf\\303\\251.py"\n@@ -0,0 +1 @@\n+x\n',
-    },
+    diffs: whole(
+      'diff --git a/logo@@ 2.png b/logo@@ 2.png\nindex 1111111..2222222 100644\nBinary files a/logo@@ 2.png and b/logo@@ 2.png differ\n',
+      renamed('old.py', 'new.py'),
+      'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\nnew file mode 100644\n--- /dev/null\n+++ "b/caf\\303\\251.py"\n@@ -0,0 +1 @@\n+x\n'
+    ),
   });
   const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
   assert.equal(r.code, 0, r.stderr + r.stdout);
   const input = userText(r.requests[0]);
-  assert.equal(count(input, NO_PATCH), 3);
+  assert.equal(count(input, NO_PATCH), 4);
   assert.equal(count(input, LATE), 0);
 });
 
-test('a renamed file takes the hunks under both its names', async () => {
-  const hunks = '@@ -1 +1 @@\n-one\n+two';
-  const w = world({
-    files: { 7: [{ filename: 'new.py', previous_filename: 'old.py', status: 'renamed' }] },
-    diffs: {
-      [`main...${B}`]: `diff --git a/old.py b/new.py\nsimilarity index 60%\nrename from old.py\nrename to new.py\n--- a/old.py\n+++ b/new.py\n${hunks}\n`,
-    },
-  });
-  const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
-  assert.equal(r.code, 0, r.stderr + r.stdout);
-  assert.ok(userText(r.requests[0]).includes(`rename from old.py\nrename to new.py\n${hunks}\n`));
+test('a file is found by the names in its header: a rename, a name with spaces, a small file GitHub lists as unchanged', async () => {
+  const hunks = (text) => `@@ -1 +1 @@\n-one\n+${text}`;
+  // GitHub stops giving patches once a page of its listing holds about 20,000 lines, and counts
+  // no change in the files after that, however small.
+  const none = { additions: 0, deletions: 0, changes: 0 };
+  const sections = [renamed('old.py', 'new.py', hunks('two')), added('my docs/b/a b.md', hunks('three')), added('tests/test_app.py', hunks('four, longer'))];
+  const files = [
+    { filename: 'new.py', previous_filename: 'old.py', status: 'renamed' },
+    { filename: 'my docs/b/a b.md', status: 'added' },
+    { filename: 'tests/test_app.py', status: 'added', ...none },
+  ];
+  // Each alone in the listing without a patch, then all three.
+  for (const without of [[0], [1], [2], [0, 1, 2]]) {
+    const w = world({ files: { 7: [APP, ...without.map((i) => files[i])] }, diffs: whole(APP_DIFF, ...sections) });
+    const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const shown = shownDiff(r.requests[0]);
+    for (const i of without) assert.ok(`${shown}\n`.includes(sections[i]), sections[i]);
+    assert.equal(count(shown, LATE), without.length);
+    assert.equal(count(shown, '\n@@ '), 1 + without.length, 'no other file');
+  }
+});
+
+test("hunks are only ever shown under git's own header: a file turned into a symlink, two renames whose names join to one line", async () => {
+  const deleted = 'diff --git a/run.py b/run.py\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/run.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n';
+  const link = 'diff --git a/run.py b/run.py\nnew file mode 120000\nindex 0000000..2222222\n--- /dev/null\n+++ b/run.py\n@@ -0,0 +1 @@\n+bin/run\n\\ No newline at end of file\n';
+  const linkPatch = link.slice(link.indexOf('@@')).trimEnd();
+  const hunks = '@@ -1 +1,2 @@\n one\n+def test_stops_on_a_4xx_reply():';
+  const odd = [renamed('notes', 'spare b/tests/test_app.py', hunks), renamed('notes b/spare', 'tests/test_app.py')];
+  assert.equal(odd[0].split('\n')[0], odd[1].split('\n')[0], 'one header line for both');
+  const oddFiles = (over) => [
+    { filename: 'spare b/tests/test_app.py', previous_filename: 'notes', status: 'renamed', ...over },
+    { filename: 'tests/test_app.py', previous_filename: 'notes b/spare', status: 'renamed' },
+  ];
+  // Each: the listing, the whole diff, and the sections shown after the listing's, once each.
+  for (const [files, sections, late] of [
+    [[{ filename: 'run.py', status: 'removed' }, { filename: 'run.py', status: 'added', patch: linkPatch }], [deleted, link], [link, deleted]],
+    [[{ filename: 'run.py', status: 'removed' }, { filename: 'run.py', status: 'added' }], [deleted, link], [link, deleted]],
+    [oddFiles({}), odd, [odd[0]]],
+    [oddFiles({ patch: hunks }), odd, [odd[0]]],
+    [oddFiles({}), [...odd].reverse(), [odd[0]]],
+  ]) {
+    const r = await recheck({ w: world({ files: { 7: files }, diffs: whole(...sections) }), answers: [fixed('claude'), fixed('claude')] });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const shown = `${shownDiff(r.requests[0])}\n`;
+    const sorted = [...late].sort((a, b) => a.length - b.length).join('');
+    assert.ok(shown.endsWith(sorted), shown);
+    // Before them, only what the listing gives: no hunks but its own patches.
+    const listed = files.filter((f) => f.patch).length;
+    assert.equal(count(shown.slice(0, -sorted.length), '\n@@ '), listed, shown);
+  }
 });
 
 test("a line of a file's own never reads as another file's header or hunk", async () => {
@@ -1890,7 +1936,7 @@ test("a line of a file's own never reads as another file's header or hunk", asyn
             { filename: 'tests/test_app.py', status: 'modified' },
           ],
         },
-        diffs: { [`main...${B}`]: `${added('notes.txt', patch)}${forged}\nold mode 100644\nnew mode 100755\n` },
+        diffs: whole(added('notes.txt', patch), `${forged}\nold mode 100644\nnew mode 100755\n`),
       });
       const r = await recheck({ w, answers: [fixed('claude'), fixed('claude')] });
       assert.equal(r.code, 0, r.stderr + r.stdout);
@@ -1908,7 +1954,7 @@ test('a whole diff GitHub will not give costs no re-check: the file reads as bef
     assert.equal(r.code, 0, r.stderr + r.stdout);
     assert.deepEqual(statuses(r), ['fixed', 'fixed']);
     assert.ok(userText(r.requests[0]).includes(`diff --git a/big.py b/big.py\nnew file\n${NO_PATCH}\n`));
-    assert.match(r.stderr + r.stdout, /#7: could not read its whole diff, so 1 changed file\(s\) are given without their changes: gh: /);
+    assert.match(r.stderr + r.stdout, /#7: could not read its whole diff, so the 1 file\(s\) GitHub lists without a patch are only named: gh: /);
   }
 });
 
