@@ -1288,10 +1288,10 @@ jobs:
           path_to_claude_code_executable: ${{ steps.claude_install.outputs.executable }}
           # Allow bot-initiated PRs (dependabot, renovate). Without this the
           # action rejects all bot actors, turning this required check into a
-          # permanent block on every dep-bump PR. The third name is a
-          # GitHub App that agents act as; the action's match ignores case and
+          # permanent block on every dep-bump PR. The last two are GitHub
+          # Apps that agents act as; the action's match ignores case and
           # the [bot] suffix.
-          allowed_bots: "dependabot,renovate,webcat-agents"
+          allowed_bots: "dependabot,renovate,webcat-agents,wxa-product-loop"
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
