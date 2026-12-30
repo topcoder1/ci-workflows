@@ -42,6 +42,22 @@ name: Review Gate
 # paid answers go unused, its findings stay due, and a later run pays to re-check them
 # again. It never closes a finding.
 #
+# A new head whose own patch is the earlier head's (a merge from the base branch, or a
+# rebase that changed nothing) carries on from it. While a review lane's own run there has
+# not ended, was cancelled (as GitHub also calls a run whose job hit its time limit) or
+# skipped every job, the gate goes by the last run of the lane it knows to have ended
+# otherwise. Where that run left a review of the same patch, the review is
+# carried over: the summary, and the title of a pass, name the head it was made at.
+# Otherwise nothing older counts, and the head shows what its own run did. The gate looks
+# for such a run on the push's `before`, on the head of the finished run that started the
+# gate, and where its ledger last saw each lane end. A finding raised or last re-checked on
+# the same patch is not re-checked again, unless it was closed and has opened since, so a merge
+# uses up none of its five re-checks; one closed on the same patch stays closed, and so does
+# one closed before the carried reviews, while they count (see the known limits for what a
+# rebase does after). The two patches are compared through GitHub, each from where it left
+# the base branch (review-gate.mjs, samePatch); where the comparison fails or was cut short,
+# they count as different.
+#
 # compute and apply ask for exactly what the caller template grants its one job, and the
 # re-check jobs for less; a reusable job asking for more fails the whole run at startup.
 # compute and apply end on the script's exit. It exits 1 when it held a pull request (left
@@ -92,12 +108,13 @@ name: Review Gate
 #   posted it, and every workflow's job token posts as github-actions[bot]: a workflow that
 #   can write pull request comments (no `checks: write` needed) and runs code an attacker
 #   controls can post one with a Codex run's marker before the run's own. Where the gate
-#   reads that run's result, on the head the run reviewed, the result's findings replace the
-#   comment's at their places, text and explanation included. The comment's findings stand
-#   in for the run's on later heads, and a finding of the run's they hide is not re-checked,
-#   when the pull request left that head before any gate run read the result, or when a gate
-#   run that read the comments before the run finished wrote the head after one that read
-#   the result and a push followed before the gate's next run there. Where the ledger cut
+#   reads that run's result, on the head the run reviewed or one its review is carried to,
+#   the result's findings replace the comment's at their places, text and explanation
+#   included. The comment's findings stand in for the run's on other heads, and a finding of
+#   the run's they hide is not re-checked, when the pull request left that head before any
+#   gate run read the result, or when a gate run that read the comments before the run
+#   finished wrote the head after one that read the result and a push followed before the
+#   gate's next run there. Where the ledger cut
 #   an explanation to fit its check run, the first comment whose item has the finding's
 #   text line and an explanation longer than the ledger's, beginning with the part kept,
 #   supplies the rest (all of it, for one cut to nothing), and the re-check reads it: a
@@ -137,12 +154,16 @@ name: Review Gate
 #   request budget. Otherwise a held pull request can wait several sweeps
 #   (each gates at most 40 of the 100 newest open pull requests, from a place that moves
 #   every three hours), and one older than those 100 waits for an event of its own, such as
-#   a push or a review lane finishing. Three reads differ: a failed read of the run that
+#   a push or a review lane finishing. Four reads differ: a failed read of the run that
 #   posted a lost-findings comment fails the head as a lane error, and an unread Codex
 #   caller or dependency-bot commit list takes the stricter answer (no path filter; no
-#   dependency bot's pull request). A read that fails before the listing (the gate's own
-#   scripts, fetched whole or not at all; the pull requests to gate, a sweep's open list or
-#   a commit's; the pull request, its base branch's rules, the head's checks) writes
+#   dependency bot's pull request), as does a failed comparison of the pull request's patch
+#   at two heads (another patch, and no review carried), unless a closed finding would open
+#   again on it: that holds the head, for as long as GitHub fails that comparison, but for a
+#   commit GitHub says it doesn't have (404 or 422), where the finding opens again. A read
+#   that fails before the listing (the gate's own scripts, fetched whole or not at all; the
+#   pull requests to gate, a sweep's open list or a commit's; the pull request, its base
+#   branch's rules, the head's checks) writes
 #   nothing, as the gate can't yet tell which pull requests it gates, whether it is on, or
 #   under which name: the gate run fails, and each head keeps what it shows, a pass
 #   included, until the gate's next run. A gate run the job's 20-minute limit stops writes
@@ -162,13 +183,14 @@ name: Review Gate
 #   pull request, failing that lane.
 # - A head starts from its own ledger, merged on a push's run with the ledger on the push's
 #   `before`; a head with neither gathers the ledgers on the pull request's commits and on
-#   heads a force-push dropped. That misses what a gate run wrote on an earlier head after
-#   a later one had its ledger (a sweep racing a push); a push back whose synchronize run
-#   the caller's queue replaced, or found the head already written by another gate run (a
-#   sweep, or an event's run that read the pull request after the push), or whose `before`
-#   GitHub no longer resolves (the head then goes on from its own ledger), or that came
-#   through a commit no gate run wrote; and, on a pull request of more than 250 commits,
-#   the newest commits' ledgers (GitHub lists the first 250). Findings posted as comments
+#   heads a force-push dropped. That misses what a gate run wrote on an earlier head after a
+#   later one had its ledger (a sweep racing a push); a push back whose synchronize run the
+#   caller's queue replaced, or found the head already written by another gate run (a sweep,
+#   or an event's run that read the pull request after the push), or whose `before` GitHub
+#   no longer resolves (the head then goes on from its own ledger), or that came through a
+#   commit no gate run wrote; the ledger on a commit under a head a force-push dropped
+#   (GitHub names only the head); and, on a pull request of more than 250 commits, the
+#   newest commits' ledgers (GitHub lists the first 250). Findings posted as comments
 #   are read on every run, so most of what is missed reopens findings and restarts re-check
 #   counts; a finding recorded only from a lane's result, or whose comment was edited or
 #   deleted since, can be lost. Gathering reads the check runs on each of those commits and
@@ -213,6 +235,51 @@ name: Review Gate
 #     repository can edit it, and GitHub dates both alike. An edit in the second it was posted
 #     can't be told from none.
 #   - The gate says nothing of a comment it refuses: the finding stays listed as open.
+# - Where a head has an earlier one's patch, the gate goes on from the earlier one:
+#   - A review carried over says nothing of how the patch works with what the base branch
+#     brought in: the lanes' own runs there do, and the gate can pass before they finish, or
+#     where none starts, as on a merge whose message holds `[skip ci]`. GitHub holds the runs
+#     of a merge pushed with a workflow's own token until someone approves them. The gate
+#     takes those for runs that ended badly, so nothing is carried there, nor past them until
+#     a newer run ends.
+#   - An open finding raised or last re-checked on that patch is not re-checked, unless it was
+#     closed and has opened since, so one that the base branch itself settles stays open until
+#     a push changes the patch, or the owner accepts it. One that a re-check closed for what
+#     the base branch brought in stays closed if the base branch takes that back.
+#   - A closed finding whose problem a later push on top brings back stays closed, as on any
+#     head, and that push's own reviews have to find it. It opens again only where the push
+#     restores exactly a version reviewed before the fix, and the fix's own reviews haven't
+#     all ended.
+#   - After a rebase that changed nothing, a finding closed on a commit the rebase dropped,
+#     where the patch was another one, stays closed only while a review is carried over. Once
+#     the lanes' own runs there have ended it opens again and is re-checked, so a head that
+#     passed waits again. One that has had its five re-checks is not, and needs the owner. So
+#     does such a one that opens again because its fix was taken back, even once the fix is
+#     there again.
+#   - A file's mode is not in GitHub's comparison: a push that only makes a file the pull
+#     request changes executable, or turns one it adds into a symbolic link, reads as the same
+#     patch.
+#   - A lane's run that failed can go unseen, and an older review be carried past it: one that no
+#     gate run read, as the caller's queue replaced the one its end started, on a head that no
+#     later one looked at or could compare; one that ended on another head while the pull
+#     request's own head already had an ended run of that lane, as after a push back to an
+#     earlier head; one that ended when the pull request had already moved on to another patch,
+#     which a later push takes back; one that only a gate run which then held on a failed read
+#     saw; and one named only in a ledger the gate misses (see the ledgers above). And where a
+#     lane has several runs, the one created last counts: an older one started again on an
+#     earlier head, which then ends badly, doesn't.
+#   - These count as a change even where nothing changed: a merge that touched lines next to
+#     the pull request's own; in a file both changed, one the pull request renamed, deleted or
+#     added, one GitHub gives no patch for (binary, or too large), and text that could stand
+#     for other bytes (`^` before a capital or one of `@[\]^_?`, as gh writes a control
+#     character, and U+FFFD); and 300 files or more, in the pull request or in what the base
+#     branch brought in.
+#   - A base branch rewritten under its own name goes unseen: where it dropped a commit the
+#     pull request holds, that commit is among the pull request's changes at both heads, and a
+#     review made before then, which never saw it there, is carried over.
+#   - Such a head can take about twice the requests to gate (see the budget comment in
+#     review-gate.mjs), so where every push to the base branch is merged into many open pull
+#     requests, the hour's limit is reached sooner.
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
@@ -284,18 +351,19 @@ name: Review Gate
 #   into different bases.
 # - Changing a pull request's base changes its diff but not its head, and neither review lane
 #   runs on that edit (the lanes' caller templates run them when a pull request is opened,
-#   pushed to, reopened or marked ready). A lane's result names its pull request, head, run
-#   and attempt, not the base, so the gate run the edit starts, and every later one, takes
-#   the lanes' answers on the old diff for the new one. It reads the files and rules again,
-#   so the new diff still can't pass with a workflow, action or review caller file in it, or
-#   without a lane it calls for that never ran on the head, once that run writes (until then
-#   the head shows what it showed before the edit, a pass included); otherwise it can pass on
-#   what the lanes answered for the old diff, an always-review path included when neither
-#   lane skipped (fail open). So unreviewed code can merge: on purpose, when a writer opens a
-#   pull request into a branch they made, has it reviewed and retargets it to a protected
-#   branch; by mistake, when a pull request is moved off a branch that holds commits nobody
-#   reviewed. A fork's pull request never passes on reviews here. A push to the pull request,
-#   or closing and reopening it, runs both lanes on the new diff.
+#   pushed to, reopened or marked ready). The gate goes by the base a lane's result names only
+#   when it carries a review to a later head, so the gate run the edit starts, and every later
+#   one on that head, takes the lanes' answers on the old diff for the new one. It reads the
+#   files and rules again, so the new diff still can't pass with a workflow, action or review
+#   caller file in it, or without a lane it calls for that never ran on the head, once that
+#   run writes (until then the head shows what it showed before the edit, a pass included);
+#   otherwise it can pass on what the lanes answered for the old diff, an always-review path
+#   included when neither lane skipped (fail open). So unreviewed code can merge: on purpose,
+#   when a writer opens a pull request into a branch they made, has it reviewed and retargets
+#   it to a protected branch; by mistake, when a pull request is moved off a branch that holds
+#   commits nobody reviewed. A fork's pull request never passes on reviews here. A push to the
+#   pull request, or closing and reopening it, runs both lanes on the new diff, and the gate
+#   waits for them: a review made against a base branch of another name is not carried over.
 # - A gate run reads each base branch's rules and the Codex caller's path filter once, so a
 #   sweep can write a success under rules changed since it read them: the re-read before a
 #   success checks only the pull request's head, draft flag and base.

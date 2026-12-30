@@ -4,6 +4,7 @@
   "repo": "example/app",
   "pr": 7,
   "head_sha": "HEAD_SHA",
+  "base_ref": "main",
   "run_id": 901,
   "run_attempt": 1,
   "outcome": "reviewed",

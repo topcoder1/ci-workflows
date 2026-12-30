@@ -1776,9 +1776,11 @@ test('reopenDropped reopens a finding closed at a non-ancestor and keeps one clo
     asked.push(sha);
     return sha === A;
   });
-  assert.deepEqual(out, ledger([kept, finding({ id: 'claude:2', rechecks: 3, last_rechecked_head: C })]));
+  assert.deepEqual(out, ledger([kept, finding({ id: 'claude:2', rechecks: 3, last_rechecked_head: null })]));
   assert.deepEqual(asked, [A, C]);
   assert.equal(isDue(out.findings[1], B), true);
+  // due even where the patch is the one it was last re-checked on: what closed it there is gone
+  assert.equal(isDue(out.findings[1], B, (sha) => sha === C), true);
 });
 
 test('reopenDropped reopens a closed finding with no closing commit, without asking about it', () => {
@@ -1788,14 +1790,14 @@ test('reopenDropped reopens a closed finding with no closing commit, without ask
     asked.push(sha);
     return true;
   });
-  assert.deepEqual(out, ledger([finding({ rechecks: 1, last_rechecked_head: A })]));
+  assert.deepEqual(out, ledger([finding({ rechecks: 1, last_rechecked_head: null })]));
   assert.deepEqual(asked, []);
 });
 
 test('a finding closed at its fifth re-check, then dropped by a force-push, comes back capped', () => {
   const closedAtFifth = finding({ state: 'closed', closed_head: C, evidence: 'ok', rechecks: 5, last_rechecked_head: C });
   const out = reopenDropped(ledger([closedAtFifth]), () => false);
-  assert.deepEqual(out, ledger([finding({ state: 'capped', rechecks: 5, last_rechecked_head: C })]));
+  assert.deepEqual(out, ledger([finding({ state: 'capped', rechecks: 5, last_rechecked_head: null })]));
   assert.equal(isDue(out.findings[0], B), false);
   assert.deepEqual(verdict(decide(input({ ledger: out }))), {
     conclusion: 'failure',
@@ -2479,6 +2481,7 @@ test('decide adds posted findings, then the current Codex verdict, keeping recor
   const before = structuredClone(given);
   const out = decide(given);
   assert.deepEqual(out.ledger, {
+    lanes: {},
     v: 1,
     pr: 7,
     updated_at: '2026-12-05T19:00:00Z',
@@ -2728,7 +2731,7 @@ test('a re-check result for another head, lane or finding changes nothing', () =
       },
     })
   );
-  assert.deepEqual(out.ledger, l);
+  assert.deepEqual(out.ledger, { ...l, lanes: {} });
   assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 2 earlier finding(s)' });
 });
 
@@ -3732,4 +3735,57 @@ test('a summary escapes each backslash as it escapes `<`, so no `<` it quotes is
   assert.equal(skip.title, said(`config/${BS.repeat(2)}<a>.yml`));
   assert.equal(skip.summary.split('\n')[0], `\` ${said(`config/${BS.repeat(5)}<a>.yml`)} \``);
   assert.doesNotMatch(lessMarker(skip.summary), rawLt);
+});
+
+test('a head with the same patch is no other head for a re-check, and an unknown one always is', () => {
+  const same = (sha) => sha === C;
+  for (const [over, due] of [
+    [{ first_head: C }, false],
+    [{ first_head: A, last_rechecked_head: C }, false],
+    [{ first_head: A, last_rechecked_head: A }, true],
+    [{ first_head: null }, true],
+    [{ first_head: null, last_rechecked_head: C }, false],
+    // closed once and open again (reopenDropped), which nothing but a re-check can settle
+    [{ first_head: C, rechecks: 1 }, true],
+    [{ first_head: C, rechecks: 2, last_rechecked_head: C }, false],
+    // re-checked on another patch and never closed: back on the patch it was raised on, it stands
+    [{ first_head: C, rechecks: 1, last_rechecked_head: A }, false],
+  ]) {
+    assert.equal(isDue(finding(over), B, same), due, JSON.stringify(over));
+    assert.equal(isDue(finding(over), B), true, 'told of no other head with the patch, it is due');
+  }
+  // never at the very head that raised it
+  assert.equal(isDue(finding({ first_head: B, rechecks: 1 }), B, same), false);
+  const closing = [run('fixed'), run('fixed')];
+  const l = ledger([finding({ first_head: A })]);
+  const out = decide(input({ ledger: l, samePatch: same, rechecks: { claude: recheck('claude', C, [{ id: 'claude:101', runs: closing }]) } }));
+  assert.deepEqual([out.ledger.findings[0].state, out.ledger.findings[0].closed_head], ['closed', B]);
+});
+
+test('a ledger keeps the newest run each lane was seen to end, through a merge of ledgers and a lane still running', () => {
+  const [first, second, third] = [{ head: A, run: 901 }, { head: A, run: 902 }, { head: B, run: 905 }];
+  const older = { ...ledger([], { updated_at: '2026-12-10T10:00:00Z' }), lanes: { claude: first, codex: second } };
+  const newer = { ...ledger([], { updated_at: '2026-12-10T11:00:00Z' }), lanes: { codex: third } };
+  assert.deepEqual(mergeLedgers([newer, older]).lanes, { claude: first, codex: third });
+  assert.equal('lanes' in mergeLedgers([ledger([])]), false, 'one written before they were kept has none');
+  // newest by the run's number, whichever ledger was written last, and whichever head the gate reads now
+  const late = { ...older, updated_at: '2026-12-10T12:00:00Z' };
+  assert.deepEqual(mergeLedgers([newer, late]).lanes, { claude: first, codex: third });
+  const back = decide(input({ ledger: { ...older, lanes: { claude: first, codex: third } }, lanes: { claude: { state: 'running' }, codex: { ...codexReviewed(), ended: second } } }));
+  assert.deepEqual(back.ledger.lanes, { claude: first, codex: third });
+  for (const codex of [{ ...codexReviewed(), ended: third }, { state: 'unreadable', ended: third }, { state: 'running', ended: third }]) {
+    const out = decide(input({ ledger: older, lanes: { claude: { state: 'running' }, codex } }));
+    assert.deepEqual(out.ledger.lanes, { claude: first, codex: third }, codex.state);
+    assert.deepEqual(readLedger(writeLedger(out.ledger)).lanes, { claude: first, codex: third });
+  }
+  for (const lanes of [null, 'x', { claude: 3 }, { claude: null }, { claude: A }, { codex: { head: A } }, { codex: { head: 3, run: 902 } }, { codex: { head: A, run: '902' } }]) {
+    assert.throws(() => readLedger(writeLedger({ ...older, lanes })), /lanes does not name runs/, JSON.stringify(lanes));
+  }
+});
+
+test('a re-check already counted at a head with the same patch is not counted again', () => {
+  const l = ledger([finding({ first_head: A, rechecks: 1, last_rechecked_head: C })]);
+  const again = { claude: recheck('claude', C, [{ id: 'claude:101', runs: [run('still_valid'), run('still_valid')] }]) };
+  const out = decide(input({ ledger: l, samePatch: (sha) => sha === C, rechecks: again }));
+  assert.deepEqual([out.ledger.findings[0].rechecks, out.ledger.findings[0].last_rechecked_head], [1, C]);
 });

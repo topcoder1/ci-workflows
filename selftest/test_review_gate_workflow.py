@@ -1371,6 +1371,7 @@ def test_the_claude_lane_reads_the_mode_before_its_review_and_publishes_last_and
         "REPO": "${{ github.repository }}",
         "PR": "${{ github.event.pull_request.number }}",
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "BASE_REF": "${{ github.event.pull_request.base.ref }}",
         "RUN_ID": "${{ github.run_id }}",
         "RUN_ATTEMPT": "${{ github.run_attempt }}",
     }
@@ -1505,6 +1506,7 @@ def test_the_codex_comment_job_publishes_last_and_only_with_a_mode():
         "REPO": "${{ github.repository }}",
         "PR": "${{ github.event.pull_request.number }}",
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "BASE_REF": "${{ github.event.pull_request.base.ref }}",
         "RUN_ID": "${{ github.run_id }}",
         "RUN_ATTEMPT": "${{ github.run_attempt }}",
     }
@@ -1787,6 +1789,7 @@ CLAUDE_REVIEWED = {
     "REPO": "example/app",
     "PR": "7",
     "HEAD_SHA": HEAD,
+    "BASE_REF": "main",
     "RUN_ID": "901",
     "RUN_ATTEMPT": "2",
 }
@@ -1829,6 +1832,7 @@ def lane_result(lane_name, outcome, **fields):
         "repo": "example/app",
         "pr": 7,
         "head_sha": HEAD,
+        "base_ref": "main",
         "run_id": 901,
         "run_attempt": 2,
         "outcome": outcome,
@@ -1903,6 +1907,7 @@ CODEX_REVIEWED = {
     "REPO": "example/app",
     "PR": "7",
     "HEAD_SHA": HEAD,
+    "BASE_REF": "main",
     "RUN_ID": "901",
     "RUN_ATTEMPT": "2",
 }
