@@ -85,6 +85,9 @@ export const FILES_LISTED = 3000;
 // that may hold a newline never writes the input's own lines.
 export const CONTROL = /[\u0000-\u001f\u007f]/;
 export const CONTROL_MARKER = '/CONTROL-CHARACTER-IN-PATH';
+// What diffOf writes out: every control character and line separator but a tab, a newline and a
+// carriage return that ends its line.
+const UNSEEN = /\r(?!\n|$)|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/g;
 // How a Codex place starts: from the repository root (`./`, as codex-review.yml rewrites the
 // checkout path), or the runner's checkout path itself, `/home/runner/work/<repo>/<repo>/`.
 const CHECKOUT = /^(?:\.\/|\/home\/runner\/work\/(?!\.\.?\/)[^/]+\/(?!\.\.?\/)[^/]+\/)/;
@@ -468,16 +471,17 @@ function readFileAt(gh, repo, sha, path) {
   return cut(text, FILE_LIMIT);
 }
 
-// The sections of the pull request's whole diff that hold hunks, by the names in their
-// `diff --git` line, for the changed files GitHub lists without a `patch`. It leaves out one of
-// about 100 KB or more, and every one after about 20,000 lines on a page of the listing, so a test
-// added there read as missing for good. The diff is the comparison the listing is made from (its
-// base commit, not the base branch's tip), read once, and only when a file has no patch. One line
-// can name two files (a file turned into a symlink is listed twice, and ` b/` can stand in a
-// name), so a section is kept whole: its hunks are only ever shown under the header git gave them.
-// A line of a file never starts a line of the diff, so only a newline is looked for: a carriage
-// return in a changed line opens no header. A path git quotes there isn't found, and a diff
-// GitHub won't give fails nothing: such a file reads as one without a patch.
+// The sections of the pull request's whole diff that hold hunks, by the file's names before and
+// after, for the changed files GitHub lists without a `patch`. It leaves out one of about 100 KB or
+// of a few thousand lines, and every one after about 20,000 lines on a page of the listing, so a
+// test added there read as missing for good. The diff is the comparison the listing is made from
+// (its base commit, not the base branch's tip), read once, and only when a file has no patch.
+// The names are the `---` and `+++` lines': one `diff --git` line can name two files (a file turned
+// into a symlink is listed twice, and ` b/` can stand in a name). A section is kept whole, so its
+// hunks are only ever shown under the header git gave them. A line of a file never starts a line of
+// the diff, so only a newline is looked for: a carriage return in a changed line opens no header.
+// A path git quotes there isn't found, and a diff GitHub won't give fails nothing: such a file
+// reads as one without a patch.
 function unlistedSections({ gh, repo, log }, { pr, head_sha }, base, files) {
   const sections = new Map();
   const without = files.filter((f) => typeof f.patch !== 'string').length;
@@ -490,9 +494,9 @@ function unlistedSections({ gh, repo, log }, { pr, head_sha }, base, files) {
     return sections;
   }
   for (const part of `\n${diff}`.split('\ndiff --git ').slice(1)) {
-    if (!part.includes('\n@@ ')) continue;
-    const names = part.slice(0, part.indexOf('\n'));
-    sections.set(names, [...(sections.get(names) ?? []), `diff --git ${part.replace(/\n$/, '')}`]);
+    // Git ends a name that has a space in it with a tab here.
+    const names = part.match(/\n--- (.*?)\t?\n\+\+\+ (.*?)\t?\n@@ /);
+    if (names) sections.set(`${names[1]}\n${names[2]}`, `diff --git ${part.replace(/\n$/, '')}`);
   }
   return sections;
 }
@@ -500,10 +504,12 @@ function unlistedSections({ gh, repo, log }, { pr, head_sha }, base, files) {
 // The pull request's diff against its base, as GitHub lists it file by file. A file it lists
 // without a patch is named in its place, and its part of the whole diff (`unlisted`) comes after
 // every other file, smallest first, so that the cut at 200 KB takes nothing the list gives to make
-// room for it.
+// room for it. A control character or a line separator inside a line is written out (`\u000d`):
+// raw, a carriage return could make part of a line read as another file's header, and an API may
+// refuse a NUL. A tab stays, and so does a carriage return that ends its line.
 function diffOf(files, unlisted) {
   const parts = [];
-  const late = new Set();
+  const late = [];
   if (files.length >= FILES_LISTED) {
     parts.push(
       `NOTE: GitHub lists at most ${FILES_LISTED} files of a pull request; this one changes more, and the rest are not shown.`
@@ -517,18 +523,21 @@ function diffOf(files, unlisted) {
     else if (f?.status === 'removed') parts.push('deleted file');
     else if (f?.status === 'renamed') parts.push(`rename from ${before}`, `rename to ${name}`);
     else if (f?.status === 'copied') parts.push(`copy from ${before}`, `copy to ${name}`);
-    const sections = unlisted.get(`a/${before} b/${name}`);
+    const from = f?.status === 'added' ? '/dev/null' : `a/${before}`;
+    const to = f?.status === 'removed' ? '/dev/null' : `b/${name}`;
+    const section = unlisted.get(`${from}\n${to}`);
     if (typeof f?.patch === 'string') parts.push(f.patch);
-    else if (sections === undefined) {
+    else if (section === undefined) {
       parts.push('(GitHub gives no patch for this file: no line changed, a binary file, or a diff too large)');
     } else {
       parts.push("(GitHub's listing gives no patch for this file: its diff follows the other files')");
-      for (const section of sections) late.add(section);
+      late.push(section);
     }
   }
-  parts.push(...[...late].sort((a, b) => a.length - b.length));
+  parts.push(...late.sort((a, b) => a.length - b.length));
   if (files.length === 0) parts.push('(the pull request changes no files)');
-  return cut(parts.join('\n'), DIFF_LIMIT);
+  const text = parts.join('\n').replace(UNSEEN, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return cut(text, DIFF_LIMIT);
 }
 
 // The replies to a finding, oldest first, the latest 20: on an inline finding, the replies
