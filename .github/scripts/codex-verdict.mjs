@@ -140,11 +140,11 @@ const NO_VERDICT_SENTINEL = /codex produced no parseable verdict/;
 // interruption in its own prose, or quotes a notice inside a sentence,
 // classifies as before. Not the whole verdict: codex-review.yml before
 // December 2026 handed the answer over twice, with the CLI's own lines
-// between the copies, and every version of the workflow fetches this script
-// from main. Not only the first line either: a CLI that prints a line before
-// the text must not turn a review that never happened into a pass. Accepted
-// cost: a review with no finding that quotes a notice on a line of its own
-// reads no_verdict. Where a caller enforces, that fails the check, and a
+// between the copies, and those versions fetch this script from main, whatever
+// commit a caller pins. Not only the first line either: a CLI that prints a
+// line before the text must not turn a review that never happened into a pass.
+// Accepted cost: a review with no finding that quotes a notice on a line of
+// its own reads no_verdict. Where a caller enforces, that fails the check, and a
 // re-run clears it only if Codex answers differently.
 const NO_REVIEW_NOTICES = new Set([
   'review was interrupted. please re-run /review and wait for it to complete.',
@@ -351,9 +351,9 @@ const SHORTFALL = new RegExp(
 // few sentences to hide in. That cap, 600 bytes, was measured on verdicts
 // that held Codex's answer twice, as every codex-review.yml before December
 // 2026 cut it; for one copy the same room is 300 bytes. codex-review.yml says
-// it hands over one copy with VERDICT_ONE_COPY=true. Every version of the
-// workflow fetches this script from main ("The fetch has no ref" there), so
-// older YAML, which never sets the flag, keeps the cap it was measured with.
+// it hands over one copy with VERDICT_ONE_COPY=true. Those older versions fetch
+// this script from main, whatever commit a caller pins, and never set the flag,
+// so they keep the cap it was measured with.
 // Replayed on the 125 comments Codex posted Dec 7-10, 2026, one copy at 300
 // decides as the doubled copy did at 600, except 7 short all-clears that
 // posted only for the log lines Codex wrote between the copies ("failed to

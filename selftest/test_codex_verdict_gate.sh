@@ -208,8 +208,8 @@ no_review_text_checks() {
   check "$name fails closed" "1 no_verdict" "$(run true "$notice
 ")"
   check "$name is report-only by default" "0 no_verdict" "$(run false "$notice")"
-  # As older YAML cut it from Codex's merged output (every version of the
-  # workflow fetches the classifier from main): the text under its `codex`
+  # As older YAML cut it from Codex's merged output (those versions
+  # fetch the classifier from main): the text under its `codex`
   # heading, the CLI's token count, then the copy Codex printed on stdout.
   check "$name handed over twice, as older YAML cut it, fails closed" "1 no_verdict" \
     "$(run true "$notice
@@ -626,8 +626,8 @@ check "quiet: \"(high)\" posts" "0 false" "$(run_quiet true 'No regressions foun
 # Codex's summary printed twice). The cap is 600 bytes for a verdict that
 # holds Codex's answer twice, as every codex-review.yml before December 2026
 # cut it, and 300 for one copy, which codex-review.yml announces with
-# VERDICT_ONE_COPY=true. Every version of the workflow fetches this script
-# from main, so without the flag the old cap holds.
+# VERDICT_ONE_COPY=true. Those older versions fetch this script from main and
+# never set the flag, so without the flag the old cap holds.
 tail_of() { awk -v n="$1" 'BEGIN{for(i=0;i<n;i++) printf "The %02d-th changed helper keeps its documented contract intact. ", i}'; }
 long_tail=$(tail_of 12)
 check "quiet: an all-clear over 600 bytes posts" "0 false" "$(run_quiet true "No regressions found. $long_tail")"

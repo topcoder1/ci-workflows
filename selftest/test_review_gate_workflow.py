@@ -32,6 +32,12 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "review-gate.yml"
 
+# The commit a reusable workflow's own file runs at, as its jobs see it; `github.workflow_sha` is the
+# caller's. Read through JSON, as actionlint 1.7.12 doesn't know the field.
+OWN_COMMIT = "${{ fromJSON(toJSON(job)).workflow_sha }}"
+# What the workflow could be told in its place, each of which must run nothing.
+NO_COMMIT = ["", "main", "c" * 39, "C" * 40, "c" * 40 + "\nmain"]
+
 CHECK_NAMES = {"review-gate", "review-gate (shadow)"}
 # What the caller template grants its one job, and so all this job may ask for.
 JOB_PERMISSIONS = {
@@ -115,7 +121,7 @@ def problems(wf):
         "gate_workflow": ".github/workflows/review-gate.yml",
         "claude_workflow": ".github/workflows/pr-review.yml",
         "codex_workflow": ".github/workflows/pr-codex-review.yml",
-        "scripts_ref": "main",
+        "scripts_ref": "",
         "claude_recheck_model": LANE_MODELS["claude"],
         "codex_recheck_model": LANE_MODELS["codex"],
     }
@@ -205,7 +211,7 @@ def test_workflow_is_right():
         (lambda wf: wf["jobs"]["compute"].pop("permissions"), "permissions are"),
         (lambda wf: triggers(wf)["workflow_call"]["inputs"]["codex_classes"].update(default="standard"), "codex_classes"),
         (lambda wf: triggers(wf)["workflow_call"]["inputs"]["codex_classes"].update(required=False), "codex_classes"),
-        (lambda wf: triggers(wf)["workflow_call"]["inputs"]["scripts_ref"].update(default="v1"), "scripts_ref"),
+        (lambda wf: triggers(wf)["workflow_call"]["inputs"]["scripts_ref"].update(default="main"), "scripts_ref"),
         (lambda wf: triggers(wf)["workflow_call"]["inputs"].update(codex_paths_ignore={"type": "string"}), "inputs are"),
         (lambda wf: triggers(wf)["workflow_call"]["secrets"]["OPENAI_API_KEY"].update(required=True), "required"),
         (lambda wf: triggers(wf)["workflow_call"]["secrets"].pop("ANTHROPIC_API_KEY"), "secrets are"),
@@ -281,8 +287,7 @@ def test_the_scripts_are_fetched_at_the_one_resolved_commit():
     assert "--jq .sha" in resolve["run"] or "--jq '.sha'" in resolve["run"]
     assert "scripts_sha=" in resolve["run"] and "GITHUB_OUTPUT" in resolve["run"]
 
-    # Every fetch names that commit and no other ref; nothing in the file says `main`
-    # except the input's default.
+    # Every fetch names that commit and no other ref.
     assert fetch["env"]["SCRIPTS_SHA"] == "${{ steps.resolve.outputs.scripts_sha }}"
     assert "inputs." not in fetch["run"]
     for name in SCRIPTS:
@@ -576,7 +581,7 @@ def test_resolve_step_outputs_the_commit_the_ref_names(tmp_path):
     assert "repos/topcoder1/ci-workflows/commits/claude/review-gate" in calls
 
 
-@pytest.mark.parametrize("ref", ["", "../x", "a..b", "main?x=1", "main#f", "a b", "main\nx", "$(id)"])
+@pytest.mark.parametrize("ref", ["../x", "a..b", "main?x=1", "main#f", "a b", "main\nx", "$(id)"])
 def test_resolve_step_refuses_a_ref_that_could_rewrite_the_path(tmp_path, ref):
     proc, output, calls = run_resolve_step(tmp_path, ref, "0" * 40)
     assert proc.returncode != 0
@@ -928,6 +933,26 @@ def test_the_apply_jobs_steps():
     }
     for s in (fetch, node, mark, gate):
         assert "if" not in s and "continue-on-error" not in s, s.get("name")
+
+
+def test_the_scripts_commit_is_the_workflows_own_unless_a_trial_names_one(tmp_path):
+    assert step(load(), "resolve")["env"]["OWN_SHA"] == OWN_COMMIT
+    # No call at all: a stand-in `gh` that is reached fails the step.
+    env = {"GH_TOKEN": "stub", "SCRIPTS_REF": "", "OWN_SHA": "c" * 40}
+    proc, outputs, _ = run_job_step(tmp_path, "compute", "resolve", env)
+    assert (proc.returncode, outputs) == (0, {"scripts_sha": "c" * 40}), proc.stderr
+    for ref in ("main", "a-trial"):
+        says = f'[ "$2" = repos/topcoder1/ci-workflows/commits/{ref} ] && echo {"d" * 40}\n'
+        proc, outputs, _ = run_job_step(tmp_path, "compute", "resolve", {**env, "SCRIPTS_REF": ref}, says)
+        assert (proc.returncode, outputs) == (0, {"scripts_sha": "d" * 40}), proc.stderr
+
+
+@pytest.mark.parametrize("sha", [*NO_COMMIT, "c" * 40 + "\nscripts_sha=" + "d" * 40])
+def test_a_workflow_commit_that_cannot_be_told_runs_nothing(tmp_path, sha):
+    env = {"GH_TOKEN": "stub", "SCRIPTS_REF": "", "OWN_SHA": sha}
+    proc, outputs, _ = run_job_step(tmp_path, "compute", "resolve", env)
+    assert proc.returncode == 1 and outputs == {}, outputs
+    assert "::error::could not tell which commit" in proc.stdout
 
 
 def test_only_compute_resolves_the_scripts_commit():
@@ -1380,6 +1405,7 @@ def test_the_claude_lane_reads_the_mode_before_its_review_and_publishes_last_and
         "REPO": "${{ github.repository }}",
         "BASE_REF": "${{ github.event.pull_request.base.ref }}",
         "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+        "SCRIPTS_SHA": OWN_COMMIT,
     }
 
 
@@ -1460,6 +1486,7 @@ def test_the_codex_lane_reads_the_mode_and_earlier_reviews_before_its_cost_gate(
         "REPO": "${{ github.repository }}",
         "BASE_REF": "${{ github.event.pull_request.base.ref }}",
         "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+        "SCRIPTS_SHA": OWN_COMMIT,
     }
     assert comments["env"] == {
         "GH_TOKEN": "${{ github.token }}",
@@ -1497,6 +1524,7 @@ def test_the_codex_comment_job_publishes_last_and_only_with_a_mode():
     assert upload["with"] == upload_settings("codex")
     assert result["env"] == {
         "GH_TOKEN": "${{ github.token }}",
+        "SCRIPTS_SHA": OWN_COMMIT,
         "JOB_STATUS": "${{ job.status }}",
         "MODEL_JOB": "${{ needs.codex-review.result }}",
         "SHOULD_RUN": "${{ needs.codex-review.outputs.should_run }}",
@@ -1604,7 +1632,7 @@ case "$*" in
     args="$*"
     name="${args##*/contents/.github/scripts/}"
     # A contents answer as GitHub sends one: base64 content beside its size in bytes.
-    f="$SCRIPTS_SOURCE/${name%% *}"
+    f="$SCRIPTS_SOURCE/${name%%[? ]*}"
     printf '{"encoding":"base64","size":%s,"content":"%s"}' "$(wc -c < "$f" | tr -d ' ')" "$(base64 < "$f" | tr -d '\n')" ;;
   *"/contents/.github/risk-paths.yml"*)
     case "${GH_RULES:-missing}" in
@@ -1668,7 +1696,7 @@ def run_shipped(tmp_path, step_dict, env, scripts_source=SCRIPTS_DIR):
     return proc, output, exported
 
 
-MODE_ENV = {"GH_TOKEN": "stub", "REPO": "example/app", "BASE_REF": "main", "DEFAULT_BRANCH": "main"}
+MODE_ENV = {"GH_TOKEN": "stub", "SCRIPTS_SHA": "c" * 40, "REPO": "example/app", "BASE_REF": "main", "DEFAULT_BRANCH": "main"}
 
 
 def codex_scripts_dir(tmp_path):
@@ -1746,6 +1774,17 @@ def test_mode_step_that_cannot_read_publishes_nothing_and_fails_nothing(tmp_path
     if failure == "GH_SCRIPTS_FAIL":
         # Three tries at the first script, then it gives up.
         assert (tmp_path / "gh.log").read_text().count("contents/.github/scripts/") == 3
+
+
+@pytest.mark.parametrize("name", [CLAUDE_LANE, CODEX_LANE])
+@pytest.mark.parametrize("sha", NO_COMMIT)
+def test_mode_step_that_cannot_tell_its_own_commit_publishes_nothing(tmp_path, name, sha):
+    env = mode_env(name, tmp_path, GH_RULES="review_gate: enforce\n", SCRIPTS_SHA=sha)
+    proc, output, _ = run_shipped(tmp_path, mode_step(name), env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert output == {"mode": ""}
+    assert "::warning::review gate: could not tell which commit" in proc.stdout
+    assert (tmp_path / "gh.log").read_text() == "", "never main's in place of its own"
 
 
 def comments_step():
@@ -1896,6 +1935,7 @@ def test_claude_result_step_writes_no_result_for_a_review_whose_transcript_it_ca
 
 CODEX_REVIEWED = {
     "GH_TOKEN": "stub",
+    "SCRIPTS_SHA": "c" * 40,
     "JOB_STATUS": "success",
     "MODEL_JOB": "success",
     "SHOULD_RUN": "true",
@@ -1949,13 +1989,21 @@ def test_codex_result_step_writes_the_lane_result(tmp_path, extra, verdict, want
     # Its own copies of the lane script and of the core the lane script imports.
     fetched = (tmp_path / "gh.log").read_text()
     for script in ("review-gate-lane.mjs", "review-gate-core.mjs", "classifier-deps.mjs"):
-        assert f"contents/.github/scripts/{script}" in fetched, script
+        assert f"contents/.github/scripts/{script}?ref={'c' * 40}\n" in fetched, script
 
 
 def test_codex_result_step_without_its_script_writes_nothing_and_fails(tmp_path):
     proc, found = codex_result(tmp_path, GH_SCRIPTS_FAIL="1")
     assert proc.returncode != 0 and found is None
     assert "::error::" in proc.stdout
+
+
+@pytest.mark.parametrize("sha", NO_COMMIT)
+def test_codex_result_step_refuses_a_commit_it_cannot_tell(tmp_path, sha):
+    proc, found = codex_result(tmp_path, SCRIPTS_SHA=sha)
+    assert proc.returncode != 0 and found is None
+    assert "::error::review gate: could not tell which commit" in proc.stdout
+    assert (tmp_path / "gh.log").read_text() == "", "never main's in place of its own"
 
 
 # A review is published only when "Evaluate Codex verdict" read one: a clean or a regression

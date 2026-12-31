@@ -1081,10 +1081,9 @@ jobs:
               "a changed file name or rename source holds a control character (a line break, tab, other C0 character or DEL), and paths reach the classifier one per line, so it cannot be classified intact — refusing to arm auto-merge (fail closed). Rename the file, or merge manually."
           fi
 
-          # The SAME classifier pr-classify.yml and claude-author-automerge.yml
-          # run, fetched from the same place, run in a scratch dir so the PR
-          # checkout's own (head) risk-paths.yml is never consulted. One
-          # matcher across all three lanes, zero glob-semantics drift.
+          # The default branch's classifier, as claude-author-automerge.yml runs
+          # it (and pr-classify.yml, for a caller at @main), in a scratch dir so
+          # the PR checkout's own (head) risk-paths.yml is never consulted.
           work=$(mktemp -d)
           mkdir -p "$work/repo/.github"
           cp "$rp_file" "$work/repo/.github/risk-paths.yml"
