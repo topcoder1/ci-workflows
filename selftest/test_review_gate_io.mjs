@@ -1003,6 +1003,54 @@ test('a review comment or a reply never accepts a finding, though it is his', ()
   assert.deepEqual(verdict(onlyWrite(gate(w)).body), done('failure', 'open findings: 1'));
 });
 
+// A pull request whose Codex run 902 raised one minor finding at the head, and `replies` after it.
+const MINOR = '- [P2] Stop retrying on a 4xx reply — src/app.py:40-42\n  A rejected request goes out five times.';
+function minorWorld(replies = []) {
+  const w = cleanWorld();
+  w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B, { verdict_text: `${MINOR}\nVERDICT: REGRESSION` });
+  const review = `### Codex review\n\n${MINOR}\n\n<!-- review-gate run=902 attempt=1 head=${B} -->`;
+  w.issueComments[7] = [comment(70, 'someone', 'A first look.', { created_at: '2026-12-10T17:01:00Z' }), comment(71, 'github-actions[bot]', review), ...replies];
+  return w;
+}
+const reply = (id, login = 'someone', over = {}) => comment(id, login, 'A 4xx is retried on purpose: the server sends 429 for a rate limit.', { created_at: '2026-12-10T17:06:00Z', ...over });
+
+test("a person's reply to a minor Codex finding sends it to a re-check at the same head, which reads the reply once", () => {
+  const w = minorWorld([reply(81), reply(82)]);
+  const dueOut = scratch();
+  const first = onlyWrite(gate(w, { dueOut }));
+  assert.deepEqual(verdict(first.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  const [due] = JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8'));
+  assert.deepEqual([due.pr, due.head_sha, due.findings.map((f) => f.id)], [7, B, ['codex:902.1:0']]);
+  const rechecks = scratch();
+  const runs = ['disputed', 'not_fixed'].map((status) => ({ status, remedy_asked: 'stop', evidence: '' }));
+  writeFileSync(join(rechecks, 'recheck-codex.json'), JSON.stringify([{ schema: 1, pr: 7, lane: 'codex', head_sha: B, results: [{ id: 'codex:902.1:0', runs }] }]));
+  const second = onlyWrite(gate(w, { rechecks }));
+  assert.deepEqual(verdict(second.body), done('success', 'clean: both reviews cleared bbbbbbb; 1 minor finding answered'));
+  assert.deepEqual([entry(second.body, 'codex:902.1:0').reply_read, entry(second.body, 'codex:902.1:0').rechecks], [82, 0]);
+});
+
+test("a reply to a minor finding counts from its Codex run's first review comment on, as the re-check reads it, though a copy came later", () => {
+  const w = minorWorld([reply(81)]);
+  const copy = comment(83, 'github-actions[bot]', w.issueComments[7][1].body, { created_at: '2026-12-10T17:07:00Z' });
+  w.issueComments[7].push(copy);
+  assert.deepEqual(verdict(onlyWrite(gate(w)).body), pending('waiting: re-check of 1 earlier finding(s)'));
+});
+
+test('no other comment sends a minor finding to a re-check: a bot, one before the review, a review comment, or none', () => {
+  for (const [name, replies, over = {}] of [
+    ['none', []],
+    ['a bot by its name', [reply(81, 'github-actions[bot]')]],
+    ['a bot by its type', [reply(81, 'helper', { user: { login: 'helper', type: 'Bot' } })]],
+    ['a deleted account', [reply(81, 'x', { user: null })]],
+    ['before the review', [reply(81, 'someone', { created_at: '2026-12-10T17:04:59Z' })]],
+    ['in the same second', [reply(81, 'someone', { created_at: '2026-12-10T17:05:00Z' })]],
+    ['on a line of the code', [], { reviewComments: { 7: [reviewComment(81, { user: { login: 'someone' }, created_at: '2026-12-10T17:06:00Z' })] } }],
+  ]) {
+    const w = Object.assign(minorWorld(replies), over);
+    assert.deepEqual(verdict(onlyWrite(gate(w)).body), done('failure', 'open findings: 1'), name);
+  }
+});
+
 test('a finding accepted at one head stays accepted at the next, and is never sent to a re-check', () => {
   const next = () => {
     const w = cleanWorld();

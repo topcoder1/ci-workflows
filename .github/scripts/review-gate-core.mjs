@@ -15,10 +15,11 @@
 // Claude [P2] and a test request never block; the summary lists them, and counts the findings by
 // severity, those with none too. An earlier blocking finding is re-checked once per new head
 // (never at the head that raised it, nor at one where the pull request's own patch is the same,
-// unless it was closed and has opened since: isDue) and closes only when both re-check runs say
-// `fixed` or `obsolete`. A finding the repositories' owner accepted (review-gate.mjs,
-// acceptances) stays recorded, with who, when, which comment and why, and holds nothing while
-// that comment stands.
+// unless it was closed and has opened since, or is a Codex [P2] with a new reply: isDue) and closes
+// only when both re-check runs say `fixed` or `obsolete`. A Codex [P2] its author answered
+// (answered) stays open and holds nothing. A finding the repositories' owner accepted
+// (review-gate.mjs, acceptances) stays recorded, with who, when, which comment and why, and holds
+// nothing while that comment stands.
 //
 // Fail closed: a lane result, re-check result or ledger the gate can't read yields
 // pending or failure, never success.
@@ -619,6 +620,8 @@ function badField(f) {
   for (const key of ['first_head', 'last_rechecked_head', 'closed_head', 'evidence']) {
     if (f[key] !== null && typeof f[key] !== 'string') return key;
   }
+  // set only on a minor finding a re-check read with replies to it (applyRecheck)
+  if (f.reply_read !== undefined && !isRunNumber(f.reply_read)) return 'reply_read';
   // set only on a finding its owner accepted (decide)
   if (f.accepted !== undefined && !isAcceptance(f.accepted)) return 'accepted';
   return null;
@@ -669,9 +672,24 @@ function newestRuns(named) {
   return lanes;
 }
 
-// Whether a finding can hold the pull request: it blocks, and nobody accepted it.
+// Whether a finding can hold the pull request: it blocks, nobody accepted it, and it is no minor
+// one its author answered.
 function holds(f) {
-  return f.blocking === true && f.accepted === undefined;
+  return f.blocking === true && f.accepted === undefined && !answered(f);
+}
+
+// Whether a finding is one Codex itself calls minor.
+function minor(f) {
+  return f.lane === 'codex' && f.prio === 2;
+}
+
+// Whether a finding is a minor one its author answered: its last re-check left it open, and either
+// run found it disputed (review-gate-recheck-prompt.md: a reply argues it is wrong or defers it to
+// a tracked issue, or a comment or doc the pull request changed now calls the behavior intended).
+// It is not due again (isDue), so the answer stands on later heads, where Codex's own review can
+// still raise the problem afresh.
+function answered(f) {
+  return minor(f) && f.disputed;
 }
 
 // A short print of what a finding says. An id can come to name another finding: a Codex one is only
@@ -689,27 +707,42 @@ function fingerprint(f) {
 // re-check, even where what it brought in settles the finding (review-gate.yml's known limits).
 // One that was closed and is open again (reopenDropped) is due even on the patch it was raised on:
 // a re-check has answered since, and no other would come before the patch changes.
-export function isDue(f, head, same = () => false) {
+// A minor one is due at any head, capped too, when it has a reply no re-check has read (unread), as
+// its author's answer is what lets it go.
+export function isDue(f, head, same = () => false, reply = undefined) {
+  return holds(f) && (onNewPatch(f, head, same) || unread(f, reply));
+}
+
+function onNewPatch(f, head, same) {
   const here = (sha) => sha === head || (sha !== null && same(sha));
   const reopened = f.rechecks > 0 && f.last_rechecked_head === null;
   const raisedHere = reopened ? f.first_head === head : here(f.first_head);
-  return f.state === 'open' && holds(f) && !raisedHere && !here(f.last_rechecked_head);
+  return f.state === 'open' && !raisedHere && !here(f.last_rechecked_head);
+}
+
+// Whether `reply`, the newest reply to finding `f` (a comment's id; undefined for none), came after
+// the last one a re-check of it could read (`reply_read`), and `f` is minor and not closed.
+function unread(f, reply) {
+  return minor(f) && f.state !== 'closed' && reply !== undefined && reply > (f.reply_read ?? 0);
 }
 
 // One re-check (two independent runs) of a finding at `head`. A finding not due there
 // comes back unchanged, so the same result applied twice counts once. Both runs `fixed`
 // or `obsolete` close it; anything else, or a missing run, leaves it open, split when
 // exactly one run closed it and disputed when either disputed it. Left open by its
-// fifth re-check, it is capped and never re-checked again.
-export function applyRecheck(f, runs, head, same) {
-  if (!isDue(f, head, same)) return f;
+// fifth re-check, it is capped and re-checked again only on a new reply (isDue), which uses up none
+// of the five: people comment on a pull request about other things too.
+export function applyRecheck(f, runs, head, same = () => false, reply = undefined) {
+  if (!isDue(f, head, same, reply)) return f;
   const pair = [runs?.[0], runs?.[1]];
   const closing = pair.filter((r) => r?.status === 'fixed' || r?.status === 'obsolete').length;
-  const rechecks = f.rechecks + 1;
+  const rechecks = f.rechecks + (onNewPatch(f, head, same) ? 1 : 0);
+  const read = minor(f) && reply !== undefined ? { reply_read: reply } : {};
   if (closing === 2) {
     const quotes = [...new Set(pair.map((r) => r.evidence).filter((e) => typeof e === 'string' && e.trim() !== ''))];
     return {
       ...f,
+      ...read,
       state: 'closed',
       rechecks,
       last_rechecked_head: head,
@@ -721,6 +754,7 @@ export function applyRecheck(f, runs, head, same) {
   }
   return {
     ...f,
+    ...read,
     state: rechecks >= RECHECK_CAP ? 'capped' : 'open',
     rechecks,
     last_rechecked_head: head,
@@ -731,7 +765,7 @@ export function applyRecheck(f, runs, head, same) {
 
 // A finding closed at a commit the current head doesn't descend from (a force-push
 // dropped it) is open again, its re-check count kept; one that has had its five
-// re-checks comes back capped, never re-checked a sixth time. For a head that goes by reviews of
+// re-checks comes back capped, not due on a new patch. For a head that goes by reviews of
 // an earlier one, review-gate.mjs asks of that one (gateHead), and it also takes a commit with
 // the head's own patch as one it descends from. It is due again even on the patch it was raised or
 // last re-checked on (isDue): what closed it is gone, so nothing else would close it there.
@@ -903,7 +937,7 @@ export function decide(input) {
     if (result.head_sha !== head && !same(result.head_sha)) continue; // a re-check of another head
     for (const { id, runs } of result.results) {
       const i = at.get(id);
-      if (i !== undefined && findings[i].lane === lane) findings[i] = applyRecheck(findings[i], runs, head, same);
+      if (i !== undefined && findings[i].lane === lane) findings[i] = applyRecheck(findings[i], runs, head, same, input.replied?.(id));
     }
   }
   // A posted finding it can't record (no id, an unknown lane, ...) throws here, so the run
@@ -915,6 +949,9 @@ export function decide(input) {
   // A pass that rests on an acceptance says so, whichever rule passes it.
   const waived = findings.filter((f) => f.blocking && f.state !== 'closed' && f.accepted).length;
   if (conclusion === 'success' && waived > 0) title += `; ${waived} finding${waived > 1 ? 's' : ''} accepted by ${OWNER}`;
+  // So does one with a minor finding its author answered.
+  const replied = findings.filter((f) => f.blocking && !f.accepted && answered(f)).length;
+  if (conclusion === 'success' && replied > 0) title += `; ${replied} minor finding${replied > 1 ? 's' : ''} answered`;
   // Every workflow with `checks: write` posts its check runs as GitHub Actions, the app the
   // required check names, so a PR that adds or changes a workflow, or an action one runs, can
   // post a `review-gate` of its own, and a green one can't be told from the gate's. Such a PR
@@ -1032,7 +1069,7 @@ function judge(input, findings, recheckFailed, facts) {
   }
 
   const due = {};
-  for (const lane of LANES) due[lane] = findings.filter((f) => f.lane === lane && isDue(f, head, input.samePatch));
+  for (const lane of LANES) due[lane] = findings.filter((f) => f.lane === lane && isDue(f, head, input.samePatch, input.replied?.(f.id)));
   const failed = LANES.find((lane) => due[lane].length > 0 && recheckFailed.has(lane));
   if (failed) {
     return result('failure', `lane error: ${LANE_NAME[failed]} re-check failed; the next gate run retries`, due);
@@ -1125,7 +1162,7 @@ function reviewsOf(input, facts, conclusion, findings) {
     mode: input.mode === 'shadow' ? 'shadow' : 'enforce',
     verdict: conclusion === 'success' || conclusion === 'failure' ? conclusion : 'pending',
     risk_class: facts.riskClass,
-    // blocking findings nobody accepted that are still open, or capped at their fifth re-check
+    // findings that still hold (holds): open, or capped at their fifth re-check
     open_blocking: findings.filter((f) => holds(f) && ['open', 'capped'].includes(f.state)).length,
     lanes: { claude: laneEntry('claude', input, facts, head), codex: laneEntry('codex', input, facts, head) },
   };
@@ -1327,9 +1364,9 @@ export function escapeSummary(text) {
 
 // The title, the reviews record in words, a line for each review carried from an earlier head, a
 // count of the findings by severity, then a table of them: blocking ones still open first, each with
-// its explanation, if any, and the line that accepts it, then accepted ones, then advisory ones, then
-// closed ones with their commit and evidence; then how to accept one; last, the record whole
-// (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the summary stays under the check-run
+// its explanation, if any, and the line that accepts it, then accepted and answered ones, then
+// advisory ones, then closed ones with their commit and evidence; then how a minor one goes and how
+// to accept one; last, the record whole (writeReviews). At most SUMMARY_ROWS rows, each cell cut, so the summary stays under the check-run
 // output limit unless nearly that many rows have cells full of multi-byte text, or the title is very
 // long; a summary review-gate.mjs still has to cut loses the record, which a reader then takes as
 // none. The title goes in a code span as a cell does, uncut, for the path it can hold. The title
@@ -1339,7 +1376,7 @@ function summarize(title, findings, reviews, carried) {
   const record = `\n\n${writeReviews(reviews)}`;
   const onHead = [reviewsLine(reviews), ...carried].join('\n\n');
   if (findings.length === 0) return `${heading}\n\n${onHead}\n\nNo findings recorded on this PR.${record}`;
-  const rank = (f) => (!f.blocking ? 2 : f.state === 'closed' ? 3 : f.accepted ? 1 : 0);
+  const rank = (f) => (!f.blocking ? 2 : f.state === 'closed' ? 3 : holds(f) ? 0 : 1);
   const rows = [...findings].sort((a, b) => rank(a) - rank(b));
   const count = (prio) => findings.filter((f) => f.prio === prio).length;
   const counts = [0, 1, 2, 3].map((prio) => `${count(prio)} P${prio}`).join(', ');
@@ -1365,6 +1402,12 @@ function summarize(title, findings, reviews, carried) {
     lines.push(`| ${cells.join(' | ')} |`);
   }
   if (rows.length > SUMMARY_ROWS) lines.push('', `${rows.length - SUMMARY_ROWS} more finding(s) are in the ledger.`);
+  if (rows.some((f) => held(f) && minor(f))) {
+    lines.push(
+      '',
+      "A P2 from Codex goes once its author answers it in a comment on the pull request: why it is wrong or left as it is, or the tracked issue that takes it up. The gate's next run reads the comment: as a rule within three hours, or at once after an edit to the pull request's description."
+    );
+  }
   if (rows.some(held)) {
     lines.push(
       '',
@@ -1394,7 +1437,7 @@ function why(f) {
 // comment that let it go and why (the ledger has when); a closed one's evidence.
 function lastCell(f) {
   if (held(f)) return /^[a-z]+:[\w.:]+$/.test(f.id) ? `\`/accept-finding ${f.id} ${fingerprint(f)}\`` : '';
-  if (f.blocking && f.state !== 'closed') return cell(`comment ${f.accepted.comment}: ${f.accepted.reason || 'no reason given'}`, 160);
+  if (f.blocking && f.accepted && f.state !== 'closed') return cell(`comment ${f.accepted.comment}: ${f.accepted.reason || 'no reason given'}`, 160);
   return cell(f.evidence ?? '', 160);
 }
 
@@ -1402,6 +1445,7 @@ function stateText(f) {
   if (!f.blocking) return 'advisory';
   if (f.state === 'closed') return `closed at ${(f.closed_head ?? '').slice(0, 7)}`;
   if (f.accepted) return `accepted by ${f.accepted.by}`;
+  if (answered(f)) return `answered, re-checked ${f.rechecks}`;
   if (f.state === 'capped') return `capped after ${f.rechecks} re-checks`;
   const notes = [f.rechecks > 0 && `re-checked ${f.rechecks}`, f.split && 'split', f.disputed && 'disputed'];
   return ['open', ...notes.filter(Boolean)].join(', ');
