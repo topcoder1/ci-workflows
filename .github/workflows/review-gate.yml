@@ -304,6 +304,15 @@ name: Review Gate
 #   written, shows until the gate's next run, and the ledger it writes on its pull request's
 #   runs can replace the one that success wrote, so a finding that success recorded closed
 #   is re-checked again, its re-check count as the older ledger had it.
+# - A re-check reads the first 100 KB of the flagged file and 200 KB of the pull request's diff,
+#   and is told where they were cut. A fix or a test past that reads as missing, so the finding
+#   stays open until the diff shrinks or the fix moves to a smaller file and a later push has it
+#   re-checked. After its fifth re-check only the owner can clear it.
+#   Files whose changes GitHub leaves out of its list (mostly for their size) come last, smallest
+#   first. One whose name the diff quotes (any name not in plain ASCII, or with a quotation mark or
+#   a backslash) is only named, so a fix there reads as missing too. So does one in any such file
+#   where GitHub won't give the whole diff, even for a moment: that re-check counts, and the next
+#   comes only when a push changes the pull request's own changes.
 # - A head or base that moves and comes back while a gate run reads goes unseen. The gate
 #   reads the pull request's changed files and commits by its number, not at a commit, and
 #   before a success it reads the pull request again and compares only its head, draft flag
