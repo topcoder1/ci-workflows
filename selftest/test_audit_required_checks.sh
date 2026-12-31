@@ -1631,9 +1631,10 @@ risk() { # owner/repo, file content -> the repo's base risk-paths.yml
 GATE_FAIL_LINE="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
 
 # A required review-gate is credited only to a caller equal to the template
-# but for three holes, only as .github/workflows/review-gate.yml, and only
+# but for three holes and one pair of lines, only as
+# .github/workflows/review-gate.yml, and only
 # under review_gate: enforce (k10-k12).
-GATE_CREDIT="the audit credits only a file equal to the review-gate caller template, but for its three holes"
+GATE_CREDIT="the audit credits only a file equal to the review-gate caller template, but for its three holes and the pair publish_status: true with statuses: write (both or neither)"
 fake_repo acme/gate-ok "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
 risk acme/gate-ok "review_gate: enforce"
 fake_repo acme/gate-nocaller "$(rules_ids test: review-gate:15368)" ci.yml

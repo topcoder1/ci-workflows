@@ -1614,8 +1614,9 @@ def job_excluded_from_prs(if_expr):
 # carries that name. Rather than emulate GitHub's workflow semantics (branch
 # globs, `if:` expressions, `needs`, permissions, cron dates), a workflow earns
 # the credit only by EQUALLING the review-gate caller template but for three
-# holes with closed domains: the comparison is the block in $TMP/gatetemplate.py
-# (written above, loaded when a caller is first judged). A refusal names the
+# holes with closed domains and one pair of lines it may add: the comparison is
+# the block in $TMP/gatetemplate.py (written above, loaded when a caller is
+# first judged). A refusal names the
 # file and the first path where it differs and what the template has there,
 # never a value from the file: the digest is public.
 gate_mode = os.environ["GATE_MODE"]
@@ -1624,7 +1625,8 @@ risk_label = os.environ["RISK_LABEL"]
 branch = os.environ["BRANCH"]
 default_branch = os.environ["DEFAULT_BRANCH"]
 GATE_CALLER_FILE = "the review-gate caller template"
-GATE_CREDIT = f"the audit credits only a file equal to {GATE_CALLER_FILE}, but for its three holes"
+GATE_CREDIT = (f"the audit credits only a file equal to {GATE_CALLER_FILE}, but for its three holes "
+               "and the pair publish_status: true with statuses: write (both or neither)")
 NO_GATE_CALLER = f"no job calls {gate_reusable}"
 SHADOW_CTX = gate_ctx + " (shadow)"
 

@@ -5527,7 +5527,7 @@ test('a result that is not a success is on the status too, so an earlier pass th
       assert.equal(w.statuses[B].at(-1).description, required(w, B).title, name);
       assert.equal(counts(w, B), false, name);
       // Written before the check run, a success of another gate run could land between the two,
-      // list no newer run, and be the newest status for good.
+      // list no newer run, and be the newest status until the gate's next run.
       const made = r.calls.findIndex((c) => c.args.includes('POST') && c.args.at(-1).endsWith('/check-runs'));
       assert.ok(made >= 0 && r.calls[made + 1].args.at(-1).includes('/statuses/'), `${name}: the status comes right after the check run`);
     }
@@ -5605,6 +5605,20 @@ test("a success is not on the status, not even for a moment, once another gate r
       const states = (w.statuses[B] ?? []).map((x) => x.state);
       assert.ok(states.length > 0 && !states.includes('success'), `${name}, at call ${at} of ${told}: ${states}`);
     }
+  }
+});
+
+test('a success is not on the status when the listing just before it fails', () => {
+  for (const [name, make] of Object.entries(earlier)) {
+    const told = gate(make(), { config: PUBLISH }).calls.findIndex((c) => c.args.at(-1).includes('/statuses/')) + 1;
+    const w = make();
+    w.onCall = (n) => {
+      if (n === told - 1) w.fail = [/check-runs\?/];
+    };
+    const r = gate(w, { config: PUBLISH });
+    assert.equal(r.code, 1, name);
+    assert.deepEqual(w.statuses[B] ?? [], [], name);
+    assert.equal(counts(w, B), false, name);
   }
 });
 
