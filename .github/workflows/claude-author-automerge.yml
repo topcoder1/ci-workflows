@@ -7,10 +7,10 @@ name: Claude-author Auto-merge (reusable)
 #  1. Classified `blocked` OR `sensitive` by the caller's .github/risk-paths.yml
 #     (the `blocked:` / `sensitive:` lists — covers any repo-specific path
 #     without us having to keep a parallel regex). This verdict is computed BY
-#     THIS WORKFLOW at decision time: it runs the same classify.mjs that
-#     pr-classify.yml runs, against the rules file read from the PR's BASE
-#     branch (falling back to the default branch's file when the base ref
-#     predates it). The pr-classify `risk:*` label is still honored as a
+#     THIS WORKFLOW at decision time: it runs main's classify.mjs (which
+#     pr-classify.yml runs too, for a caller at @main), against the rules file
+#     read from the PR's BASE branch (falling back to the default branch's
+#     file when the base ref predates it). The pr-classify `risk:*` label is still honored as a
 #     belt-and-suspenders second signal (covers hand-applied labels), but it
 #     is no longer the only carrier — pr-classify labels via GITHUB_TOKEN,
 #     whose events never trigger workflows, so label-only gating was a TOCTOU
@@ -434,9 +434,8 @@ jobs:
       #  2. Authoritative: read .github/risk-paths.yml from the PR's
       #     BASE branch — NOT the PR head, so a PR cannot edit its own
       #     risk file to escape — and classify the PR's changed files
-      #     with the same classify.mjs pr-classify fetches (both pull it
-      #     from topcoder1/ci-workflows@default-branch: one matcher,
-      #     zero glob-semantics drift). blocked/sensitive ⇒ refuse.
+      #     with classify.mjs as this repo's default branch has it.
+      #     blocked/sensitive ⇒ refuse.
       #
       # Fail-closed rules: risk-paths.yml unreadable for any reason other
       # than a definitive 404 ⇒ fail the run (auto-merge never armed);
@@ -456,19 +455,19 @@ jobs:
       # is opt-in via codex_check_name, so that reason is gone.)
       #
       # Deliberately NOT pinned: classify.mjs and its vendored dep bundle
-      # (classifier-deps.mjs) are fetched from this repo's default branch —
-      # the SAME source pr-classify.yml uses. Pinning only this side to an
-      # immutable ref would reintroduce matcher drift between the two
-      # workflows, which is the exact bug class this gate exists to close;
-      # callers reference the reusable @main anyway, so a pin here adds no
-      # supply-chain isolation in practice.
+      # (classifier-deps.mjs) are fetched from this repo's default branch, so
+      # this gate always decides with its newest classifier. pr-classify.yml
+      # runs the copy of its own commit: the same one for a caller at @main,
+      # an older one for a caller that takes it at another ref. The two can
+      # disagree there, but never loosen anything: this gate decides by its
+      # own verdict, and pr-classify's label can only add a hold (1. above).
       #
       # The dep VERSIONS are now pinned exactly, in the committed bundle
       # (yaml@2.9.0, minimatch@10.2.6 — see scripts/build-classifier-deps.sh).
       # They used to float on `yaml@2`/`minimatch@10`, resolved independently
       # here and in pr-classify.yml at run time, so the two matchers could
-      # differ by a patch release even on the same PR. Both now load identical
-      # bytes.
+      # differ by a patch release even on the same PR. Both now load the
+      # committed bundle, identical bytes for a caller at @main.
       - name: Setup Node (risk-paths classification)
         id: setup_node
         if: steps.detect.outputs.claude_authored == '1'
@@ -665,8 +664,8 @@ jobs:
                 exit 1
               fi
 
-              # Same classifier pr-classify.yml runs, fetched from the same
-              # place, run in a scratch dir so the PR checkout's own (head)
+              # The default branch's classifier, which pr-classify.yml runs too
+              # at @main, in a scratch dir so the PR checkout's own (head)
               # risk-paths.yml is never consulted. classify.mjs failures
               # (bracket/negation guards, YAML parse) exit nonzero ⇒ this
               # step fails ⇒ fail closed, identical to pr-classify staying
@@ -678,14 +677,11 @@ jobs:
               # imports relatively. This install was already isolated in $work
               # (no caller package.json to drag in), so the latency fix that
               # motivated vendoring does not apply here — but the DRIFT fix
-              # does, and this gate is the reason it matters. The comment above
-              # explains that pinning only one side would reintroduce matcher
-              # drift between this workflow and pr-classify.yml; with both
-              # floating on `yaml@2`/`minimatch@10` they resolved independently
-              # at run time, so two runs minutes apart could already match with
-              # different minimatch patches. One committed bundle makes the two
-              # matchers byte-identical, which is what these comments claimed
-              # all along.
+              # does, and this gate is the reason it matters: with this workflow
+              # and pr-classify.yml both floating on `yaml@2`/`minimatch@10`,
+              # two runs minutes apart could match with different minimatch
+              # patches. One committed bundle makes the two matchers
+              # byte-identical for a caller at @main.
               for s in classify.mjs classifier-deps.mjs; do
                 retry take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/$s" "$work/$s" || true
                 if [ ! -s "$work/$s" ]; then

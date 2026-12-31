@@ -18,9 +18,11 @@ name: Review Gate
 # collide with the caller's.
 #
 # Base-branch code only: nothing is checked out. The scripts are fetched at run time from
-# topcoder1/ci-workflows through the contents API, all at ONE commit that `scripts_ref`
-# (default `main`; only sandbox trials set another) resolves to once per run, into a fresh
-# directory under RUNNER_TEMP; and the pull request's files are read through the API as data.
+# topcoder1/ci-workflows through the contents API, all at ONE commit, into a fresh directory
+# under RUNNER_TEMP: the commit this file itself runs at, so a caller on a ref that moves on its
+# own (`stable`) runs that ref's scripts, never main's; or, in sandbox trials only, the commit
+# `scripts_ref` resolves to, once per run. The pull request's files are read through the API as
+# data.
 #
 # No job here is named `review-gate` or `review-gate (shadow)`: those are the check runs the
 # script writes, and a job's check run of the same name by the same app would be read and
@@ -33,7 +35,7 @@ name: Review Gate
 # checks, see neither key. The jobs after compute decide from its outputs alone, as compute
 # can end red and still set them (see below), and run on `!cancelled()`, so a cancelled run
 # starts no paid model call. They fetch their scripts at compute's one commit
-# (scripts_sha), never resolving scripts_ref again. A re-check job that fails or is skipped,
+# (scripts_sha), never settling it again. A re-check job that fails or is skipped,
 # for a missing due artifact too, is that lane's `.failed` marker in apply, never a pass.
 # apply finds its pull requests from the event again, as compute did, not from the
 # re-checks' results. So a sweep whose apply starts in the next 3-hour slot (its turn of
@@ -400,9 +402,9 @@ on:
         type: string
         required: true
       scripts_ref:
-        description: "Branch, tag or commit of topcoder1/ci-workflows to fetch the gate scripts from; resolved once to a commit. Only sandbox trials set it."
+        description: "Branch, tag or commit of topcoder1/ci-workflows to fetch the gate scripts from, in place of the commit this workflow runs at; resolved once to a commit. Only sandbox trials set it."
         type: string
-        default: main
+        default: ""
       claude_recheck_model:
         description: "The model that re-checks the Claude lane's earlier findings: the lane's own, claude-review.yml's --model (a test pins the two equal)."
         type: string
@@ -452,8 +454,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SCRIPTS_REF: ${{ inputs.scripts_ref }}
+          # this file's own commit, never the caller's (github.workflow_sha)
+          OWN_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
+          if [ -z "$SCRIPTS_REF" ]; then
+            if ! [[ "$OWN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::could not tell which commit of topcoder1/ci-workflows this workflow runs at; refusing to run another commit's scripts."
+              exit 1
+            fi
+            echo "gate scripts: this workflow's own commit, ${OWN_SHA}"
+            echo "scripts_sha=${OWN_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # A ref that could rewrite the API path (a `..`, `?`, `#`, a space) is refused
           # before it reaches a URL.
           if ! [[ "$SCRIPTS_REF" =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || [[ "$SCRIPTS_REF" == *..* ]]; then
@@ -610,7 +623,7 @@ jobs:
         run: |
           set -euo pipefail
           # The commit compute fetched its scripts at, checked before it reaches a URL;
-          # the ref it came from is never resolved again, as it may have moved since.
+          # it is never settled again, so one run's jobs all use the same scripts.
           if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::the compute job gave no 40-character scripts commit; refusing to re-check."
             exit 1
@@ -701,7 +714,7 @@ jobs:
         run: |
           set -euo pipefail
           # The commit compute fetched its scripts at, checked before it reaches a URL;
-          # the ref it came from is never resolved again, as it may have moved since.
+          # it is never settled again, so one run's jobs all use the same scripts.
           if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::the compute job gave no 40-character scripts commit; refusing to re-check."
             exit 1

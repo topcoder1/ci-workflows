@@ -131,7 +131,7 @@ else
   echo "✓ the bypass label does not release a caller-policy verdict (sibling parity)"
 fi
 
-# Same classifier as the other two lanes, from the same source: three gates
+# Same classifier as the other two lanes, for a caller at @main: three gates
 # disagreeing about glob semantics is the bug class this tier exists to close.
 if grep -q 'repos/topcoder1/ci-workflows/contents/.github/scripts/' <<<"$wf_code" \
   && grep -q 'classify\.mjs' <<<"$wf_code" \

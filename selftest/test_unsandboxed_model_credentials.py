@@ -1512,9 +1512,12 @@ def test_the_base_branch_fetch_uses_a_credential_it_saves_nowhere(tmp_path):
 
 VERDICT_SCRIPT = "Fetch the verdict script"
 SCRIPT_TEXT = "export const verdict = 1;\n"
+# The commit codex-review.yml itself runs at, which its scripts are fetched at.
+OWN_COMMIT = "fromJSON(toJSON(job)).workflow_sha"
+OWN_SHA = "c" * 40
 
 
-def fetch_script(tmp_path, failures):
+def fetch_script(tmp_path, failures, sha=OWN_SHA):
     """Run the comment job's script fetch against a gh that fails its first
     `failures` calls (as gh does on a 503: an error body on stdout, rc 1) and
     then serves the script. Returns the process, the gh calls and the sleeps."""
@@ -1547,7 +1550,7 @@ def fetch_script(tmp_path, failures):
     proc = run_step(
         step_named(jobs()[COMMENT_JOB], VERDICT_SCRIPT),
         workdir,
-        {"github.token": "ghs_fixturetoken"},
+        {"github.token": "ghs_fixturetoken", OWN_COMMIT: sha},
         {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
     )
     return proc, workdir, lines_of(calls), lines_of(naps)
@@ -1571,6 +1574,10 @@ def test_the_verdict_script_fetch_rides_out_a_two_minute_api_outage(tmp_path):
     proc, workdir, calls, naps = fetch_script(tmp_path, failures=5)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert len(calls) == 6 and naps == ["10", "20", "30", "40", "50"]
+    # Each try asks for the same commit's script, never the default branch's.
+    assert all(call.endswith(f"/codex-verdict.mjs?ref={OWN_SHA}") for call in calls), (
+        calls
+    )
     assert sum(int(n) for n in naps) > OUTAGE_SECONDS
     (line,) = (workdir / "github_env").read_text().splitlines()
     name, _, where = line.partition("=")
@@ -1584,6 +1591,15 @@ def test_the_verdict_script_fetch_fails_closed_when_the_outage_lasts(tmp_path):
     assert len(calls) == 6 and naps == ["10", "20", "30", "40", "50"]
     assert (workdir / "github_env").read_text() == ""
     assert "after 6 attempts" in proc.stdout
+
+
+@pytest.mark.parametrize("sha", ["", "main", "c" * 39, "C" * 40, "c" * 40 + "\nmain"])
+def test_the_verdict_script_fetch_refuses_a_commit_it_cannot_tell(tmp_path, sha):
+    proc, workdir, calls, naps = fetch_script(tmp_path, failures=0, sha=sha)
+    assert proc.returncode != 0
+    assert (calls, naps) == ([], []), "no other commit's script in its place"
+    assert not lines_of(workdir / "github_env")
+    assert "::error::could not tell which commit" in proc.stdout
 
 
 # -- Claude Code lanes -----------------------------------------------------------

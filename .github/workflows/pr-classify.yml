@@ -63,12 +63,16 @@ jobs:
       - name: Fetch classifier script and vendored deps from this reusable's repo
         env:
           GH_TOKEN: ${{ github.token }}
+          # this file's own commit, never the caller's (github.workflow_sha)
+          SCRIPTS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
           retry() { local i out; for i in 1 2 3; do if out=$("$@"); then printf '%s' "$out"; return 0; fi; [ "$i" -lt 3 ] && sleep $((i * 5)); done; return 1; }
           # This runs for the CALLER's repo. We need our classify.mjs script,
           # which lives in topcoder1/ci-workflows. Pull it via the GitHub API
-          # into a directory made for this run under RUNNER_TEMP.
+          # into a directory made for this run under RUNNER_TEMP, at the commit
+          # this workflow file runs at: a caller on a ref that moves on its own
+          # (`stable`) runs that ref's classifier, never main's.
           #
           # classifier-deps.mjs is the committed, version-pinned bundle of the
           # only two third-party packages classify.mjs uses (yaml, minimatch).
@@ -110,9 +114,13 @@ jobs:
             rm -f "$2"
             return 1
           }
+          if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not tell which commit of topcoder1/ci-workflows this workflow runs at; refusing to classify with another commit's script."
+            exit 1
+          fi
           dir="$(mktemp -d "${RUNNER_TEMP:?}/pr-classify.XXXXXX")"
           for s in classify.mjs classifier-deps.mjs; do
-            retry take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/$s" "$dir/$s" || true
+            retry take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/$s?ref=${SCRIPTS_SHA}" "$dir/$s" || true
             # An empty file imports cleanly as a module with no exports, which
             # would surface much later as "parse is not a function". Fail here,
             # where the message names the actual problem.

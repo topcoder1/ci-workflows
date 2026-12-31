@@ -181,18 +181,24 @@ jobs:
       - name: Fetch gate scripts
         env:
           GH_TOKEN: ${{ github.token }}
+          # this file's own commit, never the caller's (github.workflow_sha)
+          SCRIPTS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
           # Both scripts live in this reusable's repo, not the caller's
           # checkout, so they have to be pulled at run time, into a directory
           # made for this run under RUNNER_TEMP: never into the caller's
-          # checkout, where the PR decides what each path holds. The fetch has no
-          # ref, so it always serves current main even when a caller pins
-          # this workflow to an older sha — deliberate, and safe because new
-          # script capabilities ship behind env flags that default off
-          # (FAIL_ON_REGRESSION, STRICT_FINDINGS, VERDICT_ONE_COPY) or as an
-          # extra output line older YAML never reads (`quiet=`, WS2 step 3):
-          # older YAML + newer script is behavior-identical.
+          # checkout, where the PR decides what each path holds. They come from
+          # the commit this workflow file runs at, so a caller pinned to a commit,
+          # or on a ref that moves on its own (`stable`), runs that commit's
+          # scripts with that commit's YAML, never main's newer ones. Re-running
+          # only the failed jobs, or one job, keeps the first attempt's commit, and
+          # so its scripts; "Re-run all jobs" takes the ref's newest.
+          # Versions from before this named no ref, so a caller pinned to one still
+          # gets main's scripts. While any is, a new script capability ships behind
+          # an env flag that defaults off (FAIL_ON_REGRESSION, STRICT_FINDINGS,
+          # VERDICT_ONE_COPY) or as an extra output line older YAML never reads
+          # (`quiet=`, WS2 step 3): older YAML + newer script is behavior-identical.
           # classifier-deps.mjs is the committed, version-pinned bundle of yaml
           # and minimatch that codex-gate.mjs imports relatively, so it has to
           # land in this same directory. It replaced an
@@ -226,9 +232,21 @@ jobs:
             rm -f "$2"
             return 1
           }
+          if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not tell which commit of topcoder1/ci-workflows this workflow runs at; refusing to run the gate with another commit's scripts."
+            exit 1
+          fi
           dir="$(mktemp -d "${RUNNER_TEMP:?}/codex-review.XXXXXX")"
           for s in codex-gate.mjs codex-verdict.mjs classifier-deps.mjs; do
-            if ! take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/$s" "$dir/$s" || [ ! -s "$dir/$s" ]; then
+            ok=""
+            for attempt in 1 2 3; do
+              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}?ref=${SCRIPTS_SHA}" "$dir/$s"; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            done
+            if [ -z "$ok" ] || [ ! -s "$dir/$s" ]; then
               echo "::error::could not fetch a whole, non-empty $s from topcoder1/ci-workflows — refusing to run the gate."
               exit 1
             fi
@@ -265,6 +283,8 @@ jobs:
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
+          # this file's own commit, never the caller's (github.workflow_sha)
+          SCRIPTS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
           REPO: ${{ github.repository }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -301,10 +321,11 @@ jobs:
             return 1
           }
           dir="${CODEX_SCRIPTS:?}"
+          [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]] || off "could not tell which commit of topcoder1/ci-workflows this workflow runs at"
           for s in review-gate-lane.mjs review-gate-core.mjs; do
             ok=""
             for attempt in 1 2 3; do
-              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" "$dir/$s"; then
+              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}?ref=${SCRIPTS_SHA}" "$dir/$s"; then
                 ok=1
                 break
               fi
@@ -1756,6 +1777,8 @@ jobs:
         if: needs.codex-review.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          # this file's own commit, never the caller's (github.workflow_sha)
+          SCRIPTS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
           # Whole or not at all, as review-gate.yml takes a contents answer: `encoding`
@@ -1783,9 +1806,13 @@ jobs:
             rm -f "$2"
             return 1
           }
+          if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not tell which commit of topcoder1/ci-workflows this workflow runs at; refusing to classify the verdict with another commit's script."
+            exit 1
+          fi
           dir="$(mktemp -d "${RUNNER_TEMP:?}/codex-review.XXXXXX")"
           for i in 1 2 3 4 5 6; do
-            if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/codex-verdict.mjs" "$dir/codex-verdict.mjs"; then
+            if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/codex-verdict.mjs?ref=${SCRIPTS_SHA}" "$dir/codex-verdict.mjs"; then
               break
             fi
             if [ "$i" -eq 6 ]; then
@@ -2078,6 +2105,8 @@ jobs:
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
+          # this file's own commit, never the caller's (github.workflow_sha)
+          SCRIPTS_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
           JOB_STATUS: ${{ job.status }}
           MODEL_JOB: ${{ needs.codex-review.result }}
           SHOULD_RUN: ${{ needs.codex-review.outputs.should_run }}
@@ -2117,11 +2146,15 @@ jobs:
             rm -f "$2"
             return 1
           }
+          if ! [[ "$SCRIPTS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::review gate: could not tell which commit of topcoder1/ci-workflows this workflow runs at, so this run publishes no lane result; the review gate holds the pull request until a run publishes one (re-run all jobs)."
+            exit 1
+          fi
           dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-scripts.XXXXXX")"
           for s in review-gate-lane.mjs review-gate-core.mjs classifier-deps.mjs; do
             ok=""
             for attempt in 1 2 3; do
-              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}" "$dir/$s"; then
+              if take_whole "repos/topcoder1/ci-workflows/contents/.github/scripts/${s}?ref=${SCRIPTS_SHA}" "$dir/$s"; then
                 ok=1
                 break
               fi

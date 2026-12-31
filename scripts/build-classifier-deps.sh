@@ -30,9 +30,8 @@
 # at that moment, freshly downloaded, in a job holding a GITHUB_TOKEN. And
 # because pr-classify.yml and claude-author-automerge.yml resolved them
 # independently, two runs minutes apart could match with different minimatch
-# patch versions — the exact matcher-drift class that
-# claude-author-automerge.yml's own comments call out as the bug the gate
-# exists to prevent. One committed bundle makes both byte-identical.
+# patch versions. One committed bundle makes both byte-identical, for a caller
+# at @main (pr-classify.yml fetches it at its own commit).
 #
 # WHY DEPS-ONLY (and not a bundle of classify.mjs itself)
 #

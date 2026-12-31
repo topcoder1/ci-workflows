@@ -30,7 +30,7 @@ Runs Anthropic's [`claude-code-action@v1`](https://github.com/anthropics/claude-
 | Guard step: fails on `subtype: error_max_budget_usd`; `::warning::` when `total_cost_usd` > $2 | `Lost-findings guard` step                                                                                               | Detection in-band, per run, minutes after the fact — no cron, PAT, or Admin API key                                                                                                    |
 | `anthropics/claude-code-action` in its **own** dependabot group                                | `.github/dependabot.yml`                                                                                                 | A behavior-changing action bump can no longer ride the routine minor/patch batch                                                                                                       |
 
-**Bumping the CLI pin (or merging a `claude-code-action` bump):** change `CLAUDE_CODE_VERSION` (one line) → merge (manual, as always in this repo) → watch the next 5 `review / Claude Review` runs across the fleet: `total_cost_usd` in the run log should stay ≤ ~$1.50 and duration ≤ ~10 min; the guard warns on any run over the soft threshold. Anything else → revert the pin. Note that `gh run rerun` replays the reusable at the SHA the original run resolved, so a fix merged to `main` reaches existing PRs only through a **fresh event** (push / close-reopen), never a re-run.
+**Bumping the CLI pin (or merging a `claude-code-action` bump):** change `CLAUDE_CODE_VERSION` (one line) → merge (manual, as always in this repo) → watch the next 5 `review / Claude Review` runs across the fleet: `total_cost_usd` in the run log should stay ≤ ~$1.50 and duration ≤ ~10 min; the guard warns on any run over the soft threshold. Anything else → revert the pin. Note that re-running only the failed jobs, or one job, replays the reusable at the SHA the original run resolved, so a fix merged to `main` reaches existing PRs only through a **fresh event** (push / close-reopen) or "Re-run all jobs".
 
 Selftests: `selftest/test_claude_review_cost_guardrails.sh` (static contract), `selftest/test_claude_review_lost_findings_guard.sh` S19–S21 (guard verdicts), `selftest/test_claude_review_max_turns_type.sh`.
 
@@ -199,9 +199,9 @@ on every PR — ~1000 packages instead of 4 in one fleet repo, with a measured 7
 worst case that blew the auto-merge gate's poll budget and wedged the PR. The
 classifier is a fail-closed gate in every caller repo, so npm in its critical
 path was a fleet-wide wedge vector; it now depends only on the GitHub API, which
-it already required. The pins are exact, so `pr-classify.yml` and
-`claude-author-automerge.yml` match with identical bytes instead of independently
-resolved floating majors.
+it already required. The pins are exact, so for a caller at `@main`
+`pr-classify.yml` and `claude-author-automerge.yml` match with identical bytes
+instead of independently resolved floating majors.
 
 ## Caveats
 

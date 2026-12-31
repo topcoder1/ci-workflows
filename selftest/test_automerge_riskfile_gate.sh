@@ -15,7 +15,7 @@
 #
 # The fix: the verdict step no longer depends on the label round-trip.
 # It reads .github/risk-paths.yml from the PR's BASE branch and runs the
-# same classify.mjs pr-classify uses, synchronously, at decision time.
+# same classify.mjs pr-classify uses at @main, synchronously, at decision time.
 # This test EXTRACTS that step's bash from the workflow YAML and executes
 # it against a stubbed `gh` + the REAL classify.mjs, pinning:
 #
@@ -85,7 +85,8 @@ trap 'rm -rf "$T"' EXIT
 
 # ---------------------------------------------------------------------------
 # 0a. Structural drift guards: the gate must use the SAME classifier, the
-#     SAME dependency pins, and read the rules from the BASE ref.
+#     SAME dependency pins (both at main; pr-classify.yml's at its own commit,
+#     which is main's for a caller at @main), and read the rules from the BASE ref.
 # ---------------------------------------------------------------------------
 # Both workflows fetch their scripts by name from one shared API prefix. The
 # assertion is split into prefix + filename because both now pull several files
