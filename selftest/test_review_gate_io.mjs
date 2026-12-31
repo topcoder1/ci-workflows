@@ -5597,9 +5597,10 @@ test('no status in shadow mode, nor where the caller asks for none', () => {
 });
 
 test("a status's description is cut to the 140 characters GitHub takes", () => {
-  const w = cleanWorld();
-  w.files[7] = Array.from({ length: 9 }, (_, i) => ({ filename: `.github/workflows/a-rather-long-workflow-name-${i}.yml`, status: 'modified' }));
-  gate(w, { config: PUBLISH });
+  const config = { ...PUBLISH, gate_workflow: `.github/workflows/${'very-long-directory-name/'.repeat(6)}gate.yml` };
+  const w = world();
+  w.files[7] = [{ filename: config.gate_workflow, status: 'modified' }];
+  gate(w, { config });
   const { description } = w.statuses[B].at(-1);
   assert.ok(required(w, B).title.length > 140);
   assert.ok(description.length <= 140 && description.endsWith('…'), description);
