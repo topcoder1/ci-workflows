@@ -222,7 +222,8 @@ export function main(argv, deps = {}) {
 // one pull request took about 17 requests; since then finish lists the head's runs once more
 // after its writes, and a success reads the pull request once more before them, about 19. Add 2
 // for a head's first success (finish checks that no other gate run created a run meanwhile), and
-// 1 for the commit status where the caller asks for one (publish_status). A
+// up to 3 where the caller asks for a commit status (publish_status): the status, the listing
+// before a success, and taking one back. A
 // head of 50 gate runs costs as many as a head of one, as finish writes few runs: the listing
 // after its writes leads to a mark only for a run that shows a pass there, as a rule one another
 // gate run or a lane re-run wrote meanwhile, or whose mark before it failed, one each; and the
@@ -1890,12 +1891,13 @@ function hold(s, title, error, next = '') {
 // request marked ready or edited then waits for `review-gate` for good, passed or not, as every
 // later result lands in the same suite. A status is in no suite. Where GitHub reads both, it
 // needs both to pass, so neither passes over the other's failure (a trial, 2026-12-31); where the
-// check run is hidden, the status alone decides, so it must never keep a pass the check runs have
-// lost. GitHub reads the newest status, so of two gate runs writing the head at once:
-// - a result that is not a success is written after its check run is created;
-// - a success is written before the last listing of the runs, and taken back when that shows a
-//   newer run.
-// So a success either sees the other's check run, or has its status replaced by the other's.
+// check run is hidden, the status alone decides, so once two gate runs that wrote the head at once
+// have ended, it may not hold a pass the check runs have lost. GitHub reads the newest status, so:
+// - a result that is not a success is written right after its check run is created;
+// - a success is written between two listings of the runs: not at all when the first shows a newer
+//   run, and taken back when the second does.
+// So a success either sees the other's check run, or has its status replaced by the other's. The
+// first listing only keeps short the moment in which a pass is up that the second takes back.
 // A status that can't be written fails the gate run; the rest is still written.
 // `keep`: no new ledger, so each run keeps its own text, listed again just before (another
 // gate run may have posted a newer one), and a new run carries the one this run read. The
@@ -1921,10 +1923,13 @@ function finish(s, result, keep, due) {
   const post = (body) => ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/check-runs`], { body: { name: s.name, head_sha: s.head, ...body } });
   const patch = (id, body) => ctx.gh(['api', '-X', 'PATCH', `repos/${ctx.repo}/check-runs/${id}`], { body });
   const say = (what) => ctx.log(`PR #${s.number} at ${s.head.slice(0, 7)}: ${s.name}: ${what}`);
+  const publishes = ctx.config.publish_status === true && s.mode !== 'shadow';
   let told = true;
   const tell = (conclusion, title) => {
-    if (!ctx.config.publish_status || s.mode === 'shadow') return;
-    const body = { context: s.name, state: conclusion ?? 'pending', description: cut(title, STATUS_LIMIT), target_url: ctx.runUrl };
+    if (!publishes) return;
+    // GitHub refuses a description with a character of 4 bytes, an emoji in a file's name for one.
+    const description = cut(title.replace(/[^\x20-\ud7ff\ue000-\uffff]/gu, '?'), STATUS_LIMIT);
+    const body = { context: s.name, state: conclusion ?? 'pending', description, target_url: ctx.runUrl };
     try {
       ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/statuses/${s.head}`], { body });
     } catch (e) {
@@ -2015,13 +2020,18 @@ function finish(s, result, keep, due) {
   const ownNewest = newestRun(mine);
   const passed = [...mine, ...others].filter((r) => r === newest || r === ownNewest || !completed(r));
   for (const run of passed) write(run);
-  tell('success', output.title);
-  say(`success: ${output.title}`);
-  if (s.mode === 'shadow') return { ok: true, head: s.head, due };
   // Any run newer than `decided` but the one this created: on the create path, one from the
   // range its check above found empty counts too, as a listing may show a just-created run late.
-  const after = gateRuns(ctx, s.head);
-  if (after.some((r) => r.name === s.name && r.id > decided && r.id !== made?.id)) {
+  const overtaken = (runs) => runs.some((r) => r.name === s.name && r.id > decided && r.id !== made?.id);
+  let after = publishes ? gateRuns(ctx, s.head) : null;
+  if (!after || !overtaken(after)) {
+    tell('success', output.title);
+    after = null;
+  }
+  say(`success: ${output.title}`);
+  if (s.mode === 'shadow') return { ok: true, head: s.head, due };
+  after ??= gateRuns(ctx, s.head);
+  if (overtaken(after)) {
     const wrote = new Set([made?.id, ...passed.map((r) => r.id)]);
     tell('failure', SUPERSEDED);
     supersedeAll(after.filter((r) => (isMine(r) || isKept(r)) && passes(r) && (wrote.has(r.id) || r.id > decided)));

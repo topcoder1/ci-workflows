@@ -2175,6 +2175,27 @@ differs noactions "the job's permissions without actions" "jobs.gate.permissions
 gate_variant morepermission "      actions: read" "      actions: read
       statuses: write"
 differs morepermission "a permission the template does not grant" "jobs.gate.permissions: this file has an extra key, which the template does not have"
+# publish_status and the permission it needs come together: both are credited, one is not.
+gate_publish() { # case, the value of publish_status: a variant that also grants statuses: write
+  local calls="    uses: topcoder1/ci-workflows/.github/workflows/review-gate.yml@main
+    with:
+      codex_classes: blocked,sensitive,standard"
+  gate_variant "$1" "      actions: read
+$calls" "      actions: read
+      statuses: write
+$calls
+      publish_status: $2"
+}
+gate_publish publishes true
+same publishes "publish_status with statuses: write"
+gate_variant publish "codex_classes: blocked,sensitive,standard" "codex_classes: blocked,sensitive,standard
+      publish_status: true"
+differs publish "publish_status without statuses: write" "jobs.gate.permissions.statuses: the template has 'write'; this file has no such key"
+for value in false "'true'" PRIVATE-BODY-CANARY-publish; do
+  id=$(printf '%s' "$value" | tr -c 'A-Za-z0-9\n' '_')
+  gate_publish "publish-$id" "$value"
+  differs "publish-$id" "publish_status: $value with statuses: write" "jobs.gate.permissions: this file has an extra key, which the template does not have"
+done
 gate_variant writeall "    permissions:
       checks: write
       contents: read

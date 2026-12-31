@@ -276,6 +276,10 @@ function fakeGh(w) {
       return JSON.stringify(run);
     }
     if (method === 'POST' && (m = path.match(/^\/statuses\/([0-9a-f]{40})$/))) {
+      // GitHub refuses both (the trial of 2026-12-31): over 140 characters, or one of 4 bytes.
+      if (opts.body.description.length > 140 || /[\u{10000}-\u{10ffff}]/u.test(opts.body.description)) {
+        throw Object.assign(new Error(`gh: Validation Failed (HTTP 422): ${line}`), { status: 422 });
+      }
       (w.statuses[m[1]] ??= []).push(structuredClone(opts.body));
       return JSON.stringify(opts.body);
     }
@@ -5478,6 +5482,7 @@ test('`counts` answers as GitHub did in the trial of 2026-12-31', () => {
     [HIDDEN, 'success', null, false],
     [HIDDEN, 'success', 'success', true],
     [HIDDEN, 'success', 'failure', false],
+    [HIDDEN, 'success', 'pending', false],
     [SHOWN, 'success', 'failure', false],
     [SHOWN, 'failure', 'success', false],
   ];
@@ -5521,6 +5526,10 @@ test('a result that is not a success is on the status too, so an earlier pass th
       assert.equal(w.statuses[B].at(-1).state, state, name);
       assert.equal(w.statuses[B].at(-1).description, required(w, B).title, name);
       assert.equal(counts(w, B), false, name);
+      // Written before the check run, a success of another gate run could land between the two,
+      // list no newer run, and be the newest status for good.
+      const made = r.calls.findIndex((c) => c.args.includes('POST') && c.args.at(-1).endsWith('/check-runs'));
+      assert.ok(made >= 0 && r.calls[made + 1].args.at(-1).includes('/statuses/'), `${name}: the status comes right after the check run`);
     }
   }
 });
@@ -5570,6 +5579,70 @@ test("another gate run's failure leaves no pass wherever its check run and its s
   }
 });
 
+// The head's earlier results: none, or one of this pull request's own that each gate run writes over.
+const earlier = {
+  'a head with no result yet': () => cleanWorld({ workflows: { [B]: HIDDEN } }),
+  'a head with an earlier result': () => {
+    const w = cleanWorld({ workflows: { [B]: HIDDEN } });
+    w.checkRuns[B] = [checkRun(401, 'review-gate', B, ledgerText([]))];
+    return w;
+  },
+};
+const failingRun = (w, id) => w.checkRuns[B].push(checkRun(id, 'review-gate', B, ledgerText([finding('claude:55')])));
+
+test("a success is not on the status, not even for a moment, once another gate run's failure is on a check run", () => {
+  for (const [name, make] of Object.entries(earlier)) {
+    const plain = gate(make(), { config: PUBLISH });
+    const first = plain.calls.findIndex((c) => ['POST', 'PATCH'].some((m) => c.args.includes(m))) + 1;
+    const told = plain.calls.findIndex((c) => c.args.at(-1).includes('/statuses/')) + 1;
+    assert.ok(first > 0 && told > first, `${name}: calls ${first} to ${told}`);
+    for (let at = first; at < told; at += 1) {
+      const w = make();
+      w.onCall = (n) => {
+        if (n === at) failingRun(((w.checkRuns[B] ??= []), w), Math.max(7000, ...w.checkRuns[B].map((r) => r.id + 1)));
+      };
+      gate(w, { config: PUBLISH });
+      const states = (w.statuses[B] ?? []).map((x) => x.state);
+      assert.ok(states.length > 0 && !states.includes('success'), `${name}, at call ${at} of ${told}: ${states}`);
+    }
+  }
+});
+
+test('a success taken back is off the status even when the check run that shows it cannot be marked', () => {
+  const make = earlier['a head with no result yet'];
+  const last = gate(make(), { config: PUBLISH }).calls.findLastIndex((c) => c.args.some((x) => x.includes(`${B}/check-runs?`))) + 1;
+  const w = make();
+  w.onCall = (n) => {
+    if (n !== last) return;
+    failingRun(w, 7005);
+    w.fail = [/^api -X PATCH repos\/example\/app\/check-runs\/7000$/];
+  };
+  const r = gate(w, { config: PUBLISH });
+  assert.equal(r.code, 1);
+  assert.deepEqual(w.statuses[B].map((x) => [x.state, x.description]), [
+    ['success', CLEAN.title],
+    ['failure', SUPERSEDED],
+  ]);
+  assert.equal(counts(w, B), false);
+});
+
+test('a gate run that another one crossed says so on the status too, and fails when it cannot', () => {
+  for (const refused of [false, true]) {
+    const w = earlier['a head with no result yet']();
+    w.onWrite = () => {
+      w.onWrite = null;
+      w.runs[B][1] = laneRun('codex', B, { conclusion: 'failure' });
+      gate(w, { event: runEvent(w.runs[B][1]), config: PUBLISH });
+      if (refused) w.fail = [/statuses/];
+    };
+    const r = gate(w, { event: runEvent(laneRun('claude', B)), config: PUBLISH });
+    assert.deepEqual(required(w, B), pending(CROSSED));
+    assert.equal(r.code, refused ? 1 : 0, r.stderr);
+    assert.deepEqual([w.statuses[B].at(-1).state, w.statuses[B].at(-1).description], refused ? ['failure', LOST] : ['pending', CROSSED]);
+    assert.equal(counts(w, B), false);
+  }
+});
+
 test('a status GitHub refuses fails the gate run, and the rest is still written', () => {
   const w = cleanWorld({ fail: [/statuses/] });
   const r = gate(w, { config: PUBLISH });
@@ -5594,6 +5667,19 @@ test('no status in shadow mode, nor where the caller asks for none', () => {
   assert.deepEqual(statuses(r), []);
   assert.deepEqual(statuses(gate(cleanWorld())), []);
   assert.deepEqual(statuses(gate(cleanWorld(), { config: { ...CONFIG, publish_status: false } })), []);
+});
+
+test('a result that names a file with an emoji takes an earlier pass off the status', () => {
+  const w = cleanWorld({ workflows: { [B]: HIDDEN } });
+  gate(w, { config: PUBLISH });
+  assert.equal(counts(w, B), true);
+  w.files[7] = [{ filename: '.github/workflows/ship-🚀.yml', status: 'modified' }];
+  const config = { ...PUBLISH, claude_workflow: '.github/workflows/ship-🚀.yml' };
+  const r = gate(w, { config });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(required(w, B).title, /ship-🚀\.yml/);
+  assert.deepEqual([w.statuses[B].at(-1).state, w.statuses[B].at(-1).description], ['failure', required(w, B).title.replace('🚀', '?')]);
+  assert.equal(counts(w, B), false);
 });
 
 test("a status's description is cut to the 140 characters GitHub takes", () => {

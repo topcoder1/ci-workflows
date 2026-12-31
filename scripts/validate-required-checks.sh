@@ -110,7 +110,8 @@
 #     topcoder1/ci-workflows/.github/workflows/review-gate.yml posts it. It is
 #     credited only for a workflow that EQUALS the review-gate caller template
 #     (the review-gate caller template) but for three holes with
-#     closed domains, else the line names the file and the first path where it
+#     closed domains and one pair of lines it may add (publish_status, below),
+#     else the line names the file and the first path where it
 #     differs and what the template has there (never a value from the file).
 #     The risk-paths.yml read (see exit 6) has `review_gate` exactly `enforce`
 #     (shadow posts `review-gate (shadow)`, no key or no file posts nothing).
@@ -1066,6 +1067,10 @@ cat > "$TMP/gatetemplate.py" <<'GATE_TEMPLATE_PY'
 # none missing), other lists in order. gt_difference names the first path
 # that differs, the template's keys in its order first, then extra keys.
 #
+# One pair of lines may be added, both or neither (GT_PUBLISHES): under
+# jobs.gate, `with.publish_status: true` and the permission it needs,
+# `permissions.statuses: write`. The template has neither.
+#
 # Reading (gt_load): YAML 1.2's core schema, as GitHub reads workflows.
 # PyYAML's own loaders read YAML 1.1, where `on`, `yes` and `no` are booleans,
 # `<<` merges a mapping and 017 is octal; here `on` is the string "on" and
@@ -1152,6 +1157,14 @@ GT_EXPECTED = {
         },
     },
 }
+
+# The template for a caller that also has each result written as a commit status.
+_GT_GATE = GT_EXPECTED["jobs"]["gate"]
+GT_PUBLISHES = {**GT_EXPECTED, "jobs": {"gate": {
+    **_GT_GATE,
+    "permissions": {**_GT_GATE["permissions"], "statuses": "write"},
+    "with": {**_GT_GATE["with"], "publish_status": True},
+}}}
 
 
 class GtLoader(yaml.SafeLoader):
@@ -1336,6 +1349,13 @@ def _gt_diff(want, have, path):
     return "%s: the template has %s; this file has %s" % (where, gt_describe(want), gt_describe(have, False))
 
 
+def _gt_publishes(doc):
+    try:
+        return doc["jobs"]["gate"]["with"]["publish_status"] is True
+    except (KeyError, TypeError):
+        return False
+
+
 def gt_difference(doc, path=None):
     """None when `doc` (from gt_load) equals the template but for its holes,
     else `<path>: the template has <x>; this file has <y>` at the first path
@@ -1343,7 +1363,8 @@ def gt_difference(doc, path=None):
     at GT_CALLER_PATH is refused first, naming the path."""
     if path is not None and path != GT_CALLER_PATH:
         return "%s: the template is the file %s" % (path, GT_CALLER_PATH)
-    return _gt_diff(gt_normalize(GT_EXPECTED), gt_normalize(doc), ())
+    want = GT_PUBLISHES if _gt_publishes(doc) else GT_EXPECTED
+    return _gt_diff(gt_normalize(want), gt_normalize(doc), ())
 
 
 def gt_calls_reusable(doc):
