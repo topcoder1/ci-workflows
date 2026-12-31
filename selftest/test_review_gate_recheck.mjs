@@ -366,6 +366,7 @@ test('two `fixed` replies: both runs are recorded, in one result for the pull re
       results: [
         {
           id: 'claude:61',
+          finding: finding('claude:61'),
           runs: [
             {
               status: 'fixed',

@@ -721,7 +721,7 @@ function onNewPatch(f, head, same) {
 }
 
 // Whether `reply`, the newest reply to finding `f` (a comment's id; undefined for none), came after
-// the last one a re-check of it could read (`reply_read`), and `f` is minor and not closed.
+// the last one a re-check of it was sent to read (`reply_read`), and `f` is minor and not closed.
 function unread(f, reply) {
   return minor(f) && f.state !== 'closed' && reply !== undefined && reply > (f.reply_read ?? 0);
 }
@@ -731,7 +731,8 @@ function unread(f, reply) {
 // or `obsolete` close it; anything else, or a missing run, leaves it open, split when
 // exactly one run closed it and disputed when either disputed it. Left open by its
 // fifth re-check, it is capped and re-checked again only on a new reply (isDue), which uses up none
-// of the five: people comment on a pull request about other things too.
+// of the five: people comment on a pull request about other things too. `reply` is the newest reply
+// there was when the re-check was sent, not the newest now: one posted while it ran is still unread.
 export function applyRecheck(f, runs, head, same = () => false, reply = undefined) {
   if (!isDue(f, head, same, reply)) return f;
   const pair = [runs?.[0], runs?.[1]];
@@ -850,7 +851,8 @@ function readableRecheck(result, lane, pr) {
     result.pr === pr &&
     typeof result.head_sha === 'string' &&
     Array.isArray(result.results) &&
-    result.results.every((r) => !!r && typeof r === 'object' && typeof r.id === 'string' && twoRuns(r.runs))
+    result.results.every((r) => !!r && typeof r === 'object' && typeof r.id === 'string' && twoRuns(r.runs)) &&
+    (lane !== 'codex' || result.results.every((r) => typeof r.finding?.text === 'string'))
   );
 }
 
@@ -935,9 +937,12 @@ export function decide(input) {
       continue;
     }
     if (result.head_sha !== head && !same(result.head_sha)) continue; // a re-check of another head
-    for (const { id, runs } of result.results) {
+    for (const { id, finding: judged, runs } of result.results) {
       const i = at.get(id);
-      if (i !== undefined && findings[i].lane === lane) findings[i] = applyRecheck(findings[i], runs, head, same, input.replied?.(id));
+      if (i === undefined || findings[i].lane !== lane) continue;
+      // A Codex id can have come to name another finding since the re-check was sent (record, above).
+      if (lane === 'codex' && !sameFinding(judged, findings[i])) continue;
+      findings[i] = applyRecheck(findings[i], runs, head, same, judged?.reply);
     }
   }
   // A posted finding it can't record (no id, an unknown lane, ...) throws here, so the run
@@ -1068,8 +1073,15 @@ function judge(input, findings, recheckFailed, facts) {
     return result('failure', `needs Jonathan: ${why} but ${JSON.stringify(hits[0])} is always-review`);
   }
 
+  // A minor one is sent with the newest reply to it, which its re-check hands back (applyRecheck).
   const due = {};
-  for (const lane of LANES) due[lane] = findings.filter((f) => f.lane === lane && isDue(f, head, input.samePatch, input.replied?.(f.id)));
+  for (const lane of LANES) {
+    due[lane] = findings.flatMap((f) => {
+      const reply = minor(f) ? input.replied?.(f.id) : undefined;
+      if (f.lane !== lane || !isDue(f, head, input.samePatch, reply)) return [];
+      return [reply === undefined ? f : { ...f, reply }];
+    });
+  }
   const failed = LANES.find((lane) => due[lane].length > 0 && recheckFailed.has(lane));
   if (failed) {
     return result('failure', `lane error: ${LANE_NAME[failed]} re-check failed; the next gate run retries`, due);
@@ -1117,11 +1129,12 @@ function judge(input, findings, recheckFailed, facts) {
   }
   if (refused) return result('failure', `lane error: ${LANE_NAME[refused]} skipped (${named(reason(refused))})`);
 
-  const needsYou = blocking.filter((f) => f.state === 'capped' || (f.state === 'open' && f.disputed)).length;
+  // A minor one is its author's to clear, by an answer, also after its fifth re-check.
+  const needsYou = blocking.filter((f) => (f.state === 'capped' && !minor(f)) || (f.state === 'open' && f.disputed)).length;
   if (needsYou > 0) {
     return result('failure', `needs Jonathan: ${needsYou} finding(s) disputed or re-checked ${RECHECK_CAP} times`);
   }
-  const open = blocking.filter((f) => f.state === 'open');
+  const open = blocking.filter((f) => f.state !== 'closed');
   if (open.length > 0) {
     return result('failure', `open findings: ${open.length}${open.some((f) => f.split) ? ' (re-check split)' : ''}`);
   }
@@ -1405,7 +1418,7 @@ function summarize(title, findings, reviews, carried) {
   if (rows.some((f) => held(f) && minor(f))) {
     lines.push(
       '',
-      "A P2 from Codex goes once its author answers it in a comment on the pull request: why it is wrong or left as it is, or the tracked issue that takes it up. The gate's next run reads the comment: as a rule within three hours, or at once after an edit to the pull request's description."
+      "A P2 from Codex goes once its author answers it in a comment on the pull request: why it is wrong, or a link to the tracked issue that takes it up. Agreeing with it but leaving it as it is does not. The gate's next run reads the comment: as a rule within three hours, or at once after an edit to the pull request's description."
     );
   }
   if (rows.some(held)) {

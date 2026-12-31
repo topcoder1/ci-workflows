@@ -54,7 +54,8 @@ name: Review Gate
 # for such a run on the push's `before`, on the head of the finished run that started the
 # gate, and where its ledger last saw each lane end. A finding raised or last re-checked on
 # the same patch is not re-checked again, unless it was closed and has opened since or is a Codex
-# [P2] with a new reply (see the known limits), so a merge uses up none of its five re-checks; one closed on the same patch stays closed, and so does
+# [P2] with a new reply (see the known limits), so a merge uses up none of its five re-checks;
+# one closed on the same patch stays closed, and so does
 # one closed before the carried reviews, while they count (see the known limits for what a
 # rebase does after). The two patches are compared through GitHub, each from where it left
 # the base branch (review-gate.mjs, samePatch); where the comparison fails or was cut short,
@@ -134,9 +135,11 @@ name: Review Gate
 #   changed now calls the behavior intended. Nobody rules on whether the answer is right, and it
 #   stands on later heads with no further re-check. A reply is any top-level comment posted after
 #   Codex's review by an account that is no bot, whoever's it is; the re-check says which findings
-#   it answers. A new one brings a re-check of each such finding still held, also with no push, at
-#   the gate's next run (a comment starts none), and one posted while a re-check runs counts as
-#   read by it. An edit to a reply is not looked at.
+#   it answers. A new one, whatever it says, brings a re-check of each such finding still held,
+#   also with no push, at the gate's next run (a comment starts none). Each reply gets one: a
+#   re-check whose two runs gave no usable answer uses it up too, and an edit to it is not looked
+#   at. A reply that only agrees, or defers with no link to an issue, lets nothing go. The same
+#   problem raised afresh by a later Codex review is a new finding, and needs its own answer.
 # - A Claude finding that never landed holds the pull request when Claude claims more findings
 #   than it posted, or when it blocks and no finding that blocks landed with it. Lost beside one
 #   that did, in an earlier run, or in a run that ends saying it skipped, it goes unseen.
@@ -254,8 +257,9 @@ name: Review Gate
 #     a newer run ends.
 #   - An open finding raised or last re-checked on that patch is not re-checked, unless it was
 #     closed and has opened since, so one that the base branch itself settles stays open until
-#     a push changes the patch, or the owner accepts it. One that a re-check closed for what
-#     the base branch brought in stays closed if the base branch takes that back.
+#     a push changes the patch, or the owner accepts it, or for a Codex [P2] until a new reply.
+#     One that a re-check closed for what the base branch brought in stays closed if the base
+#     branch takes that back.
 #   - A closed finding whose problem a later push on top brings back stays closed, as on any
 #     head, and that push's own reviews have to find it. It opens again only where the push
 #     restores exactly a version reviewed before the fix, and the fix's own reviews haven't
@@ -263,9 +267,9 @@ name: Review Gate
 #   - After a rebase that changed nothing, a finding closed on a commit the rebase dropped,
 #     where the patch was another one, stays closed only while a review is carried over. Once
 #     the lanes' own runs there have ended it opens again and is re-checked, so a head that
-#     passed waits again. One that has had its five re-checks is not, and needs the owner. So
-#     does such a one that opens again because its fix was taken back, even once the fix is
-#     there again.
+#     passed waits again. One that has had its five re-checks is not, and needs the owner, or for a
+#     Codex [P2] a reply. So does such a one that opens again because its fix was taken back,
+#     even once the fix is there again.
 #   - A file's mode is not in GitHub's comparison: a push that only makes a file the pull
 #     request changes executable, or turns one it adds into a symbolic link, reads as the same
 #     patch.
@@ -322,7 +326,7 @@ name: Review Gate
 #   first. One whose name the diff quotes (any name not in plain ASCII, or with a quotation mark or
 #   a backslash) is only named, so a fix there reads as missing too. So does one in any such file
 #   where GitHub won't give the whole diff, even for a moment: that re-check counts, and the next
-#   comes only when a push changes the pull request's own changes.
+#   comes only when a push changes the pull request's own changes, or for a Codex [P2] on a reply.
 # - A head or base that moves and comes back while a gate run reads goes unseen. The gate
 #   reads the pull request's changed files and commits by its number, not at a commit, and
 #   before a success it reads the pull request again and compares only its head, draft flag
