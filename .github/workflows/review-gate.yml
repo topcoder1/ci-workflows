@@ -64,7 +64,9 @@ name: Review Gate
 # grants its one job, and no more. A caller that sets `publish_status` has to grant it
 # `statuses: write` as well. A reusable job that names more than its caller grants fails the
 # whole run at startup, so naming that one here would stop the gate in every repository whose
-# caller doesn't grant it. The re-check jobs, which hold the models' keys, name what they need.
+# caller doesn't grant it. Nothing here caps them, and they read what a pull request's author
+# wrote, so a caller must grant its job no more than that: never `write-all`, `contents: write`
+# or no `permissions:` at all. The re-check jobs, which hold the models' keys, name what they need.
 #
 # `publish_status` has each `review-gate` result written as a commit status too, for GitHub can
 # stop reading the check run. It files a check run made through the API in the check suite of the
