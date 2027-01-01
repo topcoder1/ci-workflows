@@ -137,9 +137,10 @@ name: Review Gate
 #   Codex's review by an account that is no bot, whoever's it is; the re-check says which findings
 #   it answers. A new one, whatever it says, brings a re-check of each such finding still held,
 #   also with no push, at the gate's next run (a comment starts none). Each reply gets one: a
-#   re-check whose two runs gave no usable answer uses it up too, and an edit to it is not looked
-#   at. A reply that only agrees, or defers with no link to an issue, lets nothing go. The same
-#   problem raised afresh by a later Codex review is a new finding, and needs its own answer.
+#   re-check whose two runs gave no usable answer uses it up too, and so does one that was shown
+#   only the newest replies (20, and 64 KB, at most); an edit to a reply is not looked at. A reply
+#   that only agrees, or defers with no link to an issue, lets nothing go. The same problem raised
+#   afresh by a later Codex review is a new finding, and needs its own answer.
 # - A Claude finding that never landed holds the pull request when Claude claims more findings
 #   than it posted, or when it blocks and no finding that blocks landed with it. Lost beside one
 #   that did, in an earlier run, or in a run that ends saying it skipped, it goes unseen.

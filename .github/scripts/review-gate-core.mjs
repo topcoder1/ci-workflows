@@ -1458,9 +1458,10 @@ function stateText(f) {
   if (!f.blocking) return 'advisory';
   if (f.state === 'closed') return `closed at ${(f.closed_head ?? '').slice(0, 7)}`;
   if (f.accepted) return `accepted by ${f.accepted.by}`;
-  if (answered(f)) return `answered, re-checked ${f.rechecks}`;
+  const counted = f.rechecks > 0 && `re-checked ${f.rechecks}`;
+  if (answered(f)) return ['answered', counted].filter(Boolean).join(', ');
   if (f.state === 'capped') return `capped after ${f.rechecks} re-checks`;
-  const notes = [f.rechecks > 0 && `re-checked ${f.rechecks}`, f.split && 'split', f.disputed && 'disputed'];
+  const notes = [counted, f.split && 'split', f.disputed && 'disputed'];
   return ['open', ...notes.filter(Boolean)].join(', ');
 }
 

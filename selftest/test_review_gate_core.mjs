@@ -3319,6 +3319,9 @@ test('the summary shows an answered finding below those still held, with no line
     ['advisory', 'P3', ''],
   ]);
   assert.doesNotMatch(rows[1].join(), /why:/);
+  // one answered with no push has used up no re-check
+  const unpushed = decide(input({ ledger: ledger([answeredMinor({ rechecks: 0 })]) }));
+  assert.match(unpushed.summary, /^\| answered \| /m);
 });
 
 // `replied` as review-gate.mjs gives it: a finding's id to the newest reply to it, or undefined.
