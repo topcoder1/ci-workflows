@@ -556,7 +556,9 @@ arbitrary helper scripts; that's a different kind of repo.
   is credited only under enforce, to a file that equals the review-gate
   caller template but for three holes (the `uses:` ref, one
   `<minute> */3 * * *` schedule, a `codex_classes` of blocked, sensitive and
-  standard) and is `.github/workflows/review-gate.yml`: any other difference
+  standard) and one pair it may add, both or neither (`publish_status: true`
+  and the job's `statuses: write`), and is
+  `.github/workflows/review-gate.yml`: any other difference
   (an extra or missing key at any level, a `false` trigger, a cron with no
   date, an expression for the classes, another job, a `codex_paths_ignore`
   input, YAML 1.1 spellings, anchors, aliases, a repeated key, a file that
