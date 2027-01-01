@@ -1631,9 +1631,10 @@ risk() { # owner/repo, file content -> the repo's base risk-paths.yml
 GATE_FAIL_LINE="==> FAIL: review_gate is enforce but review-gate is not required and pinned to GitHub Actions (15368)"
 
 # A required review-gate is credited only to a caller equal to the template
-# but for three holes, only as .github/workflows/review-gate.yml, and only
+# but for three holes and one pair of lines, only as
+# .github/workflows/review-gate.yml, and only
 # under review_gate: enforce (k10-k12).
-GATE_CREDIT="the audit credits only a file equal to the review-gate caller template, but for its three holes"
+GATE_CREDIT="the audit credits only a file equal to the review-gate caller template, but for its three holes and the pair publish_status: true with statuses: write (both or neither)"
 fake_repo acme/gate-ok "$(rules_ids test: review-gate:15368)" ci.yml gate-caller.yml
 risk acme/gate-ok "review_gate: enforce"
 fake_repo acme/gate-nocaller "$(rules_ids test: review-gate:15368)" ci.yml
@@ -2175,6 +2176,27 @@ differs noactions "the job's permissions without actions" "jobs.gate.permissions
 gate_variant morepermission "      actions: read" "      actions: read
       statuses: write"
 differs morepermission "a permission the template does not grant" "jobs.gate.permissions: this file has an extra key, which the template does not have"
+# publish_status and the permission it needs come together: both are credited, one is not.
+gate_publish() { # case, the value of publish_status: a variant that also grants statuses: write
+  local calls="    uses: topcoder1/ci-workflows/.github/workflows/review-gate.yml@main
+    with:
+      codex_classes: blocked,sensitive,standard"
+  gate_variant "$1" "      actions: read
+$calls" "      actions: read
+      statuses: write
+$calls
+      publish_status: $2"
+}
+gate_publish publishes true
+same publishes "publish_status with statuses: write"
+gate_variant publish "codex_classes: blocked,sensitive,standard" "codex_classes: blocked,sensitive,standard
+      publish_status: true"
+differs publish "publish_status without statuses: write" "jobs.gate.permissions.statuses: the template has 'write'; this file has no such key"
+for value in false "'true'" PRIVATE-BODY-CANARY-publish; do
+  id=$(printf '%s' "$value" | tr -c 'A-Za-z0-9\n' '_')
+  gate_publish "publish-$id" "$value"
+  differs "publish-$id" "publish_status: $value with statuses: write" "jobs.gate.permissions: this file has an extra key, which the template does not have"
+done
 gate_variant writeall "    permissions:
       checks: write
       contents: read

@@ -61,8 +61,21 @@ name: Review Gate
 # the base branch (review-gate.mjs, samePatch); where the comparison fails or was cut short,
 # they count as different.
 #
-# compute and apply ask for exactly what the caller template grants its one job, and the
-# re-check jobs for less; a reusable job asking for more fails the whole run at startup.
+# compute and apply name no permissions, and nor does this file, so they get what the caller
+# grants its one job, and no more. A caller that sets `publish_status` has to grant it
+# `statuses: write` as well. A reusable job that names more than its caller grants fails the
+# whole run at startup, so naming that one here would stop the gate in every repository whose
+# caller doesn't grant it. Nothing here caps them, and they read what a pull request's author
+# wrote, so a caller must grant its job no more than that: never `write-all`, `contents: write`
+# or no `permissions:` at all. The re-check jobs, which hold the models' keys, name what they need.
+#
+# `publish_status` has each `review-gate` result written as a commit status too, for GitHub can
+# stop reading the check run. It files a check run made through the API in the check suite of the
+# commit's first workflow run, and leaves that suite out of the required checks once the suite's
+# workflow has a newer run on the commit. A pull request marked ready or edited on one commit
+# then waits for `review-gate` for good, though it passed, and no later gate run on the commit
+# clears it. A commit status is in no suite (review-gate.mjs, finish).
+#
 # compute and apply end on the script's exit. It exits 1 when it held a pull request (left
 # its check pending: for one, a GitHub read failed, the ledger changed under it on each of
 # its three tries, an earlier commit or dropped head is one GitHub no longer names, or the
@@ -80,7 +93,8 @@ name: Review Gate
 # Known limits, for a repo that turns the gate on:
 # - Any workflow with `checks: write` posts its check runs as GitHub Actions, the app the
 #   required check names, and the required check reads the newest `review-gate` on the head,
-#   whoever posted it:
+#   whoever posted it (so too for a commit status of that name and `statuses: write`, whether or
+#   not the gate writes one; where GitHub reads both, it needs both to pass):
 #   - A pull request that adds or changes a workflow or an action (.github/workflows/,
 #     .github/actions/) never passes the gate: it needs Jonathan, even a dependency bot's
 #     version bump. But from a branch of this repository, a workflow the pull request adds
@@ -295,6 +309,12 @@ name: Review Gate
 #   - Such a head can take about twice the requests to gate (see the budget comment in
 #     review-gate.mjs), so where every push to the base branch is merged into many open pull
 #     requests, the hour's limit is reached sooner.
+# - Without `publish_status`, a result whose check suite GitHub leaves out (above) counts for
+#   nothing: the pull request waits until a push gives it a new commit. With it, a head's
+#   newest status is what GitHub reads there, so it keeps what the last gate run that could
+#   write one left: a caller that stops setting `publish_status` leaves a pass on each head that
+#   showed one until a push, and GitHub takes at most 1,000 statuses of a name on a commit, about
+#   four months of sweeps, after which each gate run on that head fails.
 # - Two gate runs writing one head at once (a sweep beside an event's run, or pull requests
 #   from two branches on one commit): a result that is not a success (pending, a failure, a
 #   hold) always goes on a new check run, and a success is not written when another gate run
@@ -309,12 +329,17 @@ name: Review Gate
 #   request it was written for, one that has left the commit included. Neither can tell a
 #   fresh pass from a stale one or a copy, so a pass written in that moment is withdrawn too:
 #   the pull request waits for the gate's next run (fail closed). A stale pass can still
-#   become the newest run, until the gate's next run, through:
+#   become the newest run, or the newest status, until the gate's next run, through:
 #   - a lane re-run's copy made in the instant between a gate run's last listing and the marks
 #     that follow it;
-#   - a write or a listing that keeps failing (the gate run then fails, exit 1);
+#   - a write, the commit status's too, or a listing that keeps failing (the gate run then
+#     fails, exit 1);
 #   - a listing that misses a check run GitHub just created: the gate assumes a listing shows
-#     every run created before it, which GitHub doesn't document.
+#     every run created before it, which GitHub doesn't document;
+#   - where only the status counts (above), a gate run that stops (cancelled, out of time)
+#     between a check run that is not a success and its status, or between a success on the
+#     status and the listing that takes it back. Even with no stop, that success counts until
+#     then, a moment in which an armed auto-merge could merge.
 #   The reverse is accepted: a result that is not a success, read before a newer success was
 #   written, shows until the gate's next run, and the ledger it writes on its pull request's
 #   runs can replace the one that success wrote, so a finding that success recorded closed
@@ -426,6 +451,10 @@ on:
         description: "The model that re-checks the Codex lane's earlier findings: the lane's own, codex-review.yml's CODEX_MODEL (a test pins the two equal)."
         type: string
         default: gpt-5.6-sol
+      publish_status:
+        description: "Write each `review-gate` result as a commit status too, so that it counts where GitHub leaves out the check suite it filed the check run in. Set it only in a caller whose job grants `statuses: write`: without that grant each gate run fails where the mode is enforce (in shadow no status is written)."
+        type: boolean
+        default: false
     secrets:
       ANTHROPIC_API_KEY:
         description: "The Claude lane's key. Only the recheck-claude job reads it."
@@ -444,19 +473,12 @@ on:
         description: "true when Codex findings are due a re-check."
         value: ${{ jobs.compute.outputs.recheck_codex }}
 
-permissions: {}
-
 jobs:
+  # No `permissions:` on compute and apply: the caller's grant (see the top).
   compute:
     name: review-gate compute
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      checks: write
-      contents: read
-      pull-requests: read
-      issues: read
-      actions: read
     outputs:
       scripts_sha: ${{ steps.resolve.outputs.scripts_sha }}
       recheck_claude: ${{ steps.gate.outputs.recheck_claude }}
@@ -557,6 +579,7 @@ jobs:
           CLAUDE_WORKFLOW: ${{ inputs.claude_workflow }}
           CODEX_WORKFLOW: ${{ inputs.codex_workflow }}
           CODEX_CLASSES: ${{ inputs.codex_classes }}
+          PUBLISH_STATUS: ${{ inputs.publish_status }}
         run: |
           set -euo pipefail
           # Inputs arrive through env and are put together by jq, never interpolated into
@@ -564,8 +587,10 @@ jobs:
           config="$(jq -cn \
             --arg gate "$GATE_WORKFLOW" --arg claude "$CLAUDE_WORKFLOW" \
             --arg codex "$CODEX_WORKFLOW" --arg classes "$CODEX_CLASSES" \
+            --argjson publish "$PUBLISH_STATUS" \
             '{gate_workflow: $gate, claude_workflow: $claude, codex_workflow: $codex,
-              codex_classes: ($classes | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")))}' \
+              codex_classes: ($classes | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))),
+              publish_status: $publish}' \
             < /dev/null)"
           due_dir="$(mktemp -d "${RUNNER_TEMP:?}/review-gate-due.XXXXXX")"
           echo "due_dir=$due_dir" >> "$GITHUB_OUTPUT"
@@ -798,19 +823,13 @@ jobs:
           overwrite: true
 
   # The gate again, with the re-checks: it closes the findings both runs found fixed or
-  # obsolete and posts each pull request's check. No key; compute's permissions.
+  # obsolete and posts each pull request's check. No key; the caller's grant, as compute.
   apply:
     name: review-gate apply
     needs: [compute, recheck-claude, recheck-codex]
     if: ${{ !cancelled() && (needs.compute.outputs.recheck_claude == 'true' || needs.compute.outputs.recheck_codex == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      checks: write
-      contents: read
-      pull-requests: read
-      issues: read
-      actions: read
     steps:
       - name: Fetch gate scripts
         id: fetch
@@ -911,6 +930,7 @@ jobs:
           CLAUDE_WORKFLOW: ${{ inputs.claude_workflow }}
           CODEX_WORKFLOW: ${{ inputs.codex_workflow }}
           CODEX_CLASSES: ${{ inputs.codex_classes }}
+          PUBLISH_STATUS: ${{ inputs.publish_status }}
         run: |
           set -euo pipefail
           # compute's command line, with the re-checks and no --due-out: findings due again
@@ -919,8 +939,10 @@ jobs:
           config="$(jq -cn \
             --arg gate "$GATE_WORKFLOW" --arg claude "$CLAUDE_WORKFLOW" \
             --arg codex "$CODEX_WORKFLOW" --arg classes "$CODEX_CLASSES" \
+            --argjson publish "$PUBLISH_STATUS" \
             '{gate_workflow: $gate, claude_workflow: $claude, codex_workflow: $codex,
-              codex_classes: ($classes | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")))}' \
+              codex_classes: ($classes | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))),
+              publish_status: $publish}' \
             < /dev/null)"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
           # As in compute: the script's log quotes what pull requests name, and the runner reads

@@ -39,14 +39,6 @@ OWN_COMMIT = "${{ fromJSON(toJSON(job)).workflow_sha }}"
 NO_COMMIT = ["", "main", "c" * 39, "C" * 40, "c" * 40 + "\nmain"]
 
 CHECK_NAMES = {"review-gate", "review-gate (shadow)"}
-# What the caller template grants its one job, and so all this job may ask for.
-JOB_PERMISSIONS = {
-    "checks": "write",
-    "contents": "read",
-    "pull-requests": "read",
-    "issues": "read",
-    "actions": "read",
-}
 SCRIPTS = [
     "review-gate.mjs",
     "review-gate-core.mjs",
@@ -125,7 +117,7 @@ def problems(wf):
         "claude_recheck_model": LANE_MODELS["claude"],
         "codex_recheck_model": LANE_MODELS["codex"],
     }
-    if set(inputs) != set(expected_defaults) | {"codex_classes"}:
+    if set(inputs) != set(expected_defaults) | {"codex_classes", "publish_status"}:
         bad.append(f"inputs are {sorted(inputs)}")
     for name, default in expected_defaults.items():
         spec = inputs.get(name, {})
@@ -133,6 +125,9 @@ def problems(wf):
             bad.append(f"input {name} is not a string defaulting to {default}")
         if spec.get("required"):
             bad.append(f"input {name} is required")
+    publish = inputs.get("publish_status", {})
+    if publish.get("type") != "boolean" or publish.get("default") is not False or publish.get("required"):
+        bad.append("publish_status is not a boolean, off unless the caller sets it")
     classes = inputs.get("codex_classes", {})
     if classes.get("required") is not True or "default" in classes:
         bad.append("codex_classes must be required with no default")
@@ -174,18 +169,20 @@ def problems(wf):
     compute = jobs.get("compute", {})
     if compute.get("name") != "review-gate compute":
         bad.append("the job is not named `review-gate compute`")
+    # Neither job may name its permissions, nor the workflow for them: a job that named
+    # `statuses: write` would fail at startup in every repository whose caller doesn't grant it,
+    # and one that named the rest without it could write no status where the caller does.
     for job_id in ("compute", "apply"):
-        got = (jobs.get(job_id) or {}).get("permissions")
-        if got != JOB_PERMISSIONS:
-            bad.append(f"job {job_id} permissions are {got}")
+        if "permissions" in (jobs.get(job_id) or {}):
+            bad.append(f"job {job_id} permissions are {jobs[job_id]['permissions']}, not the caller's")
     for job_id in RECHECK_JOBS:
         got = (jobs.get(job_id) or {}).get("permissions")
         if got != RECHECK_PERMISSIONS:
             bad.append(f"job {job_id} permissions are {got}")
     if (jobs.get("apply") or {}).get("name") != "review-gate apply":
         bad.append("the apply job is not named `review-gate apply`")
-    if wf.get("permissions") != {}:
-        bad.append("workflow-level permissions must be empty")
+    if "permissions" in wf:
+        bad.append(f"workflow-level permissions are {wf['permissions']}, not the caller's")
     if "concurrency" in wf:
         bad.append("the caller owns concurrency; a group here would collide with it")
     return bad
@@ -205,10 +202,11 @@ def test_workflow_is_right():
         (lambda wf: wf["jobs"]["compute"].update(name="review-gate"), "named like a check"),
         (lambda wf: wf["jobs"]["compute"].update(name="review-gate (shadow)"), "named like a check"),
         (lambda wf: wf["jobs"].update({"review-gate": copy.deepcopy(wf["jobs"]["compute"])}), "jobs are"),
-        (lambda wf: wf["jobs"]["compute"]["permissions"].update(checks="read"), "permissions are"),
-        (lambda wf: wf["jobs"]["compute"]["permissions"].update(statuses="write"), "permissions are"),
-        (lambda wf: wf["jobs"]["compute"]["permissions"].pop("issues"), "permissions are"),
-        (lambda wf: wf["jobs"]["compute"].pop("permissions"), "permissions are"),
+        (lambda wf: wf["jobs"]["compute"].update(permissions={"checks": "write", "statuses": "write"}), "permissions are"),
+        (lambda wf: wf["jobs"]["compute"].update(permissions={}), "permissions are"),
+        (lambda wf: triggers(wf)["workflow_call"]["inputs"]["publish_status"].update(default=True), "publish_status"),
+        (lambda wf: triggers(wf)["workflow_call"]["inputs"]["publish_status"].update(type="string"), "publish_status"),
+        (lambda wf: triggers(wf)["workflow_call"]["inputs"].pop("publish_status"), "inputs are"),
         (lambda wf: triggers(wf)["workflow_call"]["inputs"]["codex_classes"].update(default="standard"), "codex_classes"),
         (lambda wf: triggers(wf)["workflow_call"]["inputs"]["codex_classes"].update(required=False), "codex_classes"),
         (lambda wf: triggers(wf)["workflow_call"]["inputs"]["scripts_ref"].update(default="main"), "scripts_ref"),
@@ -216,14 +214,15 @@ def test_workflow_is_right():
         (lambda wf: triggers(wf)["workflow_call"]["secrets"]["OPENAI_API_KEY"].update(required=True), "required"),
         (lambda wf: triggers(wf)["workflow_call"]["secrets"].pop("ANTHROPIC_API_KEY"), "secrets are"),
         (lambda wf: wf.update(concurrency={"group": "x"}), "concurrency"),
-        (lambda wf: wf.pop("permissions"), "workflow-level permissions"),
+        (lambda wf: wf.update(permissions={}), "workflow-level permissions"),
         (lambda wf: wf.update(permissions={"contents": "read"}), "workflow-level permissions"),
         # The re-check jobs and apply.
         (lambda wf: wf["jobs"].pop("apply"), "jobs are"),
         (lambda wf: wf["jobs"]["recheck-claude"]["permissions"].update(checks="write"), "permissions are"),
         (lambda wf: wf["jobs"]["recheck-codex"]["permissions"].update({"pull-requests": "write"}), "permissions are"),
         (lambda wf: wf["jobs"]["recheck-codex"]["permissions"].update(issues="read"), "permissions are"),
-        (lambda wf: wf["jobs"]["apply"]["permissions"].pop("checks"), "permissions are"),
+        (lambda wf: wf["jobs"]["recheck-codex"].pop("permissions"), "permissions are"),
+        (lambda wf: wf["jobs"]["apply"].update(permissions={"checks": "write"}), "permissions are"),
         (
             lambda wf: job_step(wf, "recheck-codex", "recheck")["env"].update(
                 ANTHROPIC_API_KEY="${{ secrets.ANTHROPIC_API_KEY }}"
@@ -375,6 +374,7 @@ def test_the_command_line_is_built_without_interpolating_inputs():
     assert env["GATE_WORKFLOW"] == "${{ inputs.gate_workflow }}"
     assert env["CLAUDE_WORKFLOW"] == "${{ inputs.claude_workflow }}"
     assert env["CODEX_WORKFLOW"] == "${{ inputs.codex_workflow }}"
+    assert env["PUBLISH_STATUS"] == "${{ inputs.publish_status }}"
     assert "jq -cn" in run and "--config" in run
     assert "GITHUB_SERVER_URL" in run and "GITHUB_RUN_ID" in run
 
@@ -404,7 +404,7 @@ def test_actions_are_pinned_as_the_repo_pins_them():
 # --- the gate step, run for real against a stand-in script ---------------------------
 
 
-def run_gate_step(tmp_path, exit_code, classes, log="", merged=False):
+def run_gate_step(tmp_path, exit_code, classes, log="", merged=False, publish="false"):
     """Run the `gate` step's shell with a stand-in review-gate.mjs; return its outputs.
 
     The stand-in writes `log` to stderr, as the script logs, and both due files, as runGate
@@ -424,12 +424,12 @@ def run_gate_step(tmp_path, exit_code, classes, log="", merged=False):
         "process.stdout.write('recheck_claude=true\\nrecheck_codex=false\\n');\n"
         f"process.exitCode = {exit_code};\n"
     )
-    proc, outputs, runner = gate_step(tmp_path, scripts, classes, merged)
+    proc, outputs, runner = gate_step(tmp_path, scripts, classes, merged, publish)
     argv = json.loads(next(runner.glob("review-gate-due.*/argv.json")).read_text())
     return proc, outputs, argv
 
 
-def gate_step(tmp_path, scripts, classes, merged=False):
+def gate_step(tmp_path, scripts, classes, merged=False, publish="false"):
     """Run the `gate` step's shell on the scripts in `scripts`; return the process, the outputs
     and the runner's temp directory."""
 
@@ -447,6 +447,7 @@ def gate_step(tmp_path, scripts, classes, merged=False):
         "CLAUDE_WORKFLOW": ".github/workflows/pr-review.yml",
         "CODEX_WORKFLOW": ".github/workflows/pr-codex-review.yml",
         "CODEX_CLASSES": classes,
+        "PUBLISH_STATUS": publish,
         "RUNNER_TEMP": str(runner),
         "GITHUB_OUTPUT": str(out),
         "GITHUB_REPOSITORY": "example/app",
@@ -484,7 +485,19 @@ def test_gate_step_keeps_outputs_and_exit_whatever_the_script_exits(tmp_path, co
         "claude_workflow": ".github/workflows/pr-review.yml",
         "codex_workflow": ".github/workflows/pr-codex-review.yml",
         "codex_classes": ["blocked", "sensitive", "standard"],
+        "publish_status": False,
     }
+
+
+def test_a_caller_that_asks_for_the_commit_status_gets_it_from_both_gate_runs(tmp_path):
+    for name in ("compute", "apply"):
+        (tmp_path / name).mkdir()
+    proc, _, argv = run_gate_step(tmp_path / "compute", 0, "standard", publish="true")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(argv[argv.index("--config") + 1])["publish_status"] is True
+    proc, argv = run_apply_gate_step(tmp_path / "apply", 0, publish="true")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(argv[argv.index("--config") + 1])["publish_status"] is True
 
 
 def test_gate_step_passes_a_shell_looking_class_list_as_data(tmp_path):
@@ -930,6 +943,7 @@ def test_the_apply_jobs_steps():
         "CLAUDE_WORKFLOW": "${{ inputs.claude_workflow }}",
         "CODEX_WORKFLOW": "${{ inputs.codex_workflow }}",
         "CODEX_CLASSES": "${{ inputs.codex_classes }}",
+        "PUBLISH_STATUS": "${{ inputs.publish_status }}",
     }
     for s in (fetch, node, mark, gate):
         assert "if" not in s and "continue-on-error" not in s, s.get("name")
@@ -1176,7 +1190,7 @@ def test_apply_marks_a_wanted_lane_without_results_failed(tmp_path, claude, code
             assert re.search(rf"^::warning::.*{name.split('.')[0].split('-')[1]} re-check", proc.stdout, re.M), proc.stdout
 
 
-def run_apply_gate_step(tmp_path, exit_code, log="", merged=False):
+def run_apply_gate_step(tmp_path, exit_code, log="", merged=False, publish="false"):
     """apply's gate step with a stand-in review-gate.mjs that records its argv and writes `log`
     to stderr, as the script logs. `merged`: as run_job_step."""
     if shutil.which("node") is None or shutil.which("jq") is None:
@@ -1198,6 +1212,7 @@ def run_apply_gate_step(tmp_path, exit_code, log="", merged=False):
         "CLAUDE_WORKFLOW": ".github/workflows/pr-review.yml",
         "CODEX_WORKFLOW": ".github/workflows/pr-codex-review.yml",
         "CODEX_CLASSES": "blocked, sensitive,standard,",
+        "PUBLISH_STATUS": publish,
         "GITHUB_REPOSITORY": "example/app",
         "GITHUB_SERVER_URL": "https://github.com",
         "GITHUB_RUN_ID": "77",
@@ -1226,6 +1241,7 @@ def test_apply_runs_the_gate_with_the_rechecks_and_fails_when_it_holds(tmp_path,
         "claude_workflow": ".github/workflows/pr-review.yml",
         "codex_workflow": ".github/workflows/pr-codex-review.yml",
         "codex_classes": ["blocked", "sensitive", "standard"],
+        "publish_status": False,
     }
 
 

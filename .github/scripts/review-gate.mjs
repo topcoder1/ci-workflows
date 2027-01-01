@@ -5,11 +5,13 @@
 //   node review-gate.mjs gate --repo <owner/repo> --event <event JSON path> --run-url <url>
 //     --scripts-sha <sha> --config <json> [--due-out <dir>] [--rechecks <dir>]
 //
-// --config: {gate_workflow, claude_workflow, codex_workflow, codex_classes: string[]}; the
+// --config: {gate_workflow, claude_workflow, codex_workflow, codex_classes: string[],
+//   publish_status?: boolean}; the
 //   three workflows as repo paths (`.github/workflows/pr-review.yml`), compared with a run's
 //   `path`, never its name; codex_classes, the classes the Codex caller reviews, each one of
 //   classify.mjs's. The Codex caller's path filter is read from codex_workflow itself, on
-//   the PR's base branch.
+//   the PR's base branch. publish_status: in enforce mode, write each result as a commit
+//   status beside the check run too (finish says why).
 // --event: the event payload, told apart by its shape: a `workflow_run` key → the run's
 //   PRs (else the PRs of its head commit); a `pull_request` key (pull_request_target) →
 //   that PR; anything else (schedule, workflow_dispatch) → the newest 100 open PRs, at most 40 a
@@ -93,6 +95,8 @@ const LANES = ['claude', 'codex'];
 // (escapeSummary, in the core's summaries and the gate's own).
 const OUTPUT_LIMIT = 65535;
 const TITLE_LIMIT = 255;
+// The most characters GitHub takes in a commit status's description.
+const STATUS_LIMIT = 140;
 const DUE_LIMIT = 20;
 // File listings as claude-author-automerge.yml step classifier_verdict reads them.
 // Exported, with the Codex comment's marks below: review-gate-recheck.mjs repeats them, and
@@ -217,7 +221,9 @@ export function main(argv, deps = {}) {
 // and every other workflow of the repo. In a trial, rate_limit reported 5,000 an hour, and gating
 // one pull request took about 17 requests; since then finish lists the head's runs once more
 // after its writes, and a success reads the pull request once more before them, about 19. Add 2
-// for a head's first success (finish checks that no other gate run created a run meanwhile). A
+// for a head's first success (finish checks that no other gate run created a run meanwhile), and
+// up to 3 where the caller asks for a commit status (publish_status): the status, the listing
+// before a success, and taking one back. A
 // head of 50 gate runs costs as many as a head of one, as finish writes few runs: the listing
 // after its writes leads to a mark only for a run that shows a pass there, as a rule one another
 // gate run or a lane re-run wrote meanwhile, or whose mark before it failed, one each; and the
@@ -355,8 +361,11 @@ function parseArgs(argv) {
     typeof config === 'object' &&
     workflows.every((k) => typeof config[k] === 'string' && config[k] !== '') &&
     Array.isArray(config.codex_classes) &&
-    config.codex_classes.every((x) => typeof x === 'string');
-  if (!valid) throw new Error(`--config must be {${workflows.join(', ')}, codex_classes: string[]}`);
+    config.codex_classes.every((x) => typeof x === 'string') &&
+    ['undefined', 'boolean'].includes(typeof config.publish_status);
+  if (!valid) {
+    throw new Error(`--config must be {${workflows.join(', ')}, codex_classes: string[], publish_status?: boolean}`);
+  }
   // A class misspelt here would pass that class without waiting for Codex.
   const unknown = config.codex_classes.filter((c) => !CLASSES.includes(c));
   if (unknown.length > 0) {
@@ -1888,6 +1897,21 @@ function hold(s, title, error, next = '') {
 // it writes on this PR's runs (write, below) can replace the one that success wrote, so a
 // finding that success recorded closed is re-checked again, its re-check count as the older
 // ledger had it.
+// The commit status (publish_status, enforce mode only) says the same as the check run, for
+// GitHub stops reading that one. It files a check run made through the API in the check suite of
+// the commit's first workflow run, whichever workflow that is, takes no say in it, and leaves a
+// whole suite out of the required checks once its workflow has a newer run on the commit: a pull
+// request marked ready or edited then waits for `review-gate` for good, passed or not, as every
+// later result lands in the same suite. A status is in no suite. Where GitHub reads both, it
+// needs both to pass, so neither passes over the other's failure (a trial, 2026-12-31); where the
+// check run is hidden, the status alone decides, so once two gate runs that wrote the head at once
+// have ended, it may not hold a pass the check runs have lost. GitHub reads the newest status, so:
+// - a result that is not a success is written right after its check run is created;
+// - a success is written between two listings of the runs: not at all when the first shows a newer
+//   run, and taken back when the second does.
+// So a success either sees the other's check run, or has its status replaced by the other's. The
+// first listing only keeps short the moment in which a pass is up that the second takes back.
+// A status that can't be written fails the gate run; the rest is still written.
 // `keep`: no new ledger, so each run keeps its own text, listed again just before (another
 // gate run may have posted a newer one), and a new run carries the one this run read. The
 // summary ends with the gate run's link: GitHub ignores the details_url of a run a
@@ -1912,6 +1936,20 @@ function finish(s, result, keep, due) {
   const post = (body) => ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/check-runs`], { body: { name: s.name, head_sha: s.head, ...body } });
   const patch = (id, body) => ctx.gh(['api', '-X', 'PATCH', `repos/${ctx.repo}/check-runs/${id}`], { body });
   const say = (what) => ctx.log(`PR #${s.number} at ${s.head.slice(0, 7)}: ${s.name}: ${what}`);
+  const publishes = ctx.config.publish_status === true && s.mode !== 'shadow';
+  let told = true;
+  const tell = (conclusion, title) => {
+    if (!publishes) return;
+    // GitHub refuses a description with a character of 4 bytes, an emoji in a file's name for one.
+    const description = cut(title.replace(/[^\x20-\ud7ff\ue000-\uffff]/gu, '?'), STATUS_LIMIT);
+    const body = { context: s.name, state: conclusion ?? 'pending', description, target_url: ctx.runUrl };
+    try {
+      ctx.gh(['api', '-X', 'POST', `repos/${ctx.repo}/statuses/${s.head}`], { body });
+    } catch (e) {
+      told = false;
+      ctx.log(`PR #${s.number}: the commit status could not be written: ${e.message}`);
+    }
+  };
   // The runs this PR's gate writes: its own and those naming no PR (mine), and those of PRs
   // found departed or sharing the head (kept), in any listing.
   const isMine = (r) => r.name === s.name && [null, s.number].includes(ledgerOwner(r));
@@ -1949,6 +1987,7 @@ function finish(s, result, keep, due) {
   };
   if (!success) {
     const posted = JSON.parse(post({ ...state, output: withText(text) }));
+    tell(result.conclusion, output.title);
     const missed = new Set();
     for (const run of [...mine, ...others].filter((r) => !failed(r))) {
       try {
@@ -1971,7 +2010,7 @@ function finish(s, result, keep, due) {
       return { ok: false, head: s.head, due };
     }
     if (again.length > 0) say(`${again.length} more run(s) marked failure, superseded: listed after this run's writes, each showed a pass or had its mark fail`);
-    return { ok: true, head: s.head, due };
+    return { ok: told, head: s.head, due };
   }
   // The newest run, which GitHub reads: a run this creates, else the newest of those listed.
   // `decided`: the newest run with the name this success was decided on, listed before any
@@ -1984,8 +2023,9 @@ function finish(s, result, keep, due) {
     if (!Number.isInteger(made?.id)) throw new Error('the check run the gate created came back without an id');
     if (gateRuns(ctx, s.head).some((r) => r.name === s.name && r.id > decided && r.id < made.id)) {
       patch(made.id, { status: 'in_progress', output: withText(text, shown(CROSSED, `${CROSSED}\n\n${CROSSED_WHY}`)) });
+      tell(null, CROSSED);
       say(`pending: ${CROSSED}`);
-      return { ok: true, head: s.head, due };
+      return { ok: told, head: s.head, due };
     }
     patch(made.id, { ...state, output: withText(text) });
     newest = made;
@@ -1993,17 +2033,24 @@ function finish(s, result, keep, due) {
   const ownNewest = newestRun(mine);
   const passed = [...mine, ...others].filter((r) => r === newest || r === ownNewest || !completed(r));
   for (const run of passed) write(run);
-  say(`success: ${output.title}`);
-  if (s.mode === 'shadow') return { ok: true, head: s.head, due };
   // Any run newer than `decided` but the one this created: on the create path, one from the
   // range its check above found empty counts too, as a listing may show a just-created run late.
-  const after = gateRuns(ctx, s.head);
-  if (after.some((r) => r.name === s.name && r.id > decided && r.id !== made?.id)) {
+  const overtaken = (runs) => runs.some((r) => r.name === s.name && r.id > decided && r.id !== made?.id);
+  let after = publishes ? gateRuns(ctx, s.head) : null;
+  if (!after || !overtaken(after)) {
+    tell('success', output.title);
+    after = null;
+  }
+  say(`success: ${output.title}`);
+  if (s.mode === 'shadow') return { ok: true, head: s.head, due };
+  after ??= gateRuns(ctx, s.head);
+  if (overtaken(after)) {
     const wrote = new Set([made?.id, ...passed.map((r) => r.id)]);
+    tell('failure', SUPERSEDED);
     supersedeAll(after.filter((r) => (isMine(r) || isKept(r)) && passes(r) && (wrote.has(r.id) || r.id > decided)));
     say('success withdrawn: a newer run appeared on this commit while this gate run wrote it; the next gate run decides');
   }
-  return { ok: true, head: s.head, due };
+  return { ok: told, head: s.head, due };
 }
 
 // At most `limit` UTF-8 bytes, ending in `…` when cut; a character is never split.
