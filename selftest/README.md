@@ -1149,7 +1149,7 @@ arbitrary helper scripts; that's a different kind of repo.
   - wiring:
     - when the `alert` job runs, EVALUATED against a hardcoded truth table
       over opt-in, event, ref, mode, the `enforce` result and cancellation,
-      with a skipped measuring job upstream as on every run; three
+      with a skipped measuring job upstream as on every run; four
       condition mutants must each be caught;
     - the inputs, off by default;
     - the outputs the job reads from `enforce`, and the commits it reports:
