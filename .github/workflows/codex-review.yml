@@ -129,8 +129,9 @@ jobs:
       # after re-checking which project paths the new version reads, and
       # that its text in place of a review it never finished or that came
       # back empty still matches NO_REVIEW_NOTICES in
-      # .github/scripts/codex-verdict.mjs. The install step refuses to go on
-      # with any other version.
+      # .github/scripts/codex-verdict.mjs, and that it still saves its review
+      # as "Record the review Codex saved" reads it. The install step refuses
+      # to go on with any other version.
       CODEX_CLI_VERSION: "0.158.0"
     # Read only: the checkout, the gate's file list and the base fetch. The
     # comment job below holds the write.
@@ -1674,6 +1675,57 @@ jobs:
             echo "model=$(base64 < /tmp/codex.model | tr -d '\n')"
             echo "cli_version=$(base64 < /tmp/codex.cliversion | tr -d '\n')"
           } >> "$GITHUB_OUTPUT"
+
+      # THE REVIEW AS CODEX SAVED IT, IN SHADOW. The gate reads Codex's
+      # findings out of the text the CLI prints, and the verdict from a line it
+      # often has to ask for in a second call ("Ask Codex once more", above).
+      # The CLI asks the model for an answer in a fixed shape, though, and
+      # saves it as data in the session's file: each finding's title, priority,
+      # explanation, file and lines, and an overall verdict the text drops.
+      # This step puts both in one line of JSON in this log, to show later
+      # whether the gate could read the data instead: `saved`, the last review
+      # in this run's own session (null: none, or one that did not finish; an
+      # answer in another shape is saved with no finding and an empty
+      # overall_correctness), `text`, what the CLI printed, before this job
+      # added any VERDICT: line, `asked`, what Codex answered when asked for
+      # that line (null: not asked; empty: the call failed), and `last_line`,
+      # the last line of the verdict as the gate gets it, so an answer that was
+      # not used shows. All of it names files from the checkout's root (./), as
+      # the comment does. No check, comment or gate reads the record, and no
+      # model runs for it. What was saved has not been through the redactor, so
+      # the record goes through it. The runner obeys `##[` anywhere in a line,
+      # so that is broken, and nothing else is printed: an error could name a
+      # file that Codex's shell left there. Pinned by
+      # selftest/test_codex_saved_findings.py.
+      - name: Record the review Codex saved beside its text (shadow)
+        if: steps.gate.outputs.should_run == 'true' && steps.gate_mode.outputs.mode == 'shadow'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "${RUNNER_TEMP:?}/codex-saved.XXXXXX")"
+          session=$(sed -nE 's/^session id: ([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/\1/p;30q' /tmp/codex.out)
+          # CLI 0.158.0 saves the review in one of two events, by how the session keeps its
+          # history (codex-rs/rollout/src/policy.rs). A line that doesn't read is passed over.
+          # --rawfile, as jq 1.7 takes raw input 4095 bytes at a time and breaks a character
+          # that sits on the edge.
+          find "${CODEX_HOME:?}/sessions" -type f -name "rollout-*-${session}.jsonl" -exec jq -nc --rawfile lines {} '
+              $lines | split("\n")[] | (fromjson | select(.type == "event_msg") | .payload
+              | if .type == "exited_review_mode" then .review_output
+                elif .type == "item_completed" and .item.type == "ExitedReviewMode" then .item.review_output
+                else empty end)?' \; 2> /dev/null | tail -n 1 > "$dir/saved" || true
+          asked=(--argjson asked null)
+          if [ -e /tmp/codex.retry.answer ]; then asked=(--rawfile asked /tmp/codex.retry.answer); fi
+          tail -n 1 /tmp/codex.verdict.full > "$dir/last"
+          jq -n --argjson pr "$PR" --arg head "$HEAD_SHA" --arg root "$PWD/" "${asked[@]}" \
+            --slurpfile saved "$dir/saved" --rawfile text /tmp/codex.answer --rawfile last "$dir/last" \
+            '{schema: 1, pr: $pr, head: $head, asked: $asked, last_line: $last, saved: $saved[0], text: $text}
+              | walk(if type == "string" then split($root) | join("./") else . end)' > "$dir/record"
+          python3 "${RUNNER_TEMP}/secret-redactor/redact_secrets.py" --json "$dir/record"
+          jq -c . "$dir/record" | sed -e 's/##\[/#?[/g' -e 's/^/codex saved-review record: /'
 
   # THE COMMENT JOB, published as `<caller job> / Codex Review`. It runs no
   # model, checks out no code and runs only this repository's script; what it
