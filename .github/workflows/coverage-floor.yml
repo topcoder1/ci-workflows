@@ -33,7 +33,8 @@ name: Coverage Floor
 #       • On pull_request: compare measured vs `current`. Below → FAIL.
 #         The PR comment is created only on a failure; a later passing
 #         run updates it (see "Post sticky PR comment").
-#       • On push:main: never fails on the floor. The comparison is logged,
+#       • On push:main, and a workflow_dispatch run of main (a caller that
+#         tests main on a timer): never fails on the floor. The comparison is logged,
 #         as a ::warning:: when main is below it. With
 #         alert_on_main_below_floor, the `alert` job keeps an issue open
 #         while main is below the floor and closes it once main is back.
@@ -211,7 +212,7 @@ on:
         type: string
         default: ""
       alert_on_main_below_floor:
-        description: "Opt-in. When true, a push run on main that measures coverage below the floor opens an issue (label coverage-floor-alert) that @mentions alert_mention. Later runs that are still below rewrite its text instead of commenting, and the first run at or above the floor closes it with a comment. The calling job must grant `issues: write` in its own permissions block (a calling job without one inherits the workflow-level block, so add it there instead). Without it the alert job fails: on a private repository at its first run, where listing issues needs the grant too, and on a public one only when it first opens an issue. If push runs on main can overlap, put them in a workflow-level concurrency group that does not cancel push runs: runs then never overlap, and a run waiting in the group gives way to a newer one, so the run that reports last is the newest one queued. Default false: a push run on main only logs the comparison."
+        description: "Opt-in. When true, a push or workflow_dispatch run on main that measures coverage below the floor opens an issue (label coverage-floor-alert) that @mentions alert_mention. Later runs that are still below rewrite its text instead of commenting, and the first run at or above the floor closes it with a comment. The calling job must grant `issues: write` in its own permissions block (a calling job without one inherits the workflow-level block, so add it there instead). Without it the alert job fails: on a private repository at its first run, where listing issues needs the grant too, and on a public one only when it first opens an issue. If push runs on main can overlap, put them in a workflow-level concurrency group that does not cancel push runs: runs then never overlap, and a run waiting in the group gives way to a newer one, so the run that reports last is the newest one queued. Default false: a push run on main only logs the comparison."
         required: false
         type: boolean
         default: false
@@ -881,7 +882,7 @@ jobs:
       contents: read
       pull-requests: write # sticky PR comment
     # Read by the seed and alert jobs: values the first step admitted, and
-    # main's verdict. main_below_floor is set only by a push run on main in
+    # main's verdict. main_below_floor is set only by a push or workflow_dispatch run on main in
     # enforce mode.
     outputs:
       mode: ${{ steps.take.outputs.mode }}
@@ -986,11 +987,12 @@ jobs:
           fi
 
       - name: Enforce mode on main — compare measured vs floor (never fails)
-        # Push runs on main do not fail on the floor (PR runs enforce it). The
+        # Runs on main do not fail on the floor (PR runs enforce it), whether a
+        # push started them, a timer or a person (workflow_dispatch). The
         # verdict goes to the alert job, and a run below the floor leaves a
         # ::warning:: on itself.
         id: main_floor
-        if: steps.take.outputs.mode == 'enforce' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.take.outputs.mode == 'enforce' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         env:
           MEASURED: ${{ steps.take.outputs.measured }}
           FLOOR: ${{ steps.take.outputs.current }}
@@ -1001,7 +1003,7 @@ jobs:
             echo "post-merge baseline: measured $MEASURED% vs floor $FLOOR% (no enforcement on main; PR gates handle regressions)"
           else
             echo "below_floor=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::main measured $MEASURED%, below its floor of $FLOOR%. Push runs on main do not fail on the floor; with alert_on_main_below_floor set, the alert job opens an issue about it."
+            echo "::warning::main measured $MEASURED%, below its floor of $FLOOR%. Runs on main do not fail on the floor; with alert_on_main_below_floor set, the alert job opens an issue about it."
           fi
 
       - name: Fail when the tests failed
@@ -1240,7 +1242,7 @@ jobs:
     # could fail every caller's run at startup; an opted-in caller grants it.
     name: Alert when main is below the floor
     needs: enforce
-    if: ${{ !cancelled() && needs.enforce.result == 'success' && inputs.alert_on_main_below_floor && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.enforce.outputs.mode == 'enforce' }}
+    if: ${{ !cancelled() && needs.enforce.result == 'success' && inputs.alert_on_main_below_floor && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.enforce.outputs.mode == 'enforce' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
