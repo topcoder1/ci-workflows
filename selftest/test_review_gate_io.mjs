@@ -1018,6 +1018,145 @@ test('a review comment or a reply never accepts a finding, though it is his', ()
   assert.deepEqual(verdict(onlyWrite(gate(w)).body), done('failure', 'open findings: 1'));
 });
 
+// A pull request whose Codex run 902 raised one minor finding at the head, and `replies` after it.
+const MINOR = '- [P2] Stop retrying on a 4xx reply — src/app.py:40-42\n  A rejected request goes out five times.';
+function minorWorld(replies = []) {
+  const w = cleanWorld();
+  w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B, { verdict_text: `${MINOR}\nVERDICT: REGRESSION` });
+  const review = `### Codex review\n\n${MINOR}\n\n<!-- review-gate run=902 attempt=1 head=${B} -->`;
+  w.issueComments[7] = [comment(70, 'someone', 'A first look.', { created_at: '2026-12-10T17:01:00Z' }), comment(71, 'github-actions[bot]', review), ...replies];
+  return w;
+}
+const reply = (id, login = 'someone', over = {}) => comment(id, login, 'A 4xx is retried on purpose: the server sends 429 for a rate limit.', { created_at: '2026-12-10T17:06:00Z', ...over });
+
+test("a person's reply to a minor Codex finding sends it to a re-check at the same head, which reads the reply once", () => {
+  const w = minorWorld([reply(81), reply(82)]);
+  const dueOut = scratch();
+  const first = onlyWrite(gate(w, { dueOut }));
+  assert.deepEqual(verdict(first.body), pending('waiting: re-check of 1 earlier finding(s)'));
+  const [due] = JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8'));
+  assert.deepEqual([due.pr, due.head_sha, due.findings.map((f) => [f.id, f.reply])], [7, B, [['codex:902.1:0', 82]]]);
+  const rechecks = scratch();
+  const runs = ['disputed', 'not_fixed'].map((status) => ({ status, remedy_asked: 'stop', evidence: '' }));
+  writeFileSync(join(rechecks, 'recheck-codex.json'), JSON.stringify([{ schema: 1, pr: 7, lane: 'codex', head_sha: B, results: [{ id: 'codex:902.1:0', finding: due.findings[0], runs }] }]));
+  const second = onlyWrite(gate(w, { rechecks }));
+  assert.deepEqual(verdict(second.body), done('success', 'clean: both reviews cleared bbbbbbb; 1 minor finding answered'));
+  assert.deepEqual([entry(second.body, 'codex:902.1:0').reply_read, entry(second.body, 'codex:902.1:0').rechecks], [82, 0]);
+});
+
+test("a reply to a minor finding counts from its Codex run's first review comment on, as the re-check reads it, though a copy came later", () => {
+  const w = minorWorld([reply(81)]);
+  const copy = comment(83, 'github-actions[bot]', w.issueComments[7][1].body, { created_at: '2026-12-10T17:07:00Z' });
+  w.issueComments[7].push(copy);
+  assert.deepEqual(verdict(onlyWrite(gate(w)).body), pending('waiting: re-check of 1 earlier finding(s)'));
+});
+
+// The re-check's own run on `findings` at head B: what the model is shown of each, and its results.
+async function recheckOn(w, findings, status) {
+  const dir = scratch();
+  const [dueFile, out] = [join(dir, 'due-codex.json'), join(dir, 'recheck-codex.json')];
+  writeFileSync(dueFile, JSON.stringify([{ pr: 7, head_sha: B, findings }]));
+  const shown = [];
+  const said = [];
+  const fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    shown.push(body.input);
+    const text = JSON.stringify({ id: body.text.format.schema.properties.id.enum[0], status, remedy_asked: 'stop', evidence: '' });
+    return new Response(JSON.stringify({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text }] }] }), { status: 200 });
+  };
+  const code = await recheckMain(['--repo', REPO, '--lane', 'codex', '--due', dueFile, '--model', 'gpt-5.6-sol', '--out', out], {
+    gh: fakeGh(w).gh,
+    fetch,
+    env: { OPENAI_API_KEY: 'stand-in-key' },
+    sleep: async () => assert.fail('the re-check waited'),
+    abortAfter: () => new AbortController().signal,
+    stdout: (s) => said.push(s),
+    stderr: (s) => said.push(s),
+  });
+  assert.equal(code, 0, said.join(''));
+  return { shown, rechecks: dir };
+}
+
+test('the gate and the re-check read the same comments as replies to a minor finding', async () => {
+  const early = { created_at: '2026-12-10T17:04:59Z' };
+  const mixed = [
+    reply(81, 'someone', { body: 'note-81', ...early }),
+    reply(82, 'someone', { body: 'note-82', created_at: '2026-12-10T17:05:00Z' }), // the review's own second
+    reply(83, 'someone', { body: 'note-83' }),
+    reply(84, 'helper[bot]', { body: 'note-84', user: { login: 'helper[bot]', type: 'User' } }),
+    reply(85, 'helper', { body: 'note-85', user: { login: 'helper', type: 'Bot' } }),
+    reply(86, 'x', { body: 'note-86', user: null }),
+  ];
+  for (const [name, replies, read, marked = true, copy = false] of [
+    ['each kind', mixed, [83]],
+    ['a second person', [...mixed, reply(87, 'other', { body: 'note-87' })], [83, 87]],
+    ['none that counts', mixed.filter((c) => c.id !== 83), []],
+    ['a later copy of the review', mixed, [83], true, true],
+    ['a review with no mark of its run', mixed, [83], false],
+    ['one with none, and a later one like it', mixed, [83], false, true],
+  ]) {
+    const w = minorWorld(replies);
+    w.raw.push([/\/contents\/src\/app\.py -f ref=/, 'def fetch(url):\n    return get(url)\n']);
+    const review = w.issueComments[7][1];
+    if (!marked) {
+      review.body = `### Codex review\n\n${MINOR}`;
+      // its run left no list, so the comment is all the gate has
+      w.artifacts['902/review-gate-lane-codex'] = laneResult('codex', B, { verdict_text: 'VERDICT: CLEAN' });
+    }
+    if (copy) w.issueComments[7].push(comment(88, 'github-actions[bot]', review.body, { created_at: '2026-12-10T17:07:00Z' }));
+    const id = marked ? 'codex:902.1:0' : 'codex:c71:0';
+    const dueOut = scratch();
+    const first = onlyWrite(gate(w, { dueOut }));
+    const dueAt = JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8')).flatMap((d) => d.findings);
+    const newest = read.at(-1);
+    // An unmarked review names no commit, so its finding is due anyway.
+    const mine = dueAt.find((f) => f.id === id) ?? entry(first.body, id);
+    assert.equal(mine.reply, newest, `${name}: the gate`);
+    const { shown, rechecks } = await recheckOn(w, [mine], 'disputed');
+    assert.equal(shown.length, 2, name);
+    for (const input of shown) {
+      const seen = replies.filter((c) => input.includes(c.body)).map((c) => c.id);
+      assert.deepEqual(seen, read, `${name}: the re-check`);
+    }
+    if (newest === undefined) continue;
+    gate(w, { rechecks });
+    const after = entry(w.checkRuns[B].at(-1), id);
+    assert.deepEqual([after.disputed, after.reply_read], [true, newest], name);
+  }
+});
+
+test('an answer posted while the re-check runs is read by the next one', async () => {
+  const w = minorWorld([reply(81, 'someone', { body: 'Rebased.' })]);
+  w.raw.push([/\/contents\/src\/app\.py -f ref=/, 'def fetch(url):\n    return get(url)\n']);
+  const send = (over = {}) => {
+    const dueOut = scratch();
+    gate(w, { dueOut, ...over });
+    return { now: required(w, B), findings: JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8')).flatMap((d) => d.findings) };
+  };
+  const one = await recheckOn(w, send().findings, 'not_fixed');
+  w.issueComments[7].push(reply(82, 'someone', { created_at: '2026-12-10T17:08:00Z' }));
+  const during = send({ rechecks: one.rechecks });
+  assert.deepEqual(during.now, pending('waiting: re-check of 1 earlier finding(s)'));
+  assert.deepEqual(during.findings.map((f) => f.reply), [82]);
+  const two = await recheckOn(w, during.findings, 'disputed');
+  assert.deepEqual(send({ rechecks: two.rechecks }).now, done('success', 'clean: both reviews cleared bbbbbbb; 1 minor finding answered'));
+});
+
+test('no other comment sends a minor finding to a re-check: a bot, one before the review, a review comment, or none', () => {
+  for (const [name, replies, over = {}] of [
+    ['none', []],
+    ['a bot by its name', [reply(81, 'github-actions[bot]')]],
+    ['a bot by its type', [reply(81, 'helper', { user: { login: 'helper', type: 'Bot' } })]],
+    ['a deleted account', [reply(81, 'x', { user: null })]],
+    ['before the review', [reply(81, 'someone', { created_at: '2026-12-10T17:04:59Z' })]],
+    ['in the same second', [reply(81, 'someone', { created_at: '2026-12-10T17:05:00Z' })]],
+    ['on a line of the code', [], { reviewComments: { 7: [reviewComment(81, { user: { login: 'someone' }, created_at: '2026-12-10T17:06:00Z' })] } }],
+  ]) {
+    const w = Object.assign(minorWorld(replies), over);
+    assert.deepEqual(verdict(onlyWrite(gate(w)).body), done('failure', 'open findings: 1'), name);
+  }
+});
+
 test('a finding accepted at one head stays accepted at the next, and is never sent to a re-check', () => {
   const next = () => {
     const w = cleanWorld();
@@ -4552,7 +4691,8 @@ test('the re-check reads the due file the gate writes: each finding with its det
   ]) {
     assert.ok(requests[i].body.input.includes(`\nThe flagged file, "${path}", at that commit:\n\`\`\`\n${text}\`\`\`\n`), `call ${i + 1}`);
   }
-  // and every one re-checked, the cut one too
+  // and every one re-checked, the cut one too, and handed back as it was sent
+  const [{ findings: sent }] = JSON.parse(readFileSync(dueFile, 'utf8'));
   assert.deepEqual(JSON.parse(readFileSync(out, 'utf8')), [
     {
       schema: 1,
@@ -4560,9 +4700,9 @@ test('the re-check reads the due file the gate writes: each finding with its det
       lane: 'codex',
       head_sha: B,
       results: [
-        { id: 'codex:c55:0', runs: [run, run] },
-        { id: 'codex:c81:0', runs: [run, run] },
-        { id: 'codex:c81:1', runs: [run, run] },
+        { id: 'codex:c55:0', finding: sent[0], runs: [run, run] },
+        { id: 'codex:c81:0', finding: sent[1], runs: [run, run] },
+        { id: 'codex:c81:1', finding: sent[2], runs: [run, run] },
       ],
     },
   ]);
@@ -5048,7 +5188,8 @@ test('a fix that is taken back brings the finding back with it', () => {
     w.commits[7].push(commit(B));
     const rechecks = scratch();
     const lane = id.split(':')[0];
-    writeFileSync(join(rechecks, `recheck-${lane}.json`), JSON.stringify([{ schema: 1, pr: 7, lane, head_sha: B, results: [{ id, runs: [fixed, fixed] }] }]));
+    const judged = entry(atHead(w, A), id);
+    writeFileSync(join(rechecks, `recheck-${lane}.json`), JSON.stringify([{ schema: 1, pr: 7, lane, head_sha: B, results: [{ id, finding: judged, runs: [fixed, fixed] }] }]));
     push(w, A, B, { rechecks });
     assert.equal(entry(atHead(w, B), id).state, 'closed', name);
     // C takes the fix back: its patch is A's again
@@ -5064,7 +5205,7 @@ test('a fix that is taken back brings the finding back with it', () => {
     assert.match(r.stdout, new RegExp(`recheck_${lane}=true`), name);
     // that re-check finds it unfixed, and a merge from main after it uses up no other
     const still = { status: 'not_fixed', evidence: 'src/app.py:12 loops' };
-    const answer = (head, runs) => writeFileSync(join(rechecks, `recheck-${lane}.json`), JSON.stringify([{ schema: 1, pr: 7, lane, head_sha: head, results: [{ id, runs }] }]));
+    const answer = (head, runs) => writeFileSync(join(rechecks, `recheck-${lane}.json`), JSON.stringify([{ schema: 1, pr: 7, lane, head_sha: head, results: [{ id, finding: judged, runs }] }]));
     answer(C, [still, still]);
     gate(w, { event: syncEvent(B, C), rechecks });
     const { rechecks: used } = entry(atHead(w, C), id);

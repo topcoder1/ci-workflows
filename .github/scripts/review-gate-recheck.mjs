@@ -8,8 +8,9 @@
 // --due: the gate's due file (review-gate.mjs --due-out), Array<{pr, head_sha, findings}>,
 //   at most 20 findings of this lane. A file it can't trust fails the job.
 // --out: RecheckResult[], one per pull request still open at its due head with a finding
-//   re-checked: {schema: 1, pr, lane, head_sha, results: [{id, runs: [run, run]}]}, each
-//   run {status: fixed|not_fixed|obsolete|disputed|invalid, remedy_asked, evidence}. A
+//   re-checked: {schema: 1, pr, lane, head_sha, results: [{id, finding, runs: [run, run]}]},
+//   `finding` as the due file has it, so the gate can tell what was judged, and each run
+//   {status: fixed|not_fixed|obsolete|disputed|invalid, remedy_asked, evidence}. A
 //   pull request closed, gone or moved past its due head gets none; the gate re-checks its
 //   findings at its new head.
 //
@@ -275,7 +276,7 @@ export async function main(argv, deps = {}) {
           );
         } else {
           log(`#${entry.pr} ${finding.id}: ${runs.map((r) => r.status).join(', ')}`);
-          done.push({ id: finding.id, runs });
+          done.push({ id: finding.id, finding, runs });
         }
       }
       if (done.length === 0) continue;

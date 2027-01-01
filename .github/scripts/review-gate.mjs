@@ -864,7 +864,7 @@ function gateInput(s, start) {
   const inWorkflowDir = (p) => WORKFLOW_DIRS.some((dir) => p === dir || p.startsWith(`${dir}/`));
   const workflowFiles = paths.filter((p) => inWorkflowDir(p) && !watched.includes(p));
   const lanes = carriedLanes(s, laneStates(s, head), start);
-  const { posted, comments } = postedFindings(s);
+  const { posted, comments, replied } = postedFindings(s);
   const { run: _claudeRun, ...claude } = withFound(lanes.claude, posted, lanes.claude.head ?? head);
   const { run: _codexRun, ...codex } = lanes.codex;
   return {
@@ -879,6 +879,7 @@ function gateInput(s, start) {
     alwaysReviewHit: alwaysReviewHits(s.rules.data, paths),
     posted: posted.map((p) => p.finding),
     accepted: acceptances(comments),
+    replied: (id) => replied.get(id.slice(0, id.lastIndexOf(':'))),
     lanes: { claude, codex },
     samePatch: (sha) => samePatch(s, sha),
     rechecks: { claude: recheckFor(ctx, 'claude', number), codex: recheckFor(ctx, 'codex', number) },
@@ -1336,7 +1337,8 @@ function acceptances(comments) {
     .sort((a, b) => a.comment - b.comment);
 }
 
-// Every finding the lanes ever posted on the PR, oldest comment first, and the PR's comments.
+// Every finding the lanes ever posted on the PR, oldest comment first, the PR's comments, and by
+// each Codex review, named as its findings' ids begin, the newest reply to it (newestReply).
 function postedFindings(s) {
   const { ctx, number } = s;
   const entries = [];
@@ -1362,6 +1364,7 @@ function postedFindings(s) {
   }
   const issueComments = `repos/${ctx.repo}/issues/${number}/comments?per_page=100`;
   const comments = commentsOf(ctx, number, 'comments', issueComments, isIssueComment);
+  const replied = new Map();
   for (const c of comments) {
     const body = String(c?.body ?? '').replace(/\r\n?/g, '\n');
     const opening = body.trimStart();
@@ -1369,6 +1372,7 @@ function postedFindings(s) {
       const mark = body.trimEnd().match(CODEX_MARKER);
       const prefix = mark ? `codex:${mark[1]}.${mark[2]}` : `codex:c${c.id}`;
       add(c, 'codex', codexFindings(parseCodexItems(body), prefix, mark ? mark[3] : null, body));
+      if (!replied.has(prefix)) replied.set(prefix, newestReply(comments, c));
     } else if (CLAUDE_AUTHORS.includes(c?.user?.login) && opening.startsWith(LOST_MARKER)) {
       const run = opening.match(LOST_RUN)?.[1] ?? null;
       add(c, 'lost', lostFindings(s, c, opening, run), run);
@@ -1376,7 +1380,16 @@ function postedFindings(s) {
   }
   const kinds = ['review', 'codex', 'lost'];
   const posted = entries.sort((x, y) => x.at - y.at || kinds.indexOf(x.kind) - kinds.indexOf(y.kind) || x.cid - y.cid);
-  return { posted, comments };
+  return { posted, comments, replied };
+}
+
+// The id of the newest comment a re-check reads as a reply to the Codex review in comment `c`
+// (review-gate-recheck.mjs, repliesTo): a top-level one by a person, posted after it; undefined for
+// none. Which of the review's findings it answers, if any, is for the re-check to say.
+function newestReply(comments, c) {
+  const byPerson = ({ user }) => !!user?.login && user.type !== 'Bot' && !user.login.endsWith('[bot]');
+  const ids = comments.filter((r) => byPerson(r) && Date.parse(r.created_at) > Date.parse(c.created_at)).map((r) => r.id);
+  return ids.length > 0 ? Math.max(...ids) : undefined;
 }
 
 // A review comment's place: `path:line`, `path:first-last`, or the path alone.

@@ -2676,7 +2676,7 @@ test('Codex no longer expected with a Codex finding open: due at each new head, 
     input({
       ...base,
       ledger: first.ledger,
-      rechecks: { codex: recheck('codex', B, [{ id: 'codex:902.1:0', runs: [run('fixed'), run('not_fixed')] }]) },
+      rechecks: { codex: recheck('codex', B, [{ id: open.id, finding: open, runs: [run('fixed'), run('not_fixed')] }]) },
     })
   );
   assert.deepEqual(verdict(split), { conclusion: 'failure', title: 'open findings: 1 (re-check split)' });
@@ -2688,7 +2688,7 @@ test('Codex no longer expected with a Codex finding open: due at each new head, 
       ...baseAtC,
       ledger: split.ledger,
       rechecks: {
-        codex: recheck('codex', C, [{ id: 'codex:902.1:0', runs: [run('fixed', 'returns on 4xx'), run('fixed', 'returns on 4xx')] }]),
+        codex: recheck('codex', C, [{ id: open.id, finding: open, runs: [run('fixed', 'returns on 4xx'), run('fixed', 'returns on 4xx')] }]),
       },
     })
   );
@@ -2725,8 +2725,8 @@ test('a re-check result for another head, lane or finding changes nothing', () =
       rechecks: {
         claude: recheck('claude', C, [{ id: 'claude:101', runs: closing }]),
         codex: recheck('codex', B, [
-          { id: 'claude:101', runs: closing },
-          { id: 'codex:999:0', runs: closing },
+          { id: 'claude:101', finding: finding(), runs: closing },
+          { id: 'codex:999:0', finding: codexFinding({ id: 'codex:999:0' }), runs: closing },
         ]),
       },
     })
@@ -3237,6 +3237,238 @@ test('readReviews: none without the marker line; it refuses the marker twice, a 
     [(r) => (r.lanes.codex.state = 'running'), /codex: run_id$/],
   ];
   for (const [change, pattern] of cases) refuses(changed(change), pattern);
+});
+
+// ------------------------------------------------------- a minor Codex finding its author answered
+
+// A Codex [P2] a re-check left open, one run saying its author disputes it.
+const answeredMinor = (over = {}) => codexFinding({ prio: 2, disputed: true, rechecks: 1, last_rechecked_head: B, ...over });
+const ANSWERED = { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb; 1 minor finding answered' };
+
+test("a minor Codex finding its author answered holds nothing, whatever its other re-check run said, and isn't re-checked again", () => {
+  for (const f of [
+    answeredMinor(),
+    answeredMinor({ split: true }), // the other run says it is fixed
+    answeredMinor({ last_rechecked_head: A }), // answered at an earlier head, the patch changed since
+    answeredMinor({ state: 'capped', rechecks: 5 }),
+  ]) {
+    const out = decide(input({ ledger: ledger([f]) }));
+    const name = JSON.stringify([f.state, f.split, f.last_rechecked_head]);
+    assert.deepEqual(verdict(out), ANSWERED, name);
+    assert.deepEqual(out.due, NO_DUE, name);
+    assert.deepEqual(out.ledger.findings, [f], name);
+    assert.equal(out.reviews.open_blocking, 0, name);
+  }
+});
+
+test('any other finding holds as before: one not answered, one Codex calls serious, one with no severity, and any of Claude', () => {
+  const again = { disputed: true, rechecks: 1, last_rechecked_head: B };
+  for (const [f, title] of [
+    [codexFinding({ prio: 2, first_head: B }), 'open findings: 1'],
+    [codexFinding({ prio: 2, rechecks: 1, last_rechecked_head: B }), 'open findings: 1'],
+    [codexFinding({ prio: 2, split: true, rechecks: 1, last_rechecked_head: B }), 'open findings: 1 (re-check split)'],
+    [codexFinding({ prio: 2, state: 'capped', rechecks: 5, last_rechecked_head: B }), 'open findings: 1'], // its author's answer clears it
+    [codexFinding({ prio: 1, state: 'capped', rechecks: 5, last_rechecked_head: B }), 'needs Jonathan: 1 finding(s) disputed or re-checked 5 times'],
+    ...[0, 1, null].map((prio) => [codexFinding({ prio, ...again }), 'needs Jonathan: 1 finding(s) disputed or re-checked 5 times']),
+    ...[0, 1, 2, null].map((prio) => [finding({ prio, ...again }), 'needs Jonathan: 1 finding(s) disputed or re-checked 5 times']),
+  ]) {
+    const out = decide(input({ ledger: ledger([f]) }));
+    const name = JSON.stringify([f.lane, f.prio, f.state, f.disputed]);
+    assert.deepEqual(verdict(out), { conclusion: 'failure', title }, name);
+    assert.equal(out.reviews.open_blocking, 1, name);
+    // and beside an answered one, which the title of a failure leaves out
+    assert.deepEqual(verdict(decide(input({ ledger: ledger([f, answeredMinor({ id: 'codex:902.1:9' })]) }))), { conclusion: 'failure', title }, name);
+  }
+});
+
+test('the re-check that finds the answer lets the finding go at once; one that finds none does not', () => {
+  const due = codexFinding({ prio: 2 });
+  const at = (rechecks) => verdict(decide(input({ ledger: ledger([due]), ...(rechecks && { rechecks }) })));
+  assert.deepEqual(at(), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' });
+  for (const pair of [['disputed', 'disputed'], ['disputed', 'not_fixed'], ['fixed', 'disputed']]) assert.deepEqual(at(looked(due, ...pair)), ANSWERED, pair.join());
+  assert.deepEqual(at(looked(due, 'not_fixed', 'not_fixed')), HELD);
+  assert.deepEqual(at(looked(due, 'not_fixed', 'invalid')), HELD);
+});
+
+test('a pass says how many minor findings were answered, beside those accepted; a closed one is not counted', () => {
+  const [one, two] = [answeredMinor({ id: 'codex:902.1:0' }), answeredMinor({ id: 'codex:902.1:1' })];
+  const closed = answeredMinor({ id: 'codex:902.1:2', disputed: false, state: 'closed', closed_head: B, evidence: 'fixed' });
+  const both = decide(input({ ledger: ledger([one, two, closed]) }));
+  assert.deepEqual(verdict(both), { conclusion: 'success', title: 'clean: both reviews cleared bbbbbbb; 2 minor findings answered' });
+  const accepted = decide(input({ ledger: ledger([one, two]), accepted: [accept(two)] }));
+  assert.deepEqual(verdict(accepted), {
+    conclusion: 'success',
+    title: 'clean: both reviews cleared bbbbbbb; 1 finding accepted by topcoder1; 1 minor finding answered',
+  });
+  const small = { claude: claudeReviewed(), codex: skipped('codex', 'cost_gate_small') };
+  assert.deepEqual(verdict(decide(input({ ledger: ledger([one]), lanes: small }))), {
+    conclusion: 'success',
+    title: 'skipped by design: Codex: cost_gate_small; 1 minor finding answered',
+  });
+});
+
+test('the summary shows an answered finding below those still held, with no line to accept it', () => {
+  const held = codexFinding({ id: 'codex:902.1:1', first_head: B });
+  const answered = answeredMinor({ rechecks: 2, detail: 'A 4xx reply is final.' });
+  const advisory = codexFinding({ id: 'codex:902.1:3', prio: 3, blocking: false, first_head: B });
+  const out = decide(input({ ledger: ledger([advisory, answered, held]) }));
+  const rows = out.summary.split('\n').filter((line) => line.startsWith('| ')).slice(2).map((line) => line.slice(2, -2).split(' | '));
+  assert.deepEqual(rows.map((cells) => [cells[0], cells[2], cells[5]]), [
+    ['open', 'P1', `\`/accept-finding codex:902.1:1 ${fingerprint(held)}\``],
+    ['answered, re-checked 2', 'P2', ''],
+    ['advisory', 'P3', ''],
+  ]);
+  assert.doesNotMatch(rows[1].join(), /why:/);
+  // one answered with no push has used up no re-check
+  const unpushed = decide(input({ ledger: ledger([answeredMinor({ rechecks: 0 })]) }));
+  assert.match(unpushed.summary, /^\| answered \| /m);
+});
+
+// `replied` as review-gate.mjs gives it: a finding's id to the newest reply to it, or undefined.
+const minor = (over = {}) => codexFinding({ prio: 2, first_head: B, ...over });
+const repliedAt = (id, reply) => ({ replied: (of) => (of === id ? reply : undefined) });
+// Codex's re-check of `f`, which read the replies up to `reply`: it hands back what it was asked of.
+const asked = (f, reply) => (reply === undefined ? f : { ...f, reply });
+const looked = (f, one, two, reply) => ({ codex: recheck('codex', B, [{ id: f.id, finding: asked(f, reply), runs: [run(one), run(two)] }]) });
+const HELD = { conclusion: 'failure', title: 'open findings: 1' };
+
+test('a reply makes a held minor finding due at a head that would not re-check it, and the answer found lets it go', () => {
+  for (const f of [
+    minor(), // raised at this head
+    minor({ first_head: A, rechecks: 1, last_rechecked_head: B }), // re-checked at this head
+    minor({ first_head: A, rechecks: 1, last_rechecked_head: B, reply_read: 80 }), // after an earlier reply
+    minor({ first_head: A, state: 'capped', rechecks: 5, last_rechecked_head: A, reply_read: 80 }), // no push would
+  ]) {
+    const name = JSON.stringify([f.state, f.rechecks, f.reply_read]);
+    const world = { ledger: ledger([f]), ...repliedAt(f.id, 81) };
+    const out = decide(input(world));
+    assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' }, name);
+    assert.deepEqual(out.due, { claude: [], codex: [asked(f, 81)] }, name);
+    const after = decide(input({ ...world, rechecks: looked(f, 'disputed', 'not_fixed', 81) }));
+    assert.deepEqual(verdict(after), ANSWERED, name);
+    // it uses up none of the five re-checks a finding has
+    assert.deepEqual(after.ledger.findings, [{ ...f, disputed: true, last_rechecked_head: B, reply_read: 81 }], name);
+    assert.deepEqual(readLedger(writeLedger(after.ledger)), after.ledger, name);
+  }
+});
+
+test('a reply is looked at once: with no answer in it the finding holds, until a newer reply or another patch', () => {
+  let f = minor();
+  for (const reply of [81, 82, 83, 84, 85, 86]) {
+    const world = { ledger: ledger([f]), ...repliedAt(f.id, reply) };
+    const out = decide(input({ ...world, rechecks: looked(f, 'not_fixed', 'not_fixed', reply) }));
+    assert.deepEqual(verdict(out), HELD, String(reply));
+    [f] = out.ledger.findings;
+    assert.deepEqual([f.state, f.rechecks, f.reply_read], ['open', 0, reply]);
+    const again = decide(input({ ledger: out.ledger, ...repliedAt(f.id, reply) }));
+    assert.deepEqual([verdict(again), again.due], [HELD, NO_DUE], String(reply));
+    // the comment deleted since
+    assert.deepEqual(decide(input({ ledger: out.ledger, ...repliedAt(f.id, undefined) })).due, NO_DUE);
+  }
+  assert.equal(isDue(f, C, () => false, 86), true);
+});
+
+test('a re-check of a new patch reads the replies there are, and counts', () => {
+  const f = minor({ first_head: A });
+  const world = { ledger: ledger([f]), ...repliedAt(f.id, 81) };
+  const out = decide(input({ ...world, rechecks: looked(f, 'not_fixed', 'not_fixed', 81) }));
+  assert.deepEqual(out.ledger.findings, [{ ...f, rechecks: 1, last_rechecked_head: B, reply_read: 81 }]);
+  assert.deepEqual([verdict(out), out.due], [HELD, NO_DUE]);
+  // both runs finding it fixed close it, on a reply alone too
+  for (const one of [f, minor()]) {
+    const [closed] = decide(input({ ledger: ledger([one]), ...repliedAt(one.id, 81), rechecks: looked(one, 'fixed', 'fixed', 81) })).ledger.findings;
+    assert.deepEqual([closed.state, closed.closed_head, closed.reply_read], ['closed', B, 81]);
+  }
+  // a serious one keeps no such mark: a reply is nothing to it
+  const serious = codexFinding();
+  const asIs = { ledger: ledger([serious]), ...repliedAt(serious.id, 81) };
+  assert.deepEqual(decide(input(asIs)).due.codex, [serious]);
+  const [kept] = decide(input({ ...asIs, rechecks: looked(serious, 'not_fixed', 'not_fixed') })).ledger.findings;
+  assert.deepEqual(kept, { ...serious, rechecks: 1, last_rechecked_head: B });
+});
+
+test('a reply brings no other finding back: a serious one, one of Claude, one that holds nothing, or one with no reply', () => {
+  const at = { first_head: A, rechecks: 1, last_rechecked_head: B };
+  for (const f of [
+    ...[0, 1, null].map((prio) => codexFinding({ prio, first_head: B })),
+    codexFinding({ first_head: A, state: 'capped', rechecks: 5, last_rechecked_head: B }),
+    ...[0, 1, 2, null].map((prio) => finding({ prio, first_head: B })),
+    minor({ blocking: false }),
+    minor({ prio: 3, blocking: false }),
+    minor({ ...at, disputed: true }),
+    minor({ ...at, state: 'closed', closed_head: B }),
+  ]) {
+    const out = decide(input({ ledger: ledger([f]), ...repliedAt(f.id, 81) }));
+    assert.deepEqual(out.due, NO_DUE, JSON.stringify([f.lane, f.prio, f.state, f.blocking, f.disputed]));
+  }
+  const f = minor();
+  assert.deepEqual(decide(input({ ledger: ledger([f]), ...repliedAt('codex:902.1:9', 81) })).due, NO_DUE);
+  assert.deepEqual(decide(input({ ledger: ledger([f]), accepted: [accept(f)], ...repliedAt(f.id, 81) })).due, NO_DUE);
+});
+
+test('a reply posted while a re-check runs is read by the next one, whatever that re-check found', () => {
+  // `before`: the newest reply the re-check was sent; 82 came while its models ran.
+  for (const [f, before] of [[minor({ first_head: A }), undefined], [minor({ first_head: A }), 81], [minor(), 81]]) {
+    const name = JSON.stringify([f.first_head, before]);
+    const now = { ledger: ledger([f]), ...repliedAt(f.id, 82) };
+    const out = decide(input({ ...now, rechecks: looked(f, 'not_fixed', 'not_fixed', before) }));
+    const [kept] = out.ledger.findings;
+    assert.deepEqual([kept.last_rechecked_head, kept.reply_read, kept.disputed], [B, before, false], name);
+    assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' }, name);
+    assert.deepEqual(out.due.codex, [asked(kept, 82)], name);
+    // the same result once more, from a run that overlapped, changes nothing
+    const twice = decide(input({ ledger: out.ledger, ...repliedAt(f.id, 82), rechecks: looked(f, 'fixed', 'fixed', before) }));
+    assert.deepEqual(twice.ledger.findings, [kept], name);
+    const after = decide(input({ ledger: out.ledger, ...repliedAt(f.id, 82), rechecks: looked(kept, 'disputed', 'not_fixed', 82) }));
+    assert.deepEqual(verdict(after), ANSWERED, name);
+  }
+});
+
+test("a re-check speaks only of the finding it was asked of: another one that took its id since is not let go, and has its own", () => {
+  // A comment gave the id to one finding while the Codex run still went; its result gives it to another.
+  const judged = minor({ first_head: A, text: 'Name the constant' });
+  for (const [f, other] of [
+    [minor({ first_head: A }), judged],
+    [codexFinding({ first_head: A }), { ...judged, prio: 1 }],
+    [minor({ first_head: A }), codexFinding({ first_head: A })], // the same words, another priority
+    [minor({ first_head: A }), minor({ first_head: C })], // and another commit
+  ]) {
+    for (const status of ['disputed', 'fixed']) {
+      const name = JSON.stringify([f.prio, other.text, other.prio, status]);
+      const out = decide(input({ ledger: ledger([f]), ...repliedAt(f.id, 81), rechecks: { codex: recheck('codex', B, [{ id: f.id, finding: asked(other, 81), runs: [run(status), run(status)] }]) } }));
+      assert.deepEqual(out.ledger.findings, [f], name);
+      assert.deepEqual(verdict(out), { conclusion: null, title: 'waiting: re-check of 1 earlier finding(s)' }, name);
+      assert.equal(out.due.codex.length, 1, name);
+    }
+  }
+  // Its text told more fully since, as a run's own result tells it, is the same finding.
+  const f = codexFinding({ first_head: A });
+  const out = decide(input({ ledger: ledger([f]), rechecks: looked({ ...f, text: `${f.text}\nmore`, detail: 'cut' }, 'fixed', 'fixed') }));
+  assert.equal(out.ledger.findings[0].state, 'closed');
+});
+
+test("a Codex re-check that doesn't say which finding it judged is a failed one", () => {
+  const f = minor({ first_head: A });
+  for (const finding of [undefined, null, 'codex:902.1:0', {}, { ...f, text: undefined }]) {
+    const out = decide(input({ ledger: ledger([f]), rechecks: { codex: recheck('codex', B, [{ id: f.id, ...(finding !== undefined && { finding }), runs: [run('disputed'), run('disputed')] }]) } }));
+    assert.deepEqual(verdict(out), { conclusion: 'failure', title: 'lane error: Codex re-check failed; the next gate run retries' }, JSON.stringify(finding));
+    assert.deepEqual(out.ledger.findings, [f]);
+  }
+});
+
+test('a ledger whose finding names a reply that is no comment id is refused', () => {
+  for (const reply_read of ['81', 0, -1, 1.5, null]) {
+    assert.throws(() => readLedger(writeLedger(ledger([minor({ reply_read })]))), /bad reply_read/, String(reply_read));
+  }
+});
+
+test('the summary tells the author how to let a minor finding go, only while one holds', () => {
+  const says = (findings) => /answers it in a comment/.test(decide(input({ ledger: ledger(findings) })).summary);
+  // only what the re-check takes for an answer (review-gate-recheck-prompt.md, `disputed`)
+  assert.match(decide(input({ ledger: ledger([minor()]) })).summary, /in a comment on the pull request: why it is wrong, or a link to the tracked issue that takes it up\. Agreeing with it but leaving it as it is does not\./);
+  assert.equal(says([minor()]), true);
+  assert.equal(says([minor({ state: 'capped', rechecks: 5, last_rechecked_head: B })]), true);
+  for (const f of [answeredMinor(), codexFinding({ first_head: B }), finding({ prio: 2, first_head: B }), minor({ blocking: false })]) assert.equal(says([f]), false, f.lane);
 });
 
 // ---------------------------------------------------------------- accepting one finding
