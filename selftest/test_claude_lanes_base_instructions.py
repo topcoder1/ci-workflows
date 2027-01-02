@@ -559,12 +559,24 @@ def test_a_folder_whose_name_is_not_utf8_is_covered(tmp_path):
     assert checkout.tree() == {"app.py": "x = 1\n"}
 
 
-def test_the_files_are_written_with_the_bases_attributes(tmp_path):
-    base = {"src/CLAUDE.md": "@guide.md\n", "src/guide.md": "base\n"}
-    encoding = "*.md working-tree-encoding=UTF-16\n"
-    checkout = after_the_step(tmp_path, base, {"src/.gitattributes": encoding})
+@pytest.mark.parametrize(
+    "attribute", ["working-tree-encoding=UTF-16", "text eol=crlf", "ident"]
+)
+def test_the_files_are_written_with_the_bases_attributes(attribute, tmp_path):
+    base = {"src/CLAUDE.md": "@guide.md $Id$\n", "src/guide.md": "base $Id$\n"}
+    checkout = Checkout(tmp_path, base, {"src/.gitattributes": f"*.md {attribute}\n"})
+    # The PR leaves the files themselves alone, so git's index has them as they
+    # are on disk. In a real checkout they are older than the index, and git
+    # then takes them for written; in the fixture's own second it looks inside.
+    for name, text in base.items():
+        assert (checkout.repo / name).read_bytes() != text.encode()
+        os.utime(checkout.repo / name, (1_700_000_000, 1_700_000_000))
+    git(checkout.repo, "update-index", "--refresh")
+    result = run_step(checkout)
+    assert result.returncode == 0, result.stdout + result.stderr
     for name, text in base.items():
         assert (checkout.repo / name).read_bytes() == text.encode()
+    assert_git_shows_the_pr(checkout)
 
 
 def test_a_file_lfs_keeps_stays_a_pointer(tmp_path):
@@ -785,6 +797,7 @@ def test_a_base_sha_that_is_no_commit_here_fails(base, tmp_path):
         "ls-tree",
         "diff",
         "cat-file blob",
+        "read-tree",
         "restore",
         "ls-files",
         "update-index",

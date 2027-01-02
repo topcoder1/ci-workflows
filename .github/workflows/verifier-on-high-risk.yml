@@ -431,11 +431,12 @@ jobs:
               print("    | " + re.sub(r"##\[", "#?[", line))
 
 
-          def git(command, *args, names=()):
+          def git(command, *args, names=(), **environment):
               done = subprocess.run(
                   ["git", "--literal-pathspecs", "--attr-source=" + BASE, command, *args],
                   input=b"".join(name + b"\0" for name in names),
                   capture_output=True,
+                  env={**os.environ, **environment},
               )
               for line in done.stderr.splitlines():
                   show(line.decode("ascii", "backslashreplace"))
@@ -535,9 +536,14 @@ jobs:
               if not restore:
                   print("The PR leaves the instruction files as the base has them.")
                   return
+              # With an index that knows no file on disk: by the checkout's own, git
+              # passes over a file whose content the PR leaves as it is, also where
+              # the PR's attributes wrote it.
+              fresh = os.path.join(os.environ["RUNNER_TEMP"], "base-instructions-index")
+              git("read-tree", "HEAD", GIT_INDEX_FILE=fresh)
               git(
                   "restore", "--source=" + BASE, "--worktree",
-                  "--pathspec-from-file=-", "--pathspec-file-nul", names=restore,
+                  "--pathspec-from-file=-", "--pathspec-file-nul", names=restore, GIT_INDEX_FILE=fresh,
               )
               # git goes on showing the PR's versions, from its index. Not at the
               # root, where the action's own `git checkout` passes over such files.
