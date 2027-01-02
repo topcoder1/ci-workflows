@@ -52,7 +52,9 @@ QUESTION = (
     "for example because a diff, file or command it needed failed or was cut "
     "short. Otherwise reply VERDICT: REGRESSION if it reports any regression or "
     "other problem not marked [P3], and VERDICT: CLEAN if it reports none, or "
-    "only [P3] items."
+    "only [P3] items. A remark that a test is missing, or that no test covers "
+    "something, is no problem for this line unless the review lists it as a "
+    "finding marked [P0], [P1] or [P2]."
 )
 
 # What the pinned CLI printed for a test repository's change (2026-12-16), cut

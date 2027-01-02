@@ -1731,8 +1731,7 @@ jobs:
       # explanation, then the findings, dropping the correctness field
       # (codex-rs/protocol/src/review_format.rs, render_review_output_text, in
       # 0.158.0 and the same file in 0.177.4). A verdict line the model puts in
-      # its explanation
-      # prints above the findings, never last.
+      # its explanation prints above the findings, never last.
       #
       # So where the comment job would read a clean or a regression verdict
       # with no trailer, its lane-error case, this step adds the line. Where
@@ -1746,9 +1745,13 @@ jobs:
       # question offers a third answer, REVIEW INCOMPLETE, for a review that
       # did not read the whole change: without the line such a review was a
       # lane error, and a question with only two answers could turn it into a
-      # clean one. That answer, too, leaves the lane error. The
-      # question runs in Codex's read-only sandbox (on a runner it can start no
-      # command; see the sandbox note in the review step), on the pinned model.
+      # clean one. That answer, too, leaves the lane error. The question's last
+      # sentence, there since 2027-01-01, is the gate's own rule: a request for
+      # a test holds no merge. Most clean reviews remark on a missing test.
+      # gpt-5.6-sol answered CLEAN to them without it (23 of 23 clean reviews,
+      # 14 with such a remark); gpt-6.2-sol answered REGRESSION to its first.
+      # The question runs in Codex's read-only sandbox (on a runner it can start
+      # no command; see the sandbox note in the review step), on the pinned model.
       # Anything else leaves the verdict as it was, and the gate reads a lane
       # error as before: no session id, a call that fails or outlasts the time
       # limit, another model, any other answer, a review the gate's own reading
@@ -1857,7 +1860,7 @@ jobs:
           VERDICT: REGRESSION
           VERDICT: CLEAN
           REVIEW INCOMPLETE
-          Reply REVIEW INCOMPLETE if the review above did not read the whole change, for example because a diff, file or command it needed failed or was cut short. Otherwise reply VERDICT: REGRESSION if it reports any regression or other problem not marked [P3], and VERDICT: CLEAN if it reports none, or only [P3] items."
+          Reply REVIEW INCOMPLETE if the review above did not read the whole change, for example because a diff, file or command it needed failed or was cut short. Otherwise reply VERDICT: REGRESSION if it reports any regression or other problem not marked [P3], and VERDICT: CLEAN if it reports none, or only [P3] items. A remark that a test is missing, or that no test covers something, is no problem for this line unless the review lists it as a finding marked [P0], [P1] or [P2]."
           # As in the review step: stderr, the running transcript, through the
           # redactor into this log, its workflow-command prefixes broken on
           # the way; stdout, the answer alone, to a file.
