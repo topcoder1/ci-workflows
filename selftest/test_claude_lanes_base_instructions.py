@@ -705,7 +705,7 @@ def test_the_log_names_what_was_put_back(tmp_path):
 
 def test_the_prompt_says_which_files_on_disk_are_not_the_prs(tmp_path):
     base = {
-        "CLAUDE.md": "@package.json @docs/caf\u00e9.md\n",
+        "CLAUDE.md": "@package.json @docs/caf\u00e9.md @docs/PR-only.md\n",
         "package.json": "base\n",
         "docs/caf\u00e9.md": "base\n",
     }
@@ -714,6 +714,7 @@ def test_the_prompt_says_which_files_on_disk_are_not_the_prs(tmp_path):
         "package.json": "PR-head\n",
         "docs/caf\u00e9.md": None,
         "app.py": "x = 2\n",
+        "docs/PR-only.md": "PR-head\n",
         "src/.claude/rules/PR-name.md": "PR-head\n",
     }
     note = note_of(after_the_step(tmp_path, base, pr))
@@ -722,11 +723,12 @@ def test_the_prompt_says_which_files_on_disk_are_not_the_prs(tmp_path):
     assert note.endswith(
         ' The base branch\'s too: "docs/caf\\u00e9.md", "package.json".'
     )
-    assert "PR-name" not in note and "app.py" not in note
+    assert not re.search("PR-name|PR-only|app.py", note)
 
 
-def test_the_prompt_names_the_files_of_a_folder_put_back_whole(tmp_path):
-    base = {"src/CLAUDE.md": "base\n", "src/app.py": "base\n"}
+@pytest.mark.parametrize("name", ["CLAUDE.md", ".claude/settings.json"])
+def test_the_prompt_names_the_files_of_a_folder_put_back_whole(name, tmp_path):
+    base = {f"src/{name}": "base\n", "src/app.py": "base\n"}
     pr = {**dict.fromkeys(base), "src": Symlink("lib"), "lib/app.py": "PR-head\n"}
     checkout = after_the_step(tmp_path, base, pr)
     assert (checkout.repo / "src" / "app.py").read_text() == "base\n"
