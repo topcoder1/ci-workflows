@@ -47,7 +47,7 @@
 #      page failing), in either listing. In safe-paths' classify step that
 #      means its revoking verdict: a failed call ending the step first would
 #      leave no verdict, and the revoke step would not fire.
-#   5. Controls: plain names, with spaces and non-ASCII letters, classify as
+#   5. Controls: plain names, with spaces, classify as
 #      before; a plain gated path still gates.
 #   6. Mutation controls: the same step with the guard's test replaced by
 #      `false` does NOT fail closed on the cases of 1 and 2, so those verdicts
@@ -152,7 +152,7 @@ printf '%s' '[{"filename":"docs/deploy\ndocs/x.sh","status":"added"}]' > "$T/fx/
 printf '%s' '[{"filename":"docs/guide.md","previous_filename":"docs/old\tguide.md","status":"renamed"}]' > "$T/fx/tab-rename.json"
 printf '%s' '[{"filename":"docs/notes\u007f.md","status":"added"}]' > "$T/fx/del.json"
 printf '%s' '[{"filename":"docs/guide.md","previous_filename":"docs/old\u001fguide.md","status":"renamed"}]' > "$T/fx/us-rename.json"
-printf '%s' '[{"filename":"docs/My Notes/résumé.md","status":"modified"},{"filename":"docs/guide.md","previous_filename":"docs/old guide.md","status":"renamed"}]' > "$T/fx/plain.json"
+printf '%s' '[{"filename":"docs/My Notes/resume.md","status":"modified"},{"filename":"docs/guide.md","previous_filename":"docs/old guide.md","status":"renamed"}]' > "$T/fx/plain.json"
 printf '%s' '[{"filename":"docs/customer/terms.md","status":"modified"},{"filename":"docs/legal/aup.md","status":"modified"}]' > "$T/fx/gated.json"
 
 # The stub's output for a line-break fixture under a plain `.filename` filter:
@@ -330,6 +330,16 @@ benign() {
     sp_tier3) echo hold=0 ;;
   esac
 }
+# The same for a name holding a tab, where no guard stopped it: the fleet
+# regex's last pattern takes one as it takes a character outside ASCII
+# (test_non_ascii_paths.sh), so the two regex steps hold it anyway.
+benign_tab() {
+  case "$1" in
+    am_risk) echo risky=1 ;;
+    sp_classify) echo all_safe=0 reason=risk-tier-hold ;;
+    *) benign "$1" ;;
+  esac
+}
 # The verdict of each lane on the gated fixture: a caller-sensitive customer
 # doc beside a fleet-gated legal doc.
 gated() {
@@ -369,7 +379,7 @@ for lane in $LANES; do
   # 5. Controls.
   run_lane "$lane" plain
   # shellcheck disable=SC2046 # word-split the key=value list on purpose
-  expect_verdict "$lane" "control: plain names with spaces and non-ASCII letters classify as before" $(benign "$lane")
+  expect_verdict "$lane" "control: plain names with spaces classify as before" $(benign "$lane")
   run_lane "$lane" gated
   # shellcheck disable=SC2046
   expect_verdict "$lane" "control: a plain gated path still gates" $(gated "$lane")
@@ -381,7 +391,7 @@ for lane in $LANES; do
     expect_verdict "$lane" "control: unguarded, the $(escape_fixture "$lane") name is read as two benign names (the escape)" $(benign "$lane")
     run_lane "$lane" tab-rename unguarded
     # shellcheck disable=SC2046
-    expect_verdict "$lane" "control: unguarded, the tab rename source is not failed closed" $(benign "$lane")
+    expect_verdict "$lane" "control: unguarded, the tab rename source is not failed closed" $(benign_tab "$lane")
   fi
 done
 

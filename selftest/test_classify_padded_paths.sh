@@ -33,9 +33,8 @@
 #      escaped, so the padding shows in a log.
 #   2. A padded path among plain ones stops the run too.
 #   3. Controls: the excluded file itself is still excluded, a gated file still
-#      gates, names with interior spaces, accents and an emoji classify as
-#      before, blank lines are still dropped, and an empty list is still
-#      `standard`.
+#      gates, names with interior spaces classify as before, blank lines are
+#      still dropped, and an empty list is still `standard`.
 #   4. Mutation controls: with the stop's test replaced by `false`, the padded
 #      names classify by their REAL names, so nothing else trims them; and each
 #      one's trimmed reading classifies `trivial` under the same rules, so the
@@ -166,10 +165,10 @@ expect_stop "a padded path after plain ones stops the run" '"docs/customer/ "' \
 # 3. Controls.
 expect_class classify.mjs trivial "control: the excluded file itself is still excluded" 'docs/customer/public.md'
 expect_class classify.mjs sensitive "control: a gated file still gates" 'docs/customer/terms.md'
-expect_class classify.mjs sensitive "control: a gated name with interior spaces, accents and an emoji still gates" \
-  'docs/customer/My Terms résumé 🚀.md'
-expect_class classify.mjs trivial "control: a docs name with interior spaces, accents and an emoji classifies as before" \
-  'docs/My Notes/résumé 🚀.md'
+expect_class classify.mjs sensitive "control: a gated name with interior spaces still gates" \
+  'docs/customer/My Terms of use.md'
+expect_class classify.mjs trivial "control: a docs name with interior spaces classifies as before" \
+  'docs/My Notes/my resume.md'
 expect_class classify.mjs trivial "control: blank lines are still dropped (kept, one would read as an unmatched path: standard)" \
   '' 'docs/guide.md' '' '' 'docs/My Notes/a.md' ''
 expect_class classify.mjs standard "control: an empty list is still standard" ''

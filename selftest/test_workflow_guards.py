@@ -72,6 +72,7 @@ _SHELL_SELFTESTS = [
     "selftest/test_dependabot_pat_warning.sh",
     "selftest/test_findings_reply_narrowing.sh",
     "selftest/test_lint_prettier_check_untrusted_head.sh",
+    "selftest/test_non_ascii_paths.sh",
     "selftest/test_pr_classify_rename_sources.sh",
     "selftest/test_pr_files_listing.sh",
     "selftest/test_prettier_glob_brace_expansion.sh",

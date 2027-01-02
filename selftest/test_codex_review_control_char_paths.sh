@@ -112,7 +112,7 @@ printf '%s' '[{"filename":"docs/guide.md","previous_filename":"docs/old\tguide.m
 printf '%s' '[{"filename":"docs/notes\u007f.md","status":"added"}]' > "$T/fx/del.json"
 printf '%s' '[{"filename":"docs/guide.md","previous_filename":"docs/old\u001fguide.md","status":"renamed"}]' > "$T/fx/us-rename.json"
 printf '%s' '[{"filename":"docs/customer/My Terms/résumé 🚀.md","status":"modified"},{"filename":"docs/x/CONTROL-CHARACTER-IN-PATH","status":"added"},{"filename":"docs/guide.md","previous_filename":"docs/old guide.md","status":"renamed"}]' > "$T/fx/plain-gated.json"
-printf '%s' '[{"filename":"docs/My Notes/résumé.md","status":"modified"},{"filename":"docs/guide.md","previous_filename":"docs/old guide.md","status":"renamed"}]' > "$T/fx/plain.json"
+printf '%s' '[{"filename":"docs/My Notes/resume.md","status":"modified"},{"filename":"docs/guide.md","previous_filename":"docs/old guide.md","status":"renamed"}]' > "$T/fx/plain.json"
 
 # Under a plain `.filename` filter the line-break fixture prints two lines for
 # one name: the fixture exercises the split, so a fail-closed verdict on it is

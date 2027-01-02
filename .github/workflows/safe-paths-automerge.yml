@@ -276,6 +276,8 @@ jobs:
           # COPIED VERBATIM from the `patterns=` block in
           # claude-author-automerge.yml. selftest/test_safe_paths_risk_tier_hold.sh
           # re-derives both and fails on drift — edit both or neither.
+          # Both tiers match in any letter case, as that step does; the safe
+          # globs below do not, since a match there releases.
           risk_tier_overrides='^(.*/)?(auth|login|signin|signup|logout|session[s]?|oauth|oauth2|sso|jwt|mfa|totp|webauthn|passkey)(/|\.(py|go|ts|tsx|js|jsx)$|$)
           ^(.*/)?secret[s]?(/|\.(py|go|ts|tsx|js|jsx)$|$)
           ^(.*/)?\.env($|\..*)
@@ -320,7 +322,8 @@ jobs:
           ^deploy/.*
           (^|/)deploy.*\.(sh|ya?ml)$
           (^|/)ml/predictor\.(py|go|ts|js)$
-          (^|/)ml/retrain\.(py|go|ts|js)$'
+          (^|/)ml/retrain\.(py|go|ts|js)$
+          [^ -~]'
 
           # A rename reports ONLY its destination in `.filename`; the source
           # path lives in `.previous_filename`. Without this, moving
@@ -357,7 +360,7 @@ jobs:
             while IFS= read -r p; do
               p="${p#"${p%%[![:space:]]*}"}"
               [ -z "$p" ] && continue
-              if echo "$f" | grep -Eq "$p"; then
+              if echo "$f" | grep -Eiq "$p"; then
                 override_hits="$override_hits$f"$'\n'
                 break
               fi
@@ -652,7 +655,7 @@ jobs:
             printf '%s\n' "$risk_tier_overrides" \
               | sed -e 's/^[[:space:]]*//' -e '/^$/d' > "$risk_pat_file"
             candidates=$(printf '%s\n%s\n' "$changed" "$renamed_from" \
-              | sed '/^$/d' | grep -E -f "$risk_pat_file" || true)
+              | sed '/^$/d' | grep -Ei -f "$risk_pat_file" || true)
             rm -f "$risk_pat_file"
             risk_hits=""
             annotated=""
@@ -668,7 +671,7 @@ jobs:
                 if [ "$p" = '.*\.sql$' ] && echo "$f" | grep -Eq '^\.audit/'; then
                   continue
                 fi
-                if echo "$f" | grep -Eq "$p"; then
+                if echo "$f" | grep -Eiq "$p"; then
                   risk_hits="$risk_hits$f"$'\n'
                   annotated="$annotated$f (matched: $p)"$'\n'
                   break

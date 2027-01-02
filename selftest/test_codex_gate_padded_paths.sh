@@ -30,8 +30,7 @@
 #      trailing no-break space, shown escaped. From the path-list file
 #      (CHANGED_FILES_FILE) and from the legacy CHANGED_FILES variable.
 #   2. Controls: an always_review path still runs Codex; names with interior
-#      spaces, accents and an emoji still skip as docs-only; blank lines are
-#      still dropped.
+#      spaces still skip as docs-only; blank lines are still dropped.
 #   3. Mutation controls: with the stop's test replaced by `false`, the padded
 #      names are judged by their REAL names (should_run=true), so nothing else
 #      trims them; and each one's trimmed reading skips Codex
@@ -146,8 +145,8 @@ expect_stop "a padded name in the legacy CHANGED_FILES variable stops too" '"doc
 
 # 2. Controls.
 expect_gate codex-gate.mjs true "control: an always_review path still runs Codex" 100 'docs/customer/terms.md'
-expect_gate codex-gate.mjs false "control: names with interior spaces, accents and an emoji still skip as docs-only" \
-  100 'docs/My Notes/résumé 🚀.md' 'docs/guide.md'
+expect_gate codex-gate.mjs false "control: names with interior spaces still skip as docs-only" \
+  100 'docs/My Notes/my resume.md' 'docs/guide.md'
 expect_gate codex-gate.mjs false "control: blank lines are still dropped (kept, one would read as a non-docs path and run Codex)" \
   100 '' 'docs/guide.md' '' ''
 
