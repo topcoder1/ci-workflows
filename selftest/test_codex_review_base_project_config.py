@@ -202,11 +202,18 @@ def git(repo, *arguments):
     return result.stdout
 
 
+class Gitlink:
+    """A submodule entry, in a fixture's files."""
+
+
 def stage(repo, files):
-    """Stage `files`, each path mapped to its text, a Symlink, or None to
-    delete it."""
+    """Stage `files`, each path mapped to its text, a Symlink, a Gitlink, or
+    None to delete it."""
     for path, content in files.items():
         target = repo / path
+        if isinstance(content, Gitlink):
+            make_gitlink(repo, path)
+            continue
         if content is None:
             git(repo, "--literal-pathspecs", "rm", "-q", "--", path)
             continue
