@@ -19,7 +19,7 @@
 //   Every event computes in full: on a new head no lane has ended, so it posts pending, unless
 //   the reviews of an earlier head with the same patch count there (carriedLanes).
 // --due-out <dir>: always writes due-claude.json and due-codex.json (Array<{pr, head_sha,
-//   findings}>, at most 20 findings per lane across the run's PRs) and prints
+//   findings}>, for Codex with base_ref and maybe withheld_paths, at most 20 findings per lane across the run's PRs) and prints
 //   recheck_claude=true|false and recheck_codex=true|false for GITHUB_OUTPUT, a failed
 //   run included. Nothing else goes to stdout; the log goes to stderr.
 // --rechecks <dir>: recheck-<lane>.json (RecheckResult[]) or a recheck-<lane>.failed marker.
@@ -208,7 +208,9 @@ export function main(argv, deps = {}) {
       out: deps.stdout ?? ((text) => process.stdout.write(text)),
       tmpRoot,
       rules: new Map(),
+      codexCallers: new Map(),
       codexFilters: new Map(),
+      bases: new Map(), // each PR's base branch, as last read
       runHeads: new Map(),
     });
   } catch (e) {
@@ -500,7 +502,21 @@ function runGate(ctx) {
     for (const lane of LANES) {
       const room = DUE_LIMIT - due[lane].reduce((n, d) => n + d.findings.length, 0);
       const findings = (out.due?.[lane] ?? []).slice(0, Math.max(room, 0));
-      if (findings.length > 0) due[lane].push({ pr: number, head_sha: out.head, findings });
+      if (findings.length === 0) continue;
+      const entry = { pr: number, head_sha: out.head, findings };
+      if (lane === 'codex') {
+        // The re-check sends Codex the diff: without the list, it isn't asked.
+        try {
+          entry.base_ref = ctx.bases.get(number);
+          const withheld = codexWithheld(ctx, entry.base_ref);
+          if (withheld !== '') entry.withheld_paths = withheld;
+        } catch (e) {
+          ok = false;
+          ctx.log(`PR #${number}: could not tell which files its Codex caller withholds: ${e.message}; its re-check waits for the next run`);
+          continue;
+        }
+      }
+      due[lane].push(entry);
     }
   }
   if (ctx.dueOut) {
@@ -571,6 +587,7 @@ function pullRequestState(ctx, number, last) {
   }
   const head = pr.head?.sha;
   if (!SHA.test(head ?? '')) throw new Error('the PR names no head commit');
+  ctx.bases.set(number, pr.base?.ref);
   const rules = rulesFor(ctx, pr.base?.ref);
   if (rules.kind === 'off') {
     ctx.log(`PR #${number}: no review_gate key in ${RULES_PATH}: the gate is off`);
@@ -1040,6 +1057,53 @@ function inFilter(path, patterns) {
   return hit;
 }
 
+// GitHub's answer for the Codex caller's file on a branch, read once per run, a failed read too.
+function codexCaller(ctx, ref) {
+  if (!ctx.codexCallers.has(ref)) {
+    const path = ctx.config.codex_workflow.split('/').map(encodeURIComponent).join('/');
+    const read = {};
+    try {
+      read.answer = ctx.gh(['api', '-X', 'GET', `repos/${ctx.repo}/contents/${path}`, '-f', `ref=${ref}`]);
+    } catch (e) {
+      read.error = e;
+    }
+    ctx.codexCallers.set(ref, read);
+  }
+  const { answer, error } = ctx.codexCallers.get(ref);
+  if (error) throw error;
+  return answer;
+}
+
+// What the Codex caller on a branch gives codex-review.yml's `withheld_paths`, every job's list
+// joined, a path per line; '' for none, or no caller there. Throws where it can't tell: an unread
+// or unparseable file, one with a carriage return outside a CRLF line ending (as in readRules), or
+// a list GitHub would fill in as it runs.
+function codexWithheld(ctx, ref) {
+  let answer;
+  try {
+    answer = codexCaller(ctx, ref);
+  } catch (e) {
+    if (e.status === 404) return '';
+    throw e;
+  }
+  const bytes = wholeFile(JSON.parse(answer));
+  if (bytes === null) throw new Error('the answer did not bring the whole file');
+  const text = bytes.toString('utf8');
+  if (/\r(?!\n)/.test(text)) throw new Error('a carriage return outside a CRLF line ending');
+  const doc = parseDocument(text);
+  if (doc.errors.length > 0) throw new Error(`unparseable: ${doc.errors[0].message}`);
+  if (doc.warnings.length > 0) throw new Error(`not plain YAML: ${doc.warnings[0].message}`);
+  // GitHub reads an input's name in any letter case.
+  const lists = Object.values(doc.toJS()?.jobs ?? {})
+    .flatMap((job) => Object.entries(job?.with ?? {}))
+    .filter(([name, list]) => name.toLowerCase() === 'withheld_paths' && list !== '')
+    .map(([, list]) => list);
+  if (lists.some((list) => typeof list !== 'string' || list.includes('${{'))) {
+    throw new Error('withheld_paths is not plain text there');
+  }
+  return lists.join('\n');
+}
+
 // The Codex caller's pull_request path filter on a branch, read once per run:
 // {key: 'paths-ignore' | 'paths', patterns}, or null for none.
 function codexFilter(ctx, ref) {
@@ -1062,8 +1126,7 @@ function readCodexFilter(ctx, ref) {
   };
   let doc;
   try {
-    const answer = ctx.gh(['api', '-X', 'GET', `repos/${ctx.repo}/contents/${path}`, '-f', `ref=${ref}`]);
-    const bytes = wholeFile(JSON.parse(answer));
+    const bytes = wholeFile(JSON.parse(codexCaller(ctx, ref)));
     if (bytes === null) return none('the answer did not bring the whole file');
     const text = bytes.toString('utf8');
     if (/\r(?!\n)/.test(text)) return none('a carriage return outside a CRLF line ending');

@@ -158,6 +158,12 @@ function fakeGh(w, clock) {
       return JSON.stringify([list]);
     };
     let m;
+    if ((m = path.match(/^\/git\/trees\/([0-9a-f]{40})\?recursive=1$/))) {
+      const at = Object.keys(w.contents).filter((k) => k.startsWith(`${m[1]}:`));
+      const tree = at.map((k) => ({ path: k.slice(41), mode: '100644', type: 'blob' }));
+      for (const link of w.links ?? []) tree.push({ path: link, mode: '120000', type: 'blob' });
+      return JSON.stringify({ tree, truncated: w.truncated ?? false });
+    }
     if ((m = path.match(/^\/compare\/(.+)$/))) {
       assert.ok(args.includes('Accept: application/vnd.github.diff'), `fake gh: not the diff media type: ${line}`);
       if (w.diffs?.[m[1]] === undefined) throw notFound(path);
@@ -1587,6 +1593,132 @@ test('a detail of 2,000 characters is read whole; one of 2,001 fails the job', a
 // 404 is all the script knows, and the code may live on under another path.
 const DELETED_NOTE =
   'FILE DELETED AT HEAD means only that this commit has no file at that path. The code may have moved or been renamed, or the place may name a wrong path, so look for the code in the diff before you call the finding obsolete.';
+
+// --- withheld paths ------------------------------------------------------------------------
+
+// A pull request that changes a made-up file under mail/voice, adds one there, moves one out,
+// deletes one and leaves one to the whole diff, beside src/app.py.
+function withheldWorld() {
+  const line = (n) => `@@ -1 +1 @@\n-QUOTED-MAIL old ${n}\n+QUOTED-MAIL new ${n}`;
+  const big = ['diff --git a/mail/voice/big.md b/mail/voice/big.md', '--- a/mail/voice/big.md', '+++ b/mail/voice/big.md', line(5)];
+  return world({
+    files: {
+      7: [
+        { filename: 'mail/voice/profile.md', status: 'modified', patch: line(1) },
+        { filename: 'mail/voice/new.md', status: 'added', patch: line(2) },
+        { filename: 'docs/moved.md', previous_filename: 'mail/voice/old.md', status: 'renamed', patch: line(3) },
+        { filename: 'mail/voice/gone.md', status: 'removed', patch: line(4) },
+        { filename: 'mail/voice/big.md', status: 'modified' },
+        { filename: 'mail/voice-notes.md', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+A NEIGHBOUR' },
+        { filename: 'src/app.py', status: 'modified', patch: PATCH },
+      ],
+    },
+    contents: {
+      [`${B}:src/app.py`]: APP_PY,
+      [`${B}:mail/voice/profile.md`]: 'QUOTED-MAIL whole file',
+      [`${B}:mail/voice/untouched.md`]: 'QUOTED-MAIL whole untouched file',
+      [`${B}:docs/moved.md`]: 'QUOTED-MAIL whole moved file',
+    },
+    diffs: { [`${BASE}...${B}`]: big.join('\n') },
+  });
+}
+
+test('a withheld file is named in the diff with no line of it, and never read as the flagged file', async () => {
+  const untouched = 'mail/voice/untouched.md:1'; // not among the pull request's files
+  for (const where of ['src/app.py:4', 'mail/voice/profile.md:1', './mail/voice/profile.md:1', untouched, 'docs/moved.md:1']) {
+    const run = (paths) =>
+      recheck({
+        lane: 'codex',
+        w: withheldWorld(),
+        dueFile: [{ ...due('codex', { where })[0], withheld_paths: paths }],
+        answers: [fixed('codex'), fixed('codex')],
+      });
+    // Positive: without the list, each file's lines are in the input.
+    const open = userText((await run(undefined)).requests[0]);
+    for (const n of [1, 2, 3, 4, 5]) assert.ok(open.includes(`QUOTED-MAIL new ${n}`), `${where}: ${n}`);
+    assert.equal(open.includes('QUOTED-MAIL whole'), where !== 'src/app.py:4', where);
+
+    const r = await run('\n  mail/voice/\n');
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    for (const request of r.requests) assert.ok(!JSON.stringify(request.body).includes('QUOTED-MAIL'), where);
+    const input = userText(r.requests[0]);
+    assert.equal(count(input, "(this repository withholds this file's text from you)"), 5);
+    assert.ok(input.includes('diff --git a/mail/voice/old.md b/docs/moved.md\nrename from mail/voice/old.md'));
+    assert.ok(input.includes('A NEIGHBOUR') && input.includes(PATCH), 'the rest of the diff');
+    const readsFile = r.calls.some((c) => c.some((a) => a.includes('/contents/')));
+    assert.equal(readsFile, where === 'src/app.py:4', where);
+    if (where !== 'src/app.py:4') assert.ok(input.includes(': this repository withholds its text from you.'));
+  }
+});
+
+// GitHub's contents API answers for a symlink to a file with that file's text.
+test('with withheld paths set, a flagged symlink is not read, nor any flagged file where links cannot be told', async () => {
+  const linked = (over = {}) => {
+    const w = withheldWorld();
+    w.contents[`${B}:docs/link.md`] = 'QUOTED-MAIL through a link';
+    w.contents[`${B}:docs/in/link.md`] = 'QUOTED-MAIL through a linked folder';
+    return Object.assign(w, { links: ['docs/link.md', 'docs/in'] }, over);
+  };
+  const run = (where, paths, over) =>
+    recheck({
+      lane: 'codex',
+      w: linked(over),
+      dueFile: [{ ...due('codex', { where })[0], withheld_paths: paths }],
+      answers: [fixed('codex'), fixed('codex')],
+    });
+  const reads = (r, part) => r.calls.filter((c) => c.some((a) => a.includes(part))).length;
+  for (const where of ['docs/link.md:1', 'docs/in/link.md:1']) {
+    const open = await run(where, undefined);
+    assert.ok(userText(open.requests[0]).includes('QUOTED-MAIL through a link'), where); // positive
+    assert.equal(reads(open, '/git/trees/'), 0, 'no list: no new read');
+    const r = await run(where, 'mail/voice');
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    for (const request of r.requests) assert.ok(!JSON.stringify(request.body).includes('QUOTED-MAIL'), where);
+    assert.deepEqual([reads(r, '/git/trees/'), reads(r, '/contents/')], [1, 0]);
+  }
+  const plain = await run('src/app.py:4', 'mail/voice');
+  assert.equal(reads(plain, '/contents/'), 1, 'a plain file is still read');
+  const two = [...due('codex', { id: 'codex:1.1:0', where: 'src/app.py:4' })[0].findings, ...due('codex', { id: 'codex:1.1:1', where: 'src/app.py:5' })[0].findings];
+  const cutShort = await recheck({
+    lane: 'codex',
+    w: linked({ truncated: true }),
+    dueFile: [{ ...due('codex')[0], findings: two, withheld_paths: 'mail/voice' }],
+    answers: Array.from({ length: 4 }, () => fixed('codex')),
+  });
+  assert.ok(cutShort.requests.length > 0, cutShort.stderr + cutShort.stdout);
+  assert.deepEqual([reads(cutShort, '/git/trees/'), reads(cutShort, '/contents/')], [1, 0], 'listed once for both findings');
+});
+
+test('a pull request with another base than its list was read for is left to the next gate run', async () => {
+  for (const [base_ref, requests] of [['main', 2], ['release-1', 0], [undefined, 2]]) {
+    const r = await recheck({ lane: 'codex', dueFile: [{ ...due('codex')[0], base_ref }], answers: [fixed('codex'), fixed('codex')] });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    assert.equal(r.requests.length, requests, base_ref);
+  }
+});
+
+test('the whole diff is not fetched for a withheld file alone', async () => {
+  const run = (paths) =>
+    recheck({
+      lane: 'codex',
+      w: withheldWorld(),
+      dueFile: [{ ...due('codex')[0], withheld_paths: paths }],
+      answers: [fixed('codex'), fixed('codex')],
+    });
+  const fetched = (r) => r.calls.filter((c) => c.some((a) => a.includes('/compare/'))).length;
+  assert.deepEqual([fetched(await run(undefined)), fetched(await run('mail/voice'))], [1, 0]);
+});
+
+test('a list of withheld paths it cannot use fails the job before any GitHub read or model call', async () => {
+  for (const paths of ['\n', ' ', '/', '/\nmail/voice', '/mail', 'mail/../x', './mail', 'mail//voice', 'mail\tvoice', 'mail/voice\n..', '\u0085mail', 'mail\u200bvoice', ['mail'], null]) {
+    const r = await recheck({ lane: 'codex', dueFile: [{ ...due('codex')[0], withheld_paths: paths }] });
+    assert.equal(r.code, 1, JSON.stringify(paths));
+    assert.match(r.stdout, /^::error::.*withheld.paths/m);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.requests.length, 0);
+    assert.equal(r.written, undefined);
+  }
+});
 
 test('a file the head no longer has is "FILE DELETED AT HEAD" in the input, and the system text says what that means', async () => {
   const w = world({
