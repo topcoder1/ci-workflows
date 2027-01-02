@@ -18,7 +18,8 @@ commit, and fetching it relies on GitHub serving a commit by its SHA.
 
 A push still checks out the tip of its branch: the seed job checks that commit
 out again, and the alert job compares it with the commit that was measured
-(selftest/test_coverage_floor_main_alert.py).
+(selftest/test_coverage_floor_main_alert.py). A workflow_dispatch run checks out
+the commit it was started on.
 
 These tests take the ref from the workflow as shipped and check it out from a
 real repository with the git commands actions/checkout runs. The model of the
@@ -194,6 +195,22 @@ def test_a_push_run_still_checks_out_the_tip_of_the_branch(github, job_id):
     tip = github.commit("main moves on before the job starts")
     github.push("main", "refs/heads/main")
     assert github.checked_out(shipped_ref(job_id)) == tip
+
+
+@pytest.mark.parametrize("job_id", MEASURING)
+def test_a_dispatched_run_checks_out_the_commit_it_measured(github, job_id):
+    """A caller that tests main on a timer has no later run soon: with the tip
+    instead, a run that main moved past would compare nothing (the alert job)
+    when its coverage comes from the caller's artifact."""
+    github.event = {
+        "github.event_name": "workflow_dispatch",
+        "github.ref": "refs/heads/main",
+        "github.sha": github.base,
+    }
+    git(github.author, "switch", "-q", "main")
+    github.commit("main moves on before the job starts")
+    github.push("main", "refs/heads/main")
+    assert github.checked_out(shipped_ref(job_id)) == github.base
 
 
 # The ways the branch's name led elsewhere, so the cases above can fail.

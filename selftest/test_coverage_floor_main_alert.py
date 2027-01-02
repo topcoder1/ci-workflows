@@ -199,7 +199,8 @@ def test_the_permission_guard_catches_each_regression(mutate):
 def _expected_alert_runs(opted_in, event, ref, mode, enforce_result, cancelled):
     return (
         opted_in is True
-        and event == "push"
+        # A caller may test main on a timer, or by hand, instead of on every push.
+        and event in ("push", "workflow_dispatch")
         and ref == "refs/heads/main"
         and mode == "enforce"
         and enforce_result == "success"
@@ -213,7 +214,7 @@ def alert_decisions_wrong(alert):
     wrong = []
     for case in itertools.product(
         (True, False, None),  # the input; None on this repo's own runs
-        ("push", "pull_request", "workflow_dispatch"),
+        ("push", "pull_request", "workflow_dispatch", "schedule"),
         ("refs/heads/main", "refs/heads/release", "refs/pull/7/merge"),
         ("enforce", "seed", None),
         ("success", "failure", "cancelled", "skipped"),
@@ -236,7 +237,7 @@ def alert_decisions_wrong(alert):
     return wrong
 
 
-def test_the_alert_runs_only_for_an_opted_in_push_to_main_in_enforce_mode():
+def test_the_alert_runs_only_for_an_opted_in_run_of_main_in_enforce_mode():
     wrong = alert_decisions_wrong(load()["jobs"]["alert"])
     assert not wrong, f"{len(wrong)} wrong decisions, e.g. {wrong[:3]}"
 
@@ -250,6 +251,8 @@ def test_the_alert_runs_only_for_an_opted_in_push_to_main_in_enforce_mode():
         # It would read a verdict that never arrived.
         ("needs.enforce.result == 'success' && ", ""),
         ("!cancelled()", "always()"),
+        # A main tested on a timer could fall below its floor unseen.
+        (" || github.event_name == 'workflow_dispatch'", ""),
     ],
 )
 def test_the_alert_table_catches_each_regression(old, new):
@@ -353,8 +356,8 @@ def test_the_main_run_reports_its_verdict_and_never_fails(
 ):
     step = _main_step()
     assert step["if"] == (
-        "steps.take.outputs.mode == 'enforce' && github.event_name == 'push' "
-        "&& github.ref == 'refs/heads/main'"
+        "steps.take.outputs.mode == 'enforce' && (github.event_name == 'push' "
+        "|| github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'"
     ), step["if"]
     script = tmp_path / "main.sh"
     script.write_text(step["run"])
