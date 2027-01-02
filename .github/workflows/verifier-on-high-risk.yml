@@ -397,6 +397,145 @@ jobs:
             echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 
+      # Claude Code takes instructions from the directory it runs in, and in this
+      # checkout that is the PR's tree. This step makes the instruction files
+      # there the base commit's, at any depth, before the CLI is installed; git
+      # and the PR's diff still show the PR's. The rules are with the same script
+      # in claude-review.yml. Pinned by
+      # selftest/test_claude_lanes_base_instructions.py.
+      - name: Review with the base branch's instruction files
+        if: steps.classify.outputs.matched == 'yes'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # -I: python imports nothing from the checkout.
+          python3 -I - <<'PY'
+          import os, re, subprocess, sys
+
+          BASE = os.environ["BASE_SHA"]
+          LINK = b"120000"
+          # Every name the CLI reads instructions under, at any depth.
+          NAMES = re.compile(rb"(^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.claude)(/|$)")
+          # Those it reads as text, where `@path` imports the file at path.
+          TEXTS = re.compile(rb"(^|/)((CLAUDE(\.local)?|AGENTS)\.md|\.claude/rules/.*\.md)$")
+          IMPORT = re.compile(rb"@((?:\\ |\S){1,4096})")
+
+
+          def git(command, *args, names=()):
+              done = subprocess.run(
+                  ["git", "--literal-pathspecs", "--attr-source=" + BASE, command, *args],
+                  input=b"".join(name + b"\0" for name in names),
+                  capture_output=True,
+              )
+              # git can quote the PR's text in a message: none of it may reach
+              # the runner as a workflow command.
+              for line in done.stderr.splitlines():
+                  line = line.decode("ascii", "backslashreplace")
+                  print("    | " + re.sub(r"##\[", "#?[", line))
+              done.check_returncode()
+              return done.stdout
+
+
+          def listed(command, *args):
+              return {name for name in git(command, "-z", *args).split(b"\0") if name}
+
+
+          def parents(path):
+              parts = path.split(b"/")
+              return {b"/".join(parts[:i]) for i in range(1, len(parts))}
+
+
+          def main():
+              git("cat-file", "-e", BASE + "^{commit}")
+              base = {}  # path -> (mode, blob)
+              for entry in listed("ls-tree", "-r", BASE):
+                  mode, _, blob, path = re.split(rb"[ \t]", entry, maxsplit=3)
+                  base[path] = mode, blob.decode()
+              # What may not be the base's on disk: each file the PR changes,
+              # and every file once it changes the attributes git writes with.
+              stale = listed(
+                  "diff", "--name-only", "--no-renames", "--ignore-submodules=none", BASE, "HEAD"
+              )
+              if any(re.search(rb"(^|/)\.gitattributes$", path) for path in stale):
+                  stale |= base.keys()
+              known = stale | base.keys()
+
+              def is_link(path):
+                  return path in base and base[path][0] == LINK
+
+              def text(path):
+                  return git("cat-file", "blob", base[path][1])
+
+              def follow(path, links=0):
+                  """`path`, and every path the base's links lead it through."""
+                  path = os.path.normpath(path)
+                  for step in sorted(parents(path) | {path}):
+                      if is_link(step) and links < 40:
+                          target = os.path.join(os.path.dirname(step), text(step))
+                          return {path, step} | follow(target + path[len(step):], links + 1)
+                  return {path}
+
+              # Everything the base's instructions reach, by link or by import,
+              # read from the base commit alone: the PR's text has no say. With
+              # each path, whether it is there by its name or as an import: only
+              # by name does a link to a folder bring the folder's files.
+              reached = set()
+              queue = [(p, True) for p in base if TEXTS.search(p) or NAMES.search(p) and is_link(p)]
+              while queue:
+                  item = path, named = queue.pop()
+                  if item in reached:
+                      continue
+                  reached.add(item)
+                  if is_link(path):
+                      for end in follow(path):
+                          queue.append((end, named))
+                          if named:
+                              inside = [p for p in known if p.startswith(end + b"/")]
+                              queue += [(p, True) for p in inside if p.endswith(b".md") or is_link(p)]
+                  elif path in base and base[path][0].startswith(b"100"):
+                      for word in IMPORT.findall(text(path)):
+                          word = word.replace(b"\\ ", b" ")
+                          # The CLI leaves off what closes the word (a comma, **,
+                          # #part), so any start of it that is a file counts.
+                          for end in range(1, len(word) + 1):
+                              ends = follow(os.path.join(os.path.dirname(path), word[:end]))
+                              if ends & known:
+                                  queue += [(p, False) for p in ends]
+
+              reached = {path for path, _ in reached}
+              above = set().union(*map(parents, reached))
+              restore = {p for p in stale if NAMES.search(p) or p in reached or p in above}
+              # Where the PR made a file of the base's a folder, the file is enough.
+              restore = {p for p in restore if not parents(p) & restore & base.keys()}
+              if not restore:
+                  print("The PR leaves the instruction files as the base has them.")
+                  return
+              git(
+                  "restore", "--source=" + BASE, "--worktree",
+                  "--pathspec-from-file=-", "--pathspec-file-nul", names=restore,
+              )
+              # git goes on showing the PR's versions, from its index. Not at the
+              # root, where the action's own `git checkout` passes over such files.
+              hidden = {
+                  p for p in listed("ls-files")
+                  if (parents(p) | {p}) & restore and not NAMES.match(p)
+              }
+              git("update-index", "-z", "--skip-worktree", "--stdin", names=hidden)
+              print(f"The instruction files on disk are the base commit's: {len(restore)} path(s).")
+
+
+          try:
+              main()
+          except Exception as error:
+              print(
+                  "::error::the base branch's instruction files could not be put in place "
+                  f"({type(error).__name__}). Failing closed: nothing is reviewed. The step "
+                  "needs the PR's base commit in the checkout (fetch-depth 0)."
+              )
+              sys.exit(1)
+          PY
+
       # The Claude Code CLI this lane runs, installed at the version the job's
       # CLAUDE_CODE_VERSION pins and handed to the action below, the same step
       # claude-review.yml runs. Without it the action runs the CLI bundled with

@@ -1058,6 +1058,21 @@ arbitrary helper scripts; that's a different kind of repo.
   in the lanes that need the PR's tree, and the steps that run the PR's own code
   (`tests-runner.yml`, `tty-tests.yml` and the rest of `coverage-floor.yml`),
   which can print any command anyway.
+- `test_claude_lanes_base_instructions.py` — the three lanes that run Claude
+  Code in the PR checkout (the review, the adversarial pass, the verifier)
+  review with the base branch's instruction files at any depth, as the Codex
+  lane does with its own. Runs the shipped step in fixture merge checkouts:
+  files the PR adds, changes or deletes under `CLAUDE.md`, `CLAUDE.local.md`,
+  `AGENTS.md` and `.claude/` end as the base has them, and so do files of any
+  name that the base's instructions import (`@path`) or link to; names close to
+  those, and files only the PR's own text imports, stay the PR's. Symlinks,
+  folders and gitlinks under those names, odd file names and a
+  `.gitattributes` change are covered. The diff the review is given and git's
+  view keep the PR's changes, `claude-code-action`'s own restore still works
+  after the step, a PR that changes none of these files has nothing touched,
+  and each git call that fails stops the job. Its docstring lists what the CLI
+  was measured to read. Codex's own step is pinned by
+  `test_codex_review_base_project_config.py`.
 - `test_review_lanes_base_attributes.py` — every review lane whose model
   runs git in the PR checkout (the verifier, the adversarial pass, Codex)
   must give that model `GIT_ATTR_SOURCE=<base sha>`, so `.gitattributes`
