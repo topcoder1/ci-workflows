@@ -179,9 +179,9 @@ jobs:
       # bounds ($3-7 per review, ci-workflows#165); 2026-08-16 2.1.233's
       # tool-output offload put a 166 KB `gh pr diff` in a file the allowlist
       # can't read (a fleet pull request went red on --max-turns). The pin is the
-      # rollback lever: revert this ONE line (and --model, when the two moved
-      # together: step 3) and the fleet is back on the last known-good build
-      # within one @main resolution.
+      # rollback lever: revert this ONE line (the whole commit, when the model
+      # moved with it: step 3) and the fleet is back on the last known-good
+      # build within one @main resolution.
       #
       # Bumping the pin (manual PR to this repo, like every change here):
       #   1. bump the version below;
@@ -193,9 +193,10 @@ jobs:
       #      PreToolUse hook's updatedInput (measured on 2.1.233 and 2.1.355),
       #      and "Check what the review posted for credentials" fails any run
       #      where that no longer holds;
-      #   3. anything else -> revert the pin, and --model with it when the two
-      #      moved together (2027-01-01: claude-sonnet-5-6 was measured on
-      #      2.1.355 only).
+      #   3. anything else -> revert the pin; when the model moved with it, that
+      #      whole commit: --model, the re-check's model in review-gate.yml and
+      #      their tests go back too (2027-01-01: claude-sonnet-5-6 was measured
+      #      on 2.1.355 only).
       # Floor: --max-budget-usd enforcement (subagent spend counted, running
       # subagents stopped) needs >= 2.1.217; the pre-install step refuses to
       # review on any other version than the pin.

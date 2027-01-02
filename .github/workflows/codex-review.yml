@@ -155,8 +155,8 @@ jobs:
       # The Codex CLI version, pinned for the same reason as the model: it
       # decides which project files Codex reads from the checkout, and the
       # step "Review with the base branch's Codex project config" puts the
-      # base's copies of exactly the paths this version reads (traced on
-      # 0.158.0). A release that reads another path would read the PR's copy
+      # base's copies of every path this version reads (traced on 0.158.0 and
+      # 0.177.4). A release that reads another path would read the PR's copy
       # until that step knew of it, so the CLI moves by decision: bump this
       # AND PINNED_CLI in selftest/test_codex_cli_install.py in the same PR,
       # after re-checking which project paths the new version reads, and
@@ -489,10 +489,11 @@ jobs:
       # root and scoped AGENTS.override.md and AGENTS.md that apply to the
       # changed files, the more specific winning, read from disk. So those
       # two names count at any depth.
-      # 0.177.4 does not trust the checkout by itself. It still opens
-      # .codex/config.toml, both skills folders and .codex-plugin/plugin.json,
-      # but of these files only AGENTS.md was seen to take effect. The list
-      # stays as 0.158.0 read it, in case a checkout is ever trusted.
+      # 0.177.4 does not trust the checkout by itself. It opens AGENTS.md,
+      # .codex/config.toml, .codex/skills/, .agents/skills/ and
+      # .codex-plugin/plugin.json, applies AGENTS.md, lists the skills by name
+      # and ignores the rest of .codex/. The list stays as 0.158.0 read it, in
+      # case a checkout is ever trusted.
       #
       # This step makes the working tree's copies of all these paths the
       # base commit's, written with the base's attributes (a PR can change

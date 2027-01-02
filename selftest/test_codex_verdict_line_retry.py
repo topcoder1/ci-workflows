@@ -6,7 +6,7 @@ answer is a lane error. With CLI 0.158.0 almost no answer ends in it: `codex
 review` has the model reply in a fixed shape and prints the model's
 explanation, then its findings (codex-rs/protocol/src/review_format.rs,
 render_review_output_text), so a verdict line the model writes into its
-explanation prints above the findings. Measured with the pinned CLI and model
+explanation prints above the findings. Measured with CLI 0.158.0 and gpt-5.6-sol
 on 2026-12-16: the answer below came back with `VERDICT: REGRESSION` at the end
 of its first line, and `codex exec resume <session id> <question>` in the same
 session answered the one line on stdout, the review's banner naming the
@@ -17,7 +17,8 @@ or a regression verdict without the line, and only with a review gate mode. It
 adds the answer to the verdict only when the answer is exactly that one line.
 
 Every expectation here is written out, never read from the workflow, and each
-test runs the steps as shipped against a stand-in for CLI 0.158.0.
+test runs the steps as shipped against a stand-in for CLI 0.158.0;
+0.177.4, run on a stand-in API, resumed the session the same way.
 """
 
 import json
