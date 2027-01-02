@@ -1099,7 +1099,13 @@ def test_codex_itself_fetches_nothing():
         if re.search(r"\bgit\s+(fetch|pull|push|ls-remote)\b", line)
     ]
     steps = names(jobs()[MODEL_JOB])
-    assert steps.index(FETCH) == steps.index("Run Codex adversarial review") - 1
+    # Between the two, only the step that takes the caller's withheld paths out:
+    # it reads what the fetch brought.
+    assert steps[steps.index(FETCH) :][:3] == [
+        FETCH,
+        "Take the withheld paths out of Codex's reach",
+        "Run Codex adversarial review",
+    ]
 
 
 # -- the hand-over and the fetch, run as shipped ---------------------------------

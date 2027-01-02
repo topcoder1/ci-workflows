@@ -1051,6 +1051,58 @@ test("a reply to a minor finding counts from its Codex run's first review commen
   assert.deepEqual(verdict(onlyWrite(gate(w)).body), pending('waiting: re-check of 1 earlier finding(s)'));
 });
 
+// What the Codex caller keeps from Codex goes to its re-check, which sends Codex the diff.
+test("the due Codex findings carry the files their base branch's Codex caller withholds, and wait where the gate can't tell", () => {
+  const caller = (...lists) =>
+    `on: pull_request\njobs:\n${lists
+      .map((list, i) => `  job${i}:\n    uses: topcoder1/ci-workflows/.github/workflows/codex-review.yml@main\n${list}`)
+      .join('')}`;
+  const withheld = (...lines) => `    with:\n      withheld_paths: |\n${lines.map((l) => `        ${l}\n`).join('')}`;
+  const dueOf = (file, over = {}) => {
+    const w = Object.assign(minorWorld([reply(81)]), over);
+    if (file === undefined) delete w.codex.main;
+    else w.codex.main = file;
+    const dueOut = scratch();
+    const r = gate(w, { dueOut });
+    return { r, due: JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8')) };
+  };
+  const listed = dueOf(caller('', withheld('mail/voice', 'notes.md'), withheld('other')));
+  assert.equal(listed.r.code, 0, listed.r.stderr);
+  assert.deepEqual(listed.due.map((d) => [d.pr, d.findings.length, d.base_ref, d.withheld_paths]), [[7, 1, 'main', 'mail/voice\nnotes.md\n\nother\n']]);
+  const otherCase = dueOf(caller('    with:\n      Withheld_Paths: mail/voice\n'));
+  assert.deepEqual(otherCase.due.map((d) => d.withheld_paths), ['mail/voice']);
+  // None, and no caller at all: the file says nothing of it, as before.
+  for (const file of [caller(''), caller("    with:\n      withheld_paths: ''\n"), undefined]) {
+    const { r, due } = dueOf(file);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(due.map((d) => [d.findings.length, Object.keys(d)]), [[1, ['pr', 'head_sha', 'findings', 'base_ref']]]);
+  }
+  // A name the address would otherwise cut short, and so read as no caller.
+  const odd = gate(minorWorld([reply(81)]), { dueOut: scratch(), config: { ...CONFIG, codex_workflow: '.github/workflows/codex #1.yml' } });
+  assert.ok(odd.calls.some((c) => c.args.some((a) => a.endsWith('/contents/.github/workflows/codex%20%231.yml'))), odd.stderr);
+  // It can't tell: nothing goes to Codex, and the run is red so the next one retries.
+  const unread = [
+    [caller('    with:\n      withheld_paths: ${{ vars.PRIVATE }}\n')],
+    [caller('    with:\n      withheld_paths: [mail]\n')],
+    [caller('    with:\n      withheld_paths:\n')],
+    ['jobs: {\n'],
+    [caller('    with:\n      withheld_paths: !list mail\n')],
+    // GitHub ends the comment at the carriage return; the gate's parser reads the list as part of it
+    [caller('    # a note\r    with: {withheld_paths: mail}\n')],
+    [caller(withheld('mail')), { fail: [/pr-codex-review\.yml/] }],
+  ];
+  for (const [file, over] of unread) {
+    const { r, due } = dueOf(file, over);
+    assert.equal(r.code, 1, file);
+    assert.deepEqual(due, [], file);
+    assert.match(r.stderr, /PR #7: could not tell which files its Codex caller withholds: /);
+    assert.match(r.stdout, /^recheck_codex=false$/m);
+    // a failed read is not tried again for the same branch in the same run
+    const reads = r.calls.filter((c) => c.args.some((a) => a.endsWith('/contents/.github/workflows/pr-codex-review.yml')));
+    assert.equal(reads.length, 1, file);
+  }
+});
+
 // The re-check's own run on `findings` at head B: what the model is shown of each, and its results.
 async function recheckOn(w, findings, status) {
   const dir = scratch();
@@ -4590,6 +4642,7 @@ test('the re-check reads the due file the gate writes: each finding with its det
     {
       pr: 7,
       head_sha: B,
+      base_ref: 'main',
       findings: [
         {
           id: 'codex:c55:0',
