@@ -3999,6 +3999,7 @@ jobs:
               echo "label or status-check bypass applies."
               echo ""
               echo "If this is misclassified, edit the caller repo's \`.github/risk-paths.yml\`."
+              echo "A path holding a character outside ASCII is blocked whatever that file lists: rename it."
             fi
           } > /tmp/automerge-blocked.md
           # Is pr-classify's own notice on this PR? Only that comment counts: a
