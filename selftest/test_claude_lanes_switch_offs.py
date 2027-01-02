@@ -104,7 +104,9 @@ LANES = {
         # The CLI version the install step pins (test_claude_lanes_cli_pin.py),
         # and the paragraph the prompt adds where the review gate is on, text no
         # program reads as a setting (test_review_gate_workflow.py pins it).
-        "env": {"CLAUDE_CODE_VERSION", "REVIEW_SEVERITY"},
+        # GIT_ATTR_SOURCE: the base branch's attributes, for the action's own
+        # git (test_claude_lanes_base_instructions.py).
+        "env": {"CLAUDE_CODE_VERSION", "GIT_ATTR_SOURCE", "REVIEW_SEVERITY"},
         # The review gate's scripts: a directory made for this run under
         # RUNNER_TEMP, for the step that writes the lane result. No variable
         # the CLI reads. It is written before the Claude step, whose prompt

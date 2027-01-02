@@ -33,6 +33,7 @@ import yaml
 
 from selftest.test_codex_review_base_project_config import (
     Checkout,
+    Gitlink,
     Symlink,
     filesystem_stores_a_non_utf8_name,
     git,
@@ -154,7 +155,10 @@ def test_the_step_runs_before_the_cli_is_installed_or_run(workflow):
     between = steps[names.index(STEP) + 1 : model[0]]
     assert [s["uses"] for s in between if "uses" in s] == []
     assert step.get("if") == LANES[workflow][1]
-    assert step["env"] == {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
+    assert step["env"] == {
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "GIT_LFS_SKIP_SMUDGE": "1",
+    }
     # A failure stops the job before the model.
     assert set(step) <= {"name", "if", "env", "run"}
 
@@ -272,6 +276,12 @@ def test_files_the_bases_instructions_import_are_the_bases(tmp_path):
         "lib/style.md": "base style\n",
         "src/.claude/rules/r.md": "- @../../imported.md\n",
         "src/imported.md": "base imported\n",
+        "src/.claude/rules/deep/er/r.md": "@../../../../deeper.md\n",
+        "src/deeper.md": "base deeper\n",
+        # A no-break space ends a path for the CLI.
+        "lib/CLAUDE.md": "@one.md\u00a0@two.md\n",
+        "lib/one.md": "base one\n",
+        "lib/two.md": "base two\n",
         "docs/other.md": "base other\n",
     }
     pr = {
@@ -281,6 +291,8 @@ def test_files_the_bases_instructions_import_are_the_bases(tmp_path):
         "lib/style.md": "PR-head style\n",
         "src/absent.md": "PR-head absent\n",
         "src/imported.md": "PR-head imported\n",
+        "src/deeper.md": "PR-head deeper\n",
+        "lib/two.md": "PR-head two\n",
     }
     # Left as the PR has them: a file nothing imports, and one only the PR's
     # own text imports.
@@ -327,12 +339,76 @@ SHAPES = {
     ),
     "a linked rules folder the PR adds to": (
         {"src/.claude/rules": Symlink("../../rules"), "rules/a.md": "base\n"},
-        {"rules/a.md": "PR-head\n", "rules/b.md": "PR-head\n", "rules/c.py": "y = 2\n"},
+        {
+            "rules/a.md": "PR-head\n",
+            "rules/b.md": "PR-head\n",
+            "rules/more": Symlink("../other"),
+            "other/c.md": "PR-head\n",
+        },
         {
             "src/.claude/rules": Symlink("../../rules"),
             "rules/a.md": "base\n",
-            "rules/c.py": "y = 2\n",
+            "other/c.md": "PR-head\n",
         },
+    ),
+    "a linked .claude the PR adds to": (
+        {".claude": Symlink("conf/claude"), "conf/claude/CLAUDE.md": "base\n"},
+        {"conf/claude/settings.json": "{}\n", "conf/other.json": "{}\n"},
+        {
+            ".claude": Symlink("conf/claude"),
+            "conf/claude/CLAUDE.md": "base\n",
+            "conf/other.json": "{}\n",
+        },
+    ),
+    "a link with .. after a linked folder": (
+        {
+            "src/CLAUDE.md": Symlink("../linked/../notes.md"),
+            "linked": Symlink("deep/er"),
+            "deep/er/keep": "base\n",
+            "deep/notes.md": "base\n",
+            "notes.md": "base\n",
+        },
+        {"deep/notes.md": "PR-head\n", "notes.md": "PR-head\n"},
+        {
+            "src/CLAUDE.md": Symlink("../linked/../notes.md"),
+            "linked": Symlink("deep/er"),
+            "deep/er/keep": "base\n",
+            "deep/notes.md": "base\n",
+            "notes.md": "PR-head\n",
+        },
+    ),
+    "a path that leaves the checkout and comes back": (
+        {"CLAUDE.md": "@../checkout/docs/guide.md\n", "docs/guide.md": "base\n"},
+        {"docs/guide.md": "PR-head\n"},
+        {"CLAUDE.md": "@../checkout/docs/guide.md\n", "docs/guide.md": "base\n"},
+    ),
+    "a submodule with an imported file the PR makes a folder": (
+        {"CLAUDE.md": "@shared/guide.md\n", "shared": Gitlink()},
+        {"shared": None, "shared/guide.md": "PR-head\n", "shared/x.py": "y = 2\n"},
+        {"CLAUDE.md": "@shared/guide.md\n", "shared/x.py": "y = 2\n"},
+    ),
+    "a submodule with an imported file the PR makes a link": (
+        {"CLAUDE.md": "@shared/guide.md\n", "shared": Gitlink()},
+        {"shared": Symlink("other"), "other/guide.md": "PR-head\n"},
+        {"CLAUDE.md": "@shared/guide.md\n", "other/guide.md": "PR-head\n"},
+    ),
+    "a .claude submodule the PR makes a folder": (
+        {"src/.claude": Gitlink()},
+        {"src/.claude": None, "src/.claude/rules/r.md": "PR-head\n"},
+        {},
+    ),
+    "a submodule's folder the base imports": (
+        {"CLAUDE.md": "@shared\n", "shared": Gitlink()},
+        {"src/CLAUDE.md": "PR-head\n"},
+        {"CLAUDE.md": "@shared\n"},
+    ),
+    "a renamed CLAUDE.md": (
+        {"src/CLAUDE.md": "base, and long enough to count as a rename\n" * 9},
+        {
+            "src/CLAUDE.md": None,
+            "lib/CLAUDE.md": "base, and long enough to count as a rename\n" * 9,
+        },
+        {"src/CLAUDE.md": "base, and long enough to count as a rename\n" * 9},
     ),
     "an import through a linked folder": (
         {
@@ -447,6 +523,39 @@ def test_the_files_are_written_with_the_bases_attributes(tmp_path):
         assert (checkout.repo / name).read_bytes() == text.encode()
 
 
+@pytest.mark.parametrize("workflow", sorted(LANES))
+def test_the_actions_git_writes_with_the_bases_attributes(workflow, tmp_path):
+    # The action takes the root files from the base branch itself.
+    (action,) = [s for s in steps_of(workflow) if s.get("uses", "").startswith(ACTION)]
+    source = action["env"]["GIT_ATTR_SOURCE"]
+    base_sha = "github.event.pull_request.base.sha"
+    # Without a PR (the review runs then too) git refuses an empty name.
+    assert source == "${{ %s }}" % (
+        f"{base_sha} || 'HEAD'" if workflow == "claude-review.yml" else base_sha
+    )
+    checkout = Checkout(
+        tmp_path,
+        {"CLAUDE.md": "base\n"},
+        {".gitattributes": "CLAUDE.md working-tree-encoding=UTF-16\n"},
+    )
+    written = {}
+    for name, extra in {
+        "plain": {},
+        "lane": {"GIT_ATTR_SOURCE": checkout.base},
+    }.items():
+        (checkout.repo / "CLAUDE.md").unlink()
+        subprocess.run(
+            ["git", "checkout", "refs/remotes/origin/main", "--", "CLAUDE.md"],
+            cwd=checkout.repo,
+            env={**git_environment(), **extra},
+            check=True,
+            capture_output=True,
+        )
+        written[name] = (checkout.repo / "CLAUDE.md").read_bytes()
+    assert written["lane"] == b"base\n"
+    assert written["plain"] != b"base\n", "the fixture's attribute does nothing"
+
+
 # --- Beside the action's own restore -----------------------------------------
 
 
@@ -497,6 +606,21 @@ def test_the_actions_own_restore_still_works_after_the_step(tmp_path):
 
 
 # --- PRs that change no instructions ------------------------------------------
+
+
+def test_the_log_names_what_was_put_back(tmp_path):
+    checkout = Checkout(
+        tmp_path,
+        {"CLAUDE.md": "@app.py\n", "app.py": "x = 1\n"},
+        {"app.py": "x = 2\n", "a\n::error::b/CLAUDE.md": "PR-head\n"},
+    )
+    result = run_step(checkout)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == [
+        "The instruction files on disk are the base commit's: 2 path(s).",
+        "    | a\\n::error::b/CLAUDE.md",
+        "    | app.py",
+    ]
 
 
 def test_a_pr_that_changes_no_instructions_is_left_alone(tmp_path):

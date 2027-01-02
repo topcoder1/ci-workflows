@@ -1066,13 +1066,14 @@ arbitrary helper scripts; that's a different kind of repo.
   `AGENTS.md` and `.claude/` end as the base has them, and so do files of any
   name that the base's instructions import (`@path`) or link to; names close to
   those, and files only the PR's own text imports, stay the PR's. Symlinks,
-  folders and gitlinks under those names, odd file names and a
-  `.gitattributes` change are covered. The diff the review is given and git's
-  view keep the PR's changes, `claude-code-action`'s own restore still works
-  after the step, a PR that changes none of these files has nothing touched,
-  and each git call that fails stops the job. Its docstring lists what the CLI
-  was measured to read. Codex's own step is pinned by
-  `test_codex_review_base_project_config.py`.
+  folders and submodules under those names or on the way to an import, odd file
+  names and a `.gitattributes` change are covered. The diff the review is given
+  keeps the PR's changes, and so does git's view of the checkout below its root.
+  The log names what was put back; a checkout that has all of it already has
+  nothing touched; each git call that fails stops the job.
+  `claude-code-action`'s own restore still works after the step and writes with
+  the base's attributes. Its docstring lists what the CLI was measured to read.
+  Codex's own step is pinned by `test_codex_review_base_project_config.py`.
 - `test_review_lanes_base_attributes.py` — every review lane whose model
   runs git in the PR checkout (the verifier, the adversarial pass, Codex)
   must give that model `GIT_ATTR_SOURCE=<base sha>`, so `.gitattributes`

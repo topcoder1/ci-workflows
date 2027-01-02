@@ -81,6 +81,8 @@ jobs:
       - name: Review with the base branch's instruction files
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # A file git LFS keeps stays the pointer the checkout wrote.
+          GIT_LFS_SKIP_SMUDGE: "1"
         run: |
           set -euo pipefail
           # -I: python imports nothing from the checkout.
@@ -88,12 +90,18 @@ jobs:
           import os, re, subprocess, sys
 
           BASE = os.environ["BASE_SHA"]
-          LINK = b"120000"
+          LINK, SUBMODULE = b"120000", b"160000"
           # Every name the CLI reads instructions under, at any depth.
           NAMES = re.compile(rb"(^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.claude)(/|$)")
           # Those it reads as text, where `@path` imports the file at path.
           TEXTS = re.compile(rb"(^|/)((CLAUDE(\.local)?|AGENTS)\.md|\.claude/rules/.*\.md)$")
-          IMPORT = re.compile(rb"@((?:\\ |\S){1,4096})")
+          # From every @ on, as the CLI's blanks are not all Python's.
+          IMPORT = re.compile(rb"(?=@((?:\\ |\S){1,4096}))")
+
+
+          def show(line):
+              """A line of the PR's or of git's: none may reach the runner as a command."""
+              print("    | " + re.sub(r"##\[", "#?[", line))
 
 
           def git(command, *args, names=()):
@@ -102,11 +110,8 @@ jobs:
                   input=b"".join(name + b"\0" for name in names),
                   capture_output=True,
               )
-              # git can quote the PR's text in a message: none of it may reach
-              # the runner as a workflow command.
               for line in done.stderr.splitlines():
-                  line = line.decode("ascii", "backslashreplace")
-                  print("    | " + re.sub(r"##\[", "#?[", line))
+                  show(line.decode("ascii", "backslashreplace"))
               done.check_returncode()
               return done.stdout
 
@@ -141,19 +146,26 @@ jobs:
               def text(path):
                   return git("cat-file", "blob", base[path][1])
 
-              def follow(path, links=0):
-                  """`path`, and every path the base's links lead it through."""
-                  path = os.path.normpath(path)
-                  for step in sorted(parents(path) | {path}):
-                      if is_link(step) and links < 40:
-                          target = os.path.join(os.path.dirname(step), text(step))
-                          return {path, step} | follow(target + path[len(step):], links + 1)
-                  return {path}
+              def follow(path):
+                  """`path`, and every path the base's links lead it through,
+                  folder by folder: a link's `..` starts from where the link leads."""
+                  root, at, links = os.getcwdb(), b".", 0
+                  path = os.path.relpath(path, root)
+                  seen, todo = {path}, path.split(b"/")
+                  while todo:
+                      at = os.path.relpath(os.path.join(root, at, todo.pop(0)), root)
+                      if is_link(at) and links < 40:
+                          links += 1
+                          seen.add(at)
+                          target = text(at)
+                          todo = [b"/"] * target.startswith(b"/") + target.split(b"/") + todo
+                          at = os.path.dirname(at)
+                  return seen | {at}
 
               # Everything the base's instructions reach, by link or by import,
               # read from the base commit alone: the PR's text has no say. With
               # each path, whether it is there by its name or as an import: only
-              # by name does a link to a folder bring the folder's files.
+              # by name does a link to a folder bring all that is in the folder.
               reached = set()
               queue = [(p, True) for p in base if TEXTS.search(p) or NAMES.search(p) and is_link(p)]
               while queue:
@@ -166,7 +178,7 @@ jobs:
                           queue.append((end, named))
                           if named:
                               inside = [p for p in known if p.startswith(end + b"/")]
-                              queue += [(p, True) for p in inside if p.endswith(b".md") or is_link(p)]
+                              queue += [(p, True) for p in inside if p in stale or p.endswith(b".md") or is_link(p)]
                   elif path in base and base[path][0].startswith(b"100"):
                       for word in IMPORT.findall(text(path)):
                           word = word.replace(b"\\ ", b" ")
@@ -180,7 +192,12 @@ jobs:
               reached = {path for path, _ in reached}
               above = set().union(*map(parents, reached))
               restore = {p for p in stale if NAMES.search(p) or p in reached or p in above}
-              # Where the PR made a file of the base's a folder, the file is enough.
+              # Where the PR made a submodule of the base's a folder, its files
+              # go one by one, as git leaves a folder there alone.
+              for p in restore & set().union(*map(parents, stale)):
+                  if p in base and base[p][0] == SUBMODULE:
+                      restore.remove(p)
+              # Where it made a file of the base's a folder, the file is enough.
               restore = {p for p in restore if not parents(p) & restore & base.keys()}
               if not restore:
                   print("The PR leaves the instruction files as the base has them.")
@@ -197,6 +214,8 @@ jobs:
               }
               git("update-index", "-z", "--skip-worktree", "--stdin", names=hidden)
               print(f"The instruction files on disk are the base commit's: {len(restore)} path(s).")
+              for path in sorted(restore):
+                  show(repr(path)[2:-1])
 
 
           try:
