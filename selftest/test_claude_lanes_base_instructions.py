@@ -189,7 +189,9 @@ def test_every_lane_that_runs_the_cli_runs_one_script():
     lanes = {
         path.name
         for path in (ROOT / ".github" / "workflows").glob("*.yml")
-        if ACTION in path.read_text()
+        for job in load(path.name)["jobs"].values()
+        for step in job.get("steps", [])
+        if step.get("uses", "").startswith(ACTION)
     }
     assert lanes == set(LANES)
     assert len({the_step(workflow)["run"] for workflow in LANES}) == 1
@@ -711,11 +713,20 @@ def test_the_prompt_says_which_files_on_disk_are_not_the_prs(tmp_path):
     assert "PR-name" not in note and "app.py" not in note
 
 
+def test_the_prompt_names_the_files_of_a_folder_put_back_whole(tmp_path):
+    base = {"src/CLAUDE.md": "base\n", "src/app.py": "base\n"}
+    pr = {**dict.fromkeys(base), "src": Symlink("lib"), "lib/app.py": "PR-head\n"}
+    checkout = after_the_step(tmp_path, base, pr)
+    assert (checkout.repo / "src" / "app.py").read_text() == "base\n"
+    assert note_of(checkout).endswith(' The base branch\'s too: "src/app.py".')
+
+
 def test_the_prompts_list_of_files_has_an_end(tmp_path):
-    files = {f"docs/{n:02}.md": "base\n" for n in range(53)}
+    files = {f"docs/{n:02}-{'x' * 190}.md": "base\n" for n in range(23)}
     base = {"CLAUDE.md": " ".join("@" + name for name in files) + "\n", **files}
     note = note_of(after_the_step(tmp_path, base, dict.fromkeys(files, "PR-head\n")))
-    assert note.endswith('"docs/48.md", "docs/49.md" and 3 more.')
+    assert note.endswith('.md", 4 more.')
+    assert note.count('"docs/') == 19 and len(note) < 5000
 
 
 @pytest.mark.parametrize("workflow", sorted(LANES))
