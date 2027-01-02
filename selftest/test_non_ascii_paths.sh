@@ -116,6 +116,18 @@ else
   sed 's/^/    | /' "$T/stderr"
 fi
 
+# review-gate.mjs reads that stderr through a 1 MiB buffer, so a PR of thousands
+# of such names gets 20 lines and a count.
+many=()
+for i in $(seq 1 23); do many+=("docs/r${E_ACUTE}sum${E_ACUTE}-$i.md"); done
+expect_class classify.mjs blocked "23 such paths" "${many[@]}"
+if [ "$(grep -c 'holds a character outside ASCII' "$T/stderr")" = 20 ] \
+  && [ "$(tail -n 1 "$T/stderr")" = 'classify.mjs: and 3 more such paths.' ]; then
+  ok "stderr names 20 of them and counts the rest"
+else
+  bad "stderr should name 20 of 23 such paths and count the rest; got $(wc -l < "$T/stderr") lines, the last: $(tail -n 1 "$T/stderr")"
+fi
+
 # No blocked: list to match against, and an exclude: that would take it out.
 rules <<'YAML'
 sensitive:

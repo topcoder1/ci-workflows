@@ -67,9 +67,9 @@ arbitrary helper scripts; that's a different kind of repo.
   counts as an `always_review` match, as an entry's other letter cases do) and
   the shipped path steps of `claude-author-automerge.yml` and
   `safe-paths-automerge.yml` on a long s, the Kelvin sign, the `st` ligature,
-  accents and a zero-width character. Controls: a plain ASCII name one letter off each gated
-  folder is not held, and each script with the rule cut out reads the
-  look-alike as it used to.
+  accents and a zero-width character. Controls: a plain ASCII name one letter
+  off each gated folder is not held, and each script with the rule cut out
+  reads the look-alike as it used to.
 - `test_classify_dead_entry_guard.sh` — `classify.mjs` fails closed on the
   `risk-paths.yml` entries known to leave a pattern no changed path can match.
   An unquoted `- !scripts/deploy.sh` is a YAML tag, not text: the parser only

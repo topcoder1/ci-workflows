@@ -946,16 +946,18 @@ for (const f of changedFiles) {
 // 43 repos counted on 2027-01-01, touched by 1 commit of 27,390. Pinned by
 // selftest/test_non_ascii_paths.sh.
 const NON_ASCII = /[^\x00-\x7f]/;
-for (const f of changedFiles) {
-	if (NON_ASCII.test(f)) {
-		const shown = JSON.stringify(f)
-			.replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
-			.replace(/##\[/g, '#?[');
-		process.stderr.write(
-			`classify.mjs: ${shown} holds a character outside ASCII, so it is blocked: ` +
-				`a disk can read such a name as another folder.\n`
-		);
-	}
+const nonAscii = changedFiles.filter((f) => NON_ASCII.test(f));
+for (const f of nonAscii.slice(0, 20)) {
+	const shown = JSON.stringify(f)
+		.replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+		.replace(/##\[/g, '#?[');
+	process.stderr.write(
+		`classify.mjs: ${shown} holds a character outside ASCII, so it is blocked: ` +
+			`a disk can read such a name as another folder.\n`
+	);
+}
+if (nonAscii.length > 20) {
+	process.stderr.write(`classify.mjs: and ${nonAscii.length - 20} more such paths.\n`);
 }
 
 if (changedFiles.length === 0) {
