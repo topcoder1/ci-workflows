@@ -24,6 +24,7 @@ step but its text, which is run as shipped.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -116,6 +117,7 @@ def run_step(checkout, base=None, environment=None):
             **git_environment(),
             "BASE_SHA": checkout.base if base is None else base,
             "GIT_LFS_SKIP_SMUDGE": the_step()["env"]["GIT_LFS_SKIP_SMUDGE"],
+            "GITHUB_OUTPUT": str(checkout.runner_temp / "output"),
             "RUNNER_TEMP": str(checkout.runner_temp),
             **(environment or {}),
         },
@@ -123,6 +125,17 @@ def run_step(checkout, base=None, environment=None):
         encoding="utf-8",
         errors="surrogateescape",
     )
+
+
+def note_of(checkout):
+    """The step's output for the prompt, as the runner reads it."""
+    output = checkout.runner_temp / "output"
+    if not output.exists():
+        return ""
+    first, *lines, last = output.read_text().splitlines()
+    assert (first, last) == ("note<<END_OF_NOTE", "END_OF_NOTE")
+    assert "END_OF_NOTE" not in lines
+    return "\n".join(lines)
 
 
 def after_the_step(tmp_path, base, pr, **options):
@@ -161,7 +174,7 @@ def test_the_step_runs_before_the_cli_is_installed_or_run(workflow):
         "GIT_LFS_SKIP_SMUDGE": "1",
     }
     # A failure stops the job before the model.
-    assert set(step) <= {"name", "if", "env", "run"}
+    assert set(step) <= {"name", "id", "if", "env", "run"}
 
 
 @pytest.mark.parametrize("workflow", sorted(LANES))
@@ -676,6 +689,47 @@ def test_the_log_names_what_was_put_back(tmp_path):
     ]
 
 
+def test_the_prompt_says_which_files_on_disk_are_not_the_prs(tmp_path):
+    base = {
+        "CLAUDE.md": "@package.json @docs/caf\u00e9.md\n",
+        "package.json": "base\n",
+        "docs/caf\u00e9.md": "base\n",
+    }
+    pr = {
+        "CLAUDE.md": "@app.py\n",
+        "package.json": "PR-head\n",
+        "docs/caf\u00e9.md": None,
+        "app.py": "x = 2\n",
+        "src/.claude/rules/PR-name.md": "PR-head\n",
+    }
+    note = note_of(after_the_step(tmp_path, base, pr))
+    # A paragraph of its own, that ends with the base's files and no other.
+    assert note.startswith("\n\nSome files on disk are not this PR's version.")
+    assert note.endswith(
+        ' The base branch\'s too: "docs/caf\\u00e9.md", "package.json".'
+    )
+    assert "PR-name" not in note and "app.py" not in note
+
+
+def test_the_prompts_list_of_files_has_an_end(tmp_path):
+    files = {f"docs/{n:02}.md": "base\n" for n in range(53)}
+    base = {"CLAUDE.md": " ".join("@" + name for name in files) + "\n", **files}
+    note = note_of(after_the_step(tmp_path, base, dict.fromkeys(files, "PR-head\n")))
+    assert note.endswith('"docs/48.md", "docs/49.md" and 3 more.')
+
+
+@pytest.mark.parametrize("workflow", sorted(LANES))
+def test_each_lanes_prompt_takes_the_note(workflow):
+    (action,) = [s for s in steps_of(workflow) if s.get("uses", "").startswith(ACTION)]
+    assert the_step(workflow)["id"] == "base_instructions"
+    note = "${{ steps.base_instructions.outputs.note }}"
+    assert action["with"]["prompt"].count(note) == 1
+    # Behind the end of a line, so that without it the prompt reads as before.
+    assert re.search(
+        r"(\.|\}\})" + re.escape(note) + r"(\n|$)", action["with"]["prompt"]
+    )
+
+
 def test_a_pr_that_changes_no_instructions_is_left_alone(tmp_path):
     checkout = Checkout(
         tmp_path,
@@ -694,6 +748,7 @@ def test_a_pr_that_changes_no_instructions_is_left_alone(tmp_path):
     assert "as the base has them" in result.stdout
     after = (checkout.tree(), index.read_bytes(), index.stat().st_mtime_ns)
     assert after == before
+    assert note_of(checkout) == ""
 
 
 # --- Fail closed --------------------------------------------------------------

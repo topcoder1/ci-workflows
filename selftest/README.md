@@ -1069,8 +1069,10 @@ arbitrary helper scripts; that's a different kind of repo.
   folders and submodules under those names or on the way to an import, odd file
   names and a `.gitattributes` change are covered. The diff the review is given
   keeps the PR's changes, and so does git's view of the checkout below its root.
-  The log names what was put back; a checkout that has all of it already has
-  nothing touched; each git call that fails stops the job.
+  The log names what was put back, and each lane's prompt says which files on
+  disk are not the PR's version; a checkout that has all of it already has
+  nothing touched and its prompt unchanged; each git call that fails stops the
+  job.
   `claude-code-action`'s own restore still works after the step and writes with
   the base's attributes. Its docstring lists what the CLI was measured to read.
   Codex's own step is pinned by `test_codex_review_base_project_config.py`.
