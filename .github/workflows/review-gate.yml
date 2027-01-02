@@ -565,7 +565,7 @@ jobs:
       # 2026-04-30; the scripts use nothing newer than 20). Pinned so an image change on
       # ubuntu-latest can't change the gate's runtime in every repo at once.
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
 
@@ -691,7 +691,7 @@ jobs:
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
 
@@ -782,7 +782,7 @@ jobs:
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
 
@@ -869,7 +869,7 @@ jobs:
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
 

@@ -177,7 +177,7 @@ jobs:
       # npm and yarn say after reading .npmrc and .yarnrc in the workspace, and
       # the runner obeys workflow commands in an action's log, which no step can
       # filter. Pinned by selftest/test_merge_lanes_log_commands.py.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "20"
 
