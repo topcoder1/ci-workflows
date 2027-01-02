@@ -1615,7 +1615,6 @@ function withheldWorld() {
     diffs: { [`${BASE}...${B}`]: big.join('\n') },
   });
 }
-const codexEnv = (paths) => ({ OPENAI_API_KEY: standIn(), ...(paths === undefined ? {} : { WITHHELD_PATHS: paths }) });
 
 test('a withheld file is named in the diff with no line of it, and never read as the flagged file', async () => {
   for (const where of ['src/app.py:4', 'mail/voice/profile.md:1', './mail/voice/profile.md:1', 'docs/moved.md:1']) {
@@ -1623,12 +1622,11 @@ test('a withheld file is named in the diff with no line of it, and never read as
       recheck({
         lane: 'codex',
         w: withheldWorld(),
-        dueFile: due('codex', { where }),
-        env: codexEnv(paths),
+        dueFile: [{ ...due('codex', { where })[0], withheld_paths: paths }],
         answers: [fixed('codex'), fixed('codex')],
       });
     // Positive: without the list, each file's lines are in the input.
-    const open = userText((await run('')).requests[0]);
+    const open = userText((await run(undefined)).requests[0]);
     for (const n of [1, 2, 3, 4, 5]) assert.ok(open.includes(`QUOTED-MAIL new ${n}`), `${where}: ${n}`);
     assert.equal(open.includes('QUOTED-MAIL whole'), where !== 'src/app.py:4', where);
 
@@ -1646,10 +1644,10 @@ test('a withheld file is named in the diff with no line of it, and never read as
 });
 
 test('a list of withheld paths it cannot use fails the job before any GitHub read or model call', async () => {
-  for (const paths of ['\n', ' ', '/mail', 'mail/../x', './mail', 'mail//voice', 'mail\tvoice', 'mail/voice\n..']) {
-    const r = await recheck({ lane: 'codex', env: codexEnv(paths) });
+  for (const paths of ['\n', ' ', '/mail', 'mail/../x', './mail', 'mail//voice', 'mail\tvoice', 'mail/voice\n..', ['mail'], null]) {
+    const r = await recheck({ lane: 'codex', dueFile: [{ ...due('codex')[0], withheld_paths: paths }] });
     assert.equal(r.code, 1, JSON.stringify(paths));
-    assert.match(r.stdout, /^::error::withheld_paths: /m);
+    assert.match(r.stdout, /^::error::.*withheld.paths/m);
     assert.equal(r.calls.length, 0);
     assert.equal(r.requests.length, 0);
     assert.equal(r.written, undefined);

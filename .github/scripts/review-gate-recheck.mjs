@@ -5,7 +5,7 @@
 //   node review-gate-recheck.mjs --repo <owner/repo> --lane <claude|codex>
 //     --due <due-<lane>.json> --model <id> --out <recheck-<lane>.json>
 //
-// --due: the gate's due file (review-gate.mjs --due-out), Array<{pr, head_sha, findings}>,
+// --due: the gate's due file (review-gate.mjs --due-out), Array<{pr, head_sha, findings, withheld_paths?}>,
 //   at most 20 findings of this lane. A file it can't trust fails the job.
 // --out: RecheckResult[], one per pull request still open at its due head with a finding
 //   re-checked: {schema: 1, pr, lane, head_sha, results: [{id, finding, runs: [run, run]}]},
@@ -23,10 +23,11 @@
 // review-gate-recheck-prompt.md, beside this script. Both lanes' models answer in a JSON
 // schema (structured output) whose id is the finding's.
 //
-// WITHHELD_PATHS, set for the Codex lane from review-gate.yml's withheld_paths: one literal path
-// from the repository's root per line. A file at or under one, or that the pull request moved or
-// copied from one (as GitHub's listing says), is named in the diff with no line of it, and as
-// the flagged file it isn't read. A list it can't use fails the job.
+// An entry's `withheld_paths`, which the gate writes for the Codex lane from what its caller gives
+// codex-review.yml's input of that name: one literal path from the repository's root per line. A
+// file at or under one, or that the pull request moved or copied from one (as GitHub's listing
+// says), is named in the diff with no line of it, and as the flagged file it isn't read. It goes
+// by paths alone: a copy GitHub lists as a new file is not found. A list it can't use fails the job.
 //
 // A run is `invalid` when an answer came back that doesn't count: a reply that isn't one
 // JSON object of the asked shape for this finding, a model that stopped short or refused,
@@ -246,7 +247,6 @@ export async function main(argv, deps = {}) {
     const ctx = {
       ...args,
       key,
-      isWithheld: withheldPaths(env.WITHHELD_PATHS ?? ''),
       gh: deps.gh ?? makeGh({ env }),
       fetch: deps.fetch ?? globalThis.fetch,
       sleep: deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
@@ -363,6 +363,7 @@ function readDue(path, lane) {
       throw bad(`gives #${entry.pr} no full head commit`);
     }
     if (!Array.isArray(entry.findings) || entry.findings.length === 0) throw bad(`gives #${entry.pr} no findings`);
+    if (!['string', 'undefined'].includes(typeof entry.withheld_paths)) throw bad(`gives #${entry.pr} no text of withheld paths`);
     const ids = new Set();
     for (const f of entry.findings) {
       const ok =
@@ -407,8 +408,9 @@ function noKey(lane, env) {
 // One pull request's inputs, one per finding; null for a pull request closed, gone or
 // moved past its due head.
 function readPull(ctx, entry) {
-  const { gh, repo, log, isWithheld } = ctx;
+  const { gh, repo, log } = ctx;
   const n = entry.pr;
+  const isWithheld = withheldPaths(entry.withheld_paths ?? '');
   let pull;
   try {
     pull = JSON.parse(gh(['api', `repos/${repo}/pulls/${n}`]));

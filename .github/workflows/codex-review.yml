@@ -67,9 +67,10 @@ on:
           otherwise withhold nothing).
 
           It does not find a passage quoted in another file, and nothing
-          here binds a PR that changes the caller's own workflow. With the
-          review gate on, set review-gate.yml's input of the same name too:
-          its re-check sends Codex the PR's diff.
+          here binds a PR that changes the caller's own workflow. Write the
+          list out, never as an expression: the review gate's re-check, which
+          sends Codex the PR's diff, reads it from the caller's file on the
+          base branch.
         required: false
         type: string
         default: ""

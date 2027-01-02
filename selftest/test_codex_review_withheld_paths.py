@@ -15,8 +15,8 @@ could: every file on disk, and every object in the store with replace refs off.
 5. End to end, with a stub codex that looks for the text; the prompt's note; and
    the step with one part taken out, which must fail.
 
-The review gate's re-check, the other way a PR's text reaches Codex, has the same
-input: test_review_gate_recheck.mjs and test_review_gate_workflow.py.
+The review gate's re-check, the other way a PR's text reaches Codex, goes by the same
+list: test_review_gate_io.mjs and test_review_gate_recheck.mjs.
 
 The mail text here is made up.
 """

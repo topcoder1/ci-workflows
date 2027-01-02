@@ -455,10 +455,6 @@ on:
         description: "Write each `review-gate` result as a commit status too, so that it counts where GitHub leaves out the check suite it filed the check run in. Set it only in a caller whose job grants `statuses: write`: without that grant each gate run fails where the mode is enforce (in shadow no status is written)."
         type: boolean
         default: false
-      withheld_paths:
-        description: "Files and folders whose text must never reach Codex, one literal path per line: set it to what the Codex caller gives codex-review.yml's input of the same name. The Codex re-check then sends no line of a file there, or of one the pull request moved from there, out of the diff or as the flagged file. It goes by paths alone: unlike that review's step, it does not find a copy GitHub lists as a new file, nor one an earlier pull request moved."
-        type: string
-        default: ""
     secrets:
       ANTHROPIC_API_KEY:
         description: "The Claude lane's key. Only the recheck-claude job reads it."
@@ -806,7 +802,6 @@ jobs:
           SCRIPTS: ${{ steps.fetch.outputs.dir }}
           DUE_DIR: ${{ runner.temp }}/review-gate-due
           MODEL: ${{ inputs.codex_recheck_model }}
-          WITHHELD_PATHS: ${{ inputs.withheld_paths }}
         run: |
           set -euo pipefail
           # A missing key fails here with its cause named (a run Dependabot started gets

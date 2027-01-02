@@ -1051,6 +1051,47 @@ test("a reply to a minor finding counts from its Codex run's first review commen
   assert.deepEqual(verdict(onlyWrite(gate(w)).body), pending('waiting: re-check of 1 earlier finding(s)'));
 });
 
+// What the Codex caller keeps from Codex goes to its re-check, which sends Codex the diff.
+test("the due Codex findings carry the files their base branch's Codex caller withholds, and wait where the gate can't tell", () => {
+  const caller = (...lists) =>
+    `on: pull_request\njobs:\n${lists
+      .map((list, i) => `  job${i}:\n    uses: topcoder1/ci-workflows/.github/workflows/codex-review.yml@main\n${list}`)
+      .join('')}`;
+  const withheld = (...lines) => `    with:\n      withheld_paths: |\n${lines.map((l) => `        ${l}\n`).join('')}`;
+  const dueOf = (file, over = {}) => {
+    const w = Object.assign(minorWorld([reply(81)]), over);
+    if (file === undefined) delete w.codex.main;
+    else w.codex.main = file;
+    const dueOut = scratch();
+    const r = gate(w, { dueOut });
+    return { r, due: JSON.parse(readFileSync(join(dueOut, 'due-codex.json'), 'utf8')) };
+  };
+  const listed = dueOf(caller('', withheld('mail/voice', 'notes.md'), withheld('other')));
+  assert.equal(listed.r.code, 0, listed.r.stderr);
+  assert.deepEqual(listed.due.map((d) => [d.pr, d.findings.length, d.withheld_paths]), [[7, 1, 'mail/voice\nnotes.md\n\nother\n']]);
+  // None, and no caller at all: the file says nothing of it, as before.
+  for (const file of [caller(''), caller("    with:\n      withheld_paths: ''\n"), undefined]) {
+    const { r, due } = dueOf(file);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(due.map((d) => [d.findings.length, Object.keys(d)]), [[1, ['pr', 'head_sha', 'findings']]]);
+  }
+  // It can't tell: nothing goes to Codex, and the run is red so the next one retries.
+  const unread = [
+    [caller('    with:\n      withheld_paths: ${{ vars.PRIVATE }}\n')],
+    [caller('    with:\n      withheld_paths: [mail]\n')],
+    [caller('    with:\n      withheld_paths:\n')],
+    ['jobs: {\n'],
+    [caller(withheld('mail')), { fail: [/pr-codex-review\.yml/] }],
+  ];
+  for (const [file, over] of unread) {
+    const { r, due } = dueOf(file, over);
+    assert.equal(r.code, 1, file);
+    assert.deepEqual(due, [], file);
+    assert.match(r.stderr, /PR #7: could not tell which files its Codex caller withholds: /);
+    assert.match(r.stdout, /^recheck_codex=false$/m);
+  }
+});
+
 // The re-check's own run on `findings` at head B: what the model is shown of each, and its results.
 async function recheckOn(w, findings, status) {
   const dir = scratch();
