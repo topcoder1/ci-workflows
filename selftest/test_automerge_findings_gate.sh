@@ -19,11 +19,15 @@
 #   B2. quiet satisfied + detector clean ⇒ clear=1 reason=quiet+clean
 #   B3. quiet satisfied + detector findings ⇒ clear=0 reason=findings,
 #       --disable-auto called, sticky comment posted
+#   B3c. findings + an auto-merge state that does not read OFF after the disarm
+#       (unreadable, or still ON) ⇒ nonzero exit, so the error revoke retries
 #   B4. detector invocation error (rc=2) ⇒ nonzero exit (fail closed)
 #   B5. young activity ⇒ sleeps the remaining window, then proceeds
 #   B6. no anchor resolvable (empty commits+comments) ⇒ nonzero exit
 #   B7. our own marker comment does NOT reset the clock (no sleep)
 #   B8. chronic chatter ⇒ quiet-cap: clear=0 reason=quiet-cap + disarm
+#   B8b. quiet-cap + an auto-merge state that does not read OFF after the
+#       disarm ⇒ nonzero exit, as B3c
 #   B9. anchor read fails 3x ⇒ nonzero exit (fail closed)
 #   V1. vendored detector, --fixture: late bot P1 comment ⇒ rc=1
 #   V2. vendored detector, --fixture: clean PR ⇒ rc=0
@@ -195,7 +199,9 @@ EOF
 
 # gh stub: dispatches on the call shape; logs every call. Steered by files
 # in $T_DIR: commits.json / inline.json / issue.json fixtures, checker_rc
-# (detector exit code), fail_commits (make the commits read fail).
+# (detector exit code), fail_commits (make the commits read fail), arm_state
+# (what `gh pr view` answers about auto-merge: OFF, ON, or UNREADABLE for a
+# read that fails, which leaves gh's stdout empty).
 cat > "$T/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$T_DIR/gh.log"
@@ -233,7 +239,8 @@ case "$*" in
   "pr merge --disable-auto"*)
     echo "disable-auto" >> "$T_DIR/calls.log"; exit 0 ;;
   "pr view"*)
-    echo "OFF"; exit 0 ;;
+    if [ "$(cat "$T_DIR/arm_state")" = UNREADABLE ]; then echo "HTTP 502" >&2; exit 1; fi
+    cat "$T_DIR/arm_state"; exit 0 ;;
   "pr comment"*)
     echo "comment-posted" >> "$T_DIR/calls.log"; exit 0 ;;
   "api -X PATCH"*)
@@ -262,6 +269,7 @@ EOF
   echo '[]' > "$CASE/inline.json"
   echo '[]' > "$CASE/issue.json"
   echo 0 > "$CASE/checker_rc"
+  echo OFF > "$CASE/arm_state"
 }
 exec_gate() {
   set +e
@@ -364,6 +372,26 @@ else
   echo "✗ B3b CONTROL could not be built: the step no longer has exactly one \`head -40 <<<\"\$report\"\`"
   failed=1
 fi
+
+# B3c. The findings revoke counts only a read of OFF. Its one --disable-auto is
+#      best-effort, so an arm state that cannot be read (or still reads ON) may
+#      be a standing arm, and only a failed step makes the error revoke (S1)
+#      try again. It used to fail on ON alone: an unreadable state passed with
+#      reason=findings, and the arm could merge the PR over those findings.
+for arm_state in UNREADABLE ON; do
+  new_case
+  printf '%s' "$OLD_COMMITS" > "$CASE/commits.json"
+  echo 1 > "$CASE/checker_rc"
+  echo "$arm_state" > "$CASE/arm_state"
+  exec_gate 20
+  if [ "$RC" -ne 0 ] && grep -q 'disable-auto' "$CASE/calls.log" && [ ! -s "$CASE/output" ] \
+     && grep -q 'after findings revoke' "$CASE/stdout"; then
+    echo "✓ B3c findings + arm state $arm_state after the disarm fails the step (error-revoke retries)"
+  else
+    echo "✗ B3c findings + arm state $arm_state: rc=$RC output=[$(tr '\n' ' ' < "$CASE/output")] — a standing arm may survive the findings"
+    failed=1
+  fi
+done
 
 # B4. Detector invocation error (rc=2) ⇒ nonzero exit (fail closed).
 new_case
@@ -488,6 +516,22 @@ else
   echo "✗ B8: rc=$RC output=[$(tr '\n' ' ' < "$CASE/output")] calls=[$(tr '\n' ' ' < "$CASE/calls.log")]"
   failed=1
 fi
+
+# B8b. The quiet-cap revoke counts only a read of OFF too (see B3c).
+for arm_state in UNREADABLE ON; do
+  new_case
+  printf '%s' "$OLD_COMMITS" > "$CASE/commits.json"
+  printf '%s' '[{"created_at":"2026-01-01T09:09:09Z","user":{"login":"somebot[bot]"},"body":"chatter"}]' > "$CASE/issue.json"
+  echo "$arm_state" > "$CASE/arm_state"
+  exec_gate 20
+  if [ "$RC" -ne 0 ] && grep -q 'disable-auto' "$CASE/calls.log" && [ ! -s "$CASE/output" ] \
+     && grep -q 'after quiet-cap revoke' "$CASE/stdout"; then
+    echo "✓ B8b quiet-cap + arm state $arm_state after the disarm fails the step (error-revoke retries)"
+  else
+    echo "✗ B8b quiet-cap + arm state $arm_state: rc=$RC output=[$(tr '\n' ' ' < "$CASE/output")] — a standing arm may survive the cap"
+    failed=1
+  fi
+done
 
 # B9. Anchor read fails 3x ⇒ nonzero exit (fail closed).
 new_case
