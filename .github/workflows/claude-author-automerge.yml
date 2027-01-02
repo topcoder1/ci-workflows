@@ -2878,8 +2878,10 @@ jobs:
               gh pr merge --disable-auto "$PR_URL" 2>&1 || true
               state=$(gh pr view "$PR_URL" --json autoMergeRequest --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
               echo "Auto-merge state after quiet-cap revoke: $state"
-              if [ "$state" = "ON" ]; then
-                echo "::error::auto-merge still ON after --disable-auto — investigate"
+              # Only OFF counts: on ON or UNKNOWN the arm may still stand, and
+              # only a failed step makes the always() error revoke retry it.
+              if [ "$state" != "OFF" ]; then
+                echo "::error::auto-merge is '$state' after --disable-auto — failing closed; the error revoke retries the disarm."
                 exit 1
               fi
               { echo "clear=0"; echo "reason=quiet-cap"; } >> "$GITHUB_OUTPUT"
@@ -2945,8 +2947,9 @@ jobs:
           gh pr merge --disable-auto "$PR_URL" 2>&1 || true
           state=$(gh pr view "$PR_URL" --json autoMergeRequest --jq 'if .autoMergeRequest == null then "OFF" else "ON" end' 2>/dev/null || echo "UNKNOWN")
           echo "Auto-merge state after findings revoke: $state"
-          if [ "$state" = "ON" ]; then
-            echo "::error::auto-merge still ON after --disable-auto — investigate"
+          # Only OFF counts, as in the quiet-cap revoke above.
+          if [ "$state" != "OFF" ]; then
+            echo "::error::auto-merge is '$state' after --disable-auto — failing closed; the error revoke retries the disarm."
             exit 1
           fi
 
