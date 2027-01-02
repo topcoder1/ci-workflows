@@ -413,14 +413,14 @@ jobs:
           set -euo pipefail
           # -I: python imports nothing from the checkout.
           python3 -I - <<'PY'
-          import os, re, subprocess, sys
+          import functools, os, re, subprocess, sys
 
           BASE = os.environ["BASE_SHA"]
           LINK, SUBMODULE = b"120000", b"160000"
           # Every name the CLI reads instructions under, at any depth.
           NAMES = re.compile(rb"(^|/)(CLAUDE(\.local)?\.md|AGENTS\.md|\.claude)(/|$)")
           # Those it reads as text, where `@path` imports the file at path.
-          TEXTS = re.compile(rb"(^|/)((CLAUDE(\.local)?|AGENTS)\.md|\.claude/rules/.*\.md)$")
+          TEXTS = re.compile(rb"(?s)(^|/)((CLAUDE(\.local)?|AGENTS)\.md|\.claude/rules/.*\.md)$")
           # From every @ on, as the CLI's blanks are not all Python's.
           IMPORT = re.compile(rb"(?=@((?:\\ |\S){1,4096}))")
 
@@ -469,16 +469,20 @@ jobs:
               def is_link(path):
                   return path in base and base[path][0] == LINK
 
+              @functools.lru_cache(None)
               def text(path):
                   return git("cat-file", "blob", base[path][1])
 
               def follow(path):
                   """`path`, and every path the base's links lead it through,
-                  folder by folder: a link's `..` starts from where the link leads."""
+                  folder by folder: a link's `..` starts from where the link leads.
+                  An import's own `..` comes off first, as in the CLI."""
                   root, at, links = os.getcwdb(), b".", 0
                   path = os.path.relpath(path, root)
                   seen, todo = {path}, path.split(b"/")
                   while todo:
+                      if todo[0] == b"..":
+                          seen.add(at + b"/..")  # `at` is a folder on the way
                       at = os.path.relpath(os.path.join(root, at, todo.pop(0)), root)
                       if is_link(at) and links < 40:
                           links += 1
@@ -491,7 +495,8 @@ jobs:
               # Everything the base's instructions reach, by link or by import,
               # read from the base commit alone: the PR's text has no say. With
               # each path, whether it is there by its name or as an import: only
-              # by name does a link to a folder bring all that is in the folder.
+              # by name does a link to a folder bring all that is in the folder
+              # (to the root: nothing, or none of the PR would be left on disk).
               reached = set()
               queue = [(p, True) for p in base if TEXTS.search(p) or NAMES.search(p) and is_link(p)]
               while queue:
@@ -504,7 +509,8 @@ jobs:
                           queue.append((end, named))
                           if named:
                               inside = [p for p in known if p.startswith(end + b"/")]
-                              queue += [(p, True) for p in inside if p in stale or p.endswith(b".md") or is_link(p)]
+                              queue += [(p, True) for p in inside if p.endswith(b".md") or is_link(p)]
+                              reached |= {(p, None) for p in inside if p in stale}
                   elif path in base and base[path][0].startswith(b"100"):
                       for word in IMPORT.findall(text(path)):
                           word = word.replace(b"\\ ", b" ")
@@ -712,6 +718,9 @@ jobs:
         # selftest/test_review_lanes_base_attributes.py.
         env:
           GIT_ATTR_SOURCE: ${{ github.event.pull_request.base.sha }}
+          # The CLI opens with the instructions and the PR's own material, not
+          # with the checkout's git status and the subjects of its last commits.
+          CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1"
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           # This job's token, which can only read (see the comment at the

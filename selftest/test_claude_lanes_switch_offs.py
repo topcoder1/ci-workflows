@@ -105,8 +105,14 @@ LANES = {
         # and the paragraph the prompt adds where the review gate is on, text no
         # program reads as a setting (test_review_gate_workflow.py pins it).
         # GIT_ATTR_SOURCE: the base branch's attributes, for the action's own
-        # git (test_claude_lanes_base_instructions.py).
-        "env": {"CLAUDE_CODE_VERSION", "GIT_ATTR_SOURCE", "REVIEW_SEVERITY"},
+        # git, and CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: no git status in the
+        # CLI's opening text (test_claude_lanes_base_instructions.py).
+        "env": {
+            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+            "CLAUDE_CODE_VERSION",
+            "GIT_ATTR_SOURCE",
+            "REVIEW_SEVERITY",
+        },
         # The review gate's scripts: a directory made for this run under
         # RUNNER_TEMP, for the step that writes the lane result. No variable
         # the CLI reads. It is written before the Claude step, whose prompt
@@ -130,7 +136,11 @@ LANES = {
         "inputs": INPUTS,
         # GIT_ATTR_SOURCE: the base branch's attributes, for the git commands
         # the model runs (test_review_lanes_base_attributes.py).
-        "env": {"CLAUDE_CODE_VERSION", "GIT_ATTR_SOURCE"},
+        "env": {
+            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+            "CLAUDE_CODE_VERSION",
+            "GIT_ATTR_SOURCE",
+        },
         "github_env": set(),
         "local_actions": set(),
     },
@@ -172,7 +182,11 @@ LANES = {
             "Write",
         },
         "inputs": INPUTS,
-        "env": {"CLAUDE_CODE_VERSION", "GIT_ATTR_SOURCE"},
+        "env": {
+            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+            "CLAUDE_CODE_VERSION",
+            "GIT_ATTR_SOURCE",
+        },
         # The job's scratch directory (test_verifier_scratch_files.py).
         "github_env": {'echo "VERIFIER_SCRATCH=${scratch}" >> "$GITHUB_ENV"'},
         # Read from this repository, which the job checks out into ci-workflows/.
@@ -405,6 +419,9 @@ def add_recased_lane(texts):
 STEP_ENV = (
     "        env:\n"
     "          GIT_ATTR_SOURCE: ${{ github.event.pull_request.base.sha }}\n"
+    "          # The CLI opens with the instructions and the PR's own material, not\n"
+    "          # with the checkout's git status and the subjects of its last commits.\n"
+    '          CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1"\n'
     "        with:\n"
 )
 SCRATCH_WRITE = '          echo "VERIFIER_SCRATCH=${scratch}" >> "$GITHUB_ENV"\n'

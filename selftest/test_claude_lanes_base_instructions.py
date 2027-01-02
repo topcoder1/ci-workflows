@@ -115,6 +115,7 @@ def run_step(checkout, base=None, environment=None):
         env={
             **git_environment(),
             "BASE_SHA": checkout.base if base is None else base,
+            "GIT_LFS_SKIP_SMUDGE": the_step()["env"]["GIT_LFS_SKIP_SMUDGE"],
             "RUNNER_TEMP": str(checkout.runner_temp),
             **(environment or {}),
         },
@@ -161,6 +162,14 @@ def test_the_step_runs_before_the_cli_is_installed_or_run(workflow):
     }
     # A failure stops the job before the model.
     assert set(step) <= {"name", "if", "env", "run"}
+
+
+@pytest.mark.parametrize("workflow", sorted(LANES))
+def test_the_cli_does_not_open_with_the_checkouts_git_status(workflow):
+    # It holds the subjects of the last commits, the PR's. Measured on 2.1.355:
+    # with this set, neither they nor the status are in the first request.
+    (action,) = [s for s in steps_of(workflow) if s.get("uses", "").startswith(ACTION)]
+    assert action["env"]["CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS"] == "1"
 
 
 def test_every_lane_that_runs_the_cli_runs_one_script():
@@ -276,7 +285,7 @@ def test_files_the_bases_instructions_import_are_the_bases(tmp_path):
         "lib/style.md": "base style\n",
         "src/.claude/rules/r.md": "- @../../imported.md\n",
         "src/imported.md": "base imported\n",
-        "src/.claude/rules/deep/er/r.md": "@../../../../deeper.md\n",
+        "src/.claude/rules/deep\n/er/r.md": "@../../../../deeper.md\n",
         "src/deeper.md": "base deeper\n",
         # A no-break space ends a path for the CLI.
         "lib/CLAUDE.md": "@one.md\u00a0@two.md\n",
@@ -375,6 +384,26 @@ SHAPES = {
             "deep/er/keep": "base\n",
             "deep/notes.md": "base\n",
             "notes.md": "PR-head\n",
+        },
+    ),
+    "a link up from a folder the PR makes a link": (
+        {
+            "src/.claude/rules": Symlink("../../docs/x/../rules"),
+            "docs/x/keep": "base\n",
+            "docs/rules/a.md": "base\n",
+        },
+        {
+            "docs/x/keep": None,
+            "docs/x": Symlink("../other/x"),
+            "other/x/keep": "PR-head\n",
+            "other/rules/r.md": "PR-head\n",
+        },
+        {
+            "src/.claude/rules": Symlink("../../docs/x/../rules"),
+            "docs/x/keep": "base\n",
+            "docs/rules/a.md": "base\n",
+            "other/x/keep": "PR-head\n",
+            "other/rules/r.md": "PR-head\n",
         },
     ),
     "a path that leaves the checkout and comes back": (
@@ -521,6 +550,30 @@ def test_the_files_are_written_with_the_bases_attributes(tmp_path):
     checkout = after_the_step(tmp_path, base, {"src/.gitattributes": encoding})
     for name, text in base.items():
         assert (checkout.repo / name).read_bytes() == text.encode()
+
+
+def test_a_file_lfs_keeps_stays_a_pointer(tmp_path):
+    base = {
+        ".gitattributes": "*.png filter=lfs\n",
+        "src/.claude/skills/s/a.png": "base pointer\n",
+    }
+    pr = {"src/.claude/skills/s/a.png": "PR-head pointer\n"}
+    checkout = Checkout(tmp_path, base, pr)
+    # Stands in for git-lfs, which downloads unless told not to.
+    git(
+        checkout.repo,
+        "config",
+        "filter.lfs.smudge",
+        '[ "$GIT_LFS_SKIP_SMUDGE" = 1 ] && cat',
+    )
+    git(checkout.repo, "config", "filter.lfs.required", "true")
+    result = run_step(checkout)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert checkout.tree() == base
+    # Control: without the setting the filter fails, and so does the step.
+    git(checkout.repo, "checkout", "-q", "HEAD^{tree}", "--", ".gitattributes")
+    refused = run_step(checkout, environment={"GIT_LFS_SKIP_SMUDGE": "0"})
+    assert refused.returncode == 1, refused.stdout + refused.stderr
 
 
 @pytest.mark.parametrize("workflow", sorted(LANES))
