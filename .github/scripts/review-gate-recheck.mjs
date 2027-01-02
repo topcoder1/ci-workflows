@@ -23,6 +23,11 @@
 // review-gate-recheck-prompt.md, beside this script. Both lanes' models answer in a JSON
 // schema (structured output) whose id is the finding's.
 //
+// WITHHELD_PATHS, set for the Codex lane from review-gate.yml's withheld_paths: one literal path
+// from the repository's root per line. A file at or under one, or that the pull request moved or
+// copied from one (as GitHub's listing says), is named in the diff with no line of it, and as
+// the flagged file it isn't read. A list it can't use fails the job.
+//
 // A run is `invalid` when an answer came back that doesn't count: a reply that isn't one
 // JSON object of the asked shape for this finding, a model that stopped short or refused,
 // another 4xx, or an answer that asks not to be retried. A run with no answer (a 408, 409,
@@ -46,8 +51,8 @@
 //
 // Every GitHub read comes before the first model call, so a failed read spends nothing. The whole
 // diff is the exception: where GitHub won't give it, the re-check goes on without it, and counts.
-// Exit 0: the results are written. Exit 1: nothing is written (no key, a due file it can't
-// trust, any other failed read, the API refused the key or model, or a spend or credit limit).
+// Exit 0: the results are written. Exit 1: nothing is written (no key, a due file or a list of
+// withheld paths it can't use, any other failed read, the API refused the key or model, or a spend or credit limit).
 // Exit 2: a bad command line. The key comes from the lane's variable (ANTHROPIC_API_KEY or
 // OPENAI_API_KEY) and is never printed, nor is any API error message, which can echo part
 // of a key; `gh` runs without either key in its environment.
@@ -241,6 +246,7 @@ export async function main(argv, deps = {}) {
     const ctx = {
       ...args,
       key,
+      isWithheld: withheldPaths(env.WITHHELD_PATHS ?? ''),
       gh: deps.gh ?? makeGh({ env }),
       fetch: deps.fetch ?? globalThis.fetch,
       sleep: deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
@@ -320,6 +326,20 @@ function parseArgs(argv) {
   return flags;
 }
 
+// Whether a path is at or under one of the caller's withheld paths. codex-review.yml reads its
+// input of the same name by the same rules.
+function withheldPaths(text) {
+  const paths = text
+    .split('\n')
+    .map((line) => line.trim().replace(/\/$/, ''))
+    .filter((path) => path !== '');
+  if (text !== '' && paths.length === 0) throw new Fatal('withheld_paths: the list is empty; nothing was sent');
+  if (paths.some((path) => CONTROL.test(path) || path.split('/').some((part) => ['', '.', '..'].includes(part)))) {
+    throw new Fatal("withheld_paths: a line is not a plain path from the repository's root; nothing was sent");
+  }
+  return (name) => paths.some((path) => name === path || name.startsWith(`${path}/`));
+}
+
 // The gate's due file, checked as the contract states it: a list of open pull requests,
 // each once, at a full head, with this lane's findings, at most 20 of them in all.
 function readDue(path, lane) {
@@ -387,7 +407,7 @@ function noKey(lane, env) {
 // One pull request's inputs, one per finding; null for a pull request closed, gone or
 // moved past its due head.
 function readPull(ctx, entry) {
-  const { gh, repo, log } = ctx;
+  const { gh, repo, log, isWithheld } = ctx;
   const n = entry.pr;
   let pull;
   try {
@@ -411,7 +431,11 @@ function readPull(ctx, entry) {
     return null;
   }
   const changed = listed(gh, `repos/${repo}/pulls/${n}/files?per_page=100`, isFile);
-  const diff = diffOf(changed, unlistedSections(ctx, entry, pull.base.sha, changed));
+  // By its new name too: a file moved out of a withheld path keeps its text.
+  const withheld = new Set(
+    changed.filter((f) => isWithheld(f.filename) || isWithheld(String(f.previous_filename ?? ''))).map((f) => f.filename)
+  );
+  const diff = diffOf(changed, unlistedSections(ctx, entry, pull.base.sha, changed), withheld);
   const once = (read) => {
     let value;
     return () => (value ??= read());
@@ -427,7 +451,10 @@ function readPull(ctx, entry) {
   };
   const inputs = entry.findings.map((finding) => {
     const path = flaggedPath(finding.where);
-    const file = path === null ? null : { path, ...fileAt(path) };
+    let file = null;
+    if (path !== null) {
+      file = isWithheld(path) || withheld.has(path) ? { path, withheld: true } : { path, ...fileAt(path) };
+    }
     return {
       finding,
       input: inputFor(finding, entry.head_sha, file, diff, repliesTo(finding, comments)),
@@ -509,8 +536,9 @@ function unlistedSections({ gh, repo, log }, { pr, head_sha }, base, files) {
 // raw, a carriage return could make part of a line read as another file's header, and an API may
 // refuse a NUL. Written as an escape a language has (`\u000d`), it would look like the fix a finding
 // can ask for. A tab stays, and so does a carriage return that ends its line. Only the start, all
-// that can be shown, is written out, since a large diff full of them would take the job's memory.
-function diffOf(files, unlisted) {
+// that can be shown, is written out, since a large diff full of them would take the job's memory. A file
+// in `withheld` keeps its header and has none of its lines.
+function diffOf(files, unlisted, withheld) {
   const parts = [];
   const late = [];
   if (files.length >= FILES_LISTED) {
@@ -529,7 +557,8 @@ function diffOf(files, unlisted) {
     const from = f?.status === 'added' ? '/dev/null' : `a/${before}`;
     const to = f?.status === 'removed' ? '/dev/null' : `b/${name}`;
     const section = unlisted.get(`${from}\n${to}`);
-    if (typeof f?.patch === 'string') parts.push(f.patch);
+    if (withheld.has(f?.filename)) parts.push("(this repository withholds this file's text from you)");
+    else if (typeof f?.patch === 'string') parts.push(f.patch);
     else if (section === undefined) {
       parts.push('(GitHub gives no patch for this file: no line changed, a binary file, or a diff too large)');
     } else {
@@ -689,6 +718,8 @@ function inputFor(finding, head, file, diff, replies) {
   lines.push('', 'CODE', `The pull request's latest commit is ${head}.`);
   if (file === null) {
     lines.push('The finding names no file this re-check can read; judge it from the diff.');
+  } else if (file.withheld) {
+    lines.push(`The flagged file, ${quoted(file.path)}: this repository withholds its text from you.`);
   } else if (file.text === null) {
     lines.push(`The flagged file, ${quoted(file.path)}: FILE DELETED AT HEAD`);
   } else {

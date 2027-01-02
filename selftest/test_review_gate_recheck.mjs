@@ -1588,6 +1588,74 @@ test('a detail of 2,000 characters is read whole; one of 2,001 fails the job', a
 const DELETED_NOTE =
   'FILE DELETED AT HEAD means only that this commit has no file at that path. The code may have moved or been renamed, or the place may name a wrong path, so look for the code in the diff before you call the finding obsolete.';
 
+// --- withheld paths ------------------------------------------------------------------------
+
+// A pull request that changes a made-up file under mail/voice, adds one there, moves one out,
+// deletes one and leaves one to the whole diff, beside src/app.py.
+function withheldWorld() {
+  const line = (n) => `@@ -1 +1 @@\n-QUOTED-MAIL old ${n}\n+QUOTED-MAIL new ${n}`;
+  const big = ['diff --git a/mail/voice/big.md b/mail/voice/big.md', '--- a/mail/voice/big.md', '+++ b/mail/voice/big.md', line(5)];
+  return world({
+    files: {
+      7: [
+        { filename: 'mail/voice/profile.md', status: 'modified', patch: line(1) },
+        { filename: 'mail/voice/new.md', status: 'added', patch: line(2) },
+        { filename: 'docs/moved.md', previous_filename: 'mail/voice/old.md', status: 'renamed', patch: line(3) },
+        { filename: 'mail/voice/gone.md', status: 'removed', patch: line(4) },
+        { filename: 'mail/voice/big.md', status: 'modified' },
+        { filename: 'mail/voice-notes.md', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+A NEIGHBOUR' },
+        { filename: 'src/app.py', status: 'modified', patch: PATCH },
+      ],
+    },
+    contents: {
+      [`${B}:src/app.py`]: APP_PY,
+      [`${B}:mail/voice/profile.md`]: 'QUOTED-MAIL whole file',
+      [`${B}:docs/moved.md`]: 'QUOTED-MAIL whole moved file',
+    },
+    diffs: { [`${BASE}...${B}`]: big.join('\n') },
+  });
+}
+const codexEnv = (paths) => ({ OPENAI_API_KEY: standIn(), ...(paths === undefined ? {} : { WITHHELD_PATHS: paths }) });
+
+test('a withheld file is named in the diff with no line of it, and never read as the flagged file', async () => {
+  for (const where of ['src/app.py:4', 'mail/voice/profile.md:1', './mail/voice/profile.md:1', 'docs/moved.md:1']) {
+    const run = (paths) =>
+      recheck({
+        lane: 'codex',
+        w: withheldWorld(),
+        dueFile: due('codex', { where }),
+        env: codexEnv(paths),
+        answers: [fixed('codex'), fixed('codex')],
+      });
+    // Positive: without the list, each file's lines are in the input.
+    const open = userText((await run('')).requests[0]);
+    for (const n of [1, 2, 3, 4, 5]) assert.ok(open.includes(`QUOTED-MAIL new ${n}`), `${where}: ${n}`);
+    assert.equal(open.includes('QUOTED-MAIL whole'), where !== 'src/app.py:4', where);
+
+    const r = await run('\n  mail/voice/\n');
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    for (const request of r.requests) assert.ok(!JSON.stringify(request.body).includes('QUOTED-MAIL'), where);
+    const input = userText(r.requests[0]);
+    assert.equal(count(input, "(this repository withholds this file's text from you)"), 5);
+    assert.ok(input.includes('diff --git a/mail/voice/old.md b/docs/moved.md\nrename from mail/voice/old.md'));
+    assert.ok(input.includes('A NEIGHBOUR') && input.includes(PATCH), 'the rest of the diff');
+    const readsFile = r.calls.some((c) => c.some((a) => a.includes('/contents/')));
+    assert.equal(readsFile, where === 'src/app.py:4', where);
+    if (where !== 'src/app.py:4') assert.ok(input.includes(': this repository withholds its text from you.'));
+  }
+});
+
+test('a list of withheld paths it cannot use fails the job before any GitHub read or model call', async () => {
+  for (const paths of ['\n', ' ', '/mail', 'mail/../x', './mail', 'mail//voice', 'mail\tvoice', 'mail/voice\n..']) {
+    const r = await recheck({ lane: 'codex', env: codexEnv(paths) });
+    assert.equal(r.code, 1, JSON.stringify(paths));
+    assert.match(r.stdout, /^::error::withheld_paths: /m);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.requests.length, 0);
+    assert.equal(r.written, undefined);
+  }
+});
+
 test('a file the head no longer has is "FILE DELETED AT HEAD" in the input, and the system text says what that means', async () => {
   const w = world({
     contents: {},

@@ -116,6 +116,7 @@ def problems(wf):
         "scripts_ref": "",
         "claude_recheck_model": LANE_MODELS["claude"],
         "codex_recheck_model": LANE_MODELS["codex"],
+        "withheld_paths": "",
     }
     if set(inputs) != set(expected_defaults) | {"codex_classes", "publish_status"}:
         bad.append(f"inputs are {sorted(inputs)}")
@@ -893,6 +894,8 @@ def test_the_recheck_jobs_steps():
             "SCRIPTS": "${{ steps.fetch.outputs.dir }}",
             "DUE_DIR": "${{ runner.temp }}/review-gate-due",
             "MODEL": "${{ inputs." + lane_name + "_recheck_model }}",
+            # Only Codex's: the list keeps files from OpenAI, not from Claude.
+            **({"WITHHELD_PATHS": "${{ inputs.withheld_paths }}"} if lane_name == "codex" else {}),
         }
         assert upload["with"] == {
             "name": f"review-gate-recheck-{lane_name}",
