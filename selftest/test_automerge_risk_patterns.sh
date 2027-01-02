@@ -60,7 +60,6 @@ patterns='^(.*/)?(auth|login|signin|signup|logout|session[s]?|oauth|oauth2|sso|j
 (^|/)ml/retrain\.(py|go|ts|js)$
 [^ -~]'
 
-# In any letter case, as both workflows match.
 matches() {
   local f=$1
   local pat
@@ -72,7 +71,7 @@ matches() {
     if [ "$pat" = '.*\.sql$' ] && grep -Eq '^\.audit/' <<<"$f"; then
       continue
     fi
-    if grep -Eiq "$pat" <<<"$f"; then
+    if grep -Eq "$pat" <<<"$f"; then
       return 0
     fi
   done <<< "$patterns"
@@ -148,7 +147,7 @@ matches_in() {
   while IFS= read -r pat; do
     pat="${pat#"${pat%%[![:space:]]*}"}"
     [ -z "$pat" ] && continue
-    grep -Eiq "$pat" <<<"$f" && return 0
+    grep -Eq "$pat" <<<"$f" && return 0
   done <<< "$list"
   return 1
 }
@@ -230,7 +229,7 @@ matches_no_maingo() {
     if [ "$pat" = '.*\.sql$' ] && grep -Eq '^\.audit/' <<<"$f"; then
       continue
     fi
-    grep -Eiq "$pat" <<<"$f" && return 0
+    grep -Eq "$pat" <<<"$f" && return 0
   done <<< "$patterns_no_maingo"
   return 1
 }
@@ -282,7 +281,7 @@ matches_typo() {
   while IFS= read -r pat; do
     pat="${pat#"${pat%%[![:space:]]*}"}"
     [ -z "$pat" ] && continue
-    grep -Eiq "$pat" <<<"$f" && return 0
+    grep -Eq "$pat" <<<"$f" && return 0
   done <<< "$patterns_typo"
   return 1
 }

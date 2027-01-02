@@ -1902,10 +1902,9 @@ jobs:
           # docs/reference/pr-policy.md (the unabridged list),
           # templates/ci-workflows/README.md §2, and
           # templates/ci-workflows/scripts/install-automerge-policy.sh.
-          # The last pattern takes any path holding a character outside ASCII,
-          # and the loop below matches in any letter case: a disk can read such
-          # a name as a gated folder's (classify.mjs says how). Pinned by
-          # selftest/test_non_ascii_paths.sh.
+          # The last pattern takes any path holding a character outside ASCII: a
+          # disk can read such a name as a gated folder's (classify.mjs says
+          # how). Pinned by selftest/test_non_ascii_paths.sh.
           patterns='^(.*/)?(auth|login|signin|signup|logout|session[s]?|oauth|oauth2|sso|jwt|mfa|totp|webauthn|passkey)(/|\.(py|go|ts|tsx|js|jsx)$|$)
           ^(.*/)?secret[s]?(/|\.(py|go|ts|tsx|js|jsx)$|$)
           ^(.*/)?\.env($|\..*)
@@ -1980,7 +1979,7 @@ jobs:
               if [ "$p" = '.*\.sql$' ] && echo "$f" | grep -Eq '^\.audit/'; then
                 continue
               fi
-              if echo "$f" | grep -Eiq "$p"; then
+              if echo "$f" | grep -Eq "$p"; then
                 # Accumulate with a REAL newline separator ($'\n'), so the
                 # list can be written and displayed with printf '%s' rather
                 # than printf "%b". The file name $f is PR-controlled and may

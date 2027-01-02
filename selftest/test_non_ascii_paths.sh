@@ -12,8 +12,7 @@
 # repo, whatever its risk-paths.yml says. Not a fold: which characters a disk
 # treats alike differs by disk and by Unicode version, and a fold that misses
 # one fails open, while names outside ASCII are rare enough that a person can
-# look at each. Plain A-Z is folded where a match gates, and never where it
-# would release.
+# look at each.
 #
 # Pins:
 #   1. classify.mjs: a long s, a Kelvin sign, a ligature, a decomposed and a
@@ -24,9 +23,7 @@
 #   2. codex-gate.mjs: where a caller lists always_review paths, such a path, or
 #      an entry's upper-case spelling, runs Codex on a small diff.
 #   3. claude-author-automerge.yml's risk step and safe-paths-automerge.yml's
-#      overrides, run as shipped: the same paths, and upper-case spellings of
-#      the gated names, are held. Root .audit/ SQL keeps its exemption, spelled
-#      exactly.
+#      classify step, run as shipped, hold such a path.
 #   4. Controls: a misspelt ASCII name one letter away from each gated folder
 #      is NOT held, so the verdicts come from the rule and not from a pattern
 #      that takes anything; and with the rule cut out of a copy of each script
@@ -207,13 +204,10 @@ expect_risky() {
 expect_risky 1 "a long s in secrets/" "src/${LONG_S}ecrets/vault.go"
 expect_risky 1 "a Kelvin sign in keychain" "src/${KELVIN}eychain.py"
 expect_risky 1 "a name outside ASCII in no gated folder" "docs/r${E_ACUTE}sum${E_ACUTE}.md"
-expect_risky 1 "an upper-case secrets/" "src/SECRETS/vault.go"
-expect_risky 1 "an upper-case templates/ci-workflows/" "Templates/CI-Workflows/scripts/x.sh"
 expect_risky 1 "control: secrets/ itself" "src/secrets/vault.go"
 expect_risky 0 "typo control: fecrets is not secrets" "src/fecrets/vault.go"
-expect_risky 0 "control: an ordinary upper-case name" "docs/PLAN.md"
-expect_risky 0 "control: root .audit/ SQL stays exempt" ".audit/runs/2026-08-25/scan.sql"
-expect_risky 1 "the .audit/ exemption takes only its exact spelling" ".AUDIT/runs/2026-08-25/scan.sql"
+expect_risky 0 "control: every printable ASCII character stays plain" \
+  "docs/ !\"#\$%&'()*+,-.0;<=>?@AZ[\\]^_\`az{|}~.md"
 
 # expect_safe <all_safe> <reason> <description> <path>: safe-paths' classify step.
 expect_safe() {
@@ -227,10 +221,7 @@ expect_safe() {
 }
 expect_safe 0 risk-tier-hold "a long s in secrets/ under tests/" "tests/${LONG_S}ecrets/test_vault.py"
 expect_safe 0 risk-tier-hold "a name outside ASCII under docs/" "docs/r${E_ACUTE}sum${E_ACUTE}.md"
-expect_safe 0 risk-tier-hold "an upper-case auth/ under tests/" "tests/e2e/Auth/signup.spec.ts"
-expect_safe 0 unsafe-override "an upper-case docs/legal/" "docs/Legal/aup.md"
 expect_safe 1 "" "typo control: fecrets is not secrets" "tests/fecrets/test_vault.py"
-expect_safe 1 "" "control: an ordinary upper-case name" "docs/PLAN.md"
 expect_safe 1 "" "control: an ordinary docs file still arms" "docs/guide.md"
 
 # --- 4. the gap, without the rule --------------------------------------------

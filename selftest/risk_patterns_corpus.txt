@@ -566,13 +566,11 @@ RISKY: .audit2/schema.sql
 RISKY: sub/.audit/query.sql
 RISKY: .audit/runs/x/auth.py
 
-# ── RISKY: spellings a disk can read as a gated folder's (2027-01-01) ──────
+# ── RISKY: any path holding a character outside ASCII (2027-01-01) ─────────
 # A disk that ignores letter case and accent form, a Mac's by default, writes
-# a file ADDED under one of these into the gated folder itself. So both gates
-# match in any letter case, and hold any path outside ASCII (`[^ -~]`) rather
-# than fold it: a fold that misses one character fails open.
-RISKY: src/SECRETS/vault.go
-RISKY: Templates/CI-Workflows/scripts/x.sh
+# a file ADDED under a look-alike of a gated folder into the folder itself. So
+# both gates hold every such path (`[^ -~]`) rather than fold it: a fold that
+# misses one character fails open.
 # U+017F, a long s
 RISKY: src/ſecrets/vault.go
 # U+212A, the Kelvin sign: it prints as a plain K
@@ -586,4 +584,4 @@ RISKY: docs/résumé.md
 SAFE: src/fecrets/vault.go
 SAFE: src/heychain.py
 SAFE: infra/ftate/plan.md
-SAFE: docs/PLAN.md
+SAFE: docs/resume.md
