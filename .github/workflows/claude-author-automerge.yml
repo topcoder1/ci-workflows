@@ -1902,6 +1902,9 @@ jobs:
           # docs/reference/pr-policy.md (the unabridged list),
           # templates/ci-workflows/README.md §2, and
           # templates/ci-workflows/scripts/install-automerge-policy.sh.
+          # The last pattern takes any path holding a character outside ASCII: a
+          # disk can read such a name as a gated folder's (classify.mjs says
+          # how). Pinned by selftest/test_non_ascii_paths.sh.
           patterns='^(.*/)?(auth|login|signin|signup|logout|session[s]?|oauth|oauth2|sso|jwt|mfa|totp|webauthn|passkey)(/|\.(py|go|ts|tsx|js|jsx)$|$)
           ^(.*/)?secret[s]?(/|\.(py|go|ts|tsx|js|jsx)$|$)
           ^(.*/)?\.env($|\..*)
@@ -1946,7 +1949,8 @@ jobs:
           ^deploy/.*
           (^|/)deploy.*\.(sh|ya?ml)$
           (^|/)ml/predictor\.(py|go|ts|js)$
-          (^|/)ml/retrain\.(py|go|ts|js)$'
+          (^|/)ml/retrain\.(py|go|ts|js)$
+          [^ -~]'
 
           # main.go opt-out: in Go monorepos most cmd/*/main.go are dev tools,
           # not the deployed service, and the bare (^|/)main\.go$ pattern can't

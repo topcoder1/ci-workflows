@@ -59,6 +59,17 @@ arbitrary helper scripts; that's a different kind of repo.
   it would demote an unmatched path from the strict `standard` fallback into
   an auto-merge-eligible class (a PR adding `Tests/release.py` under
   `safe_test: ['tests/**']`).
+- `test_non_ascii_paths.sh` — a path holding any character outside ASCII is
+  `blocked`, whatever the caller's `risk-paths.yml` says, because a disk that
+  ignores letter case and accent form (a Mac's by default) can write a file
+  added under a look-alike of a gated folder (`scripts` with a long s, U+017F)
+  into the folder itself. Runs `classify.mjs`, `codex-gate.mjs` (where it
+  counts as an `always_review` match, as an entry's other letter cases do) and
+  the shipped path steps of `claude-author-automerge.yml` and
+  `safe-paths-automerge.yml` on a long s, the Kelvin sign, the `st` ligature,
+  accents and a zero-width character. Controls: a plain ASCII name one letter off each gated
+  folder is not held, and each script with the rule cut out reads the
+  look-alike as it used to.
 - `test_classify_dead_entry_guard.sh` — `classify.mjs` fails closed on the
   `risk-paths.yml` entries known to leave a pattern no changed path can match.
   An unquoted `- !scripts/deploy.sh` is a YAML tag, not text: the parser only
@@ -89,7 +100,7 @@ arbitrary helper scripts; that's a different kind of repo.
   the classify test runs three of them end to end against a stub `gh`:
   pr-classify's compute step and the automerge classifier lane exit nonzero
   with no verdict, and safe-paths' tier 3 holds with `classifier-error`.
-  Controls: plain names with interior spaces, accents and an emoji; the
+  Controls: plain names with interior spaces; the
   excluded file itself; blank lines; each script with its stop's test
   replaced by `false`, which judges the padded names by their real names; and
   each padded name's trimmed reading, which shows the escape.
@@ -186,7 +197,7 @@ arbitrary helper scripts; that's a different kind of repo.
   own `--jq` with real jq, then the real `classify.mjs`, on both line-break
   names, a tab and U+001F in rename sources, and DEL; and on a marked listing
   followed by a failing rename listing, which must still leave safe-paths'
-  revoking verdict. Controls: plain names with spaces and non-ASCII letters,
+  revoking verdict. Controls: plain names with spaces,
   a plain gated path, each step with its guard's test replaced by `false`
   (which reproduces the escape), checks that each whole name is gated and
   neither half is, hardcoded counts of guarded files-API calls however their

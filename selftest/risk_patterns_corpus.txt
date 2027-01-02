@@ -565,3 +565,23 @@ SAFE: .audit/coverage-baseline-2026-08-07/queries.sql
 RISKY: .audit2/schema.sql
 RISKY: sub/.audit/query.sql
 RISKY: .audit/runs/x/auth.py
+
+# ── RISKY: any path holding a character outside ASCII (2027-01-01) ─────────
+# A disk that ignores letter case and accent form, a Mac's by default, writes
+# a file ADDED under a look-alike of a gated folder into the folder itself. So
+# both gates hold every such path (`[^ -~]`) rather than fold it: a fold that
+# misses one character fails open.
+# U+017F, a long s
+RISKY: src/ſecrets/vault.go
+# U+212A, the Kelvin sign: it prints as a plain K
+RISKY: src/Keychain.py
+# U+FB06, the st ligature
+RISKY: infra/ﬆate/plan.md
+# e, then U+0301, a combining accent
+RISKY: docs/résumé.md
+# One letter off, in plain ASCII, is another folder: these must not match, or
+# the lines above prove nothing about the rule.
+SAFE: src/fecrets/vault.go
+SAFE: src/heychain.py
+SAFE: infra/ftate/plan.md
+SAFE: docs/resume.md

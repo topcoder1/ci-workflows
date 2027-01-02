@@ -57,7 +57,8 @@ patterns='^(.*/)?(auth|login|signin|signup|logout|session[s]?|oauth|oauth2|sso|j
 ^deploy/.*
 (^|/)deploy.*\.(sh|ya?ml)$
 (^|/)ml/predictor\.(py|go|ts|js)$
-(^|/)ml/retrain\.(py|go|ts|js)$'
+(^|/)ml/retrain\.(py|go|ts|js)$
+[^ -~]'
 
 matches() {
   local f=$1

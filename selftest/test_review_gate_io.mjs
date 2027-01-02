@@ -3656,11 +3656,14 @@ test('a contents answer counts only when whole, base64 that decodes to exactly i
   assert.deepEqual(verdict(onlyWrite(gate(shortCaller)).body), done('success', 'skipped by design: Codex: paths matches no changed path'));
 });
 
-test('always_review hits match codex-gate.mjs, dotfiles included, on three paths', () => {
+test('always_review hits match codex-gate.mjs: dotfiles, any letter case, a name outside ASCII', () => {
   const rulesText = fixture('risk-paths-enforce.yml');
   const rules = { always_review: ['src/auth/**', 'config/**'] };
-  const paths = ['config/.env.local', 'src/auth/login.py', 'src/app.py'];
-  assert.deepEqual(paths.map((p) => alwaysReviewHits(rules, [p]).length > 0), [true, true, false]);
+  // U+017F, a long s, which some disks read as an s; then its look-alike in plain ASCII
+  const paths = ['config/.env.local', 'src/auth/login.py', 'src/app.py', 'SRC/Auth/new.py', '\u017frc/auth/new.py', 'frc/auth/new.py'];
+  assert.deepEqual(paths.map((p) => alwaysReviewHits(rules, [p]).length > 0), [true, true, false, true, true, false]);
+  // no list, nothing always-review
+  assert.deepEqual(alwaysReviewHits({}, ['\u017frc/auth/new.py']), []);
   const dir = scratch();
   mkdirSync(join(dir, '.github'));
   writeFileSync(join(dir, '.github', 'risk-paths.yml'), rulesText);

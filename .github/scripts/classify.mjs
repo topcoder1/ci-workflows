@@ -933,6 +933,31 @@ for (const f of changedFiles) {
 	}
 }
 
+// A path holding any character outside ASCII is `blocked`, whatever the rules
+// say. Which folder a path names is the disk's call, not the spelling's: one
+// that ignores letter case and accent form, a Mac's by default, takes `scripts`
+// with a long s (U+017F) for `scripts`, and the Kelvin sign, the `st` ligature
+// or a decomposed accent alike. So a PR that ADDED a file under such a
+// look-alike of a gated folder classified `standard`, and a checkout there put
+// the file in the gated folder; `nocase` below folds A-Z only. Blocked rather
+// than folded, because which characters a disk takes for each other differs by
+// disk and by Unicode version, and a fold that misses one fails open. The price
+// is a click on a PR that touches such a name: 3 of 43,085 files tracked in the
+// 43 repos counted on 2027-01-01, touched by 1 commit of 27,390. Pinned by
+// selftest/test_non_ascii_paths.sh.
+const NON_ASCII = /[^\x00-\x7f]/;
+for (const f of changedFiles) {
+	if (NON_ASCII.test(f)) {
+		const shown = JSON.stringify(f)
+			.replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+			.replace(/##\[/g, '#?[');
+		process.stderr.write(
+			`classify.mjs: ${shown} holds a character outside ASCII, so it is blocked: ` +
+				`a disk can read such a name as another folder.\n`
+		);
+	}
+}
+
 if (changedFiles.length === 0) {
 	// No changed files = nothing to classify. Default to standard so the
 	// caller doesn't choke on an empty PR (shouldn't happen on real PRs).
@@ -994,6 +1019,7 @@ function isExcluded(file, cls) {
 }
 
 function classify(file) {
+	if (NON_ASCII.test(file)) return 'blocked';
 	for (const cls of PATTERN_CLASSES) {
 		// Skip the whole class, not just the matching pattern: a file exempted
 		// from `sensitive` must not be re-gated by a second sensitive pattern.
