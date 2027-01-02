@@ -172,7 +172,14 @@ if (commentsFile && gate) {
 
 const matchOpts = { dot: true };
 const matched = (globs) => (f) => globs.some((p) => minimatch(f, p, matchOpts));
-const alwaysHits = files.filter(matched(alwaysReview));
+// always_review also takes the spellings a disk can read as an entry's: another
+// letter case, and any path holding a character outside ASCII, which classify.mjs
+// calls blocked (it says why). Both only ever add a Codex run.
+// review-gate.mjs's alwaysReviewHits matches the same way.
+const NON_ASCII = /[^\x00-\x7f]/;
+const alwaysHits = files.filter((f) =>
+  alwaysReview.some((p) => NON_ASCII.test(f) || minimatch(f, p, { ...matchOpts, nocase: true }))
+);
 
 // Docs/tests heuristic — files where Codex's three-axis prompt rarely earns
 // its cost. Conservative: only patterns that almost never carry runtime risk.

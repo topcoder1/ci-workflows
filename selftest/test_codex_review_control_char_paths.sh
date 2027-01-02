@@ -112,7 +112,8 @@ printf '%s' '[{"filename":"docs/guide.md","previous_filename":"docs/old\tguide.m
 printf '%s' '[{"filename":"docs/notes\u007f.md","status":"added"}]' > "$T/fx/del.json"
 printf '%s' '[{"filename":"docs/guide.md","previous_filename":"docs/old\u001fguide.md","status":"renamed"}]' > "$T/fx/us-rename.json"
 printf '%s' '[{"filename":"docs/customer/My Terms/résumé 🚀.md","status":"modified"},{"filename":"docs/x/CONTROL-CHARACTER-IN-PATH","status":"added"},{"filename":"docs/guide.md","previous_filename":"docs/old guide.md","status":"renamed"}]' > "$T/fx/plain-gated.json"
-printf '%s' '[{"filename":"docs/My Notes/résumé.md","status":"modified"},{"filename":"docs/guide.md","previous_filename":"docs/old guide.md","status":"renamed"}]' > "$T/fx/plain.json"
+printf '%s' '[{"filename":"docs/customer/My Terms/resume.md","status":"modified"},{"filename":"docs/guide.md","status":"modified"}]' > "$T/fx/ascii-gated.json"
+printf '%s' '[{"filename":"docs/My Notes/resume.md","status":"modified"},{"filename":"docs/guide.md","previous_filename":"docs/old guide.md","status":"renamed"}]' > "$T/fx/plain.json"
 
 # Under a plain `.filename` filter the line-break fixture prints two lines for
 # one name: the fixture exercises the split, so a fail-closed verdict on it is
@@ -268,7 +269,9 @@ else
   report_bad "control: plain names reach the gate byte for byte" \
     "want rc=0 and $T/rt/$handoff equal to $(tr '\n' '|' < "$T/want-list"); got rc=$RC, list '$( [ -e "$T/rt/$handoff" ] && tr '\n' '|' < "$T/rt/$handoff")'"
 fi
-expect_gate "control: a plain always_review path among them still runs Codex" true
+expect_gate "control: those names still run Codex" true
+run_step "$T/step.sh" ascii-gated
+expect_gate "control: a plain always_review path still runs Codex" true
 run_step "$T/step.sh" plain
 expect_gate "control: a plain docs-only diff still skips" false
 

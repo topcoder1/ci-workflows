@@ -1902,6 +1902,9 @@ jobs:
           # docs/reference/pr-policy.md (the unabridged list),
           # templates/ci-workflows/README.md §2, and
           # templates/ci-workflows/scripts/install-automerge-policy.sh.
+          # The last pattern takes any path holding a character outside ASCII: a
+          # disk can read such a name as a gated folder's (classify.mjs says
+          # how). Pinned by selftest/test_non_ascii_paths.sh.
           patterns='^(.*/)?(auth|login|signin|signup|logout|session[s]?|oauth|oauth2|sso|jwt|mfa|totp|webauthn|passkey)(/|\.(py|go|ts|tsx|js|jsx)$|$)
           ^(.*/)?secret[s]?(/|\.(py|go|ts|tsx|js|jsx)$|$)
           ^(.*/)?\.env($|\..*)
@@ -1946,7 +1949,8 @@ jobs:
           ^deploy/.*
           (^|/)deploy.*\.(sh|ya?ml)$
           (^|/)ml/predictor\.(py|go|ts|js)$
-          (^|/)ml/retrain\.(py|go|ts|js)$'
+          (^|/)ml/retrain\.(py|go|ts|js)$
+          [^ -~]'
 
           # main.go opt-out: in Go monorepos most cmd/*/main.go are dev tools,
           # not the deployed service, and the bare (^|/)main\.go$ pattern can't
@@ -3998,6 +4002,7 @@ jobs:
               echo "label or status-check bypass applies."
               echo ""
               echo "If this is misclassified, edit the caller repo's \`.github/risk-paths.yml\`."
+              echo "A path holding a character outside ASCII is blocked whatever that file lists: rename it."
             fi
           } > /tmp/automerge-blocked.md
           # Is pr-classify's own notice on this PR? Only that comment counts: a

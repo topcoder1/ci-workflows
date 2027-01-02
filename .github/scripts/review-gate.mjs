@@ -426,10 +426,11 @@ function sleepMs(ms) {
 }
 
 // Changed files that match the base branch's `always_review:`, matched as codex-gate.mjs
-// matches them (minimatch, `dot: true`).
+// matches them: minimatch, `dot: true`, any letter case; and a path holding a character outside
+// ASCII matches any entry, so a list with no entry still matches nothing.
 export function alwaysReviewHits(rules, paths) {
   const globs = Array.isArray(rules?.always_review) ? rules.always_review : [];
-  return paths.filter((p) => globs.some((g) => minimatch(p, g, { dot: true })));
+  return paths.filter((p) => globs.some((g) => /[^\x00-\x7f]/.test(p) || minimatch(p, g, { dot: true, nocase: true })));
 }
 
 // --due-out's two files and two lines are written whatever happens, a failed run included.

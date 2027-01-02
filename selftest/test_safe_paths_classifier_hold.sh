@@ -379,6 +379,18 @@ printf '%s\n' "docs/SECRETS.md" > "$STUB_FILES"
 run_hold
 expect "caller's blocked: glob (nocase, via the shared classifier) ⇒ held" 1 classifier-hold
 
+# A path outside ASCII is held by no rule of the caller's, so the log must name it.
+reset_case
+STUB_RISK_FILE="$T/rules-accent.yml"
+printf "trivial:\n  - '**'\n" > "$STUB_RISK_FILE"
+printf 'docs/r\303\251sum\303\251.md\n' > "$STUB_FILES"
+run_hold
+expect "a name outside ASCII, under rules that gate nothing ⇒ held" 1 classifier-hold
+case "$HOLD_LOG" in
+  *'"docs/r\u00e9sum\u00e9.md" holds a character outside ASCII'*) echo "✓ the log names it" ;;
+  *) echo "✗ the log should name the path outside ASCII. Output:"; echo "$HOLD_LOG" | sed 's/^/    /'; failed=1 ;;
+esac
+
 # 2b. NEGATIVE CONTROLS. Without these, every case above passes just as well
 #     under a tier that holds every PR in a policy-carrying repo — which
 #     would kill the docs/tests carve-out in all 44 carriers.

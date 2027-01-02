@@ -320,7 +320,8 @@ jobs:
           ^deploy/.*
           (^|/)deploy.*\.(sh|ya?ml)$
           (^|/)ml/predictor\.(py|go|ts|js)$
-          (^|/)ml/retrain\.(py|go|ts|js)$'
+          (^|/)ml/retrain\.(py|go|ts|js)$
+          [^ -~]'
 
           # A rename reports ONLY its destination in `.filename`; the source
           # path lives in `.previous_filename`. Without this, moving
@@ -1108,6 +1109,9 @@ jobs:
             hold "classifier-error" \
               "classify.mjs failed against .github/risk-paths.yml@${rules_ref} — refusing to arm auto-merge (fail closed). Output: $(tr '\r\n' '  ' < "$cls_err")"
           fi
+          # Its reason for a path held whatever risk-paths.yml says, which the
+          # notices below send the reader to. It escapes the path itself.
+          cat "$cls_err"
           rm -f "$cls_err"
           class=$(printf '%s' "$class" | tr -d '[:space:]')
           echo "risk-paths.yml@${rules_ref} verdict: $class"
@@ -1120,9 +1124,9 @@ jobs:
               echo "hold=1" >> "$GITHUB_OUTPUT"
               echo "reason=classifier-hold" >> "$GITHUB_OUTPUT"
               if [ "${STANDING_ARM:-}" = "1" ]; then
-                echo "::warning::The caller's own .github/risk-paths.yml@${rules_ref} classifies this diff '${class}' while an auto-merge arm from an earlier revision is standing — revoking it. The bypass label does not release a caller-policy verdict; click-merge, or amend risk-paths.yml if the path should not be gated."
+                echo "::warning::The caller's own .github/risk-paths.yml@${rules_ref} classifies this diff '${class}' while an auto-merge arm from an earlier revision is standing — revoking it. The bypass label does not release a caller-policy verdict; click-merge, or amend risk-paths.yml if the path should not be gated. A path holding a character outside ASCII is held whatever that file says; a line above names it."
               else
-                echo "::warning::Diff is docs/tests-only but the caller's own .github/risk-paths.yml@${rules_ref} classifies it '${class}' — holding for a human. The bypass label does not release a caller-policy verdict; amend risk-paths.yml if the path should not be gated."
+                echo "::warning::Diff is docs/tests-only but the caller's own .github/risk-paths.yml@${rules_ref} classifies it '${class}' — holding for a human. The bypass label does not release a caller-policy verdict; amend risk-paths.yml if the path should not be gated. A path holding a character outside ASCII is held whatever that file says; a line above names it."
               fi
               ;;
             standard|safe_test|safe_deps|safe_config|trivial)
