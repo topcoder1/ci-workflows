@@ -706,7 +706,7 @@ jobs:
           # inline-comment tool until the model searches for it. The plugin, built into
           # that CLI: else an AGENTS.md the PR adds in a subfolder is read to the model as
           # instructions; claude-code-action puts back the base's copy at the root only.
-          # Off, it leaves out a root AGENTS.md too, as 2.1.233 did, which the replay read.
+          # Off, it leaves out a root AGENTS.md too, as 2.1.233 did.
           jq -n --arg command "python3 $(printf '%q' "$dir/redact_secrets.py") --hook || exit 2" '{
             disableAllHooks: false,
             switchModelsOnFlag: false,

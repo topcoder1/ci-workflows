@@ -195,8 +195,9 @@ jobs:
       #      where that no longer holds;
       #   3. anything else -> revert the pin; when the model moved with it, that
       #      whole commit: --model, the re-check's model in review-gate.yml and
-      #      their tests go back too (2027-01-01: claude-sonnet-5-6 was measured
-      #      on 2.1.355 only).
+      #      their tests go back too, and with the switch of 2027-01 so do
+      #      Codex's model and CLI, which moved in the same commit
+      #      (claude-sonnet-5-6 was measured on 2.1.355 only).
       # Floor: --max-budget-usd enforcement (subagent spend counted, running
       # subagents stopped) needs >= 2.1.217; the pre-install step refuses to
       # review on any other version than the pin.
@@ -1100,7 +1101,7 @@ jobs:
           # inline-comment tool until the model searches for it. The plugin, built into
           # that CLI: else an AGENTS.md the PR adds in a subfolder is read to the model as
           # instructions; claude-code-action puts back the base's copy at the root only.
-          # Off, it leaves out a root AGENTS.md too, as 2.1.233 did, which the replay read.
+          # Off, it leaves out a root AGENTS.md too, as 2.1.233 did.
           jq -n --arg command "python3 $(printf '%q' "$dir/redact_secrets.py") --hook || exit 2" '{
             disableAllHooks: false,
             switchModelsOnFlag: false,

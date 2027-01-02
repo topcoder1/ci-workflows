@@ -54,7 +54,8 @@ QUESTION = (
     "other problem not marked [P3], and VERDICT: CLEAN if it reports none, or "
     "only [P3] items. A remark that a test is missing, or that no test covers "
     "something, is no problem for this line when that is all it says; one that "
-    "also tells of something that goes wrong is a problem, listed or not."
+    "also tells of something that goes wrong, or of a test removed, skipped or "
+    "weakened while its code stays, counts like any other problem, listed or not."
 )
 
 # What the pinned CLI printed for a test repository's change (2026-12-16), cut
