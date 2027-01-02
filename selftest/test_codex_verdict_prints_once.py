@@ -15,7 +15,8 @@ should_print_final_message_to_stdout). The review step merged the two streams
 with 2>&1 and cut the verdict after the last `codex` line, so both copies, and
 any log line between them, went into the comment. The step now reads the
 verdict from stdout alone. CODEX_0158 below behaves as 0.158.0 does on a
-runner; the other stubs in selftest/ split their output the same way.
+runner, and 0.177.4 prints the same way; the other stubs in selftest/ split
+their output the same way.
 
 Codex also names each file by its absolute path in the checkout
 (/home/runner/work/<repo>/<repo>/config/claude-accounts.json:101-102).

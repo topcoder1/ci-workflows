@@ -59,10 +59,16 @@ ACCUMULATING = {
 RULE = re.compile(r"(?:\([^)]*\)?|[^ ,(])+")
 # The ${{ }} expressions the lanes put in claude_args, each of which GitHub
 # renders to one plain word: two number inputs, which the cost selftests pin as
-# `type: number`, and a path. Any other expression can render to several words,
+# `type: number`, one of them with a floor, and a path. Any other expression can render to several words,
 # a # or a line break, so add one here only if it cannot. Even one of these
 # joins the lines it spans, so the reader refuses one that spans a line break.
-EXPRESSIONS = {"inputs.max_turns", "inputs.max_budget_usd", "runner.temp"}
+# The one with the floor is written without spaces, so that shlex keeps it one word too.
+EXPRESSIONS = {
+    "inputs.max_turns",
+    "inputs.max_turns>100&&inputs.max_turns||100",
+    "inputs.max_budget_usd",
+    "runner.temp",
+}
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 
 

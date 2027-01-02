@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Guards the input TYPE of claude-review.yml's `max_turns`.
 #
-# `${{ inputs.max_turns }}` is interpolated verbatim into `claude_args`, which
-# the action parses as CLI arguments. Declared as `string`, any calling repo can
+# `inputs.max_turns` is interpolated into `claude_args`, which the action parses as
+# CLI arguments. Declared as `string` and passed on as it is, any calling repo can
 # smuggle extra flags through it:
 #
 #   max_turns: "25 --allowedTools 'Bash(*),mcp__github__*'"
@@ -10,7 +10,9 @@
 # That widens the tool allowlist of a workflow the entire fleet runs, from a
 # per-repo caller file that no central review sees. `type: number` closes it at
 # GitHub's input validation, before interpolation ever happens — a non-numeric
-# value is rejected and the run never starts.
+# value is rejected and the run never starts. (Since 2027-01-01 the expression has
+# a floor of 100, which also reads such a string as 100. The type is the guard that
+# stays if the floor goes.)
 #
 # Caught in review on ci-workflows#152, which originally shipped `type: string`
 # with `default: "25"`.
@@ -59,7 +61,7 @@ else:
     if mt.get("type") != "number":
         problems.append(
             f"max_turns type is {mt.get('type')!r}, must be 'number' — "
-            "'string' lets a caller inject extra CLI flags into claude_args"
+            "without the floor, 'string' lets a caller inject extra CLI flags into claude_args"
         )
 
     default = mt.get("default")
@@ -68,6 +70,11 @@ else:
             f"max_turns default is {default!r} ({type(default).__name__}); a "
             "number input needs a bare integer, and a quoted default is a "
             "startup_failure that emits no check-run"
+        )
+    elif default != 100:
+        problems.append(
+            f"inputs.max_turns defaults to {default}, must be 100: should the floor go, "
+            "the action would fail finished reviews with more turns than that"
         )
 
 # The interpolation this all protects must still be the thing being fed, as
@@ -83,10 +90,12 @@ try:
     turns = flag_values(args, "--max-turns")
 except ValueError as error:
     turns = f"nothing the reader can vouch for ({error})"
-if turns != ["${{inputs.max_turns}}"]:
+# The floor of 100: the action fails a finished review whose reported turns are over the
+# cap, and claude-sonnet-5-6 reported up to 58 (the comment at --max-turns in the workflow).
+if turns != ["${{inputs.max_turns>100&&inputs.max_turns||100}}"]:
     problems.append(
         f"the review step's claude_args gives --max-turns {turns}, as the action reads it; it must give "
-        "`${{ inputs.max_turns }}`, once. If the flag moved, move this guard with it"
+        "`${{ inputs.max_turns>100&&inputs.max_turns||100 }}`, once. If the flag moved, move this guard with it"
     )
 
 for p in problems:
@@ -126,8 +135,10 @@ PY
     pass "the check fails $1"
   fi
 }
-TURNS='            --max-turns ${{ inputs.max_turns }}'
-control 'the turn cap in a comment line' "$TURNS" '            # --max-turns ${{ inputs.max_turns }}'
+TURNS='            --max-turns ${{ inputs.max_turns>100&&inputs.max_turns||100 }}'
+control 'the old default of 25' '        default: 100' '        default: 25'
+control 'the turn cap in a comment line' "$TURNS" '            # --max-turns ${{ inputs.max_turns>100&&inputs.max_turns||100 }}'
+control 'the cap without its floor' "$TURNS" '            --max-turns ${{ inputs.max_turns }}'
 control 'a second turn cap after it' "$TURNS" "$TURNS"$'\n''            --max-turns 500'
 # The action reads a flag with no value as null, and null as no turn cap.
 control 'a bare turn flag after it' "$TURNS" "$TURNS"$'\n''            --max-turns'

@@ -446,11 +446,11 @@ on:
       claude_recheck_model:
         description: "The model that re-checks the Claude lane's earlier findings: the lane's own, claude-review.yml's --model (a test pins the two equal)."
         type: string
-        default: claude-sonnet-5-5
+        default: claude-sonnet-5-6
       codex_recheck_model:
         description: "The model that re-checks the Codex lane's earlier findings: the lane's own, codex-review.yml's CODEX_MODEL (a test pins the two equal)."
         type: string
-        default: gpt-5.6-sol
+        default: gpt-6.2-sol
       publish_status:
         description: "Write each `review-gate` result as a commit status too, so that it counts where GitHub leaves out the check suite it filed the check run in. Set it only in a caller whose job grants `statuses: write`: without that grant each gate run fails where the mode is enforce (in shadow no status is written)."
         type: boolean

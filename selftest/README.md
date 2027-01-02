@@ -795,20 +795,22 @@ arbitrary helper scripts; that's a different kind of repo.
   or out-of-region banner only warns.
   Background: the 2026-09-04 `@openai/codex@latest` bump silently flipped
   the bundled default to gpt-6-astra, which then reported zero regressions
-  in 88 fleet reviews against a 16% baseline on gpt-5.6-sol.
+  in 88 fleet reviews against a 16% baseline on gpt-5.6-sol. Since
+  2027-01-01 the pin is gpt-6.2-sol (measured first; see the pin's comment).
 - `test_claude_review_model_pin.py` — pins `claude-review.yml`'s review
-  model (`--model claude-sonnet-5-5`, hardcoded, read from `claude_args` as
+  model (`--model claude-sonnet-5-6`, hardcoded, read from `claude_args` as
   the action reads it, with comment lines dropped) together with the prompt
   paragraph it was measured with ("Report every issue that is more likely
   than not a real bug ..."), and refuses any mention of `ANTHROPIC_MODEL`,
   which claude-code-action hands the SDK ahead of `--model`. Negative
   controls: the old model, a typo, no flag, the flag commented out, a second
-  flag, the old 80%+ paragraph back, the paragraph dropped or reworded, and
-  `ANTHROPIC_MODEL` set on the review step each fail for what they broke.
+  flag, the old 80%+ paragraph back, the paragraph dropped or reworded,
+  and `ANTHROPIC_MODEL` set on the review step each fail for what they broke.
   Background: a 2026-12-10 replay of 40 merged PRs through six model/prompt
   setups chose this pair (same catch rate within noise, no comments on 30
   clean PRs, 40% cheaper on 30+ line PRs); a change to either needs a new
-  replay.
+  replay. One on 2026-12-31 (76 merged PRs) moved the model from
+  claude-sonnet-5-5, the paragraph unchanged.
 - `test_codex_cli_install.py` — executes `codex-review.yml`'s shipped
   "Install Codex CLI" bash against stubbed `npm`/`codex`/`sleep`:
   `codex --version`, never npm's exit code, decides success; a platform
@@ -970,7 +972,9 @@ arbitrary helper scripts; that's a different kind of repo.
   The inline-comment hook: `claude-review.yml` passes the settings file the
   install step writes with `--settings`, never the action's `settings` input
   (user settings, which a base branch's `disableAllHooks: true` overrides;
-  measured on CLI 2.1.233); run as the CLI runs it, it rewrites only the
+  measured on CLI 2.1.233 and 2.1.355), and that file also holds the model's
+  effort, lists the inline-comment tool, keeps a refused review from
+  another model and a PR's subfolder AGENTS.md out of the instructions; run as the CLI runs it, it rewrites only the
   body, returns no permission decision, prints nothing for a clean call, and
   exits 2 (blocking the call) on bad input, a missing redactor or no
   python3. Run as shipped against a stub `gh`: the review summary, the
@@ -984,8 +988,9 @@ arbitrary helper scripts; that's a different kind of repo.
   pass; a failed read warns. Negative controls: a dropped pattern, each
   posting step's redaction removed, the hook's `|| exit 2`,
   `disableAllHooks: false`, the matcher and `--settings` mutated, a key
-  added to the settings file beyond the hook and its switch, and the
-  check's time filter removed are each caught.
+  or a variable added to the settings file beyond the ones it holds, its
+  effort, tool-search, refusal or plugin key dropped or changed, and the check's
+  time filter removed are each caught.
 - `test_review_lanes_log_commands.py` — no text from a pull request, a model
   or a tool runs as a workflow command in the review workflows. The runner
   obeys a command in any line a step prints: `::` at a line start (leading

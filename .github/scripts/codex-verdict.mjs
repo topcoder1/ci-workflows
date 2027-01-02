@@ -103,7 +103,7 @@ const findings = [...text.matchAll(/\bregression\s*:\s*([^;]*)/g)]
 //
 // It was defending a footer that does not exist: codex-cli 0.145.0 prints
 // nothing after the response (verified against real output 2026-07-27), and
-// 0.158.0 writes its log lines to stderr, never to stdout.
+// 0.158.0 and 0.177.4 write their log lines to stderr, never to stdout.
 //
 // If a future CLI does add one, the trailer stops being last, the gate reports
 // no_verdict, and enforcing repos go RED. That is loud, immediately
@@ -124,7 +124,7 @@ const trailer = trailerMatch ? trailerMatch[1].toLowerCase() : null;
 // empty (its awk extraction did, before December 2026).
 const NO_VERDICT_SENTINEL = /codex produced no parseable verdict/;
 
-// Codex's own text in place of a review. codex-cli 0.158.0 answers with one
+// Codex's own text in place of a review. codex-cli 0.158.0 and 0.177.4 answer with one
 // of these fixed texts when its review produced nothing, and the turn around
 // it still completes, so the CLI can exit 0 with that text as its whole
 // answer (codex-rs/core/src/tasks/review.rs, exit_review_mode):

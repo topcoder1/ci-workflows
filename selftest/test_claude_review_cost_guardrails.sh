@@ -96,10 +96,10 @@ if budget != ["${{inputs.max_budget_usd}}"]:
         "`${{ inputs.max_budget_usd }}`, once. If the flag moved, move this guard with it"
     )
 turns = cap("--max-turns")
-if turns != ["${{inputs.max_turns}}"]:
+if turns != ["${{inputs.max_turns>100&&inputs.max_turns||100}}"]:
     problems.append(
         f"the review step's claude_args gives --max-turns {turns}; it must give "
-        "`${{ inputs.max_turns }}`, once — the turn cap is the second bound"
+        "`${{ inputs.max_turns>100&&inputs.max_turns||100 }}`, once — the turn cap is the second bound"
     )
 
 # ---- 2. timeouts -----------------------------------------------------------------
@@ -230,13 +230,13 @@ PY
   fi
 }
 BUDGET='            --max-budget-usd ${{ inputs.max_budget_usd }}'
-TURNS='            --max-turns ${{ inputs.max_turns }}'
+TURNS='            --max-turns ${{ inputs.max_turns>100&&inputs.max_turns||100 }}'
 control 'the budget cap in a comment line' "$BUDGET" \
   '            # --max-budget-usd ${{ inputs.max_budget_usd }}' 'inputs.max_budget_usd'
 control 'a second budget cap after it' "$BUDGET" \
   "$BUDGET"$'\n''            --max-budget-usd 100' 'inputs.max_budget_usd'
 control 'the turn cap in a comment line' "$TURNS" \
-  '            # --max-turns ${{ inputs.max_turns }}' 'inputs.max_turns'
+  '            # --max-turns ${{ inputs.max_turns>100&&inputs.max_turns||100 }}' 'inputs.max_turns'
 # A flag with no value clears what the action read before: no cap at all.
 control 'a bare budget flag after the cap' "$BUDGET" \
   "$BUDGET"$'\n''            --max-budget-usd' 'no value'

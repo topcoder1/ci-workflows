@@ -29,7 +29,7 @@ const SCRIPT = fileURLToPath(new URL('../.github/scripts/review-gate-recheck.mjs
 const PROMPT = fileURLToPath(new URL('../.github/scripts/review-gate-recheck-prompt.md', import.meta.url));
 const CODEX_LANE = fileURLToPath(new URL('../.github/workflows/codex-review.yml', import.meta.url));
 const KEY_NAME = { claude: 'ANTHROPIC_API_KEY', codex: 'OPENAI_API_KEY' };
-const MODEL = { claude: 'claude-sonnet-5-5', codex: 'gpt-5.6-sol' };
+const MODEL = { claude: 'claude-sonnet-5-6', codex: 'gpt-6.2-sol' };
 const ANTHROPIC = 'https://api.anthropic.com/v1/messages';
 const OPENAI = 'https://api.openai.com/v1/responses';
 const REMEDY = 'stop retrying on a 4xx reply';
@@ -504,13 +504,14 @@ test("Claude: the Messages API with the lane's key, a pinned version, structured
     'anthropic-version': '2026-10-21',
     'content-type': 'application/json',
   });
-  // No `thinking` and no effort: the Claude lane sets neither, so the model runs at its own
-  // defaults, which on claude-sonnet-5-5 think before answering.
+  // No `thinking`: claude-sonnet-5-6 always thinks before answering. The effort is the
+  // Claude lane's, high: the model's own default is medium.
   assert.deepEqual(Object.keys(request.body).sort(), ['max_tokens', 'messages', 'model', 'output_config', 'system']);
-  assert.equal(request.body.model, 'claude-sonnet-5-5');
+  assert.equal(request.body.model, 'claude-sonnet-5-6');
   // Thinking counts toward max_tokens: room for it and the answer, not a no-thinking 2000.
   assert.equal(request.body.max_tokens, 16000);
   assert.deepEqual(request.body.output_config, {
+    effort: 'high',
     format: { type: 'json_schema', schema: SCHEMA('claude:61') },
   });
   assert.ok(request.body.system.startsWith(readFileSync(PROMPT, 'utf8')), 'the prompt file comes first, verbatim');
@@ -537,7 +538,7 @@ test("Codex: the Responses API with a strict JSON schema, the lane's medium effo
   });
   // No max_output_tokens: a response cut short is `incomplete`, which would spend a re-check.
   assert.deepEqual(Object.keys(request.body).sort(), ['input', 'instructions', 'model', 'reasoning', 'store', 'text']);
-  assert.equal(request.body.model, 'gpt-5.6-sol');
+  assert.equal(request.body.model, 'gpt-6.2-sol');
   assert.deepEqual(request.body.reasoning, { effort: 'medium' });
   assert.equal(request.body.store, false);
   assert.deepEqual(request.body.text, {
@@ -553,7 +554,7 @@ test("Codex: the Responses API with a strict JSON schema, the lane's medium effo
   assert.deepEqual(statuses(r), ['not_fixed', 'disputed']);
 });
 
-test("each re-check runs its lane's model as the lane runs it: Codex at the lane's effort, Claude at the model's own", async () => {
+test("each re-check runs its lane's model as the lane runs it, at the lane's effort", async () => {
   // The Codex lane passes `-c model_reasoning_effort=<x>` to the Codex CLI.
   const lane = readFileSync(CODEX_LANE, 'utf8');
   const efforts = new Set([...lane.matchAll(/model_reasoning_effort=(\w+)/g)].map((m) => m[1]));
@@ -563,18 +564,19 @@ test("each re-check runs its lane's model as the lane runs it: Codex at the lane
   assert.deepEqual(said, ['medium', 'medium']);
   const codex = await recheck({ lane: 'codex', answers: [fixed('codex'), fixed('codex')] });
   assert.deepEqual(codex.requests[0].body.reasoning, { effort: [...efforts][0] });
-  // The Claude lane sets no effort and no thinking, so the re-check sets neither. The lane's
+  // The Claude lane sets high effort and no thinking, so the re-check does too. The lane's
   // side is read back from where its review step takes its settings (its claude_args, the env
   // it runs with, and the jq program that writes the settings file it passes with --settings)
-  // by test_review_gate_workflow.py's test_the_claude_lane_sets_no_effort_or_thinking, which
-  // parses the workflow; a word elsewhere in the file doesn't count.
+  // by test_review_gate_workflow.py's
+  // test_the_claude_lane_sets_high_effort_and_nothing_else_about_thinking, which parses the
+  // workflow; a word elsewhere in the file doesn't count.
   const claude = await recheck({ answers: [fixed('claude'), fixed('claude')] });
   assert.ok(!('thinking' in claude.requests[0].body));
-  assert.deepEqual(Object.keys(claude.requests[0].body.output_config), ['format']);
+  assert.equal(claude.requests[0].body.output_config.effort, 'high');
 });
 
 test('a thinking block before the text block: the text block alone is the verdict', async () => {
-  // claude-sonnet-5-5 thinks by default; under the default display its thinking blocks come
+  // claude-sonnet-5-6 always thinks; under the default display its thinking blocks come
   // back with an empty `thinking` field, and a summarized one carries text.
   const content = (thinking) => [
     { type: 'thinking', thinking, signature: 'c2lnbmF0dXJl' },

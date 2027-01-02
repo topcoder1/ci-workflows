@@ -11,7 +11,10 @@ Those paths are what codex-cli 0.158.0 read at startup when traced running
 .agents/, and the plugin manifests under .codex-plugin/, .claude-plugin/ and
 .cursor-plugin/), and AGENTS.md and AGENTS.override.md at any depth, because
 the review rubric has the model apply the scoped instruction files that
-apply to the changed files, read from disk. COVERED and NOT_COVERED hardcode
+apply to the changed files, read from disk. 0.177.4 opens fewer of them; in
+a checkout it does not trust it applies AGENTS.md, lists the skills by name and
+ignores the rest of .codex/. The set stays as 0.158.0 read it, in case a checkout
+is ever trusted. COVERED and NOT_COVERED hardcode
 the set here; neither is read from the workflow.
 
 Layers:

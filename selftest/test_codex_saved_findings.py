@@ -3,8 +3,9 @@
 `codex review` asks the model for an answer in a fixed shape, prints it as text and saves
 it as data in the session's file. Where the review gate watches, one step puts both in one
 line of the job's log, so they can be compared later. Nothing acts on the line. Here the
-step runs as shipped, on session files as CLI 0.158.0 writes them. Every expectation is
-written out, never read from the workflow.
+step runs as shipped, on session files as CLI 0.158.0 writes them (0.177.4 was seen
+writing the `item_completed` shape, with the same fields). Every expectation is written
+out, never read from the workflow.
 """
 
 import json

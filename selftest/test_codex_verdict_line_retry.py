@@ -6,7 +6,7 @@ answer is a lane error. With CLI 0.158.0 almost no answer ends in it: `codex
 review` has the model reply in a fixed shape and prints the model's
 explanation, then its findings (codex-rs/protocol/src/review_format.rs,
 render_review_output_text), so a verdict line the model writes into its
-explanation prints above the findings. Measured with the pinned CLI and model
+explanation prints above the findings. Measured with CLI 0.158.0 and gpt-5.6-sol
 on 2026-12-16: the answer below came back with `VERDICT: REGRESSION` at the end
 of its first line, and `codex exec resume <session id> <question>` in the same
 session answered the one line on stdout, the review's banner naming the
@@ -17,7 +17,8 @@ or a regression verdict without the line, and only with a review gate mode. It
 adds the answer to the verdict only when the answer is exactly that one line.
 
 Every expectation here is written out, never read from the workflow, and each
-test runs the steps as shipped against a stand-in for CLI 0.158.0.
+test runs the steps as shipped against a stand-in for CLI 0.158.0;
+0.177.4, run on a stand-in API, resumed the session the same way.
 """
 
 import json
@@ -35,7 +36,7 @@ INSTALL = "Install the secret redactor"
 REVIEW = "Run Codex adversarial review"
 RETRY = "Ask Codex once more for the review gate's verdict line"
 HANDOFF = "Hand the verdict to the comment job"
-PINNED_MODEL = "gpt-5.6-sol"
+PINNED_MODEL = "gpt-6.2-sol"
 SESSION = "01a27e3d-02d3-7f02-83d4-2e7e6f9cfbe5"
 NO_VERDICT = "(Codex produced no parseable verdict — see workflow logs)"
 
@@ -51,7 +52,10 @@ QUESTION = (
     "for example because a diff, file or command it needed failed or was cut "
     "short. Otherwise reply VERDICT: REGRESSION if it reports any regression or "
     "other problem not marked [P3], and VERDICT: CLEAN if it reports none, or "
-    "only [P3] items."
+    "only [P3] items. A remark that a test is missing, or that no test covers "
+    "something, is no problem for this line when that is all it says; one that "
+    "also tells of something that goes wrong, or of a test removed, skipped or "
+    "weakened while its code stays, counts like any other problem, listed or not."
 )
 
 # What the pinned CLI printed for a test repository's change (2026-12-16), cut
@@ -414,10 +418,10 @@ def test_an_answer_from_another_model_is_not_used(tmp_path):
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
     assert r.verdict() == CLEAN + "\n"
-    assert "Codex ran gpt-6-astra, not the pinned gpt-5.6-sol" in done.stdout
+    assert "Codex ran gpt-6-astra, not the pinned gpt-6.2-sol" in done.stdout
 
 
-@pytest.mark.parametrize("model", ["GPT-5.6-Sol", "none"])
+@pytest.mark.parametrize("model", ["GPT-6.2-Sol", "none"])
 def test_the_pin_is_read_as_the_review_step_reads_it(tmp_path, model):
     # Case folded; a banner with no model only warns, as in the review step.
     r = Run(tmp_path, CLEAN, "VERDICT: REGRESSION", RETRY_MODEL=model)
