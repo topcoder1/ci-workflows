@@ -492,7 +492,7 @@ MUTANTS = {
     "CLAUDE_CODE_SIMPLE on the review job": (
         after(
             REVIEW,
-            '      CLAUDE_CODE_VERSION: "2.1.233"\n',
+            '      CLAUDE_CODE_VERSION: "2.1.355"\n',
             '      CLAUDE_CODE_SIMPLE: "1"\n',
         ),
         f"{REVIEW}: the Claude step sees CLAUDE_CODE_SIMPLE from the job env",
@@ -500,7 +500,7 @@ MUTANTS = {
     "CLAUDE_CODE_SIMPLE on the review job's container": (
         after(
             REVIEW,
-            '      CLAUDE_CODE_VERSION: "2.1.233"\n',
+            '      CLAUDE_CODE_VERSION: "2.1.355"\n',
             '    container:\n      image: node:20\n      env:\n        CLAUDE_CODE_SIMPLE: "1"\n',
         ),
         f"{REVIEW}: the Claude step sees CLAUDE_CODE_SIMPLE from the container env",

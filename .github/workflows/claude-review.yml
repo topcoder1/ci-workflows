@@ -17,16 +17,18 @@ on:
         type: number
         default: 0
       max_turns:
-        description: "Cap on agentic turns for the review run. Raise per-repo when large diffs exhaust the default and fail the check without a finding."
+        description: "Cap on agentic turns for the review run. Anything under 100 counts as 100 (see --max-turns below); max_budget_usd is the bound that stops a long review."
         required: false
-        # MUST stay `number`. This value is interpolated verbatim into
+        # MUST stay `number`. A value over the floor is interpolated into
         # `claude_args`, which is parsed as CLI arguments, so `string` would let
         # any calling repo smuggle extra flags through it — e.g.
         # `max_turns: "25 --allowedTools 'Bash(*)'"` widens the tool allowlist of
         # a workflow the whole fleet runs. `number` makes GitHub reject anything
         # non-numeric at input-validation time, before interpolation happens.
+        # (The floor in that line also turns such a string into 100, as it is
+        # no number over 100; the type is the guard that stays if it goes.)
         type: number
-        default: 25
+        default: 100
       max_budget_usd:
         description: "Hard per-run spend ceiling in USD, passed as --max-budget-usd. Fleet baseline per review (2026-08, Sonnet 4.6, longest-runs-biased sample n=39): median $0.61, p90 $1.06, max $2.68; the Aug-14 subagent fan-out regression ran $3-7. A budget stop FAILS the check with a message naming this input - raise it per-repo only for legitimately huge diffs."
         required: false
@@ -177,8 +179,9 @@ jobs:
       # bounds ($3-7 per review, ci-workflows#165); 2026-08-16 2.1.233's
       # tool-output offload put a 166 KB `gh pr diff` in a file the allowlist
       # can't read (a fleet pull request went red on --max-turns). The pin is the
-      # rollback lever: revert this ONE line and the fleet is back on the
-      # last known-good build within one @main resolution.
+      # rollback lever: revert this ONE line (and --model, when the two moved
+      # together: step 3) and the fleet is back on the last known-good build
+      # within one @main resolution.
       #
       # Bumping the pin (manual PR to this repo, like every change here):
       #   1. bump the version below;
@@ -187,14 +190,16 @@ jobs:
       #      <= ~$1.50 and duration <= ~10 min (baseline p90 $1.06 / 7 min);
       #      the guard step also warns on any run over the soft threshold;
       #      the secret redaction hook rides on how the CLI applies a
-      #      PreToolUse hook's updatedInput (measured on 2.1.233), and "Check
-      #      what the review posted for credentials" fails any run where that
-      #      no longer holds;
-      #   3. anything else -> revert the pin.
+      #      PreToolUse hook's updatedInput (measured on 2.1.233 and 2.1.355),
+      #      and "Check what the review posted for credentials" fails any run
+      #      where that no longer holds;
+      #   3. anything else -> revert the pin, and --model with it when the two
+      #      moved together (2027-01-01: claude-sonnet-5-6 was measured on
+      #      2.1.355 only).
       # Floor: --max-budget-usd enforcement (subagent spend counted, running
       # subagents stopped) needs >= 2.1.217; the pre-install step refuses to
       # review on any other version than the pin.
-      CLAUDE_CODE_VERSION: "2.1.233"
+      CLAUDE_CODE_VERSION: "2.1.355"
       # What the prompt adds where the review gate is on ("Read the review
       # gate's mode"): each finding's severity, which decides whether it holds
       # the pull request. The gate reads the `[P0]` to `[P3]` a comment opens
@@ -202,11 +207,12 @@ jobs:
       # [P0] and [P1] block, [P2] and [P3] are listed only, and a comment
       # without one blocks. Its last line
       # is blank, so the prompt's next paragraph stays one of its own. It is no
-      # part of the 2026-12-10 replay that chose the model and the prompt (see
-      # claude_args below). On 2026-12-22 the pinned model reviewed four made-up
-      # PRs three times with it and three times without: every one of its 15
-      # comments opened with a tag, both found the same planted bugs, and
-      # neither commented on the PR with none.
+      # part of the 2026-12-10 replay that chose claude-sonnet-5-5 and the prompt
+      # (see claude_args below). On 2026-12-22 claude-sonnet-5-5 reviewed four
+      # made-up PRs three times with it and three times without: every one of its
+      # 15 comments opened with a tag, both found the same planted bugs, and
+      # neither commented on the PR with none. The 2026-12-31 replay behind
+      # claude-sonnet-5-6 had it in the prompt.
       REVIEW_SEVERITY: |+
         Start every inline comment with the finding's severity, one of these four
         tags, with nothing before it:
@@ -1083,8 +1089,22 @@ jobs:
           # claude-code-action's MCP tool. claude-review.yml's model step passes this
           # file with --settings; no other lane's model has a tool that posts. A hook
           # that fails any other way lets the call through: `|| exit 2` blocks it.
+          # The next keys, all but the plugin, hold that step to what claude-sonnet-5-6
+          # was measured with on CLI 2.1.355, here because a base branch's
+          # .claude/settings.json outranks the step's own env, and this file outranks
+          # that. `switchModelsOnFlag: false`:
+          # else a review the model refuses is finished by claude-sonnet-5 and passes as
+          # if nothing happened; now it fails, as it did on 2.1.233. The effort: the
+          # model's own default is medium. The tool search: else the CLI hides the
+          # inline-comment tool until the model searches for it. The plugin, built into
+          # that CLI: else an AGENTS.md the PR adds in a subfolder is read to the model as
+          # instructions; claude-code-action puts back the base's copy at the root only.
+          # Off, it leaves out a root AGENTS.md too, as 2.1.233 did, which the replay read.
           jq -n --arg command "python3 $(printf '%q' "$dir/redact_secrets.py") --hook || exit 2" '{
             disableAllHooks: false,
+            switchModelsOnFlag: false,
+            env: {CLAUDE_CODE_EFFORT_LEVEL: "high", ENABLE_TOOL_SEARCH: "false"},
+            enabledPlugins: {"cc-plugin-agents-md@builtin": false},
             hooks: {PreToolUse: [{
               matcher: "mcp__github_inline_comment__create_inline_comment",
               hooks: [{type: "command", command: $command}]
@@ -1351,6 +1371,15 @@ jobs:
           # turn cap bounds worst-case tokens regardless of future model or
           # binary behavior changes.
           #
+          # Never under 100, whatever a caller passes. claude-code-action fails a
+          # review that ended well when its result's `num_turns` is over this cap
+          # (base-action/src/run-claude-sdk.ts at the pinned SHA), and that number
+          # counts tool calls the model made side by side, which the CLI's own cap
+          # does not. claude-sonnet-5-6 makes more of them: of its 76 measured
+          # reviews, none of which took over 22 model answers, 30 reported more
+          # than the old default of 25, 8 more than 40, and the longest 58. Each
+          # would have been a red required check on a finished review.
+          #
           # 2026-12-10: claude-sonnet-4-6 -> claude-sonnet-5-5, together with the
           # prompt's "Report every issue that is more likely than not a real
           # bug" paragraph, which replaced "only for issues you're 80%+ sure are
@@ -1359,10 +1388,21 @@ jobs:
           # model/prompt setups chose the pair: 4 of the 10 bugs against 3 for
           # the old pair (within noise), no comment on any of the 30, and 40%
           # less cost on those 30+ line PRs (about 16% less on the cheapest).
-          # It runs on the pinned CLI above; claude-opus-5-5 would need CLI
-          # >= 2.1.280. The model and the paragraph were measured together:
-          # change them together, after a new replay
-          # (selftest/test_claude_review_model_pin.py holds both).
+          # The model and the paragraph were measured together: change either
+          # only after a new replay (selftest/test_claude_review_model_pin.py
+          # holds both).
+          #
+          # 2027-01-01: claude-sonnet-5-5 -> claude-sonnet-5-6, the paragraph
+          # unchanged, together with the Codex lane's move to gpt-6.2-sol, as
+          # a two-week trial. That replay: 76 merged pull requests, 38 with a
+          # known bug and 38 clean, on this prompt and CLI 2.1.355 at high
+          # effort. It named 22 of the 38 bugs against 14, blocked for 8
+          # against 4, and held 4 of the 38 clean ones against 1, at about
+          # twice the price a review ($0.46 against $0.22 on the 38 with a
+          # bug). claude-opus-5-6 named 25 at three times the price, but with
+          # the Codex lane the pair came out the same. The model needs CLI
+          # >= 2.1.354, and the settings --settings passes (the step "Install
+          # the secret redactor" writes them).
           #
           # --disallowedTools: no subagents, no skills, no workflows. The turn
           # cap above only counts the PARENT session's turns. Since the action's
@@ -1428,7 +1468,7 @@ jobs:
           # the file). Not the action's `settings` input: that lands in user
           # settings, which the base branch's .claude/settings.json outranks,
           # and its `disableAllHooks: true` switched the hook off there
-          # (measured on 2.1.233: the planted key reached the tool). Settings
+          # (measured on 2.1.233 and 2.1.355: the planted key reached the tool). Settings
           # given on the command line outrank it, and this file sets
           # disableAllHooks to false; with it, the same run redacted. The
           # hook only rewrites the input: the allowlist above still decides
@@ -1451,7 +1491,7 @@ jobs:
           # the allowlist runs a shell either), and `Read(**/.git/**)` denies
           # Read, Grep and Glob every path inside any `.git` directory,
           # through a symlink the PR commits as well.
-          # Measured on 2.1.233 with stand-in tokens: each way in was refused,
+          # Measured on 2.1.233 and 2.1.355 with stand-in tokens: each way in was refused,
           # and reading the checkout and the diff directory still worked.
           # `Read(//proc/**)` is a second guard: in this mode the CLI already
           # refuses any read outside the checkout, and the rule keeps /proc
@@ -1464,8 +1504,8 @@ jobs:
           # diff"). A CLI bump must re-measure the deny rule and the refusal.
           # Pinned by selftest/test_unsandboxed_model_credentials.py.
           claude_args: |
-            --model claude-sonnet-5-5
-            --max-turns ${{ inputs.max_turns }}
+            --model claude-sonnet-5-6
+            --max-turns ${{ inputs.max_turns>100&&inputs.max_turns||100 }}
             --max-budget-usd ${{ inputs.max_budget_usd }}
             --allowedTools "mcp__github_inline_comment__create_inline_comment"
             --disallowedTools "Task,Agent,Skill,Workflow,Bash,Read(**/.git/**),Read(//proc/**)"

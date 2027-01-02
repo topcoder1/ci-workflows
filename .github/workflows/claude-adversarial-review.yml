@@ -2,8 +2,8 @@ name: Claude Adversarial Review (reusable)
 
 # Second-pass Claude review focused specifically on regression scenarios.
 # Its own model pin (claude-sonnet-4-6, in claude_args below; claude-review.yml
-# moved to claude-sonnet-5-5 on 2026-12-10 after a replay this lane did not
-# get) and a tighter prompt — three axes only:
+# moved to claude-sonnet-5-5 on 2026-12-10 and to claude-sonnet-5-6 on
+# 2027-01-01, each after a replay this lane did not get) and a tighter prompt — three axes only:
 #   1. TEST COVERAGE: tests that would break given the diff; missing coverage
 #   2. STATE MUTATIONS: new mutations not asserted by tests
 #   3. CONTRACT DRIFT: comment/JSDoc inconsistency with diff behavior
@@ -696,8 +696,22 @@ jobs:
           # claude-code-action's MCP tool. claude-review.yml's model step passes this
           # file with --settings; no other lane's model has a tool that posts. A hook
           # that fails any other way lets the call through: `|| exit 2` blocks it.
+          # The next keys, all but the plugin, hold that step to what claude-sonnet-5-6
+          # was measured with on CLI 2.1.355, here because a base branch's
+          # .claude/settings.json outranks the step's own env, and this file outranks
+          # that. `switchModelsOnFlag: false`:
+          # else a review the model refuses is finished by claude-sonnet-5 and passes as
+          # if nothing happened; now it fails, as it did on 2.1.233. The effort: the
+          # model's own default is medium. The tool search: else the CLI hides the
+          # inline-comment tool until the model searches for it. The plugin, built into
+          # that CLI: else an AGENTS.md the PR adds in a subfolder is read to the model as
+          # instructions; claude-code-action puts back the base's copy at the root only.
+          # Off, it leaves out a root AGENTS.md too, as 2.1.233 did, which the replay read.
           jq -n --arg command "python3 $(printf '%q' "$dir/redact_secrets.py") --hook || exit 2" '{
             disableAllHooks: false,
+            switchModelsOnFlag: false,
+            env: {CLAUDE_CODE_EFFORT_LEVEL: "high", ENABLE_TOOL_SEARCH: "false"},
+            enabledPlugins: {"cc-plugin-agents-md@builtin": false},
             hooks: {PreToolUse: [{
               matcher: "mcp__github_inline_comment__create_inline_comment",
               hooks: [{type: "command", command: $command}]

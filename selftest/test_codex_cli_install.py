@@ -51,7 +51,7 @@ ATTEMPTS = 5  # the first install plus 4 retries
 DELAYS = ["60", "120", "240", "300"]  # seconds before retries 1 to 4
 VERIFY = "codex --version"
 # Hardcoded, not read from the workflow: bump it with CODEX_CLI_VERSION.
-PINNED_CLI = "0.158.0"
+PINNED_CLI = "0.177.4"
 # The step as it shipped before this guard, byte for byte.
 PRE_FIX_STEP = "npm install -g @openai/codex@latest"
 

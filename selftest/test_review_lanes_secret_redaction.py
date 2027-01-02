@@ -31,7 +31,9 @@ Pinned here:
    writes; its matcher is the allowlisted inline-comment tool; run as the
    CLI runs it, it returns the input with the body redacted and every other
    field untouched, and no permission decision (the allowlist decides); a
-   clean call prints nothing; bad input, a missing redactor or a missing
+   clean call prints nothing; the same file holds the model's effort, lists
+   the inline-comment tool, keeps a refused review from another model and
+   keeps a PR's AGENTS.md out of the instructions; bad input, a missing redactor or a missing
    python3 exits 2, which blocks the call.
 4. The posting steps, run as shipped against a stub gh: the review summary,
    the lost-findings guard (its fallback comment and its denial log lines),
@@ -829,8 +831,16 @@ def check_hook_wiring(with_):
 
 
 def check_settings_file(settings, directory):
-    assert set(settings) == {"disableAllHooks", "hooks"}, (
-        "the file holds the hook and its switch only: another key (permissions, a directory) can widen what the model reaches"
+    assert set(settings) == {"disableAllHooks", "enabledPlugins", "env", "hooks", "switchModelsOnFlag"}, (
+        "the file holds the hook, its switch and what the model runs with only: another key (permissions, a directory) can widen what the model reaches"
+    )
+    # What claude-sonnet-5-6 was measured with on CLI 2.1.355, and nothing else the CLI reads.
+    assert settings["env"] == {"CLAUDE_CODE_EFFORT_LEVEL": "high", "ENABLE_TOOL_SEARCH": "false"}, (
+        "without the first the model reviews at medium; without the second the CLI hides the inline-comment tool"
+    )
+    assert settings["switchModelsOnFlag"] is False, "without it another model finishes a refused review, and it passes"
+    assert settings["enabledPlugins"] == {"cc-plugin-agents-md@builtin": False}, (
+        "without it the model is given an AGENTS.md a PR adds in a subfolder as instructions; any plugin set to true adds one"
     )
     assert settings.get("disableAllHooks") is False, "without it a base branch's disableAllHooks: true turns the hook off"
     (entry,) = settings["hooks"]["PreToolUse"]
@@ -1827,8 +1837,25 @@ def test_a_posting_tool_in_the_adversarial_allowlist_is_caught_however_written(m
         (' --hook || exit 2"', ' --hook"'),
         ('matcher: "mcp__github_inline_comment__create_inline_comment"', 'matcher: "mcp__github_comment__update_claude_comment"'),
         ("  disableAllHooks: false,\n", '  disableAllHooks: false,\n  permissions: {additionalDirectories: ["/"]},\n'),
+        ("  switchModelsOnFlag: false,\n", ""),
+        ('EFFORT_LEVEL: "high"', 'EFFORT_LEVEL: "medium"'),
+        (', ENABLE_TOOL_SEARCH: "false"', ""),
+        ('  enabledPlugins: {"cc-plugin-agents-md@builtin": false},\n', ""),
+        ('"cc-plugin-agents-md@builtin": false}', '"cc-plugin-agents-md@builtin": false, "other@builtin": true}'),
+        ('SEARCH: "false"}', 'SEARCH: "false", CLAUDE_CODE_SIMPLE: "1"}'),
     ],
-    ids=["disable-dropped", "exit-2-dropped", "matcher-renamed", "permissions-added"],
+    ids=[
+        "disable-dropped",
+        "exit-2-dropped",
+        "matcher-renamed",
+        "permissions-added",
+        "another-model-after-a-refusal",
+        "another-effort",
+        "comment-tool-hidden",
+        "agents-md-plugin-on",
+        "another-plugin-on",
+        "a-switch-off-added",
+    ],
 )
 def test_settings_file_mutations_are_caught(tmp_path, old, new):
     script = install_script().replace(old, new, 1)

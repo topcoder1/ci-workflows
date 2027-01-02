@@ -55,7 +55,7 @@ MODEL_KEYS = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"}
 RECHECK_PERMISSIONS = {"contents": "read", "pull-requests": "read"}
 # The model each lane runs today (claude-review.yml's --model, codex-review.yml's
 # CODEX_MODEL): each lane's findings are re-checked by the lane's own model.
-LANE_MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-5.6-sol"}
+LANE_MODELS = {"claude": "claude-sonnet-5-6", "codex": "gpt-6.2-sol"}
 # Decided from compute's outputs, never from its result: a compute job whose script exits 1
 # (it held a pull request, or a GitHub call failed as it gated one) ends red and still sets
 # them. `!cancelled()`, not always(): a cancelled run starts no paid model calls.
@@ -802,6 +802,9 @@ def test_the_recheck_models_are_each_lanes_own():
 CLAUDE_SETTINGS_ARG = '"${{ runner.temp }}/secret-redactor/settings.json"'
 CLAUDE_SETTINGS_DIR = 'dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/secret-redactor"'
 CLAUDE_SETTINGS_WRITE = '> "$dir/settings.json"'
+# All the Claude lane says about effort or thinking: one variable in that settings file. The
+# re-check sends the same effort (CLAUDE_EFFORT in review-gate-recheck.mjs).
+LANE_EFFORT = ['CLAUDE_CODE_EFFORT_LEVEL: "high']
 
 
 def claude_settings_writer(wf):
@@ -813,8 +816,8 @@ def claude_settings_writer(wf):
 
 
 def claude_lane_effort_or_thinking(wf):
-    """What the Claude lane says about effort or thinking where its review step takes its
-    settings, names and values: in the step's claude_args; in the env it runs with (the
+    """Each word about effort or thinking where the Claude lane's review step takes its
+    settings, with the value after it: in the step's claude_args; in the env it runs with (the
     workflow's, its job's and its own); and in the jq program that writes the settings file
     it passes with --settings."""
     job = wf["jobs"]["review"]
@@ -827,15 +830,15 @@ def claude_lane_effort_or_thinking(wf):
     program = run[run.rindex("jq ", 0, end) : end]
     env = {**(wf.get("env") or {}), **(job.get("env") or {}), **(review[0].get("env") or {})}
     said = [args, program, *(f"{name}={value}" for name, value in env.items())]
-    return re.findall(r"effort|thinking", "\n".join(said), re.I)
+    return re.findall(r"""[\w-]*(?:effort|thinking)\w*(?:[=: ]+["']?\w+)?""", "\n".join(said), re.I)
 
 
-def test_the_claude_lane_sets_no_effort_or_thinking():
-    # The Claude re-check sends no effort or thinking setting, as the lane runs it
+def test_the_claude_lane_sets_high_effort_and_nothing_else_about_thinking():
+    # The Claude re-check sends `effort: high` and no thinking setting, as the lane runs it
     # (test_review_gate_recheck.mjs's request tests). Read back only from where the lane's
     # review step takes its settings, so a word anywhere else doesn't count.
     text = (LANE_WORKFLOWS / CLAUDE_LANE).read_text()
-    assert claude_lane_effort_or_thinking(yaml.safe_load(text)) == []
+    assert claude_lane_effort_or_thinking(yaml.safe_load(text)) == LANE_EFFORT
     # Controls. A word outside those places doesn't fail it: here the name of the step that
     # writes the settings file, and a line of its script outside the jq program.
     wf = yaml.safe_load(text)
@@ -843,12 +846,12 @@ def test_the_claude_lane_sets_no_effort_or_thinking():
     writer["name"] += " (best-effort, no extended thinking)"
     assert writer["run"].count("\njq -n ") == 1
     writer["run"] = writer["run"].replace("\njq -n ", "\n# A best-effort note on thinking.\njq -n ")
-    assert claude_lane_effort_or_thinking(wf) == []
+    assert claude_lane_effort_or_thinking(wf) == LANE_EFFORT
     # An effort flag in claude_args fails it.
     model_line = f"--model {LANE_MODELS['claude']}\n"
     assert text.count(model_line) == 1
     flagged = text.replace(model_line, f"{model_line}            --effort high\n")
-    assert claude_lane_effort_or_thinking(yaml.safe_load(flagged)) == ["effort"]
+    assert claude_lane_effort_or_thinking(yaml.safe_load(flagged)) == ["--effort high", *LANE_EFFORT]
     # So does a thinking setting in the settings file's jq program, in the step's env, or in
     # the workflow's top-level env.
     wf = yaml.safe_load(text)
@@ -856,14 +859,14 @@ def test_the_claude_lane_sets_no_effort_or_thinking():
     hooks = "disableAllHooks: false,\n"
     assert writer["run"].count(hooks) == 1
     writer["run"] = writer["run"].replace(hooks, f"{hooks}  alwaysThinkingEnabled: true,\n")
-    assert claude_lane_effort_or_thinking(wf) == ["Thinking"]
+    assert claude_lane_effort_or_thinking(wf) == ["alwaysThinkingEnabled: true", *LANE_EFFORT]
     wf = yaml.safe_load(text)
     step = next(s for s in wf["jobs"]["review"]["steps"] if "claude_args" in (s.get("with") or {}))
     step["env"] = {"MAX_THINKING_TOKENS": "0"}
-    assert claude_lane_effort_or_thinking(wf) == ["THINKING"]
+    assert claude_lane_effort_or_thinking(wf) == [*LANE_EFFORT, "MAX_THINKING_TOKENS=0"]
     wf = yaml.safe_load(text)
     wf["env"] = {"MAX_THINKING_TOKENS": "0"}
-    assert claude_lane_effort_or_thinking(wf) == ["THINKING"]
+    assert claude_lane_effort_or_thinking(wf) == [*LANE_EFFORT, "MAX_THINKING_TOKENS=0"]
 
 
 def test_the_recheck_jobs_steps():

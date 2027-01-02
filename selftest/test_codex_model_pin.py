@@ -34,7 +34,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "codex-review.yml"
 
 # Change by decision only: cite the measured hit rate in the PR that bumps it.
-PINNED_MODEL = "gpt-5.6-sol"
+PINNED_MODEL = "gpt-6.2-sol"
 
 _ANCHORED_GREP = "grep -ioE '^model:[[:space:]]*"
 _REFUSAL = re.compile(

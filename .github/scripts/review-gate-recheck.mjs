@@ -132,10 +132,12 @@ const OUT_OF_FUNDS = {
 // invalid_request_error like any other but for its message, which opens so. Matched at the
 // message's start, so an error that quotes the request's text can't pass for it.
 const LOW_CREDIT = /^Your credit balance is too low to access the Anthropic API\b/;
-// Each lane's model as the lane runs it. Claude's thinks before it answers (on by default
-// for claude-sonnet-5-5), and the thinking counts toward max_tokens: room for both. The
-// Codex lane passes `-c model_reasoning_effort=medium` to the Codex CLI.
+// Each lane's model as the lane runs it. Claude's thinks before it answers (always on for
+// claude-sonnet-5-6), and the thinking counts toward max_tokens: room for both. The Claude
+// lane sets CLAUDE_CODE_EFFORT_LEVEL=high, as the API's own default fell to medium with that
+// model. The Codex lane passes `-c model_reasoning_effort=medium` to the Codex CLI.
 const CLAUDE_MAX_TOKENS = 16_000;
+const CLAUDE_EFFORT = 'high';
 const CODEX_EFFORT = 'medium';
 // A run Dependabot starts on these events gets Dependabot secrets in place of Actions
 // secrets (GitHub's "Dependabot on GitHub Actions" reference).
@@ -191,13 +193,13 @@ const API = {
       'anthropic-version': '2026-10-21',
       'content-type': 'application/json',
     }),
-    // No thinking or effort setting: the Claude lane sets neither.
+    // No thinking setting: the Claude lane sets none.
     body: (model, system, input, id) => ({
       model,
       max_tokens: CLAUDE_MAX_TOKENS,
       system,
       messages: [{ role: 'user', content: input }],
-      output_config: { format: { type: 'json_schema', schema: verdictSchema(id) } },
+      output_config: { effort: CLAUDE_EFFORT, format: { type: 'json_schema', schema: verdictSchema(id) } },
     }),
     text: claudeText,
   },

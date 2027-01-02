@@ -11,6 +11,13 @@ so this test holds both: a change to either is a reviewed change to this file
 too, after a new replay. The expectations are written out here, not read from
 the workflow.
 
+On 2026-12-31, 76 merged PRs (38 with a known bug, 38 clean) were replayed
+with the same paragraph through claude-sonnet-5-5 and claude-sonnet-5-6, at
+high effort each: the newer one named 22 of the 38 bugs against 14, and held 4
+of the 38 clean ones against 1. It runs since 2027-01-01, as a two-week trial.
+The effort it was measured at and the listed comment tool are in the settings
+file the review step passes, which test_review_lanes_secret_redaction.py pins.
+
 claude-code-action hands the SDK `process.env.ANTHROPIC_MODEL` ahead of the
 `--model` in claude_args (src/entrypoints/run.ts and
 base-action/src/parse-sdk-options.ts at the pinned v1.0.290), so a workflow
@@ -26,7 +33,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "claude-review.yml"
-EXPECTED_MODEL = "claude-sonnet-5-5"
+EXPECTED_MODEL = "claude-sonnet-5-6"
 EXPECTED_PARAGRAPH = (
     "Report every issue that is more likely than not a real bug, not only the\n"
     "ones you are sure of. Post each as an inline comment\n"
@@ -112,12 +119,12 @@ STEP_WITH = (
 )
 MUTANTS = {
     "the old model": (
-        swap(MODEL_LINE, "            --model claude-sonnet-4-6\n"),
-        "claude_args --model is ['claude-sonnet-4-6']",
+        swap(MODEL_LINE, "            --model claude-sonnet-5-5\n"),
+        "claude_args --model is ['claude-sonnet-5-5']",
     ),
     "a typo in the model": (
-        swap(MODEL_LINE, "            --model claude-sonnet-55\n"),
-        "claude_args --model is ['claude-sonnet-55']",
+        swap(MODEL_LINE, "            --model claude-sonnet-56\n"),
+        "claude_args --model is ['claude-sonnet-56']",
     ),
     "no model flag": (swap(MODEL_LINE, ""), "claude_args --model is []"),
     "the model line commented out": (
@@ -126,7 +133,7 @@ MUTANTS = {
     ),
     "a second model flag": (
         swap(MODEL_LINE, MODEL_LINE + "            --model=claude-opus-5-5\n"),
-        "claude_args --model is ['claude-opus-5-5', 'claude-sonnet-5-5']",
+        "claude_args --model is ['claude-opus-5-5', 'claude-sonnet-5-6']",
     ),
     "the old paragraph back": (
         swap(indented(EXPECTED_PARAGRAPH), indented(OLD_PARAGRAPH)),

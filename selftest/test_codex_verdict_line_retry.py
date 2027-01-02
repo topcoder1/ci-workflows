@@ -35,7 +35,7 @@ INSTALL = "Install the secret redactor"
 REVIEW = "Run Codex adversarial review"
 RETRY = "Ask Codex once more for the review gate's verdict line"
 HANDOFF = "Hand the verdict to the comment job"
-PINNED_MODEL = "gpt-5.6-sol"
+PINNED_MODEL = "gpt-6.2-sol"
 SESSION = "01a27e3d-02d3-7f02-83d4-2e7e6f9cfbe5"
 NO_VERDICT = "(Codex produced no parseable verdict — see workflow logs)"
 
@@ -414,10 +414,10 @@ def test_an_answer_from_another_model_is_not_used(tmp_path):
     done = r.steps()
     assert done.returncode == 0, done.stdout + done.stderr
     assert r.verdict() == CLEAN + "\n"
-    assert "Codex ran gpt-6-astra, not the pinned gpt-5.6-sol" in done.stdout
+    assert "Codex ran gpt-6-astra, not the pinned gpt-6.2-sol" in done.stdout
 
 
-@pytest.mark.parametrize("model", ["GPT-5.6-Sol", "none"])
+@pytest.mark.parametrize("model", ["GPT-6.2-Sol", "none"])
 def test_the_pin_is_read_as_the_review_step_reads_it(tmp_path, model):
     # Case folded; a banner with no model only warns, as in the review step.
     r = Run(tmp_path, CLEAN, "VERDICT: REGRESSION", RETRY_MODEL=model)

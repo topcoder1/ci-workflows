@@ -23,7 +23,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 EXPECTED_PINS = {
-    "claude-review.yml": "2.1.233",
+    "claude-review.yml": "2.1.355",
     "claude-adversarial-review.yml": "2.1.276",
     "verifier-on-high-risk.yml": "2.1.276",
 }
